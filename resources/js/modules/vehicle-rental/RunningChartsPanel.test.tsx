@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/shared/api/apiError';
 import { configureBusinessTimeZone, formatBusinessDateTime } from '@/shared/utils/businessDate';
@@ -125,14 +125,16 @@ describe('Running Chart review', () => {
   render(<RunningChartsPanel use={ownerUse} />);
   expect(await screen.findByRole('button', { name: 'Print Owner Sheet' })).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Print Owner Sheet' }));
-  expect(exportRunningChartReport).toHaveBeenCalledWith(
-   expect.objectContaining({
-    agreement_id: 25,
-    sheet_mode: 'owner',
-    vehicle_use_id: ownerUse.id,
-   }),
-   'print',
-   undefined,
-  );
+  await waitFor(() => {
+   expect(exportRunningChartReport).toHaveBeenCalledWith(
+    expect.objectContaining({
+     agreement_id: 25,
+     sheet_mode: 'owner',
+     vehicle_use_id: ownerUse.id,
+    }),
+    'print',
+    undefined,
+   );
+  });
  });
 });

@@ -12,9 +12,11 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Requests;
 
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\RunningChartStatus;
 
 final class RunningChartRegisterRequest extends TenantScopedRequest
 {
@@ -38,13 +40,13 @@ final class RunningChartRegisterRequest extends TenantScopedRequest
     {
         return [
             'search' => ['nullable', 'string', 'max:255'],
-            'chart_status' => ['nullable', 'string'],
+            'chart_status' => ['nullable', 'string', Rule::enum(RunningChartStatus::class)],
             'from' => ['nullable', 'string'],
             'until' => ['nullable', 'string'],
             'customer_agreement_id' => ['nullable', 'integer', 'min:1'],
             'owner_agreement_id' => ['nullable', 'integer', 'min:1'],
             'vehicle_use_id' => ['nullable', 'integer', 'min:1'],
-            'kind' => ['nullable', 'string'],
+            'kind' => ['nullable', 'string', Rule::in(['customer', 'owner', 'internal'])],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
             'page' => ['nullable', 'integer', 'min:1'],
         ];

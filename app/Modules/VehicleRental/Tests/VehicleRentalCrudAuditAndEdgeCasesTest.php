@@ -17,6 +17,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use LogicException;
 use Modules\Core\Tenancy\TenantFeature;
+use Modules\Hr\Enums\EmployeeStatus;
+use Modules\Hr\Models\HrEmployee;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceBalanceService;
@@ -39,6 +41,7 @@ use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RentalReservationStatus;
 use Modules\VehicleRental\Enums\RunningChartAction;
+use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\VehicleFinanceAgreementStatus;
 use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Models\AgreementAdjustment;
@@ -56,6 +59,7 @@ use Modules\VehicleRental\Services\RentalExpenseService;
 use Modules\VehicleRental\Services\RentalIncidentService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
+use Modules\VehicleRental\Services\VehicleDriverReassignmentService;
 use Modules\VehicleRental\Services\VehicleUseService;
 use Tests\Support\FinancePostingFixture;
 use Tests\TestCase;
@@ -1131,5 +1135,296 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
         $this->deleteJson(self::ROOT.'/adjustments/1')->assertStatus(405);
         $this->deleteJson(self::ROOT.'/billing-cycles/1')->assertStatus(405);
         $this->deleteJson(self::ROOT.'/incidents/1')->assertStatus(405);
+    }
+
+    public function test_running_chart_reversed_and_finalized_lifecycle_immutability(): void
+    {
+        $this->mock(RentalAuthorization::class, function ($mock): void {
+            $mock->shouldReceive('assert')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertUse')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertChart')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertBilling')->zeroOrMoreTimes();
+        });
+
+        $this->custodyFixture(function ($context, $use, $facts): void {
+            $service = app(RunningChartService::class);
+            $chart = $service->create($context, $use->id, $use->row_version, $facts);
+
+            // Finalize chart
+            $chart = $service->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize);
+            $this->assertSame(RunningChartStatus::Finalized, $chart->status);
+
+            // Directly modifying physical facts on finalized chart throws LogicException
+            try {
+                $chart->start_odometer = '500';
+                $chart->save();
+                $this->fail('Direct modification of finalized running chart was permitted');
+            } catch (LogicException $e) {
+                $this->assertSame('Finalized Running Chart facts are immutable.', $e->getMessage());
+            }
+
+            // Direct transition of finalized chart to anything other than Reversed throws LogicException
+            try {
+                $chart->refresh();
+                $chart->status = RunningChartStatus::Draft;
+                $chart->save();
+                $this->fail('Finalized chart transitioned back to Draft');
+            } catch (LogicException $e) {
+                $this->assertSame('Finalized Running Charts can only transition to Reversed.', $e->getMessage());
+            }
+
+            // Reverse chart properly through service
+            $chart = $service->change($context, $chart->id, $chart->row_version, RunningChartAction::Reverse, reason: 'Dispute confirmed');
+            $this->assertSame(RunningChartStatus::Reversed, $chart->status);
+
+            // Modifying a reversed chart throws LogicException
+            try {
+                $chart->notes = 'Attempted update';
+                $chart->save();
+                $this->fail('Reversed chart was modified');
+            } catch (LogicException $e) {
+                $this->assertSame('Reversed Running Charts cannot be modified.', $e->getMessage());
+            }
+
+            try {
+                $chart->refresh();
+                $chart->status = RunningChartStatus::Draft;
+                $chart->save();
+                $this->fail('Reversed chart status was reverted');
+            } catch (LogicException $e) {
+                $this->assertSame('Reversed Running Charts cannot be modified.', $e->getMessage());
+            }
+        });
+    }
+
+    public function test_driver_reassignment_rejected_on_finalized_running_chart(): void
+    {
+        $this->mock(RentalAuthorization::class, function ($mock): void {
+            $mock->shouldReceive('assert')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertUse')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertChart')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertBilling')->zeroOrMoreTimes();
+        });
+
+        $this->custodyFixture(function ($context, $use, $facts): void {
+            $service = app(RunningChartService::class);
+            $chart = $service->create($context, $use->id, $use->row_version, $facts);
+            $chart = $service->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize);
+
+            $driver = new HrEmployee;
+            $driver->forceFill([
+                'tenant_id' => $context->tenantId,
+                'organization_unit_id' => $context->organizationUnitId,
+                'employee_number' => 'DRV-TEST-99',
+                'first_name' => 'Test',
+                'last_name' => 'Driver',
+                'display_name' => 'Test Driver',
+                'email' => 'driver99@example.com',
+                'status' => EmployeeStatus::Active->value,
+            ])->save();
+
+            $reassignService = app(VehicleDriverReassignmentService::class);
+
+            $this->expectException(ValidationException::class);
+            $reassignService->reassignRunningChartDriver(
+                $context,
+                $chart->id,
+                $driver->id,
+                'Driver sick, replace on finalized chart',
+                $chart->row_version
+            );
+        });
+    }
+
+    public function test_running_chart_post_and_nested_routes(): void
+    {
+        [$context, $customerData, $ownerData] = $this->loginFixture();
+        $customerAg = $this->activate('customer', $customerData);
+        $ownerAg = $this->activate('owner', $ownerData);
+
+        $use = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerAg, $ownerAg, $ownerData) {
+            $s = app(VehicleUseService::class);
+            $use = $s->plan($context, $customerAg['id'], $customerAg['row_version'], [
+                'vehicle_id' => $ownerData['vehicle_id'],
+                'owner_agreement_id' => $ownerAg['id'],
+                'starts_at' => '2026-09-07T09:00:00+05:30',
+                'ends_at' => '2026-09-08T09:00:00+05:30',
+            ]);
+
+            return $s->transition($context, $use->id, $use->row_version, VehicleUseAction::Handover, [
+                'occurred_at' => '2026-09-07T09:00:00+05:30',
+                'odometer' => '100',
+                'reason' => 'Collected',
+            ]);
+        });
+
+        $facts = [
+            'reference' => 'RC-DIRECT-POST',
+            'starts_at' => '2026-09-07T09:00:15+05:30',
+            'ends_at' => '2026-09-07T17:00:30+05:30',
+            'start_odometer' => '100',
+            'end_odometer' => '150.25',
+            'garage_km' => '0',
+            'normal_ot_minutes' => 90,
+        ];
+
+        // POST /api/v1/vehicle-rental/running-charts with vehicle_use_id in body
+        $response = $this->postJson(
+            self::ROOT.'/running-charts',
+            array_merge($facts, [
+                'vehicle_use_id' => $use->id,
+                'expected_version' => $use->row_version,
+            ])
+        )->assertStatus(201);
+
+        $chartId = (int) $response->json('data.id');
+        $this->assertSame('RC-DIRECT-POST', $response->json('data.reference'));
+        $this->assertEquals(8.0, $response->json('data.agreed_baseline_hours'));
+
+        // Attempting to post to nested route with conflicting vehicle_use_id in body must fail 422
+        $this->postJson(
+            self::ROOT."/vehicle-uses/{$use->id}/running-charts",
+            array_merge($facts, [
+                'vehicle_use_id' => $use->id + 999,
+                'expected_version' => $use->row_version,
+            ])
+        )->assertStatus(422);
+
+        // GET /api/v1/vehicle-rental/vehicle-uses/{use}/running-charts/{chart}
+        $this->getJson(self::ROOT.'/vehicle-uses/'.$use->id.'/running-charts/'.$chartId)
+            ->assertOk()
+            ->assertJsonPath('data.reference', 'RC-DIRECT-POST');
+
+        // GET /api/v1/vehicle-rental/vehicle-uses/{mismatchedUse}/running-charts/{chart} must return 404
+        $this->getJson(self::ROOT.'/vehicle-uses/'.($use->id + 999).'/running-charts/'.$chartId)
+            ->assertNotFound();
+
+        // PUT /api/v1/vehicle-rental/vehicle-uses/{mismatchedUse}/running-charts/{chart} must return 404
+        $this->putJson(
+            self::ROOT.'/vehicle-uses/'.($use->id + 999).'/running-charts/'.$chartId,
+            array_merge($facts, [
+                'notes' => 'Updated via wrong nested route',
+                'expected_version' => $response->json('data.row_version'),
+            ])
+        )->assertNotFound();
+
+        // PUT /api/v1/vehicle-rental/vehicle-uses/{use}/running-charts/{chart}
+        $updatedRes = $this->putJson(
+            self::ROOT.'/vehicle-uses/'.$use->id.'/running-charts/'.$chartId,
+            array_merge($facts, [
+                'notes' => 'Updated via nested route',
+                'expected_version' => $response->json('data.row_version'),
+            ])
+        )->assertOk()->assertJsonPath('data.notes', 'Updated via nested route');
+
+        // GET /api/v1/vehicle-rental/vehicle-uses/{use}/running-charts/{chart}/history
+        $this->getJson(self::ROOT.'/vehicle-uses/'.$use->id.'/running-charts/'.$chartId.'/history')
+            ->assertOk();
+
+        // GET /api/v1/vehicle-rental/vehicle-uses/{mismatchedUse}/running-charts/{chart}/history must return 404
+        $this->getJson(self::ROOT.'/vehicle-uses/'.($use->id + 999).'/running-charts/'.$chartId.'/history')
+            ->assertNotFound();
+
+        // POST /api/v1/vehicle-rental/vehicle-uses/{mismatchedUse}/running-charts/{chart}/finalize must return 404
+        $this->postJson(
+            self::ROOT.'/vehicle-uses/'.($use->id + 999).'/running-charts/'.$chartId.'/finalize',
+            ['expected_version' => $updatedRes->json('data.row_version')]
+        )->assertNotFound();
+
+        // POST /api/v1/vehicle-rental/vehicle-uses/{use}/running-charts/{chart}/finalize works when matched
+        $this->postJson(
+            self::ROOT.'/vehicle-uses/'.$use->id.'/running-charts/'.$chartId.'/finalize',
+            ['expected_version' => $updatedRes->json('data.row_version')]
+        )->assertOk()->assertJsonPath('data.status', 'finalized');
+    }
+
+    public function test_reversing_running_chart_detaches_from_draft_billing_cycles(): void
+    {
+        $this->mock(RentalAuthorization::class, function ($mock): void {
+            $mock->shouldReceive('assert')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertUse')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertChart')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertBilling')->zeroOrMoreTimes();
+        });
+
+        $this->custodyFixture(function ($context, $use, $facts): void {
+            // Supply base_rate in customer agreement terms
+            DB::table('vehicle_rental_customer_agreements')
+                ->where('id', $use->customer_agreement_id)
+                ->update(['terms' => json_encode(['base_rate' => '50000.000000', 'working_hours' => '8.0'])]);
+
+            $charts = app(RunningChartService::class);
+            $chart = $charts->create($context, $use->id, $use->row_version, $facts);
+            $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize);
+
+            // Create a draft billing cycle and attach chart
+            $twoStage = app(TwoStageInvoicingService::class);
+            $cycle = $twoStage->createCycle(AgreementKind::Customer, $context, $use->customer_agreement_id, [
+                'period_from' => '2026-09-07',
+                'period_until' => '2026-09-30',
+                'issue_initial_invoice' => false,
+                'base_rent_amount' => '50000.000000',
+                'billing_mode' => 'with_running_chart',
+            ]);
+
+            $twoStage->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
+
+            $this->assertDatabaseHas('vehicle_rental_billing_cycle_charts', [
+                'tenant_id' => $context->tenantId,
+                'billing_cycle_id' => $cycle->id,
+                'running_chart_id' => $chart->id,
+            ]);
+
+            // Reversing the running chart automatically detaches it from the draft cycle
+            $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Reverse, reason: 'Incorrect reading');
+
+            $this->assertDatabaseMissing('vehicle_rental_billing_cycle_charts', [
+                'tenant_id' => $context->tenantId,
+                'billing_cycle_id' => $cycle->id,
+                'running_chart_id' => $chart->id,
+            ]);
+        });
+    }
+
+    public function test_finalizing_billing_cycle_rejects_reversed_attached_charts(): void
+    {
+        $this->mock(RentalAuthorization::class, function ($mock): void {
+            $mock->shouldReceive('assert')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertUse')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertChart')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertBilling')->zeroOrMoreTimes();
+        });
+
+        $this->custodyFixture(function ($context, $use, $facts): void {
+            // Supply base_rate in customer agreement terms
+            DB::table('vehicle_rental_customer_agreements')
+                ->where('id', $use->customer_agreement_id)
+                ->update(['terms' => json_encode(['base_rate' => '50000.000000', 'working_hours' => '8.0'])]);
+
+            $charts = app(RunningChartService::class);
+            $chart = $charts->create($context, $use->id, $use->row_version, $facts);
+            $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize);
+
+            $twoStage = app(TwoStageInvoicingService::class);
+            $cycle = $twoStage->createCycle(AgreementKind::Customer, $context, $use->customer_agreement_id, [
+                'period_from' => '2026-09-07',
+                'period_until' => '2026-09-30',
+                'issue_initial_invoice' => false,
+                'base_rent_amount' => '50000.000000',
+                'billing_mode' => 'with_running_chart',
+            ]);
+
+            $twoStage->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
+
+            // Force update the attached chart directly in DB to simulate non-finalized state
+            DB::table('vehicle_rental_running_charts')
+                ->where('id', $chart->id)
+                ->update(['status' => RunningChartStatus::Reversed->value]);
+
+            $this->expectException(ValidationException::class);
+            $twoStage->finalize($context, $cycle->id, [
+                'invoice_date' => '2026-09-30',
+            ], $cycle->refresh()->row_version);
+        });
     }
 }

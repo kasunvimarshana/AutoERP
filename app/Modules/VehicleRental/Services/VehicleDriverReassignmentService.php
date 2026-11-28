@@ -71,6 +71,10 @@ final class VehicleDriverReassignmentService
                 throw new ConflictHttpException("Running chart version mismatch: expected {$expectedVersion}, currently {$chart->row_version}.");
             }
 
+            if ($chart->status !== RunningChartStatus::Draft) {
+                throw ValidationException::withMessages(['running_chart' => ['Driver can only be reassigned on draft running charts. For finalized running charts, reverse the chart and record a correction.']]);
+            }
+
             $isAttachedToFinalizedCycle = BillingCycleChart::query()
                 ->where('tenant_id', $context->tenantId)
                 ->where('running_chart_id', $chart->id)

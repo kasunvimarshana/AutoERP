@@ -11,15 +11,21 @@ import { apiClient } from '@/shared/api/apiClient';
 import { exportReportBlob } from '@/shared/utils/reportExport';
 import type { ApiCollection, ApiResource } from '@/shared/types/api';
 import { PAGE_SIZE } from './agreements';
-import { USE_API, type VehicleUse } from './vehicleUse';
+import { USE_API } from './vehicleUse';
 import { CHART_API, type ChartFacts, type ChartHistory, type RunningChart, type RunningChartAction } from './runningCharts';
 export const listCharts = (use: number, page: number, signal?: AbortSignal) => apiClient.get<ApiCollection<RunningChart>>(`${USE_API}/${use}/running-charts`, { params: { page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
 export const getChart = (id: number, signal?: AbortSignal) => apiClient.get<ApiResource<RunningChart>>(`${CHART_API}/${id}`, { signal }).then(r => r.data.data);
-export const createChart = (use: VehicleUse, facts: ChartFacts, corrects?: number) => apiClient.post<ApiResource<RunningChart>>(`${USE_API}/${use.id}/running-charts`, { ...facts, expected_version: use.row_version, corrects_chart_id: corrects ?? null }).then(r => r.data.data);
+export const getNestedChart = (useId: number, chartId: number, signal?: AbortSignal) => apiClient.get<ApiResource<RunningChart>>(`${USE_API}/${useId}/running-charts/${chartId}`, { signal }).then(r => r.data.data);
+export const createChart = (use: { id: number; row_version: number }, facts: ChartFacts, corrects?: number) => apiClient.post<ApiResource<RunningChart>>(`${USE_API}/${use.id}/running-charts`, { ...facts, expected_version: use.row_version, corrects_chart_id: corrects ?? null }).then(r => r.data.data);
+export const createChartDirect = (vehicleUseId: number, expectedVersion: number, facts: ChartFacts, corrects?: number) => apiClient.post<ApiResource<RunningChart>>(CHART_API, { ...facts, vehicle_use_id: vehicleUseId, expected_version: expectedVersion, corrects_chart_id: corrects ?? null }).then(r => r.data.data);
 export const updateChart = (chart: RunningChart, facts: ChartFacts) => apiClient.put<ApiResource<RunningChart>>(`${CHART_API}/${chart.id}`, { ...facts, expected_version: chart.row_version }).then(r => r.data.data);
+export const updateNestedChart = (useId: number, chart: RunningChart, facts: ChartFacts) => apiClient.put<ApiResource<RunningChart>>(`${USE_API}/${useId}/running-charts/${chart.id}`, { ...facts, expected_version: chart.row_version }).then(r => r.data.data);
 export const deleteChart = (chartId: number) => apiClient.delete(`${CHART_API}/${chartId}`).then(r => r.data);
+export const deleteNestedChart = (useId: number, chartId: number) => apiClient.delete(`${USE_API}/${useId}/running-charts/${chartId}`).then(r => r.data);
 export const transitionChart = (chart: RunningChart, action: RunningChartAction, reason?: string) => apiClient.post<ApiResource<RunningChart>>(`${CHART_API}/${chart.id}/${action}`, { expected_version: chart.row_version, reason }).then(r => r.data.data);
+export const transitionNestedChart = (useId: number, chart: RunningChart, action: RunningChartAction, reason?: string) => apiClient.post<ApiResource<RunningChart>>(`${USE_API}/${useId}/running-charts/${chart.id}/${action}`, { expected_version: chart.row_version, reason }).then(r => r.data.data);
 export const chartHistory = (chart: number, page: number, signal?: AbortSignal) => apiClient.get<ApiCollection<ChartHistory>>(`${CHART_API}/${chart}/history`, { params: { page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
+export const nestedChartHistory = (useId: number, chart: number, page: number, signal?: AbortSignal) => apiClient.get<ApiCollection<ChartHistory>>(`${USE_API}/${useId}/running-charts/${chart}/history`, { params: { page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
 
 export const listChartRegister = (filters: ChartRegisterFilters, page: number, signal?: AbortSignal) => apiClient.get<ApiCollection<ChartRegisterRow>>(CHART_API, { params: { ...filters, page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
 

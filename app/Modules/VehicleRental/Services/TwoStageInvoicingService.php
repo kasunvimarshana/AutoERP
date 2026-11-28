@@ -1281,6 +1281,16 @@ final class TwoStageInvoicingService
                 if ($alreadyFinalized) {
                     throw ValidationException::withMessages(['cycle' => ['One or more running charts attached to this billing cycle have already been finalized in another billing cycle.']]);
                 }
+
+                $hasNonFinalized = RunningChart::query()
+                    ->where('tenant_id', $context->tenantId)
+                    ->whereIn('id', $attachedChartIds)
+                    ->where('status', '!=', RunningChartStatus::Finalized)
+                    ->exists();
+
+                if ($hasNonFinalized) {
+                    throw ValidationException::withMessages(['cycle' => ['One or more running charts attached to this billing cycle are reversed or no longer finalized. Update attached charts before finalizing.']]);
+                }
             }
 
             $rawFinalMode = (string) ($data['finalization_mode'] ?? $cycle->finalization_mode->value);

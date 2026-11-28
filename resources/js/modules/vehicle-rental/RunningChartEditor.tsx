@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import { useState, useEffect, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Button } from '@/shared/components/Button';
 import { Input } from '@/shared/components/Input';
 import { Select } from '@/shared/components/Select';
@@ -23,6 +23,7 @@ import {
     AirConditioningMode,
     calculateOtMinutes,
     COUNT_LABELS,
+    DEFAULT_WORKING_HOURS_BASELINE,
     DISTANCE_LABELS,
     DRIVER_EMPLOYEE_API,
     DriverIdentitySource,
@@ -74,8 +75,8 @@ export function RunningChartEditor({
     onSaved: () => void;
     onCancel: () => void;
 }) {
-    const custodyStart = use.handed_over_at ? localTimestampValue(use.handed_over_at) : undefined;
-    const custodyEnd = use.returned_at ? localTimestampValue(use.returned_at) : undefined;
+    const custodyStart = use.handed_over_at ? localTimestampValue(use.handed_over_at) : (use.starts_at ? localTimestampValue(use.starts_at) : undefined);
+    const custodyEnd = use.returned_at ? localTimestampValue(use.returned_at) : (use.ends_at ? localTimestampValue(use.ends_at) : undefined);
 
     const [reference, setReference] = useState(correction ? '' : chart?.reference ?? '');
     const [start, setStart] = useState(() => {
@@ -134,9 +135,12 @@ export function RunningChartEditor({
         ?? use.owner_agreement?.terms?.working_hours
         ?? null;
 
-    const initialBaseline = agreementWorkingHours
-        ? String(parseFloat(agreementWorkingHours))
-        : '8.0';
+    const parsedAgreedHours = agreementWorkingHours ? parseFloat(agreementWorkingHours) : NaN;
+    const initialBaseline = chart?.agreed_baseline_hours && parseFloat(String(chart.agreed_baseline_hours)) > 0
+        ? String(parseFloat(String(chart.agreed_baseline_hours)))
+        : !isNaN(parsedAgreedHours) && parsedAgreedHours > 0
+        ? String(parsedAgreedHours)
+        : String(DEFAULT_WORKING_HOURS_BASELINE);
 
     const [baselineHours, setBaselineHours] = useState<string>(initialBaseline);
 
@@ -170,17 +174,20 @@ export function RunningChartEditor({
         return chart.normal_ot_minutes !== initialCalculatedOt;
     });
 
-    useEffect(() => {
+    const [prevOtInputs, setPrevOtInputs] = useState({ start, end, baselineHours });
+    if (
+        prevOtInputs.start !== start ||
+        prevOtInputs.end !== end ||
+        prevOtInputs.baselineHours !== baselineHours
+    ) {
+        setPrevOtInputs({ start, end, baselineHours });
         if (!isOtManuallyAdjusted && start && end) {
-            queueMicrotask(() => {
-                if (calculatedOtMinutes > 0) {
-                    setValues(v => ({ ...v, normal_ot_minutes: String(calculatedOtMinutes) }));
-                } else {
-                    setValues(v => (v.normal_ot_minutes && v.normal_ot_minutes !== '' ? { ...v, normal_ot_minutes: '' } : v));
-                }
-            });
+            const nextOt = calculatedOtMinutes > 0 ? String(calculatedOtMinutes) : '';
+            if (values.normal_ot_minutes !== nextOt) {
+                setValues(v => ({ ...v, normal_ot_minutes: nextOt }));
+            }
         }
-    }, [calculatedOtMinutes, isOtManuallyAdjusted, start, end]);
+    }
 
     function applyCalculatedOt() {
         setValues(v => ({ ...v, normal_ot_minutes: calculatedOtMinutes > 0 ? String(calculatedOtMinutes) : '' }));
@@ -435,7 +442,7 @@ export function RunningChartEditor({
                                 variant="secondary"
                                 onClick={() => setStart(custodyStart)}
                             >
-                                Use custody start time
+                                {use.handed_over_at ? 'Use custody start time' : 'Use planned start time'}
                             </Button>
                         )}
                         <Button
@@ -469,7 +476,7 @@ export function RunningChartEditor({
                                 variant="secondary"
                                 onClick={() => setEnd(custodyEnd)}
                             >
-                                Use custody return time
+                                {use.returned_at ? 'Use custody return time' : 'Use scheduled end time'}
                             </Button>
                         )}
                         <Button
@@ -485,6 +492,11 @@ export function RunningChartEditor({
                         </Button>
                     </div>
                 </div>
+                {start && end && end <= start && (
+                    <p className="text-xs text-rose-600 font-medium px-1 sm:col-span-2">
+                        Usage end must follow usage start.
+                    </p>
+                )}
             </div>
             {isFutureTrip && (
                 <div className="rounded-lg border border-sky-200 bg-sky-50 p-2.5 text-xs text-sky-800">
@@ -636,12 +648,17 @@ export function RunningChartEditor({
                     {decimal('start_odometer', DISTANCE_LABELS.start_odometer, initialOdometer ? 'Prefilled from previous odometer reading (verify physical meter)' : 'Physical vehicle meter at departure')}
                     {decimal('end_odometer', DISTANCE_LABELS.end_odometer, 'Physical vehicle meter at return')}
                 </div>
+                {hasValidOdo && endOdo < startOdo && (
+                    <p className="text-xs text-rose-600 font-medium px-1">
+                        End odometer ({endOdo}) cannot be lower than start odometer ({startOdo}).
+                    </p>
+                )}
                 {calculatedTripDistance !== null && (
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 px-1">
                         <span>
                             Total physical distance: <strong className="text-slate-800">{calculatedTripDistance} km</strong> <span className="text-slate-500">(Formula: End Odometer − Start Odometer)</span>
                         </span>
-                        {!values.commercial_km && (
+                        {values.commercial_km !== calculatedTripDistance && (
                             <Button
                                 type="button"
                                 variant="secondary"
@@ -653,6 +670,19 @@ export function RunningChartEditor({
                         )}
                     </div>
                 )}
+                {calculatedTripDistance !== null && (() => {
+                    const garage = parseFloat(values.garage_km || '0');
+                    const comm = parseFloat(values.commercial_km || '0');
+                    const tot = parseFloat(calculatedTripDistance);
+                    if (!isNaN(garage) && !isNaN(comm) && (garage + comm) > tot + 0.0001) {
+                        return (
+                            <p className="text-xs text-rose-600 font-medium px-1">
+                                Combined garage ({garage} km) and commercial ({comm} km) distance exceeds total physical distance ({tot} km).
+                            </p>
+                        );
+                    }
+                    return null;
+                })()}
             </div>
 
             <details

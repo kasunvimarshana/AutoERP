@@ -14,6 +14,7 @@ namespace Modules\VehicleRental\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Validation\ValidationException;
 use Modules\VehicleRental\Constants\RunningChartFields;
 use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Http\Requests\AgreementRequest;
@@ -45,30 +46,50 @@ final class RunningChartController
         return RunningChartResource::collection($this->charts->list($request->context(), $use, $request->perPage()));
     }
 
-    public function store(AgreementRequest $request, int $use): JsonResponse
+    public function store(AgreementRequest $request, ?int $use = null): JsonResponse
     {
-        $data = $request->validate(['corrects_chart_id' => ['nullable', 'integer', 'min:1']]);
+        $data = $request->validate([
+            'vehicle_use_id' => [$use === null ? 'required' : 'nullable', 'integer', 'min:1'],
+            'corrects_chart_id' => ['nullable', 'integer', 'min:1'],
+        ]);
+        if ($use !== null && isset($data['vehicle_use_id']) && (int) $data['vehicle_use_id'] !== $use) {
+            throw ValidationException::withMessages(['vehicle_use_id' => ['Vehicle use in request payload does not match route URL parameter.']]);
+        }
+        $useId = $use ?? (int) $data['vehicle_use_id'];
 
-        return (new RunningChartResource($this->charts->create($request->context(), $use, $request->expectedVersion(), $request->only(RunningChartFields::MUTABLE), isset($data['corrects_chart_id']) ? (int) $data['corrects_chart_id'] : null)))->response()->setStatusCode(Response::HTTP_CREATED);
+        return (new RunningChartResource($this->charts->create($request->context(), $useId, $request->expectedVersion(), $request->only(RunningChartFields::MUTABLE), isset($data['corrects_chart_id']) ? (int) $data['corrects_chart_id'] : null)))->response()->setStatusCode(Response::HTTP_CREATED);
     }
 
-    public function show(AgreementRequest $request, int $chart): RunningChartResource
+    public function show(AgreementRequest $request, int $first, ?int $second = null): RunningChartResource
     {
-        return new RunningChartResource($this->charts->find($request->context(), $chart));
+        $useId = $second !== null ? $first : null;
+        $chartId = $second ?? $first;
+
+        return new RunningChartResource($this->charts->find($request->context(), $chartId, $useId));
     }
 
-    public function update(AgreementRequest $request, int $chart): RunningChartResource
+    public function update(AgreementRequest $request, int $first, ?int $second = null): RunningChartResource
     {
-        return new RunningChartResource($this->charts->change($request->context(), $chart, $request->expectedVersion(), RunningChartAction::Update, $request->only(RunningChartFields::MUTABLE)));
+        $useId = $second !== null ? $first : null;
+        $chartId = $second ?? $first;
+
+        return new RunningChartResource($this->charts->change($request->context(), $chartId, $request->expectedVersion(), RunningChartAction::Update, $request->only(RunningChartFields::MUTABLE), useId: $useId));
     }
 
-    public function transition(AgreementRequest $request, int $chart, string $action): RunningChartResource
+    public function transition(AgreementRequest $request, int $first, string|int $second, ?string $third = null): RunningChartResource
     {
-        return new RunningChartResource($this->charts->change($request->context(), $chart, $request->expectedVersion(), RunningChartAction::from($action), reason: $request->input('reason')));
+        $useId = $third !== null ? $first : null;
+        $chartId = $third !== null ? (int) $second : $first;
+        $action = $third ?? (string) $second;
+
+        return new RunningChartResource($this->charts->change($request->context(), $chartId, $request->expectedVersion(), RunningChartAction::from($action), reason: $request->input('reason'), useId: $useId));
     }
 
-    public function history(AgreementRequest $request, int $chart): AnonymousResourceCollection
+    public function history(AgreementRequest $request, int $first, ?int $second = null): AnonymousResourceCollection
     {
-        return RunningChartHistoryResource::collection($this->charts->find($request->context(), $chart)->history()->with('actor')->paginate($request->perPage()));
+        $useId = $second !== null ? $first : null;
+        $chartId = $second ?? $first;
+
+        return RunningChartHistoryResource::collection($this->charts->find($request->context(), $chartId, $useId)->history()->with('actor')->paginate($request->perPage()));
     }
 }

@@ -92,8 +92,18 @@ final class RunningChart extends TenantOwnedModel
             if ($record->isDirty(['tenant_id', 'organization_unit_id', 'vehicle_use_id', 'corrects_chart_id'])) {
                 throw new LogicException('Running Chart identity is immutable.');
             }
-            if ($record->getRawOriginal('status') !== RunningChartStatus::Draft->value && array_diff(array_keys($record->getDirty()), ['status', 'reversed_at', 'row_version', 'updated_at']) !== []) {
-                throw new LogicException('Finalized Running Chart facts are immutable.');
+            $originalStatus = $record->getRawOriginal('status');
+            if ($originalStatus === RunningChartStatus::Reversed->value) {
+                throw new LogicException('Reversed Running Charts cannot be modified.');
+            }
+            if ($originalStatus === RunningChartStatus::Finalized->value) {
+                if ($record->isDirty('status') && $record->status !== RunningChartStatus::Reversed) {
+                    throw new LogicException('Finalized Running Charts can only transition to Reversed.');
+                }
+                $allowed = ['status', 'reversed_at', 'row_version', 'updated_at'];
+                if (array_diff(array_keys($record->getDirty()), $allowed) !== []) {
+                    throw new LogicException('Finalized Running Chart facts are immutable.');
+                }
             }
         });
     }

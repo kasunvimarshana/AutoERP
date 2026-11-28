@@ -51,14 +51,19 @@ final class RunningChartService
         $this->authorization->assertChart($context, RunningChartAction::Create, false);
         VehicleUse::query()->forContext($context->tenantId, $context->organizationUnitId)->findOrFail($useId);
 
-        return RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)->where('vehicle_use_id', $useId)->with(['vehicleUse', 'correctsChart', 'correctedByChart'])->orderByDesc('starts_at')->orderByDesc('id')->paginate($perPage);
+        return RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)->where('vehicle_use_id', $useId)->with(['vehicleUse.customerAgreement', 'vehicleUse.ownerAgreement', 'correctsChart', 'correctedByChart'])->orderByDesc('starts_at')->orderByDesc('id')->paginate($perPage);
     }
 
-    public function find(AgreementContext $context, int $id): RunningChart
+    public function find(AgreementContext $context, int $id, ?int $useId = null): RunningChart
     {
         $this->authorization->assertChart($context, RunningChartAction::Create, false);
 
-        return RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)->with(['vehicleUse', 'correctsChart', 'correctedByChart'])->findOrFail($id);
+        $query = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId);
+        if ($useId !== null) {
+            $query->where('vehicle_use_id', $useId);
+        }
+
+        return $query->with(['vehicleUse.customerAgreement', 'vehicleUse.ownerAgreement', 'correctsChart', 'correctedByChart'])->findOrFail($id);
     }
 
     public function delete(AgreementContext $context, int $id): never
@@ -95,18 +100,26 @@ final class RunningChartService
         });
     }
 
-    public function change(AgreementContext $context, int $id, int $expectedVersion, RunningChartAction $action, array $input = [], ?string $reason = null): RunningChart
+    public function change(AgreementContext $context, int $id, int $expectedVersion, RunningChartAction $action, array $input = [], ?string $reason = null, ?int $useId = null): RunningChart
     {
         $this->authorization->assertChart($context, $action, true);
         $this->contextValidation->assertContext($context);
 
-        return $this->atomic(function () use ($context, $id, $expectedVersion, $action, $input, $reason): RunningChart {
-            $snapshot = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)->findOrFail($id);
+        return $this->atomic(function () use ($context, $id, $expectedVersion, $action, $input, $reason, $useId): RunningChart {
+            $query = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId);
+            if ($useId !== null) {
+                $query->where('vehicle_use_id', $useId);
+            }
+            $snapshot = $query->findOrFail($id);
             $use = $this->lockedUse($context, (int) $snapshot->vehicle_use_id);
             if ($action === RunningChartAction::Finalize) {
                 $this->lockDriverTimeline($context, $snapshot);
             }
-            $chart = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)->lockForUpdate()->findOrFail($id);
+            $chartQuery = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId);
+            if ($useId !== null) {
+                $chartQuery->where('vehicle_use_id', $useId);
+            }
+            $chart = $chartQuery->lockForUpdate()->findOrFail($id);
             $this->version($chart->row_version, $expectedVersion);
             if ($action === RunningChartAction::Update && $chart->status === RunningChartStatus::Draft) {
                 $existing = [
@@ -179,6 +192,12 @@ final class RunningChartService
                 if ($isAttachedToFinalizedCycle) {
                     throw new ConflictHttpException('Cannot reverse a running chart that has been billed in a finalized billing cycle.');
                 }
+
+                BillingCycleChart::query()
+                    ->where('tenant_id', $context->tenantId)
+                    ->where('running_chart_id', $chart->id)
+                    ->whereHas('billingCycle', fn ($q) => $q->where('status', '!=', BillingCycleStatus::Finalized))
+                    ->delete();
 
                 foreach ([CustomerUsageCharge::class, OwnerUsageCharge::class] as $charges) {
                     if ($charges::query()->forTenant($context->tenantId)->where('running_chart_id', $chart->id)->whereNull('voided_at')->lockForUpdate()->exists()) {

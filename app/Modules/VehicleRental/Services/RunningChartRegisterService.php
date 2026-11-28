@@ -41,7 +41,7 @@ final class RunningChartRegisterService
             'customer_agreement_id' => ['nullable', 'integer', 'min:1'],
             'owner_agreement_id' => ['nullable', 'integer', 'min:1'],
             'vehicle_use_id' => ['nullable', 'integer', 'min:1'],
-            'kind' => ['nullable', 'string', 'in:customer,owner,internal'],
+            'kind' => ['nullable', 'string', Rule::in(['customer', 'owner', 'internal'])],
         ])->validate();
         $from = empty($filters['from']) ? null : OperationalTime::parse($filters['from'], 'from');
         $until = empty($filters['until']) ? null : OperationalTime::parse($filters['until'], 'until');

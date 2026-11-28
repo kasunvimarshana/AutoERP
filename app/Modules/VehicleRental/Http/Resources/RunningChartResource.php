@@ -24,9 +24,11 @@ final class RunningChartResource extends JsonResource
         $facts = $this->resource->only(RunningChartFields::MUTABLE);
         $facts['driver_identity_source'] = $this->driver_identity_source?->value;
 
-        $baselineHours = $this->vehicleUse?->customerAgreement?->terms['working_hours']
-            ?? $this->vehicleUse?->ownerAgreement?->terms['working_hours']
-            ?? OvertimeCalculator::DEFAULT_BASELINE_HOURS;
+        $rawBaseline = $this->vehicleUse?->customerAgreement?->terms['working_hours']
+            ?? $this->vehicleUse?->ownerAgreement?->terms['working_hours'];
+        $baselineHours = ($rawBaseline !== null && trim((string) $rawBaseline) !== '' && (float) $rawBaseline > 0)
+            ? $rawBaseline
+            : OvertimeCalculator::DEFAULT_BASELINE_HOURS;
         $calculatedOtMinutes = OvertimeCalculator::calculateOtMinutes($this->starts_at, $this->ends_at, $baselineHours);
 
         return array_merge($facts, [

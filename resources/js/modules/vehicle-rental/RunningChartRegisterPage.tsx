@@ -785,7 +785,7 @@ export default function RunningChartRegisterPage() {
                                                     Create correction
                                                 </Button>
                                             )}
-                                            {canManage && row.status !== RunningChartStatus.Reversed && (
+                                            {canManage && row.status === RunningChartStatus.Draft && (
                                                 <Button variant="secondary" onClick={() => setReassignChart(row)}>
                                                     Reassign driver
                                                 </Button>

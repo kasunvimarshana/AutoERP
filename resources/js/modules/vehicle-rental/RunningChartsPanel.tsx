@@ -245,7 +245,7 @@ export function RunningChartsPanel({ use }: { use: VehicleUse }) {
                             )}
                             {hasPermission(auth, CHART_PERMISSION.reverse) && chart.status === RunningChartStatus.Finalized && <Button variant="danger" onClick={() => choose(chart, RunningChartAction.Reverse)}>Reverse usage</Button>}
                             {canManage && chart.status === RunningChartStatus.Reversed && !chart.corrected_by_chart && <Button onClick={() => setEditor({ chart, correction: true })}>Create correction</Button>}
-                            {canManage && chart.status !== RunningChartStatus.Reversed && (
+                            {canManage && chart.status === RunningChartStatus.Draft && (
                                 <Button variant="secondary" onClick={() => setReassignChart(chart)}>Reassign driver</Button>
                             )}
                         </>}

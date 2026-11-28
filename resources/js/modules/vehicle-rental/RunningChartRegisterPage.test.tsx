@@ -114,6 +114,7 @@ describe('Running Chart register', () => {
         await waitFor(() => expect(screen.getByRole('button', { name: 'Clear filters' })).toBeEnabled());
         fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
         expect(replaceSpy).toHaveBeenLastCalledWith({}, '', expect.not.stringContaining('search=RC-001'));
+        await waitFor(() => expect(screen.getByText('CHART-A · CAR-1234')).toBeInTheDocument());
         replaceSpy.mockRestore();
     });
     it('shows direct CRUD actions and owner sheet print when user has permissions', async () => {
