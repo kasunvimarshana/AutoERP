@@ -20,7 +20,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Finance\Enums\FinanceAccountRoleCode;
 use Modules\Finance\Enums\FinancePostingProfileCode;
-use Modules\HR\Models\HrEmployee;
+use Modules\Hr\Models\HrEmployee;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceLineData;
 use Modules\Invoice\DTOs\InvoiceSourceData;
@@ -694,7 +694,7 @@ final class TwoStageInvoicingService
 
         if ($chartsByVehicle->isNotEmpty()) {
             foreach ($chartsByVehicle as $vehicleId => $vCharts) {
-                $vehicle = $vCharts->first()->vehicle ?? Vehicle::query()->with(['make', 'model'])->find($vehicleId);
+                $vehicle = $vCharts->first()->vehicle ?? Vehicle::query()->with(['make', 'model'])->forTenant($context->tenantId)->find($vehicleId);
                 $regNo = $vehicle?->registration_number ?? $vehicle?->vehicle_number ?? "Vehicle #{$vehicleId}";
                 $label = $vehicle ? trim("{$regNo} · {$vehicle->make} {$vehicle->model}") : $regNo;
                 $isReplacement = (bool) $vCharts->first()->is_replacement;
@@ -802,7 +802,7 @@ final class TwoStageInvoicingService
             $usesByVehicle = $uses->groupBy('vehicle_id');
             foreach ($usesByVehicle as $vehicleId => $vUses) {
                 $firstUse = $vUses->first();
-                $vehicle = $firstUse->vehicle ?? Vehicle::query()->with(['make', 'model'])->find($vehicleId);
+                $vehicle = $firstUse->vehicle ?? Vehicle::query()->with(['make', 'model'])->forTenant($context->tenantId)->find($vehicleId);
                 $vehicleId = (int) $vehicleId;
                 $regNo = $vehicle?->registration_number ?? $vehicle?->vehicle_number ?? "Vehicle #{$vehicleId}";
                 $label = $vehicle ? trim("{$regNo} · {$vehicle->make} {$vehicle->model}") : $regNo;
@@ -972,7 +972,7 @@ final class TwoStageInvoicingService
                 continue;
             }
             $handledDriverIds[$drvId] = true;
-            $driver = $item->driver ?? HrEmployee::query()->find($drvId);
+            $driver = $item->driver ?? HrEmployee::query()->forTenant($context->tenantId)->find($drvId);
             $dName = $driver?->display_name ?? "Employee #{$drvId}";
             $dRef = $driver?->employee_number ?? $driver?->code ?? '';
 
@@ -1410,21 +1410,21 @@ final class TwoStageInvoicingService
             }
 
             if ($cycle->initial_invoice_id !== null) {
-                $initInvoice = Invoice::query()->find($cycle->initial_invoice_id);
+                $initInvoice = Invoice::query()->where('tenant_id', $context->tenantId)->find($cycle->initial_invoice_id);
                 if ($initInvoice && ! in_array($initInvoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true)) {
                     throw ValidationException::withMessages(['cycle' => ["This billing cycle has an active initial invoice ({$initInvoice->invoice_number}). Cancel the invoice instead."]]);
                 }
             }
 
             if ($cycle->supplementary_invoice_id !== null) {
-                $suppInvoice = Invoice::query()->find($cycle->supplementary_invoice_id);
+                $suppInvoice = Invoice::query()->where('tenant_id', $context->tenantId)->find($cycle->supplementary_invoice_id);
                 if ($suppInvoice && ! in_array($suppInvoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true)) {
                     throw ValidationException::withMessages(['cycle' => ["This billing cycle has an active supplementary invoice ({$suppInvoice->invoice_number}). Cancel the invoice instead."]]);
                 }
             }
 
             if ($cycle->final_invoice_id !== null) {
-                $finalInvoice = Invoice::query()->find($cycle->final_invoice_id);
+                $finalInvoice = Invoice::query()->where('tenant_id', $context->tenantId)->find($cycle->final_invoice_id);
                 if ($finalInvoice && ! in_array($finalInvoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true)) {
                     throw ValidationException::withMessages(['cycle' => ["This billing cycle has an active final invoice ({$finalInvoice->invoice_number}). Cancel the invoice instead."]]);
                 }
@@ -3673,7 +3673,7 @@ final class TwoStageInvoicingService
         $chartsByVehicle = $charts->groupBy(fn ($c) => $c->vehicleUse?->vehicle_id ?? $agreement->vehicle_id ?? 0);
         if ($chartsByVehicle->isNotEmpty()) {
             foreach ($chartsByVehicle as $vId => $vCharts) {
-                $vVehicle = $vCharts->first()->vehicleUse?->vehicle ?? Vehicle::query()->find($vId);
+                $vVehicle = $vCharts->first()->vehicleUse?->vehicle ?? Vehicle::query()->forTenant($context->tenantId)->find($vId);
                 $regNo = $vVehicle?->registration_number ?? $vVehicle?->vehicle_number ?? "Vehicle #{$vId}";
                 $label = $vVehicle ? trim("{$regNo} · {$vVehicle->make} {$vVehicle->model}") : $regNo;
                 $vCustody = $custodyMap[$vId] ?? $totalCustodyDays;

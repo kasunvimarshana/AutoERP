@@ -14,8 +14,9 @@ namespace Modules\VehicleRental\Models;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
-use Modules\HR\Models\HrEmployee;
+use Modules\Hr\Models\HrEmployee;
 use Modules\User\Models\UserModel;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Constants\AgreementFields;
@@ -89,5 +90,11 @@ final class VehicleRentalReassignment extends TenantOwnedModel
     public function user(): BelongsTo
     {
         return $this->belongsTo(UserModel::class, 'user_id');
+    }
+
+    protected static function booted(): void
+    {
+        self::deleting(static fn () => throw new LogicException('Vehicle rental reassignments must be preserved for audit history.'));
+        self::updating(static fn () => throw new LogicException('Vehicle rental reassignments are immutable audit records and cannot be updated.'));
     }
 }

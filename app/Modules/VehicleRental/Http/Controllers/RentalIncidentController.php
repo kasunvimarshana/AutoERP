@@ -92,7 +92,7 @@ final class RentalIncidentController
         ));
     }
 
-    public function destroy(): JsonResponse
+    public function destroy(?int $incident = null): JsonResponse
     {
         throw new MethodNotAllowedHttpException([], 'Rental incidents cannot be deleted to preserve legal and risk evidence.');
     }

@@ -150,7 +150,7 @@ final class VehicleFinanceController extends Controller
         return response()->json(['updated' => $count]);
     }
 
-    public function destroy(): JsonResponse
+    public function destroy(?int $agreement = null): JsonResponse
     {
         throw new MethodNotAllowedHttpException([], 'Vehicle finance agreements cannot be deleted to preserve financial audit history. Cancel the agreement instead.');
     }

@@ -551,6 +551,7 @@ export default function CustomerInvoicesPage() {
             {/* Direct Invoice Creation Modal */}
             <RentalInvoiceCreateModal
                 open={invoiceCreateOpen}
+                initialAgreementId={prefilledAgreementId}
                 onClose={() => {
                     setInvoiceCreateOpen(false);
                     setPrefilledAgreementId(undefined);

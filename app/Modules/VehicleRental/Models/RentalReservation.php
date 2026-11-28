@@ -105,5 +105,19 @@ final class RentalReservation extends TenantOwnedModel
     protected static function booted(): void
     {
         self::deleting(static fn () => throw new LogicException('Rental reservations must be preserved for audit history. Cancel the reservation instead.'));
+        self::updating(static function (self $reservation): void {
+            $originalStatus = $reservation->getRawOriginal('status');
+            if ($originalStatus === RentalReservationStatus::Converted->value) {
+                $allowed = ['row_version', 'updated_at'];
+                if (array_diff(array_keys($reservation->getDirty()), $allowed) !== []) {
+                    throw new LogicException('Converted rental reservations are immutable.');
+                }
+            } elseif ($originalStatus === RentalReservationStatus::Cancelled->value) {
+                $allowed = ['row_version', 'updated_at'];
+                if (array_diff(array_keys($reservation->getDirty()), $allowed) !== []) {
+                    throw new LogicException('Cancelled rental reservations cannot be modified.');
+                }
+            }
+        });
     }
 }

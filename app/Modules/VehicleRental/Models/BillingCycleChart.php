@@ -13,9 +13,11 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Constants\AgreementFields;
+use Modules\VehicleRental\Enums\BillingCycleStatus;
 
 final class BillingCycleChart extends TenantOwnedModel
 {
@@ -49,5 +51,20 @@ final class BillingCycleChart extends TenantOwnedModel
     public function vehicle(): BelongsTo
     {
         return $this->belongsTo(Vehicle::class, 'vehicle_id')->withTrashed();
+    }
+
+    protected static function booted(): void
+    {
+        self::deleting(static function (self $chart): void {
+            if ($chart->billingCycle && $chart->billingCycle->status === BillingCycleStatus::Finalized) {
+                throw new LogicException('Charts attached to finalized billing cycles cannot be deleted.');
+            }
+        });
+
+        self::updating(static function (self $chart): void {
+            if ($chart->billingCycle && $chart->billingCycle->status === BillingCycleStatus::Finalized) {
+                throw new LogicException('Charts attached to finalized billing cycles cannot be modified.');
+            }
+        });
     }
 }

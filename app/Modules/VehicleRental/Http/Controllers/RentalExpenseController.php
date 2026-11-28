@@ -149,7 +149,7 @@ final class RentalExpenseController extends Controller
         return response()->json(array_merge($payload, ['data' => $payload]));
     }
 
-    public function destroy(): JsonResponse
+    public function destroy(?int $expense = null): JsonResponse
     {
         throw new MethodNotAllowedHttpException([], 'Rental expenses cannot be deleted to preserve financial audit history. Reject or reverse the expense instead.');
     }

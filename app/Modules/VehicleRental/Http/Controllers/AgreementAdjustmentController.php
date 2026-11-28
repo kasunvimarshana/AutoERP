@@ -211,7 +211,7 @@ final class AgreementAdjustmentController
         return new AgreementAdjustmentResource($updated->load(['customerAgreement.customer', 'ownerAgreement.supplier', 'invoice', 'history.user', 'authorizedBy']));
     }
 
-    public function destroy(): JsonResponse
+    public function destroy(?int $adjustment = null): JsonResponse
     {
         throw new MethodNotAllowedHttpException([], 'Rental agreement adjustments cannot be deleted to preserve financial audit history. Void the adjustment instead.');
     }

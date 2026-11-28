@@ -13,12 +13,14 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
-use Modules\HR\Models\HrEmployee;
+use Modules\Hr\Models\HrEmployee;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleItemType;
+use Modules\VehicleRental\Enums\BillingCycleStatus;
 
 final class BillingCycleItem extends TenantOwnedModel
 {
@@ -50,5 +52,20 @@ final class BillingCycleItem extends TenantOwnedModel
     public function driver(): BelongsTo
     {
         return $this->belongsTo(HrEmployee::class, 'driver_employee_id');
+    }
+
+    protected static function booted(): void
+    {
+        self::deleting(static function (self $item): void {
+            if ($item->billingCycle && in_array($item->billingCycle->status, [BillingCycleStatus::Finalized, BillingCycleStatus::Cancelled], true)) {
+                throw new LogicException('Items of finalized or cancelled billing cycles cannot be deleted.');
+            }
+        });
+
+        self::updating(static function (self $item): void {
+            if ($item->billingCycle && in_array($item->billingCycle->status, [BillingCycleStatus::Finalized, BillingCycleStatus::Cancelled], true)) {
+                throw new LogicException('Items of finalized or cancelled billing cycles cannot be modified.');
+            }
+        });
     }
 }

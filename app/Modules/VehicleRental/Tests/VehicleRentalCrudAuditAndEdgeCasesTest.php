@@ -15,27 +15,42 @@ namespace Modules\VehicleRental\Tests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use LogicException;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceBalanceService;
+use Modules\Invoice\Services\InvoiceReversalService;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
+use Modules\VehicleRental\Enums\BillingCycleItemCategory;
+use Modules\VehicleRental\Enums\BillingCycleItemType;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\IncidentStatus;
 use Modules\VehicleRental\Enums\IncidentType;
+use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
+use Modules\VehicleRental\Enums\RentalReservationStatus;
 use Modules\VehicleRental\Enums\RunningChartAction;
+use Modules\VehicleRental\Enums\VehicleFinanceAgreementStatus;
 use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Models\AgreementAdjustment;
+use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\BillingCycleChart;
+use Modules\VehicleRental\Models\BillingCycleItem;
+use Modules\VehicleRental\Models\OwnerAgreement;
+use Modules\VehicleRental\Models\OwnerBaseCharge;
+use Modules\VehicleRental\Models\RentalExpense;
+use Modules\VehicleRental\Models\RentalReservation;
+use Modules\VehicleRental\Models\VehicleFinanceAgreement;
+use Modules\VehicleRental\Models\VehicleRentalReassignment;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RentalExpenseService;
 use Modules\VehicleRental\Services\RentalIncidentService;
@@ -763,5 +778,358 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
 
         $byKindInternal = $this->getJson(self::ROOT.'/running-charts?kind=internal')->assertOk()->json('data');
         $this->assertCount(0, $byKindInternal);
+    }
+
+    public function test_owner_settlement_bill_enforces_expected_version_concurrency(): void
+    {
+        [$context, $customerData, $ownerData] = $this->loginFixture(modules: [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE]);
+        FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+        $ownerAg = $this->activate('owner', $ownerData);
+
+        // Seed an owner base charge so settlement has a payable balance
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerAg): void {
+            $baseCharge = new OwnerBaseCharge;
+            $baseCharge->tenant_id = $context->tenantId;
+            $baseCharge->organization_unit_id = $context->organizationUnitId;
+            $baseCharge->agreement_id = $ownerAg['id'];
+            $baseCharge->period_from = '2026-09-01';
+            $baseCharge->period_until = '2026-09-30';
+            $baseCharge->amount = '25000.000000';
+            $baseCharge->calculation = ['base_rate' => '25000.000000'];
+            $baseCharge->actor_id = $context->actorId;
+            $baseCharge->row_version = 1;
+            $baseCharge->save();
+        });
+
+        // Stale expected version rejected with 409 Conflict
+        $res = $this->postJson(self::ROOT.'/owner-settlement-bill', [
+            'owner_agreement_id' => $ownerAg['id'],
+            'expected_version' => $ownerAg['row_version'] + 99,
+            'start_date' => '2026-09-01',
+            'end_date' => '2026-09-30',
+        ]);
+        $res->assertStatus(409);
+
+        // Valid expected version succeeds and issues settlement bill
+        $res = $this->postJson(self::ROOT.'/owner-settlement-bill', [
+            'owner_agreement_id' => $ownerAg['id'],
+            'expected_version' => $ownerAg['row_version'],
+            'start_date' => '2026-09-01',
+            'end_date' => '2026-09-30',
+        ]);
+        $res->assertCreated();
+
+        // Verify owner agreement row_version was atomically incremented
+        $updatedAgreement = $this->withTenantExecutionContext(
+            $context->tenantId,
+            fn () => OwnerAgreement::find($ownerAg['id'])
+        );
+        $this->assertSame($ownerAg['row_version'] + 1, (int) $updatedAgreement->row_version);
+
+        // Subsequent mutation with stale expected version fails with 409
+        $conflictRes = $this->postJson(self::ROOT.'/owner-settlement-bill', [
+            'owner_agreement_id' => $ownerAg['id'],
+            'expected_version' => $ownerAg['row_version'],
+            'start_date' => '2026-10-01',
+            'end_date' => '2026-10-31',
+        ]);
+        $conflictRes->assertStatus(409);
+    }
+
+    public function test_model_deleting_and_updating_immutability_lifecycle_hooks(): void
+    {
+        [$context, $customerData, $ownerData] = $this->loginFixture(modules: [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE]);
+        $customerAg = $this->activate('customer', $customerData);
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerAg, $customerData, $ownerData): void {
+            // 1. AgreementAdjustment deleting and updating immutability
+            $adj = new AgreementAdjustment;
+            $adj->tenant_id = $context->tenantId;
+            $adj->organization_unit_id = $context->organizationUnitId;
+            $adj->customer_agreement_id = $customerAg['id'];
+            $adj->adjustment_type = AgreementAdjustmentType::CreditNote;
+            $adj->category = AgreementAdjustmentCategory::CommercialRebate;
+            $adj->status = AgreementAdjustmentStatus::Authorized;
+            $adj->amount = '500.000000';
+            $adj->original_amount = '500.000000';
+            $adj->tax_amount = '0.000000';
+            $adj->reason = 'Test rebate';
+            $adj->actor_id = $context->actorId;
+            $adj->authorized_by_user_id = $context->actorId;
+            $adj->row_version = 1;
+            $adj->save();
+
+            try {
+                $adj->delete();
+                $this->fail('Expected LogicException on AgreementAdjustment delete');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('cannot be deleted', $e->getMessage());
+            }
+
+            try {
+                $adj->amount = '999.000000';
+                $adj->save();
+                $this->fail('Expected LogicException on modifying authorized AgreementAdjustment');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('immutable', $e->getMessage());
+            }
+
+            // 2. BillingCycle deleting and updating immutability
+            $cycle = new BillingCycle;
+            $cycle->tenant_id = $context->tenantId;
+            $cycle->organization_unit_id = $context->organizationUnitId;
+            $cycle->currency_id = $customerData['currency_id'];
+            $cycle->cycle_number = 'BC-TEST-IMMUTABLE-01';
+            $cycle->customer_agreement_id = $customerAg['id'];
+            $cycle->period_from = '2026-09-01';
+            $cycle->period_until = '2026-09-30';
+            $cycle->status = BillingCycleStatus::Cancelled;
+            $cycle->row_version = 1;
+            $cycle->save();
+
+            try {
+                $cycle->delete();
+                $this->fail('Expected LogicException on BillingCycle delete');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('must be preserved', $e->getMessage());
+            }
+
+            try {
+                $cycle->period_from = '2026-08-01';
+                $cycle->save();
+                $this->fail('Expected LogicException on modifying cancelled BillingCycle');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('cannot be modified', $e->getMessage());
+            }
+
+            // 3. VehicleRentalReassignment deleting and updating prohibition
+            $reassign = new VehicleRentalReassignment;
+            $reassign->tenant_id = $context->tenantId;
+            $reassign->reassignment_type = 'driver_reassignment';
+            $reassign->customer_agreement_id = $customerAg['id'];
+            $reassign->reason = 'Driver change test';
+            $reassign->occurred_at = now();
+            $reassign->save();
+
+            try {
+                $reassign->delete();
+                $this->fail('Expected LogicException on VehicleRentalReassignment delete');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('must be preserved', $e->getMessage());
+            }
+
+            try {
+                $reassign->reason = 'Attempted update';
+                $reassign->save();
+                $this->fail('Expected LogicException on VehicleRentalReassignment update');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('immutable', $e->getMessage());
+            }
+
+            // 4. BillingCycleItem deleting & updating guard on cancelled cycle
+            $item = new BillingCycleItem;
+            $item->tenant_id = $context->tenantId;
+            $item->billing_cycle_id = $cycle->id;
+            $item->item_type = BillingCycleItemType::Addition;
+            $item->category = BillingCycleItemCategory::FuelCharge;
+            $item->description = 'Fuel test charge';
+            $item->quantity = '1.000000';
+            $item->unit_rate = '1500.000000';
+            $item->amount = '1500.000000';
+            $item->save();
+
+            try {
+                $item->delete();
+                $this->fail('Expected LogicException on deleting item of cancelled cycle');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('cannot be deleted', $e->getMessage());
+            }
+
+            try {
+                $item->amount = '2000.000000';
+                $item->save();
+                $this->fail('Expected LogicException on modifying item of cancelled cycle');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('cannot be modified', $e->getMessage());
+            }
+
+            // 5. RentalReservation updating guard on converted and cancelled
+            $resv = new RentalReservation;
+            $resv->tenant_id = $context->tenantId;
+            $resv->organization_unit_id = $context->organizationUnitId;
+            $resv->currency_id = $customerData['currency_id'];
+            $resv->reservation_number = 'RESV-IMMUTABLE-01';
+            $resv->customer_id = $customerAg['party']['id'];
+            $resv->customer_name_snapshot = 'Customer Test';
+            $resv->currency_code_snapshot = 'LKR';
+            $resv->rental_mode = 'self_drive';
+            $resv->requested_start_at = '2026-10-01 09:00:00';
+            $resv->requested_end_at = '2026-10-05 18:00:00';
+            $resv->billing_cycle = RentalBasis::Daily;
+            $resv->status = RentalReservationStatus::Converted;
+            $resv->row_version = 1;
+            $resv->save();
+
+            try {
+                $resv->status = RentalReservationStatus::Confirmed;
+                $resv->save();
+                $this->fail('Expected LogicException on changing status of converted reservation');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('immutable', $e->getMessage());
+            }
+
+            $resvCancelled = new RentalReservation;
+            $resvCancelled->tenant_id = $context->tenantId;
+            $resvCancelled->organization_unit_id = $context->organizationUnitId;
+            $resvCancelled->currency_id = $customerData['currency_id'];
+            $resvCancelled->reservation_number = 'RESV-IMMUTABLE-02';
+            $resvCancelled->customer_id = $customerAg['party']['id'];
+            $resvCancelled->customer_name_snapshot = 'Customer Test';
+            $resvCancelled->currency_code_snapshot = 'LKR';
+            $resvCancelled->rental_mode = 'self_drive';
+            $resvCancelled->requested_start_at = '2026-10-01 09:00:00';
+            $resvCancelled->requested_end_at = '2026-10-05 18:00:00';
+            $resvCancelled->billing_cycle = RentalBasis::Daily;
+            $resvCancelled->status = RentalReservationStatus::Cancelled;
+            $resvCancelled->row_version = 1;
+            $resvCancelled->save();
+
+            try {
+                $resvCancelled->status = RentalReservationStatus::Confirmed;
+                $resvCancelled->save();
+                $this->fail('Expected LogicException on changing status of cancelled reservation');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('cannot be modified', $e->getMessage());
+            }
+
+            // 6. RentalExpense updating guard on reversed
+            $expense = new RentalExpense;
+            $expense->tenant_id = $context->tenantId;
+            $expense->organization_unit_id = $context->organizationUnitId;
+            $expense->expense_number = 'EXP-IMMUTABLE-01';
+            $expense->expense_type = RentalExpenseType::Toll;
+            $expense->expense_date = '2026-10-01';
+            $expense->vehicle_id = $ownerData['vehicle_id'];
+            $expense->vehicle_label_snapshot = 'Vehicle Test';
+            $expense->currency_id = $customerData['currency_id'];
+            $expense->currency_code_snapshot = 'LKR';
+            $expense->net_amount = '250.000000';
+            $expense->gross_amount = '250.000000';
+            $expense->fingerprint = hash('sha256', 'EXP-IMMUTABLE-01');
+            $expense->status = RentalExpenseStatus::Reversed;
+            $expense->row_version = 1;
+            $expense->save();
+
+            try {
+                $expense->status = RentalExpenseStatus::Approved;
+                $expense->save();
+                $this->fail('Expected LogicException on changing status of reversed rental expense');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('cannot be modified', $e->getMessage());
+            }
+
+            // 7. VehicleFinanceAgreement updating guard on cancelled
+            $finAg = new VehicleFinanceAgreement;
+            $finAg->tenant_id = $context->tenantId;
+            $finAg->organization_unit_id = $context->organizationUnitId;
+            $finAg->agreement_number = 'VFA-IMMUTABLE-01';
+            $finAg->vehicle_id = $ownerData['vehicle_id'];
+            $finAg->vehicle_label_snapshot = 'Vehicle Test';
+            $finAg->supplier_id = $ownerData['party_id'];
+            $finAg->supplier_name_snapshot = 'Supplier Test';
+            $finAg->currency_id = $customerData['currency_id'];
+            $finAg->currency_code_snapshot = 'LKR';
+            $finAg->agreement_date = '2026-01-01';
+            $finAg->starts_at = '2026-01-01 00:00:00';
+            $finAg->matures_at = '2028-01-01 00:00:00';
+            $finAg->installment_count = 24;
+            $finAg->annual_interest_rate = '12.000000';
+            $finAg->principal_amount = '1000000.000000';
+            $finAg->initial_deposit_amount = '100000.000000';
+            $finAg->residual_value = '50000.000000';
+            $finAg->status = VehicleFinanceAgreementStatus::Cancelled;
+            $finAg->row_version = 1;
+            $finAg->save();
+
+            try {
+                $finAg->status = VehicleFinanceAgreementStatus::Active;
+                $finAg->save();
+                $this->fail('Expected LogicException on changing status of cancelled finance agreement');
+            } catch (LogicException $e) {
+                $this->assertStringContainsString('cannot be modified', $e->getMessage());
+            }
+        });
+    }
+
+    public function test_reversal_of_posted_invoice_restores_vehicle_rental_sources(): void
+    {
+        [$context, $customerData, $ownerData] = $this->loginFixture(modules: [
+            TenantFeature::VEHICLE_RENTAL,
+            TenantFeature::INVOICE,
+            TenantFeature::FINANCE,
+        ]);
+        FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+
+        $customerData['starts_on'] = '2026-09-01';
+        $customerData['terms']['base_rate'] = '50000.000000';
+        $customerAg = $this->activate('customer', $customerData);
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerAg): void {
+            // 1. Create a finalized billing cycle with supplementary invoice
+            $twoStage = app(TwoStageInvoicingService::class);
+            $cycle = $twoStage->createCycle(AgreementKind::Customer, $context, $customerAg['id'], [
+                'period_from' => '2026-09-01',
+                'period_until' => '2026-09-30',
+                'issue_initial_invoice' => false,
+                'base_rent_amount' => '50000.000000',
+                'billing_mode' => 'without_running_chart',
+            ]);
+
+            $finalizedCycle = $twoStage->finalize($context, $cycle->id, [
+                'invoice_date' => '2026-09-30',
+            ], $cycle->row_version);
+
+            $this->assertSame(BillingCycleStatus::Finalized, $finalizedCycle->status);
+            $this->assertNotNull($finalizedCycle->supplementary_invoice_id);
+
+            $invoice = Invoice::query()->findOrFail($finalizedCycle->supplementary_invoice_id);
+
+            // Transition invoice: Draft -> Approved -> Posted
+            $statusService = app(InvoiceStatusService::class);
+            $approvedInvoice = $statusService->transition($invoice, InvoiceStatus::Approved, $context->actorId);
+            $postedInvoice = $statusService->transition($approvedInvoice, InvoiceStatus::Posted, $context->actorId);
+            $this->assertSame(InvoiceStatus::Posted, $postedInvoice->status);
+
+            // Reverse the posted invoice through central ERP InvoiceReversalService
+            $reversalService = app(InvoiceReversalService::class);
+            $reversedInvoice = $reversalService->reverse(
+                invoice: $postedInvoice,
+                expectedVersion: (int) $postedInvoice->row_version,
+                reversalDate: '2026-09-30',
+                reason: 'Customer dispute resolved with reversal',
+                actorId: $context->actorId,
+            );
+
+            $this->assertSame(InvoiceStatus::Reversed, $reversedInvoice->status);
+
+            // Assert that VehicleRentalInvoiceRestorationHandler automatically restored the cycle
+            $restoredCycle = BillingCycle::query()->findOrFail($finalizedCycle->id);
+            $this->assertSame(BillingCycleStatus::Stage2Attached, $restoredCycle->status);
+            $this->assertNull($restoredCycle->supplementary_invoice_id);
+            $this->assertNull($restoredCycle->finalized_at);
+            $this->assertStringContainsString('reversed', (string) $restoredCycle->notes);
+        });
+    }
+
+    public function test_endpoints_destroy_strictly_forbid_deletion(): void
+    {
+        $this->loginFixture();
+
+        $this->deleteJson(self::ROOT.'/reservations/1')->assertStatus(405);
+        $this->deleteJson(self::ROOT.'/finance-agreements/1')->assertStatus(405);
+        $this->deleteJson(self::ROOT.'/expenses/1')->assertStatus(405);
+        $this->deleteJson(self::ROOT.'/adjustments/1')->assertStatus(405);
+        $this->deleteJson(self::ROOT.'/billing-cycles/1')->assertStatus(405);
+        $this->deleteJson(self::ROOT.'/incidents/1')->assertStatus(405);
     }
 }

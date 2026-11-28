@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Models;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Invoice\Models\Invoice;
 use Modules\User\Models\UserModel;
@@ -79,5 +80,22 @@ final class AgreementAdjustment extends TenantOwnedModel
     public function history(): HasMany
     {
         return $this->hasMany(AgreementAdjustmentHistory::class, 'adjustment_id');
+    }
+
+    protected static function booted(): void
+    {
+        self::deleting(static fn () => throw new LogicException('Rental agreement adjustments cannot be deleted to preserve financial audit history. Void the adjustment instead.'));
+        self::updating(static function (self $record): void {
+            $originalStatus = $record->getRawOriginal('status');
+            if ($originalStatus === AgreementAdjustmentStatus::Voided->value) {
+                throw new LogicException('Voided agreement adjustments cannot be modified.');
+            }
+            if (in_array($originalStatus, [AgreementAdjustmentStatus::Authorized->value, AgreementAdjustmentStatus::Applied->value], true)) {
+                $forbiddenDirty = ['adjustment_type', 'category', 'amount', 'original_amount', 'tax_amount', 'reason', 'customer_agreement_id', 'owner_agreement_id', 'tenant_id', 'organization_unit_id', 'actor_id'];
+                if (array_intersect(array_keys($record->getDirty()), $forbiddenDirty) !== []) {
+                    throw new LogicException('Authorized agreement adjustment facts are immutable. Void the adjustment instead.');
+                }
+            }
+        });
     }
 }

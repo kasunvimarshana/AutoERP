@@ -104,5 +104,17 @@ final class VehicleFinanceAgreement extends TenantOwnedModel
     protected static function booted(): void
     {
         self::deleting(static fn () => throw new LogicException('Vehicle finance agreements must be preserved for audit history. Cancel the agreement instead.'));
+        self::updating(static function (self $agreement): void {
+            $originalStatus = $agreement->getRawOriginal('status');
+            if (in_array($originalStatus, [
+                VehicleFinanceAgreementStatus::Cancelled->value,
+                VehicleFinanceAgreementStatus::Settled->value,
+            ], true)) {
+                $allowed = ['row_version', 'updated_at'];
+                if (array_diff(array_keys($agreement->getDirty()), $allowed) !== []) {
+                    throw new LogicException('Terminal vehicle finance agreements cannot be modified.');
+                }
+            }
+        });
     }
 }

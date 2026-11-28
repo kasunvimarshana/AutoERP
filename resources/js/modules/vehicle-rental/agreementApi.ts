@@ -621,6 +621,7 @@ export const listReassignments = (customerAgreementId?: number) =>
 
 export const generateOwnerSettlementBill = (payload: {
     owner_agreement_id: number;
+    expected_version?: number;
     start_date: string;
     end_date: string;
     wht_rate?: number | string;

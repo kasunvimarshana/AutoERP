@@ -137,7 +137,7 @@ final class RentalReservationController extends Controller
         return (new AgreementResource($agreement))->response()->setStatusCode(201);
     }
 
-    public function destroy(): JsonResponse
+    public function destroy(?int $reservation = null): JsonResponse
     {
         throw new MethodNotAllowedHttpException([], 'Rental reservations cannot be deleted to preserve inquiry and booking audit history. Cancel the reservation instead.');
     }

@@ -124,5 +124,14 @@ final class RentalExpense extends TenantOwnedModel
     protected static function booted(): void
     {
         self::deleting(static fn () => throw new LogicException('Rental expenses must be preserved for audit history. Reject or reverse the expense instead.'));
+        self::updating(static function (self $expense): void {
+            $originalStatus = $expense->getRawOriginal('status');
+            if ($originalStatus === RentalExpenseStatus::Reversed->value) {
+                $allowed = ['row_version', 'updated_at'];
+                if (array_diff(array_keys($expense->getDirty()), $allowed) !== []) {
+                    throw new LogicException('Reversed rental expenses cannot be modified.');
+                }
+            }
+        });
     }
 }

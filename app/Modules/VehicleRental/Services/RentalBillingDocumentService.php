@@ -37,15 +37,9 @@ use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
-use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BaseChargeSource;
-use Modules\VehicleRental\Enums\BillingCycleStatus;
-use Modules\VehicleRental\Enums\BillingFinalizationMode;
-use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\UsageChargeSource;
-use Modules\VehicleRental\Models\AgreementAdjustment;
-use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
 use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\CustomerAgreement;
 use Modules\VehicleRental\Models\CustomerBaseCharge;
@@ -53,7 +47,6 @@ use Modules\VehicleRental\Models\CustomerUsageCharge;
 use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
 use Modules\VehicleRental\Models\OwnerUsageCharge;
-use Modules\VehicleRental\Models\RentalExpenseAllocation;
 use Modules\VehicleRental\Models\RunningChart;
 
 final class RentalBillingDocumentService
@@ -727,203 +720,76 @@ final class RentalBillingDocumentService
                 $this->balanceService->cancel($refreshed);
             }
 
-            // Restore / unblock underlying rental sources
-            $this->restoreSourcesOnCancellation($context, $refreshed, $reason);
+            // Void underlying base & usage charges if unposted invoice was cancelled via Billing Cockpit
+            foreach ($refreshed->sources as $source) {
+                $st = (string) $source->source_type;
+                $sid = (int) $source->source_id;
+
+                if ($st === BaseChargeSource::Customer->value) {
+                    $charge = CustomerBaseCharge::query()
+                        ->where('tenant_id', $context->tenantId)
+                        ->where('id', $sid)
+                        ->whereNull('voided_at')
+                        ->lockForUpdate()
+                        ->first();
+                    if ($charge) {
+                        $charge->forceFill([
+                            'voided_at' => now(),
+                            'voided_by' => $context->actorId,
+                            'void_reason' => $reason,
+                            'row_version' => $charge->row_version + 1,
+                        ])->save();
+                    }
+                } elseif ($st === BaseChargeSource::Owner->value) {
+                    $charge = OwnerBaseCharge::query()
+                        ->where('tenant_id', $context->tenantId)
+                        ->where('id', $sid)
+                        ->whereNull('voided_at')
+                        ->lockForUpdate()
+                        ->first();
+                    if ($charge) {
+                        $charge->forceFill([
+                            'voided_at' => now(),
+                            'voided_by' => $context->actorId,
+                            'void_reason' => $reason,
+                            'row_version' => $charge->row_version + 1,
+                        ])->save();
+                    }
+                } elseif ($st === UsageChargeSource::Customer->value) {
+                    $charge = CustomerUsageCharge::query()
+                        ->where('tenant_id', $context->tenantId)
+                        ->where('id', $sid)
+                        ->whereNull('voided_at')
+                        ->lockForUpdate()
+                        ->first();
+                    if ($charge) {
+                        $charge->forceFill([
+                            'voided_at' => now(),
+                            'voided_by' => $context->actorId,
+                            'void_reason' => $reason,
+                            'row_version' => $charge->row_version + 1,
+                        ])->save();
+                    }
+                } elseif ($st === UsageChargeSource::Owner->value) {
+                    $charge = OwnerUsageCharge::query()
+                        ->where('tenant_id', $context->tenantId)
+                        ->where('id', $sid)
+                        ->whereNull('voided_at')
+                        ->lockForUpdate()
+                        ->first();
+                    if ($charge) {
+                        $charge->forceFill([
+                            'voided_at' => now(),
+                            'voided_by' => $context->actorId,
+                            'void_reason' => $reason,
+                            'row_version' => $charge->row_version + 1,
+                        ])->save();
+                    }
+                }
+            }
 
             return $this->getDocumentDetail($context, $invoice->id);
         });
-    }
-
-    private function restoreSourcesOnCancellation(AgreementContext $context, Invoice $invoice, string $reason): void
-    {
-        // 1. Unfinalized Billing Cycles directly referencing this invoice
-        $cycles = BillingCycle::query()
-            ->where('tenant_id', $context->tenantId)
-            ->where(function (Builder $b) use ($invoice): void {
-                $b->where('initial_invoice_id', $invoice->id)
-                    ->orWhere('supplementary_invoice_id', $invoice->id)
-                    ->orWhere('final_invoice_id', $invoice->id);
-            })
-            ->where('status', '!=', BillingCycleStatus::Cancelled)
-            ->lockForUpdate()
-            ->get();
-
-        $handledCycleIds = [];
-        foreach ($cycles as $cycle) {
-            $handledCycleIds[] = $cycle->id;
-            if ($cycle->supplementary_invoice_id === $invoice->id) {
-                $cycle->supplementary_invoice_id = null;
-                $cycle->status = BillingCycleStatus::Stage2Attached;
-                $cycle->finalization_mode = BillingFinalizationMode::SupplementaryInvoice;
-                $cycle->finalized_at = null;
-                $cycle->finalized_by = null;
-                if ($cycle->initial_invoice_id !== null && $cycle->initialInvoice) {
-                    $cycle->total_billed_amount = (string) $cycle->initialInvoice->grand_total;
-                    $cycle->tax_amount = (string) $cycle->initialInvoice->tax_total;
-                } else {
-                    $cycle->total_billed_amount = '0.000000';
-                    $cycle->tax_amount = '0.000000';
-                }
-                $cycle->notes = trim(($cycle->notes ?? '')."\n[Supplementary Cancelled]: Invoice {$invoice->invoice_number} cancelled: {$reason}");
-            } elseif ($cycle->owner_agreement_id !== null && $cycle->initial_invoice_id === null && $cycle->final_invoice_id === $invoice->id) {
-                $cycle->final_invoice_id = null;
-                $cycle->finalization_mode = BillingFinalizationMode::SupplementaryInvoice;
-                $cycle->finalized_at = null;
-                $cycle->finalized_by = null;
-                $cycle->status = $cycle->charts()->exists() ? BillingCycleStatus::Stage2Attached : BillingCycleStatus::Draft;
-                $cycle->notes = trim(($cycle->notes ?? '')."\n[Owner Settlement Cancelled]: Settlement bill {$invoice->invoice_number} cancelled: {$reason}");
-            } else {
-                $cycle->status = BillingCycleStatus::Cancelled;
-                $cycle->notes = trim(($cycle->notes ?? '')."\n[Cancelled]: Invoice {$invoice->invoice_number} cancelled: {$reason}");
-            }
-            $cycle->row_version += 1;
-            $cycle->save();
-        }
-
-        // 2. Unlink any rental expense allocations linked to this invoice
-        $allocations = RentalExpenseAllocation::query()
-            ->where('tenant_id', $context->tenantId)
-            ->where('invoice_id', $invoice->id)
-            ->lockForUpdate()
-            ->get();
-
-        foreach ($allocations as $alloc) {
-            $alloc->invoice_id = null;
-            $alloc->status = RentalExpenseAllocationStatus::Confirmed;
-            $alloc->row_version += 1;
-            $alloc->save();
-        }
-
-        // 2b. Unlink any agreement adjustments linked to this invoice
-        $adjustments = AgreementAdjustment::query()
-            ->where('tenant_id', $context->tenantId)
-            ->where('invoice_id', $invoice->id)
-            ->lockForUpdate()
-            ->get();
-
-        foreach ($adjustments as $adj) {
-            $fromStatus = $adj->status;
-            $adj->invoice_id = null;
-            $adj->status = AgreementAdjustmentStatus::Authorized;
-            $adj->row_version += 1;
-            $adj->save();
-
-            $history = new AgreementAdjustmentHistory;
-            $history->tenant_id = $context->tenantId;
-            $history->adjustment_id = $adj->id;
-            $history->from_status = $fromStatus;
-            $history->to_status = AgreementAdjustmentStatus::Authorized;
-            $history->reason = "Restored on invoice {$invoice->invoice_number} cancellation: {$reason}";
-            $history->user_id = $context->actorId;
-            $history->save();
-        }
-
-        // 3. Void underlying base & usage charges if unposted invoice was cancelled
-        foreach ($invoice->sources as $source) {
-            $st = (string) $source->source_type;
-            $sid = (int) $source->source_id;
-
-            if ($st === BaseChargeSource::Customer->value) {
-                $charge = CustomerBaseCharge::query()
-                    ->where('tenant_id', $context->tenantId)
-                    ->where('id', $sid)
-                    ->whereNull('voided_at')
-                    ->lockForUpdate()
-                    ->first();
-                if ($charge) {
-                    $charge->forceFill([
-                        'voided_at' => now(),
-                        'voided_by' => $context->actorId,
-                        'void_reason' => $reason,
-                        'row_version' => $charge->row_version + 1,
-                    ])->save();
-                }
-            } elseif ($st === BaseChargeSource::Owner->value) {
-                $charge = OwnerBaseCharge::query()
-                    ->where('tenant_id', $context->tenantId)
-                    ->where('id', $sid)
-                    ->whereNull('voided_at')
-                    ->lockForUpdate()
-                    ->first();
-                if ($charge) {
-                    $charge->forceFill([
-                        'voided_at' => now(),
-                        'voided_by' => $context->actorId,
-                        'void_reason' => $reason,
-                        'row_version' => $charge->row_version + 1,
-                    ])->save();
-                }
-            } elseif ($st === UsageChargeSource::Customer->value) {
-                $charge = CustomerUsageCharge::query()
-                    ->where('tenant_id', $context->tenantId)
-                    ->where('id', $sid)
-                    ->whereNull('voided_at')
-                    ->lockForUpdate()
-                    ->first();
-                if ($charge) {
-                    $charge->forceFill([
-                        'voided_at' => now(),
-                        'voided_by' => $context->actorId,
-                        'void_reason' => $reason,
-                        'row_version' => $charge->row_version + 1,
-                    ])->save();
-                }
-            } elseif ($st === UsageChargeSource::Owner->value) {
-                $charge = OwnerUsageCharge::query()
-                    ->where('tenant_id', $context->tenantId)
-                    ->where('id', $sid)
-                    ->whereNull('voided_at')
-                    ->lockForUpdate()
-                    ->first();
-                if ($charge) {
-                    $charge->forceFill([
-                        'voided_at' => now(),
-                        'voided_by' => $context->actorId,
-                        'void_reason' => $reason,
-                        'row_version' => $charge->row_version + 1,
-                    ])->save();
-                }
-            } elseif (str_starts_with($st, 'vehicle_rental_billing_cycle')) {
-                if (in_array($sid, $handledCycleIds, true)) {
-                    continue;
-                }
-                $cycle = BillingCycle::query()
-                    ->where('tenant_id', $context->tenantId)
-                    ->where('id', $sid)
-                    ->where('status', '!=', BillingCycleStatus::Cancelled)
-                    ->lockForUpdate()
-                    ->first();
-                if ($cycle) {
-                    if ($cycle->supplementary_invoice_id === $invoice->id) {
-                        $cycle->supplementary_invoice_id = null;
-                        $cycle->status = BillingCycleStatus::Stage2Attached;
-                        $cycle->finalization_mode = BillingFinalizationMode::SupplementaryInvoice;
-                        $cycle->finalized_at = null;
-                        $cycle->finalized_by = null;
-                        if ($cycle->initial_invoice_id !== null && $cycle->initialInvoice) {
-                            $cycle->total_billed_amount = (string) $cycle->initialInvoice->grand_total;
-                            $cycle->tax_amount = (string) $cycle->initialInvoice->tax_total;
-                        } else {
-                            $cycle->total_billed_amount = '0.000000';
-                            $cycle->tax_amount = '0.000000';
-                        }
-                        $cycle->notes = trim(($cycle->notes ?? '')."\n[Supplementary Cancelled]: Linked invoice {$invoice->invoice_number} cancelled: {$reason}");
-                    } elseif ($cycle->owner_agreement_id !== null && $cycle->initial_invoice_id === null && $cycle->final_invoice_id === $invoice->id) {
-                        $cycle->final_invoice_id = null;
-                        $cycle->finalization_mode = BillingFinalizationMode::SupplementaryInvoice;
-                        $cycle->finalized_at = null;
-                        $cycle->finalized_by = null;
-                        $cycle->status = $cycle->charts()->exists() ? BillingCycleStatus::Stage2Attached : BillingCycleStatus::Draft;
-                        $cycle->notes = trim(($cycle->notes ?? '')."\n[Owner Settlement Cancelled]: Linked invoice {$invoice->invoice_number} cancelled: {$reason}");
-                    } else {
-                        $cycle->status = BillingCycleStatus::Cancelled;
-                        $cycle->notes = trim(($cycle->notes ?? '')."\n[Cancelled]: Linked invoice {$invoice->invoice_number} cancelled: {$reason}");
-                    }
-                    $cycle->row_version += 1;
-                    $cycle->save();
-                }
-            }
-        }
     }
 
     private function assertViewPermission(AgreementContext $context, ?string $direction): void

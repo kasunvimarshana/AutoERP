@@ -48,6 +48,7 @@ use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
 use Modules\VehicleRental\Models\OwnerUsageCharge;
 use Modules\VehicleRental\Models\RentalExpenseAllocation;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class OwnerSettlementBillingService
 {
@@ -65,7 +66,7 @@ final class OwnerSettlementBillingService
         int $ownerAgreementId,
         array $input
     ): Invoice {
-        $this->authorization->assertBilling($context, AgreementKind::Owner, true);
+        $this->authorization->assertBilling($context, AgreementKind::Owner);
 
         $startDate = (string) ($input['start_date'] ?? '');
         $endDate = (string) ($input['end_date'] ?? '');
@@ -85,6 +86,10 @@ final class OwnerSettlementBillingService
                 ->with(['party', 'vehicle'])
                 ->lockForUpdate()
                 ->findOrFail($ownerAgreementId);
+
+            if (isset($input['expected_version']) && (int) $agreement->row_version !== (int) $input['expected_version']) {
+                throw new ConflictHttpException('Owner agreement was modified by another request. Reload before generating settlement bill.');
+            }
 
             // Guard against duplicate overlapping owner settlements
             $existingSettlements = Invoice::query()
@@ -577,6 +582,9 @@ final class OwnerSettlementBillingService
                 $history->save();
             }
 
+            $agreement->row_version += 1;
+            $agreement->save();
+
             return $invoice;
         });
     }
@@ -586,7 +594,7 @@ final class OwnerSettlementBillingService
         int $ownerAgreementId,
         array $input
     ): array {
-        $this->authorization->assertBilling($context, AgreementKind::Owner, false);
+        $this->authorization->assertBilling($context, AgreementKind::Owner);
 
         $startDate = (string) ($input['start_date'] ?? $input['period_from'] ?? '');
         $endDate = (string) ($input['end_date'] ?? $input['period_until'] ?? '');

@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Models;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Invoice\Models\Invoice;
 use Modules\User\Models\UserModel;
@@ -110,5 +111,24 @@ final class BillingCycle extends TenantOwnedModel
     public function finalizer(): BelongsTo
     {
         return $this->belongsTo(UserModel::class, 'finalized_by');
+    }
+
+    protected static function booted(): void
+    {
+        self::deleting(static fn () => throw new LogicException('Billing cycles must be preserved for financial audit history. Cancel the cycle instead.'));
+        self::updating(static function (self $cycle): void {
+            $originalStatus = $cycle->getRawOriginal('status');
+            if ($originalStatus === BillingCycleStatus::Finalized->value) {
+                $immutable = ['customer_agreement_id', 'owner_agreement_id', 'cycle_number', 'period_from', 'period_until', 'currency_id', 'tenant_id', 'organization_unit_id'];
+                if (array_intersect(array_keys($cycle->getDirty()), $immutable) !== []) {
+                    throw new LogicException('Finalized billing cycles core terms are immutable.');
+                }
+            } elseif ($originalStatus === BillingCycleStatus::Cancelled->value) {
+                $allowed = ['row_version', 'updated_at'];
+                if (array_diff(array_keys($cycle->getDirty()), $allowed) !== []) {
+                    throw new LogicException('Cancelled billing cycles cannot be modified.');
+                }
+            }
+        });
     }
 }

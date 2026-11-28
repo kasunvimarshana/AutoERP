@@ -30,7 +30,7 @@ final class BillingCycleController
         private readonly RentalAuthorization $authorization,
     ) {}
 
-    public function destroy(): JsonResponse
+    public function destroy(?int $cycle = null): JsonResponse
     {
         throw new MethodNotAllowedHttpException([], 'Billing cycles cannot be deleted to preserve financial audit history. Cancel the cycle instead.');
     }

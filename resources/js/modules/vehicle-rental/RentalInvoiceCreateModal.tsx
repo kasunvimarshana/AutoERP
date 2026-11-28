@@ -26,6 +26,7 @@ interface Props {
     open: boolean;
     onClose: () => void;
     initialMode?: 'cycle' | 'base';
+    initialAgreementId?: number;
     onInvoiceCreated?: () => void;
 }
 
@@ -33,6 +34,7 @@ export function RentalInvoiceCreateModal({
     open,
     onClose,
     initialMode = 'cycle',
+    initialAgreementId,
     onInvoiceCreated,
 }: Props) {
     const today = businessDateInputValue();
@@ -60,7 +62,13 @@ export function RentalInvoiceCreateModal({
     }, [initialMode]);
 
     useEffect(() => {
-        if (!selectedLookup) {
+        if (open && initialAgreementId) {
+            queueMicrotask(() => setSelectedLookup({ id: initialAgreementId, name: `Agreement #${initialAgreementId}` }));
+        }
+    }, [open, initialAgreementId]);
+
+    useEffect(() => {
+        if (!selectedLookup?.id) {
             queueMicrotask(() => setAgreement(null));
             return;
         }
@@ -75,6 +83,7 @@ export function RentalInvoiceCreateModal({
         getAgreement(AgreementKind.Customer, selectedLookup.id)
             .then(ag => {
                 if (active) {
+                    setSelectedLookup({ id: ag.id, name: `${ag.reference} — ${ag.party.name}` });
                     setAgreement(ag);
                     if (ag.starts_on) {
                         setPeriodFrom(ag.starts_on);
@@ -95,7 +104,7 @@ export function RentalInvoiceCreateModal({
         return () => {
             active = false;
         };
-    }, [selectedLookup]);
+    }, [selectedLookup?.id]);
 
     async function handleBaseRentSubmit(e: React.FormEvent) {
         e.preventDefault();

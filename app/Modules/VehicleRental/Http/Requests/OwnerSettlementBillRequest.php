@@ -22,6 +22,7 @@ final class OwnerSettlementBillRequest extends TenantScopedRequest
     {
         return [
             'owner_agreement_id' => ['required', 'integer', 'min:1'],
+            'expected_version' => ['sometimes', 'integer', 'min:1'],
             'start_date' => ['required', 'date'],
             'end_date' => ['required', 'date', 'after_or_equal:start_date'],
             'invoice_date' => ['sometimes', 'date'],
