@@ -12,10 +12,29 @@ declare(strict_types=1);
 
 namespace Modules\Audit\Services;
 
+use BackedEnum;
+use Closure;
+use DateTimeInterface;
+use Illuminate\Contracts\Support\Arrayable;
 use InvalidArgumentException;
+use JsonSerializable;
+use Modules\Audit\Constants\AuditSanitizationCheck;
+use Modules\Audit\Contracts\AuditCheckConfigInterface;
+use Stringable;
+use Throwable;
+use UnitEnum;
 
 final class AuditPayloadSanitizer
 {
+    private const HARD_RECURSION_LIMIT = 64;
+
+    private readonly AuditCheckConfigInterface $config;
+
+    public function __construct(?AuditCheckConfigInterface $config = null)
+    {
+        $this->config = $config ?? new AuditCheckConfig;
+    }
+
     /** @param array<string, mixed>|null $payload @return array<string, mixed>|null */
     public function sanitize(?array $payload): ?array
     {
@@ -23,8 +42,12 @@ final class AuditPayloadSanitizer
             return null;
         }
 
+        if (! $this->config->isSanitizationEnabled()) {
+            return $payload;
+        }
+
         /** @var array<string, mixed> $sanitized */
-        $sanitized = $this->sanitizeValue($payload, 0);
+        $sanitized = $this->sanitizeValue($payload, 0, []);
 
         return $sanitized;
     }
@@ -32,14 +55,35 @@ final class AuditPayloadSanitizer
     /** @param list<string> $tags @return list<string> */
     public function sanitizeTags(array $tags): array
     {
-        $limit = max(1, (int) config('audit.payload.max_tags', 20));
-        $resolved = [];
+        if (! $this->config->isSanitizationEnabled()) {
+            return array_values($tags);
+        }
 
-        $maxTagLength = max(1, (int) config('audit.payload.max_tag_length', 100));
+        $checkType = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::TagStringType);
+        $checkLength = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::TagLength);
+        $checkCount = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::TagCount);
+        $checkEncoding = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::SanitizeEncoding);
+
+        $limit = $this->config->maxTags();
+        $maxTagLength = $this->config->maxTagLength();
+        $resolved = [];
 
         foreach ($tags as $tag) {
             if (! is_string($tag)) {
-                throw new InvalidArgumentException('Audit event tags must be strings.');
+                if ($checkType) {
+                    throw new InvalidArgumentException('Audit event tags must be strings.');
+                }
+
+                if (is_scalar($tag) || $tag instanceof Stringable || (is_object($tag) && method_exists($tag, '__toString'))) {
+                    $tag = (string) $tag;
+                } else {
+                    continue;
+                }
+            }
+
+            if ($checkEncoding) {
+                $tag = str_replace("\0", '', $tag);
+                $tag = mb_convert_encoding($tag, 'UTF-8', 'UTF-8');
             }
 
             $tag = trim($tag);
@@ -47,14 +91,15 @@ final class AuditPayloadSanitizer
                 continue;
             }
 
-            if (mb_strlen($tag) > $maxTagLength) {
+            if ($checkLength && mb_strlen($tag) > $maxTagLength) {
                 throw new InvalidArgumentException("Audit event tags may not exceed {$maxTagLength} characters.");
             }
+
             $resolved[] = $tag;
         }
 
         $resolved = array_values(array_unique($resolved));
-        if (count($resolved) > $limit) {
+        if ($checkCount && count($resolved) > $limit) {
             throw new InvalidArgumentException("Audit event may contain at most {$limit} tags.");
         }
 
@@ -63,47 +108,75 @@ final class AuditPayloadSanitizer
 
     public function assertPayloadSize(?array $changes, ?array $metadata, array $tags): void
     {
+        if (! $this->config->isSanitizationEnabled()) {
+            return;
+        }
+
+        if (! $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::MaxPayloadSize)) {
+            return;
+        }
+
         $encoded = json_encode([
             'changes' => $changes,
             'metadata' => $metadata,
             'tags' => $tags,
         ], JSON_THROW_ON_ERROR);
-        $maxBytes = max(1, (int) config('audit.payload.max_json_bytes', 65_536));
 
+        $maxBytes = $this->config->maxJsonBytes();
         if (strlen($encoded) > $maxBytes) {
             throw new InvalidArgumentException("Audit payload exceeds the {$maxBytes}-byte limit.");
         }
     }
 
-    private function sanitizeValue(mixed $value, int $depth): mixed
+    /**
+     * @param  array<int, true>  $visited
+     */
+    private function sanitizeValue(mixed $value, int $depth, array $visited): mixed
     {
-        $maxDepth = max(1, (int) config('audit.payload.max_depth', 8));
-        if ($depth > $maxDepth) {
+        $checkDepth = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::MaxDepth);
+        $maxDepth = $this->config->maxDepth();
+
+        if ($checkDepth && $depth > $maxDepth) {
             throw new InvalidArgumentException("Audit payload exceeds the maximum nesting depth of {$maxDepth}.");
         }
 
+        if ($depth > self::HARD_RECURSION_LIMIT) {
+            return '[MAX_DEPTH_REACHED]';
+        }
+
         if (is_array($value)) {
-            $maxItems = max(1, (int) config('audit.payload.max_items_per_level', 200));
-            if (count($value) > $maxItems) {
+            $checkItems = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::MaxItemsPerLevel);
+            $maxItems = $this->config->maxItemsPerLevel();
+
+            if ($checkItems && count($value) > $maxItems) {
                 throw new InvalidArgumentException("Audit payload arrays may contain at most {$maxItems} items per level.");
             }
 
+            $checkRedact = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::RedactSensitiveKeys);
             $result = [];
+
             foreach ($value as $key => $item) {
-                if (is_string($key) && $this->isSensitiveKey($key)) {
-                    $result[$key] = (string) config('audit.payload.redacted_value', '[REDACTED]');
+                if ($checkRedact && is_string($key) && $this->isSensitiveKey($key)) {
+                    $result[$key] = $this->config->redactedValue();
 
                     continue;
                 }
 
-                $result[$key] = $this->sanitizeValue($item, $depth + 1);
+                $result[$key] = $this->sanitizeValue($item, $depth + 1, $visited);
             }
 
             return $result;
         }
 
         if (is_string($value)) {
-            $this->assertStringLength($value);
+            if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::SanitizeEncoding)) {
+                $value = str_replace("\0", '', $value);
+                $value = mb_convert_encoding($value, 'UTF-8', 'UTF-8');
+            }
+
+            if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::MaxStringLength)) {
+                $this->assertStringLength($value);
+            }
 
             return $value;
         }
@@ -112,12 +185,74 @@ final class AuditPayloadSanitizer
             return $value;
         }
 
-        if ($value instanceof \BackedEnum) {
+        if (is_resource($value)) {
+            if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::AllowedTypes)) {
+                throw new InvalidArgumentException('Audit payloads may contain only arrays, scalars, enums, dates, and null values.');
+            }
+
+            return '[resource: '.get_resource_type($value).']';
+        }
+
+        if ($value instanceof BackedEnum) {
             return $value->value;
         }
 
-        if ($value instanceof \DateTimeInterface) {
+        if ($value instanceof UnitEnum) {
+            return $value->name;
+        }
+
+        if ($value instanceof DateTimeInterface) {
             return $value->format(DATE_ATOM);
+        }
+
+        if (is_object($value)) {
+            $objectId = spl_object_id($value);
+            if (isset($visited[$objectId])) {
+                return '[CIRCULAR_REFERENCE: '.get_class($value).']';
+            }
+
+            $visited[$objectId] = true;
+
+            if ($value instanceof Closure) {
+                if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::AllowedTypes)) {
+                    throw new InvalidArgumentException('Audit payloads may contain only arrays, scalars, enums, dates, and null values.');
+                }
+
+                return '[Closure]';
+            }
+
+            if ($value instanceof JsonSerializable) {
+                return $this->sanitizeValue($value->jsonSerialize(), $depth + 1, $visited);
+            }
+
+            if ($value instanceof Arrayable) {
+                return $this->sanitizeValue($value->toArray(), $depth + 1, $visited);
+            }
+
+            if ($value instanceof Stringable) {
+                $str = (string) $value;
+                if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::SanitizeEncoding)) {
+                    $str = str_replace("\0", '', $str);
+                    $str = mb_convert_encoding($str, 'UTF-8', 'UTF-8');
+                }
+                if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::MaxStringLength)) {
+                    $this->assertStringLength($str);
+                }
+
+                return $str;
+            }
+
+            if (! $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::AllowedTypes)) {
+                try {
+                    return $this->sanitizeValue((array) $value, $depth + 1, $visited);
+                } catch (Throwable) {
+                    if (method_exists($value, '__toString')) {
+                        return (string) $value;
+                    }
+
+                    return '['.get_class($value).']';
+                }
+            }
         }
 
         throw new InvalidArgumentException('Audit payloads may contain only arrays, scalars, enums, dates, and null values.');
@@ -126,14 +261,10 @@ final class AuditPayloadSanitizer
     private function isSensitiveKey(string $key): bool
     {
         $normalized = $this->normalizeKey($key);
-        $sensitive = config('audit.payload.sensitive_keys', []);
-
-        if (! is_array($sensitive)) {
-            return false;
-        }
+        $sensitive = $this->config->sensitiveKeys();
 
         foreach ($sensitive as $candidate) {
-            if (! is_string($candidate) || trim($candidate) === '') {
+            if (trim($candidate) === '') {
                 continue;
             }
 
@@ -156,7 +287,7 @@ final class AuditPayloadSanitizer
 
     private function assertStringLength(string $value): void
     {
-        $maxLength = max(1, (int) config('audit.payload.max_string_length', 4_000));
+        $maxLength = $this->config->maxStringLength();
         if (mb_strlen($value) > $maxLength) {
             throw new InvalidArgumentException("Audit payload string exceeds the {$maxLength}-character limit.");
         }

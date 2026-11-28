@@ -16,12 +16,13 @@ use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 use Modules\Audit\Constants\AuditActorType;
 use Modules\Audit\Constants\AuditEventCategory;
+use Modules\Audit\Services\Platform\PlatformAuditAuthorizationService;
 
 final class ListPlatformAuditLogRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return true;
+        return app(PlatformAuditAuthorizationService::class)->canView();
     }
 
     /** @return array<string, mixed> */

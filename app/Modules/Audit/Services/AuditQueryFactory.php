@@ -16,6 +16,7 @@ use DateTimeImmutable;
 use DateTimeZone;
 use Modules\Audit\Data\AuditQueryData;
 use Modules\Core\Contracts\TimezoneResolverInterface;
+use Throwable;
 
 final class AuditQueryFactory
 {
@@ -26,10 +27,15 @@ final class AuditQueryFactory
     /** @param array<string, mixed> $validated */
     public function fromValidated(array $validated): AuditQueryData
     {
-        $tz = $this->timezoneResolver !== null
-            ? $this->timezoneResolver->resolve()
-            : (string) config('audit.display_timezone', 'UTC');
-        $timezone = new DateTimeZone($tz);
+        try {
+            $tz = $this->timezoneResolver !== null
+                ? $this->timezoneResolver->resolve()
+                : (string) config('audit.display_timezone', 'UTC');
+            $timezone = new DateTimeZone($tz);
+        } catch (Throwable) {
+            $timezone = new DateTimeZone('UTC');
+        }
+
         $from = $this->dateBoundary($validated['from_date'] ?? null, $timezone, false);
         $to = $this->dateBoundary($validated['to_date'] ?? null, $timezone, true);
         $max = max(1, (int) config('audit.pagination.max_per_page', 100));

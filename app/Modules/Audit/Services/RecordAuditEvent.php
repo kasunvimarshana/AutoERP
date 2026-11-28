@@ -58,10 +58,7 @@ final class RecordAuditEvent implements AuditRecorderInterface
 
         $actor = $user->user();
         $token = $user->tokenPayload();
-        $tenantName = $this->nullableString($tenant->tenant()->get('name'));
-        if ($tenantName === null) {
-            throw new AuditWriteException('Current tenant name is required for the audit snapshot.');
-        }
+        $tenantName = $this->nullableString($tenant->tenant()->get('name')) ?? 'Tenant #'.$tenant->tenantId();
 
         $this->append($event, [
             'scope_type' => 'tenant',

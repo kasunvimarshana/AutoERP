@@ -13,15 +13,22 @@ declare(strict_types=1);
 namespace Modules\Audit\Services;
 
 use InvalidArgumentException;
+use Modules\Audit\Constants\AuditValidationCheck;
+use Modules\Audit\Contracts\AuditCheckConfigInterface;
 use Modules\Core\Contracts\OrganizationUnitDirectoryInterface;
 use Modules\Core\Contracts\TenantDirectoryInterface;
 
 final readonly class AuditOwnershipValidator
 {
+    private AuditCheckConfigInterface $config;
+
     public function __construct(
         private TenantDirectoryInterface $tenants,
         private OrganizationUnitDirectoryInterface $organizationUnits,
-    ) {}
+        ?AuditCheckConfigInterface $config = null,
+    ) {
+        $this->config = $config ?? new AuditCheckConfig;
+    }
 
     /** @return array{tenant_name:string|null,organization_unit_name:string|null} */
     public function validatePlatformTarget(?int $tenantId): array
@@ -37,22 +44,32 @@ final readonly class AuditOwnershipValidator
     public function validateSystemScope(int $tenantId, ?int $organizationUnitId): array
     {
         $tenant = $this->tenants->summary($tenantId);
-        if ($tenant === null) {
+
+        $checkTenant = $this->config->isValidationEnabled()
+            && $this->config->isValidationCheckEnabled(AuditValidationCheck::OwnershipTenantExists);
+
+        if ($checkTenant && $tenant === null) {
             throw new InvalidArgumentException('Audit tenant scope does not exist.');
         }
 
+        $tenantName = $tenant['name'] ?? null;
         $organizationName = null;
+
         if ($organizationUnitId !== null) {
             $organization = $this->organizationUnits->ownershipSummary($tenantId, $organizationUnitId);
-            if ($organization === null) {
+
+            $checkOrg = $this->config->isValidationEnabled()
+                && $this->config->isValidationCheckEnabled(AuditValidationCheck::OwnershipOrganizationScope);
+
+            if ($checkOrg && $organization === null) {
                 throw new InvalidArgumentException('Audit organization unit does not belong to the tenant scope.');
             }
 
-            $organizationName = $organization['name'];
+            $organizationName = $organization['name'] ?? null;
         }
 
         return [
-            'tenant_name' => $tenant['name'],
+            'tenant_name' => $tenantName,
             'organization_unit_name' => $organizationName,
         ];
     }

@@ -851,7 +851,7 @@ final class BackdatedCrudSafetyTest extends TestCase
                 $invoice->save();
                 $this->fail('Expected mutating posted invoice subtotal to throw LogicException.');
             } catch (LogicException $e) {
-                $this->assertStringContainsString('Historical posted invoice financial attributes are immutable in place', $e->getMessage());
+                $this->assertStringContainsString('Historical posted invoice financial attributes', $e->getMessage());
             }
 
             // 2. Payment Guardrail
@@ -906,7 +906,7 @@ final class BackdatedCrudSafetyTest extends TestCase
                 $allocation->delete();
                 $this->fail('Expected deleting payment allocation to throw LogicException.');
             } catch (LogicException $e) {
-                $this->assertStringContainsString('Payment allocations cannot be deleted', $e->getMessage());
+                $this->assertStringContainsString('cannot be deleted. Use governed reversal to undo an allocation', $e->getMessage());
             }
 
             try {

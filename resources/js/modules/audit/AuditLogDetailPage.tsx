@@ -61,19 +61,21 @@ export default function AuditLogDetailPage() {
                     </Panel>
                     <Panel title="Scope and actor">
                         <DetailGrid items={[
-                            { label: 'Tenant', value: record.tenant.name ?? record.tenant.id ?? '-' },
-                            { label: 'Organization unit', value: record.organization_unit.name ?? record.organization_unit.id ?? '-' },
+                            { label: 'Tenant', value: record.tenant.name ?? (record.tenant.id ? `Tenant #${record.tenant.id}` : '-') },
+                            { label: 'Organization unit', value: record.organization_unit.name ?? (record.organization_unit.id ? `Organization #${record.organization_unit.id}` : '-') },
                             { label: 'Actor type', value: record.actor.type },
-                            { label: 'Actor', value: record.actor.name ?? record.actor.id ?? '-' },
+                            { label: 'Actor', value: record.actor.name ?? (record.actor.id ? `Actor #${record.actor.id}` : '-') },
                             { label: 'Subject type', value: record.subject.type },
                             { label: 'Subject', value: record.subject.reference ?? record.subject.id },
                         ]} />
                     </Panel>
                     <Panel title="Source">
                         <DetailGrid items={[
+                            { label: 'Module', value: record.source.module ?? record.source_module },
                             { label: 'Type', value: record.source.type ?? '-' },
-                                            { label: 'Reference', value: record.source.reference ?? '-' },
-                            { label: 'Tags', value: record.tags.length > 0 ? record.tags.join(', ') : '-' },
+                            { label: 'Identifier', value: record.source.id ?? '-' },
+                            { label: 'Reference', value: record.source.reference ?? '-' },
+                            { label: 'Tags', value: (record.tags?.length ?? 0) > 0 ? record.tags.join(', ') : '-' },
                             { label: 'Sensitive details', value: record.sensitive_details_visible ? 'Visible' : 'Restricted' },
                             { label: 'Producer key', value: record.producer_key ?? '-' },
                         ]} />

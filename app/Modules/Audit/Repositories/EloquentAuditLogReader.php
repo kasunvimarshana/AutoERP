@@ -13,6 +13,8 @@ declare(strict_types=1);
 namespace Modules\Audit\Repositories;
 
 use DateTimeImmutable;
+use DateTimeInterface;
+use DateTimeZone;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
@@ -21,6 +23,7 @@ use Modules\Audit\Data\AuditQueryData;
 use Modules\Audit\Data\AuditReadScope;
 use Modules\Audit\Models\AuditLog;
 use Modules\Core\DTOs\DataRecord;
+use Throwable;
 
 final class EloquentAuditLogReader implements AuditLogReaderInterface
 {
@@ -66,8 +69,13 @@ final class EloquentAuditLogReader implements AuditLogReaderInterface
         if ($hasMore && $models->isNotEmpty()) {
             /** @var Model $last */
             $last = $models->last();
+            $occurredAt = $last->getAttribute('occurred_at');
+            $occurredAtUtc = $occurredAt instanceof DateTimeInterface
+                ? DateTimeImmutable::createFromInterface($occurredAt)->setTimezone(new DateTimeZone('UTC'))
+                : (new DateTimeImmutable((string) $occurredAt, new DateTimeZone('UTC')))->setTimezone(new DateTimeZone('UTC'));
+
             $nextCursor = $this->encodeCursor(
-                new DateTimeImmutable((string) $last->getAttribute('occurred_at')),
+                $occurredAtUtc,
                 (int) $last->getKey(),
             );
         }
@@ -130,6 +138,11 @@ final class EloquentAuditLogReader implements AuditLogReaderInterface
     /** @return array{DateTimeImmutable, int} */
     private function decodeCursor(string $cursor): array
     {
+        $cursor = trim($cursor);
+        if ($cursor === '') {
+            throw new InvalidArgumentException('Invalid audit cursor.');
+        }
+
         $encoded = strtr($cursor, '-_', '+/');
         $padding = strlen($encoded) % 4;
         if ($padding !== 0) {
@@ -137,19 +150,43 @@ final class EloquentAuditLogReader implements AuditLogReaderInterface
         }
 
         $decoded = base64_decode($encoded, true);
-        $payload = $decoded !== false ? json_decode($decoded, true) : null;
-
-        if (! is_array($payload) || ! is_string($payload['occurred_at'] ?? null) || ! is_numeric($payload['id'] ?? null)) {
+        if ($decoded === false) {
             throw new InvalidArgumentException('Invalid audit cursor.');
         }
 
-        return [new DateTimeImmutable($payload['occurred_at']), (int) $payload['id']];
+        try {
+            $payload = json_decode($decoded, true, 4, JSON_THROW_ON_ERROR);
+        } catch (Throwable) {
+            throw new InvalidArgumentException('Invalid audit cursor.');
+        }
+
+        if (
+            ! is_array($payload)
+            || ! isset($payload['occurred_at'], $payload['id'])
+            || ! is_string($payload['occurred_at'])
+            || (! is_int($payload['id']) && (! is_string($payload['id']) || ! ctype_digit($payload['id'])))
+        ) {
+            throw new InvalidArgumentException('Invalid audit cursor.');
+        }
+
+        $id = (int) $payload['id'];
+        if ($id <= 0) {
+            throw new InvalidArgumentException('Invalid audit cursor.');
+        }
+
+        try {
+            $occurredAt = (new DateTimeImmutable($payload['occurred_at']))->setTimezone(new DateTimeZone('UTC'));
+        } catch (Throwable) {
+            throw new InvalidArgumentException('Invalid audit cursor.');
+        }
+
+        return [$occurredAt, $id];
     }
 
     private function encodeCursor(DateTimeImmutable $occurredAt, int $id): string
     {
         $json = json_encode([
-            'occurred_at' => $occurredAt->format(DATE_ATOM),
+            'occurred_at' => $occurredAt->setTimezone(new DateTimeZone('UTC'))->format(DATE_ATOM),
             'id' => $id,
         ], JSON_THROW_ON_ERROR);
 

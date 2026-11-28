@@ -13,12 +13,13 @@ declare(strict_types=1);
 namespace Modules\Audit\Http\Requests\Platform;
 
 use Illuminate\Foundation\Http\FormRequest;
+use Modules\Audit\Services\Platform\PlatformAuditAuthorizationService;
 
 final class ViewPlatformAuditLogRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return true;
+        return app(PlatformAuditAuthorizationService::class)->canView();
     }
 
     /** @return array<string, mixed> */
