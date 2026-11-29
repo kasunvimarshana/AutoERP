@@ -92,7 +92,9 @@ export default function RentalInvoicesAndBillsPage() {
     const [selectedDetailId, setSelectedDetailId] = useState<number | null>(null);
     const [invoiceCreateOpen, setInvoiceCreateOpen] = useState(false);
     const [invoiceCreateMode, setInvoiceCreateMode] = useState<'cycle' | 'base'>('cycle');
+    const [invoiceCreatePrefill, setInvoiceCreatePrefill] = useState<{ agreementId?: number }>({});
     const [ownerSettlementOpen, setOwnerSettlementOpen] = useState(false);
+    const [settlePrefill, setSettlePrefill] = useState<{ agreementId?: number; startDate?: string; endDate?: string; whtRate?: string }>({});
     const [quotationPreviewOpen, setQuotationPreviewOpen] = useState(false);
     const [ownerBillPreviewOpen, setOwnerBillPreviewOpen] = useState(false);
 
@@ -563,15 +565,26 @@ export default function RentalInvoicesAndBillsPage() {
             {/* Invoice Creation Wizard Modal */}
             <RentalInvoiceCreateModal
                 open={invoiceCreateOpen}
-                onClose={() => setInvoiceCreateOpen(false)}
+                onClose={() => {
+                    setInvoiceCreateOpen(false);
+                    setInvoiceCreatePrefill({});
+                }}
                 initialMode={invoiceCreateMode}
+                initialAgreementId={invoiceCreatePrefill.agreementId}
                 onInvoiceCreated={handleRefreshAll}
             />
 
             {/* Owner Settlement Modal */}
             <OwnerSettlementModal
                 open={ownerSettlementOpen}
-                onClose={() => setOwnerSettlementOpen(false)}
+                onClose={() => {
+                    setOwnerSettlementOpen(false);
+                    setSettlePrefill({});
+                }}
+                ownerAgreementId={settlePrefill.agreementId}
+                defaultStartDate={settlePrefill.startDate}
+                defaultEndDate={settlePrefill.endDate}
+                defaultWhtRate={settlePrefill.whtRate}
                 onBillGenerated={() => {
                     handleRefreshAll();
                 }}
@@ -581,7 +594,8 @@ export default function RentalInvoicesAndBillsPage() {
             <RentalQuotationPreviewModal
                 open={quotationPreviewOpen}
                 onClose={() => setQuotationPreviewOpen(false)}
-                onProceedToCreateInvoice={() => {
+                onProceedToCreateInvoice={(agreementId) => {
+                    setInvoiceCreatePrefill({ agreementId });
                     setInvoiceCreateMode('cycle');
                     setInvoiceCreateOpen(true);
                 }}
@@ -591,7 +605,9 @@ export default function RentalInvoicesAndBillsPage() {
             <RentalOwnerBillPreviewModal
                 open={ownerBillPreviewOpen}
                 onClose={() => setOwnerBillPreviewOpen(false)}
-                onProceedToGenerateBill={() => {
+                onProceedToGenerateBill={(agreementId, startDate, endDate, whtRate) => {
+                    setSettlePrefill({ agreementId, startDate, endDate, whtRate });
+                    setOwnerBillPreviewOpen(false);
                     setOwnerSettlementOpen(true);
                 }}
             />

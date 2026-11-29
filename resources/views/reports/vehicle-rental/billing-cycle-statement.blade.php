@@ -561,6 +561,12 @@ Phone: +94713525253
                         <td>Base Rental Amount:</td>
                         <td class="text-right font-bold">{{ number_format((float) $financials['base_rent_amount'], 2) }}</td>
                     </tr>
+                    @if (!empty($financials['driver_amount']) && (float) $financials['driver_amount'] > 0)
+                    <tr>
+                        <td>Dedicated Driver Services / Allowance:</td>
+                        <td class="text-right">{{ number_format((float) $financials['driver_amount'], 2) }}</td>
+                    </tr>
+                    @endif
                     @if ((float) $financials['excess_km_amount'] > 0)
                     <tr>
                         <td>Excess Distance Charges:</td>
@@ -569,7 +575,7 @@ Phone: +94713525253
                     @endif
                     @if ((float) $financials['overtime_amount'] > 0)
                     <tr>
-                        <td>Driver Overtime (Normal + Double):</td>
+                        <td>Driver Overtime (Normal, Double & Holiday/Triple):</td>
                         <td class="text-right">{{ number_format((float) $financials['overtime_amount'], 2) }}</td>
                     </tr>
                     @endif

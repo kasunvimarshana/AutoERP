@@ -102,6 +102,10 @@ final class RentalBillingDocumentController
         $viewName = 'reports.vehicle-rental.billing-cycle-statement';
         $filename = "billing-statement-{$data['header']['cycle_number']}.pdf";
 
+        if ($format === 'json' || $request->wantsJson()) {
+            return response()->json(['data' => $data]);
+        }
+
         if ($format === 'pdf') {
             return Pdf::view($viewName, array_merge($data, ['mode' => 'pdf']))
                 ->format('A4')

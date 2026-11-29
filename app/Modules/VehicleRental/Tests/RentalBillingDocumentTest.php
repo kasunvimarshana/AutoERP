@@ -1344,4 +1344,111 @@ final class RentalBillingDocumentTest extends TestCase
         $finalInvoiceCount = Invoice::query()->where('tenant_id', $context->tenantId)->count();
         $this->assertSame($initialInvoiceCount, $finalInvoiceCount);
     }
+
+    public function test_owner_settlement_bill_detail_loads_vehicle_and_financial_breakdown_without_cycle(): void
+    {
+        [$context, $customerData, $ownerData] = $this->loginFixture(null, [
+            TenantFeature::VEHICLE_RENTAL,
+            TenantFeature::INVOICE,
+        ]);
+
+        $billId = 0;
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerData, &$billId): void {
+            $ownerData['starts_on'] = '2026-09-01';
+            $ownerData['ends_on'] = '2026-09-30';
+            $ownerData['agreed_on'] = '2026-09-01';
+            $ownerData['terms'] = [
+                'base_rate' => '50000.000000',
+            ];
+            $agreements = app(AgreementService::class);
+            $ownerAg = $agreements->create(AgreementKind::Owner, $context, $ownerData);
+            $ownerAg = $agreements->change(AgreementKind::Owner, $context, $ownerAg->id, $ownerAg->row_version, AgreementAction::Activate);
+
+            $settleService = app(OwnerSettlementBillingService::class);
+            $bill = $settleService->generateOwnerSettlementBill($context, $ownerAg->id, [
+                'start_date' => '2026-09-01',
+                'end_date' => '2026-09-30',
+                'wht_rate' => '10.000000',
+                'invoice_date' => '2026-09-30',
+            ]);
+            $billId = $bill->id;
+        });
+
+        $res = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$billId}");
+        $res->assertOk();
+        $doc = $res->json('data');
+
+        // Verify vehicle is resolved from OwnerAgreement->vehicle
+        $this->assertNotNull($doc['vehicle']);
+        $this->assertNotEmpty($doc['vehicle']['registration_number']);
+
+        // Verify financial breakdown is populated
+        $this->assertNotNull($doc['financial_breakdown']);
+        $this->assertEqualsWithDelta(50000.0, (float) $doc['financial_breakdown']['base_rent_amount'], 0.01);
+        $this->assertEqualsWithDelta(5000.0, (float) $doc['financial_breakdown']['wht_withheld'], 0.01);
+        $this->assertEqualsWithDelta(45000.0, (float) $doc['financial_breakdown']['grand_total'], 0.01);
+    }
+
+    public function test_document_detail_and_statement_driver_amount_breakdown_without_addition_double_counting(): void
+    {
+        [$context, $customerData] = $this->loginFixture(null, [
+            TenantFeature::VEHICLE_RENTAL,
+            TenantFeature::INVOICE,
+        ]);
+
+        $invoiceId = 0;
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, &$invoiceId): void {
+            $customerData['starts_on'] = '2026-09-01';
+            $customerData['ends_on'] = '2026-09-30';
+            $customerData['agreed_on'] = '2026-09-01';
+            $customerData['terms'] = [
+                'base_rate' => '60000.000000',
+                'driver_rate' => '20000.000000',
+            ];
+            $agreements = app(AgreementService::class);
+            $custAg = $agreements->create(AgreementKind::Customer, $context, $customerData);
+            $custAg = $agreements->change(AgreementKind::Customer, $context, $custAg->id, (int) $custAg->row_version, AgreementAction::Activate);
+
+            $invoicing = app(TwoStageInvoicingService::class);
+            $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $custAg->id, [
+                'period_from' => '2026-09-01',
+                'period_until' => '2026-09-30',
+                'issue_initial_invoice' => false,
+            ]);
+
+            // Add an ad-hoc addition of 5000.00
+            $invoicing->addItem($context, $cycle->id, [
+                'item_type' => 'addition',
+                'category' => 'other',
+                'description' => 'Airport parking reimbursement',
+                'quantity' => '1.000000',
+                'unit_rate' => '5000.000000',
+            ], (int) $cycle->row_version);
+
+            // Finalize cycle
+            $cycle->refresh();
+            $finalized = $invoicing->finalize($context, $cycle->id, [
+                'finalization_mode' => 'supplementary_invoice',
+                'invoice_date' => '2026-09-30',
+            ], (int) $cycle->row_version);
+
+            $invoiceId = $finalized->supplementary_invoice_id;
+        });
+
+        // 1. Check document detail API
+        $res = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$invoiceId}");
+        $res->assertOk();
+        $fb = $res->json('data.financial_breakdown');
+
+        $this->assertNotNull($fb);
+        $this->assertEqualsWithDelta(20000.0, (float) $fb['driver_amount'], 0.01);
+        $this->assertEqualsWithDelta(5000.0, (float) $fb['additions_amount'], 0.01, 'Driver amount must not be double-counted inside additions_amount');
+
+        // 2. Check statement API
+        $stmtRes = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$invoiceId}/statement?format=json");
+        $stmtRes->assertOk();
+        $stmtFinancials = $stmtRes->json('data.financials');
+        $this->assertEqualsWithDelta(20000.0, (float) $stmtFinancials['driver_amount'], 0.01);
+        $this->assertEqualsWithDelta(5000.0, (float) $stmtFinancials['additions_amount'], 0.01);
+    }
 }

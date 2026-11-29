@@ -24,6 +24,7 @@ interface Props {
     ownerAgreementReference?: string;
     defaultStartDate?: string;
     defaultEndDate?: string;
+    defaultWhtRate?: string;
     onBillGenerated?: (bill: { id: number; invoice_number: string }) => void;
 }
 
@@ -34,6 +35,7 @@ export function OwnerSettlementModal({
     ownerAgreementReference,
     defaultStartDate,
     defaultEndDate,
+    defaultWhtRate,
     onBillGenerated,
 }: Props) {
     const today = businessDateInputValue();
@@ -46,7 +48,7 @@ export function OwnerSettlementModal({
     );
     const [startDate, setStartDate] = useState(defaultStartDate ?? startOfMonth);
     const [endDate, setEndDate] = useState(defaultEndDate ?? today);
-    const [whtRate, setWhtRate] = useState('10');
+    const [whtRate, setWhtRate] = useState(defaultWhtRate ?? '10');
     const [invoiceDate, setInvoiceDate] = useState(today);
     const [dueDate, setDueDate] = useState('');
     const [submitting, setSubmitting] = useState(false);
@@ -78,9 +80,9 @@ export function OwnerSettlementModal({
             setEndDate(defaultEndDate ?? today);
             setInvoiceDate(today);
             setDueDate('');
-            setWhtRate('10');
+            setWhtRate(defaultWhtRate ?? '10');
         });
-    }, [open, ownerAgreementId, ownerAgreementReference, defaultStartDate, defaultEndDate, startOfMonth, today]);
+    }, [open, ownerAgreementId, ownerAgreementReference, defaultStartDate, defaultEndDate, defaultWhtRate, startOfMonth, today]);
 
     async function handleSubmit(e: React.FormEvent) {
         e.preventDefault();
@@ -127,7 +129,7 @@ export function OwnerSettlementModal({
                     <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900">
                         <h4 className="font-bold text-sm">Supplier Purchase Invoice Created</h4>
                         <p className="text-xs mt-1">
-                            Official Accounts Payable Inbound Bill <span className="font-bold">{generatedBill.invoice_number}</span> has been created with base rent disbursements, 10% Withholding Tax deduction, and confirmed maintenance expense offsets.
+                            Official Accounts Payable Inbound Bill <span className="font-bold">{generatedBill.invoice_number}</span> has been created with base rent disbursements{Number(whtRate) > 0 ? `, ${whtRate}% Withholding Tax deduction` : ''}, and confirmed maintenance expense offsets.
                         </p>
                     </div>
                     <div className="flex justify-end gap-2">

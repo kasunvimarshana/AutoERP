@@ -110,7 +110,7 @@ final class TwoStageInvoicingService
             throw ValidationException::withMessages(['period_until' => ['Period until must be on or after period from.']]);
         }
 
-        return DB::transaction(function () use ($kind, $context, $agreementId, $input, $periodFrom, $periodUntil): BillingCycle {
+        return DB::transaction(function () use ($kind, $context, $agreementId, $input, $periodFrom, $periodUntil, $from, $until): BillingCycle {
             $customer = $kind === AgreementKind::Customer;
             $agreement = $customer
                 ? CustomerAgreement::query()->forContext($context->tenantId, $context->organizationUnitId)->lockForUpdate()->findOrFail($agreementId)
@@ -172,6 +172,12 @@ final class TwoStageInvoicingService
             $cycle->billing_mode = $billingMode;
             $cycle->finalization_mode = $finalizationMode;
             $cycle->base_rent_amount = $baseRent;
+            $cycle->excess_km_amount = '0.000000';
+            $cycle->overtime_amount = '0.000000';
+            $cycle->night_out_amount = '0.000000';
+            $cycle->tolls_amount = '0.000000';
+            $cycle->additions_amount = '0.000000';
+            $cycle->deductions_amount = '0.000000';
             $cycle->net_subtotal = $baseRent;
             $cycle->tax_amount = '0.000000';
             $cycle->total_billed_amount = $baseRent;
@@ -182,6 +188,50 @@ final class TwoStageInvoicingService
             $cycle->created_by = $context->actorId;
             $cycle->row_version = AgreementFields::INITIAL_VERSION;
             $cycle->save();
+
+            // If agreement has a driver rate and no running charts mode is chosen, initialize driver item
+            $driverRate = (string) ($agreement->terms['driver_rate'] ?? '0.000000');
+            if ($billingMode === BillingCycleMode::WithoutRunningChart && $this->math->compare($driverRate, '0.000000') > 0) {
+                $cycleDays = max(1, (int) $from->diffInDays($until) + 1);
+                $isDaily = $agreement->basis === RentalBasis::Daily || ($agreement->basis?->value ?? '') === 'daily';
+                if ($isDaily) {
+                    $drvAmount = $this->math->mul($driverRate, (string) $cycleDays, 6);
+                    $drvDesc = "Agreed Driver Rate · {$cycleDays} Days @ {$driverRate}/day";
+                    $drvQty = (string) $cycleDays;
+                    $drvUnitRate = $driverRate;
+                } else {
+                    $daysInMonth = (int) $from->daysInMonth;
+                    if ($cycleDays >= $daysInMonth) {
+                        $drvAmount = $driverRate;
+                        $drvDesc = 'Agreed Driver Rate';
+                        $drvQty = '1.000000';
+                        $drvUnitRate = $driverRate;
+                    } else {
+                        $drvAmount = $this->math->div($this->math->mul($driverRate, (string) $cycleDays, 6), (string) $daysInMonth, 6);
+                        $drvDesc = "Agreed Driver Rate · {$cycleDays}/{$daysInMonth} Days";
+                        $drvQty = (string) $cycleDays;
+                        $drvUnitRate = $cycleDays > 0 ? $this->math->div($drvAmount, (string) $cycleDays, 6) : $driverRate;
+                    }
+                }
+                $drvItem = new BillingCycleItem;
+                $drvItem->tenant_id = $context->tenantId;
+                $drvItem->billing_cycle_id = $cycle->id;
+                $drvItem->item_type = BillingCycleItemType::Addition;
+                $drvItem->category = BillingCycleItemCategory::DriverSalary;
+                $drvItem->description = $drvDesc;
+                $drvItem->quantity = $drvQty;
+                $drvItem->unit_rate = $drvUnitRate;
+                $drvItem->amount = $drvAmount;
+                $drvItem->save();
+
+                $this->recalculateCycleTotals($cycle);
+                $cycle->save();
+            }
+
+            if ($billingMode === BillingCycleMode::WithoutRunningChart) {
+                $this->syncAgreementAdjustmentsToCycle($cycle, $context);
+                $cycle->save();
+            }
 
             $issueInitial = ! empty($input['issue_initial_invoice']);
             if ($issueInitial && $this->math->compare($baseRent, '0.000000') > 0) {
@@ -429,7 +479,7 @@ final class TwoStageInvoicingService
 
             $cycle->items()
                 ->where('category', BillingCycleItemCategory::DriverSalary)
-                ->where('description', 'Agreed Driver Rate')
+                ->where('description', 'like', 'Agreed Driver Rate%')
                 ->delete();
 
             // Defect 10: AC differentials
@@ -467,19 +517,45 @@ final class TwoStageInvoicingService
 
             // Defect 10: Driver Rate
             if ($this->math->compare($driverRate, '0.000000') > 0) {
+                $cycleDays = max(1, (int) $cycle->period_from->diffInDays($cycle->period_until) + 1);
+                $isDaily = $agreement->basis === RentalBasis::Daily || ($agreement->basis?->value ?? '') === 'daily';
+                if ($isDaily) {
+                    $drvAmount = $this->math->mul($driverRate, (string) $cycleDays, 6);
+                    $drvDesc = "Agreed Driver Rate · {$cycleDays} Days @ {$driverRate}/day";
+                    $drvQty = (string) $cycleDays;
+                    $drvUnitRate = $driverRate;
+                } else {
+                    $daysInMonth = (int) $cycle->period_from->daysInMonth;
+                    if ($cycleDays >= $daysInMonth) {
+                        $drvAmount = $driverRate;
+                        $drvDesc = 'Agreed Driver Rate';
+                        $drvQty = '1.000000';
+                        $drvUnitRate = $driverRate;
+                    } else {
+                        $drvAmount = $this->math->div($this->math->mul($driverRate, (string) $cycleDays, 6), (string) $daysInMonth, 6);
+                        $drvDesc = "Agreed Driver Rate · {$cycleDays}/{$daysInMonth} Days";
+                        $drvQty = (string) $cycleDays;
+                        $drvUnitRate = $cycleDays > 0 ? $this->math->div($drvAmount, (string) $cycleDays, 6) : $driverRate;
+                    }
+                }
                 $drvItem = new BillingCycleItem;
                 $drvItem->tenant_id = $context->tenantId;
                 $drvItem->billing_cycle_id = $cycle->id;
                 $drvItem->item_type = BillingCycleItemType::Addition;
                 $drvItem->category = BillingCycleItemCategory::DriverSalary;
-                $drvItem->description = 'Agreed Driver Rate';
-                $drvItem->amount = $driverRate;
+                $drvItem->description = $drvDesc;
+                $drvItem->quantity = $drvQty;
+                $drvItem->unit_rate = $drvUnitRate;
+                $drvItem->amount = $drvAmount;
                 $driverIds = $charts->pluck('driver_employee_id')->filter()->unique();
                 if ($driverIds->count() === 1) {
                     $drvItem->driver_employee_id = $driverIds->first();
                 }
                 $drvItem->save();
             }
+
+            // Sync authorized agreement adjustments to cycle
+            $this->syncAgreementAdjustmentsToCycle($cycle, $context);
 
             // Excess KM calculation
             $excessKm = '0.000000';
@@ -611,6 +687,11 @@ final class TwoStageInvoicingService
 
         if ($cycle->status === BillingCycleStatus::Cancelled) {
             throw ValidationException::withMessages(['cycle' => ['Cannot preview final stage of a cancelled billing cycle.']]);
+        }
+
+        if ($cycle->status !== BillingCycleStatus::Finalized) {
+            $this->syncAgreementAdjustmentsToCycle($cycle, $context);
+            $cycle->load(['items.vehicle', 'items.driver']);
         }
 
         $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
@@ -1301,6 +1382,9 @@ final class TwoStageInvoicingService
 
             $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
 
+            $this->syncAgreementAdjustmentsToCycle($cycle, $context);
+            $cycle->refresh();
+
             if ($finalizationMode === BillingFinalizationMode::SupplementaryInvoice) {
                 // If initial_invoice_id is null (issue_initial_invoice was false), base rent was never billed.
                 // Mode A must bill the full net_subtotal.
@@ -1380,6 +1464,39 @@ final class TwoStageInvoicingService
 
                 if ($cycle->initial_invoice_id !== null) {
                     $this->voidInitialInvoiceAndReallocate($context, $agreement, $cycle, $finalInvoice);
+                }
+            }
+
+            // Link any pre-existing authorized agreement adjustments to the finalized billing invoice
+            $targetInvoiceId = $cycle->final_invoice_id ?? $cycle->supplementary_invoice_id ?? $cycle->initial_invoice_id;
+            if ($targetInvoiceId !== null) {
+                $adjustmentsQuery = AgreementAdjustment::query()
+                    ->where('tenant_id', $context->tenantId)
+                    ->where('organization_unit_id', $context->organizationUnitId)
+                    ->where('status', AgreementAdjustmentStatus::Authorized->value)
+                    ->whereNull('invoice_id');
+
+                if ($cycle->customer_agreement_id !== null) {
+                    $adjustmentsQuery->where('customer_agreement_id', $cycle->customer_agreement_id);
+                } else {
+                    $adjustmentsQuery->where('owner_agreement_id', $cycle->owner_agreement_id);
+                }
+
+                $openAdjustments = $adjustmentsQuery->get();
+                foreach ($openAdjustments as $adj) {
+                    $adj->invoice_id = $targetInvoiceId;
+                    $adj->status = AgreementAdjustmentStatus::Applied;
+                    $adj->row_version += 1;
+                    $adj->save();
+
+                    $history = new AgreementAdjustmentHistory;
+                    $history->tenant_id = $context->tenantId;
+                    $history->adjustment_id = $adj->id;
+                    $history->from_status = AgreementAdjustmentStatus::Authorized;
+                    $history->to_status = AgreementAdjustmentStatus::Applied;
+                    $history->reason = 'Applied on Billing Cycle '.$cycle->cycle_number.' finalization';
+                    $history->user_id = $context->actorId;
+                    $history->save();
                 }
             }
 
@@ -1475,6 +1592,14 @@ final class TwoStageInvoicingService
         $party = $cycle->customerAgreement?->customer ?? $cycle->ownerAgreement?->supplier;
         $currencyCode = $cycle->customerAgreement?->currency?->code ?? $cycle->ownerAgreement?->currency?->code ?? 'USD';
 
+        $driverAmount = (string) $cycle->items
+            ->filter(fn ($it) => in_array($it->category, [BillingCycleItemCategory::DriverSalary, BillingCycleItemCategory::DriverAllowance], true))
+            ->sum('amount');
+        $rawAdditions = (string) ($cycle->additions_amount ?? '0.000000');
+        $netAdditions = $this->math->compare($rawAdditions, $driverAmount) >= 0
+            ? $this->math->sub($rawAdditions, $driverAmount, 6)
+            : $rawAdditions;
+
         return [
             'header' => [
                 'company_name' => 'AutoERP Vehicle Rental Operations',
@@ -1502,11 +1627,12 @@ final class TwoStageInvoicingService
             ],
             'financials' => [
                 'base_rent_amount' => $cycle->base_rent_amount,
+                'driver_amount' => $driverAmount,
                 'excess_km_amount' => $cycle->excess_km_amount,
                 'overtime_amount' => $cycle->overtime_amount,
                 'night_out_amount' => $cycle->night_out_amount,
                 'tolls_amount' => $cycle->tolls_amount,
-                'additions_amount' => $cycle->additions_amount,
+                'additions_amount' => $netAdditions,
                 'deductions_amount' => $cycle->deductions_amount,
                 'net_subtotal' => $cycle->net_subtotal,
                 'tax_amount' => $cycle->tax_amount,
@@ -1557,6 +1683,63 @@ final class TwoStageInvoicingService
         ];
     }
 
+    private function syncAgreementAdjustmentsToCycle(BillingCycle $cycle, AgreementContext $context): void
+    {
+        if (in_array($cycle->status, [BillingCycleStatus::Finalized, BillingCycleStatus::Cancelled], true)) {
+            return;
+        }
+
+        $query = AgreementAdjustment::query()
+            ->where('tenant_id', $context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
+            ->where('status', AgreementAdjustmentStatus::Authorized->value)
+            ->whereNull('invoice_id');
+
+        if ($cycle->customer_agreement_id !== null) {
+            $query->where('customer_agreement_id', $cycle->customer_agreement_id);
+        } elseif ($cycle->owner_agreement_id !== null) {
+            $query->where('owner_agreement_id', $cycle->owner_agreement_id);
+        } else {
+            return;
+        }
+
+        $openAdjustments = $query->get();
+
+        // Delete existing adjustment items for this cycle to remain idempotent
+        $cycle->items()
+            ->where('description', 'like', 'Adjustment [ADJ-%')
+            ->delete();
+
+        foreach ($openAdjustments as $adj) {
+            $itemType = $adj->adjustment_type === AgreementAdjustmentType::DebitNote
+                ? BillingCycleItemType::Addition
+                : BillingCycleItemType::Deduction;
+
+            $category = match ($adj->category) {
+                AgreementAdjustmentCategory::CommercialRebate => BillingCycleItemCategory::GoodwillDiscount,
+                AgreementAdjustmentCategory::DowntimeCompensation => BillingCycleItemCategory::DowntimeRebate,
+                AgreementAdjustmentCategory::DamageChargeback => BillingCycleItemCategory::DamageRecharge,
+                default => ($itemType === BillingCycleItemType::Addition
+                    ? BillingCycleItemCategory::Other
+                    : BillingCycleItemCategory::Deduction),
+            };
+
+            $item = new BillingCycleItem;
+            $item->tenant_id = $context->tenantId;
+            $item->billing_cycle_id = $cycle->id;
+            $item->item_type = $itemType;
+            $item->category = $category;
+            $item->description = "Adjustment [{$adj->reference}] · {$adj->category->label()}: {$adj->reason}";
+            $item->quantity = self::WHOLE_CHARGE;
+            $item->unit_rate = (string) $adj->amount;
+            $item->amount = (string) $adj->amount;
+            $item->save();
+        }
+
+        $this->recalculateCycleTotals($cycle);
+        $cycle->save();
+    }
+
     private function recalculateCycleTotals(BillingCycle $cycle): void
     {
         $items = $cycle->items()->get();
@@ -1571,10 +1754,16 @@ final class TwoStageInvoicingService
             }
         }
 
-        $gross = $this->math->add((string) $cycle->base_rent_amount, (string) $cycle->excess_km_amount, 6);
-        $gross = $this->math->add($gross, (string) $cycle->overtime_amount, 6);
-        $gross = $this->math->add($gross, (string) $cycle->night_out_amount, 6);
-        $gross = $this->math->add($gross, (string) $cycle->tolls_amount, 6);
+        $baseRent = (string) ($cycle->base_rent_amount ?? '0.000000');
+        $excessKm = (string) ($cycle->excess_km_amount ?? '0.000000');
+        $overtime = (string) ($cycle->overtime_amount ?? '0.000000');
+        $nightOut = (string) ($cycle->night_out_amount ?? '0.000000');
+        $tolls = (string) ($cycle->tolls_amount ?? '0.000000');
+
+        $gross = $this->math->add($baseRent, $excessKm, 6);
+        $gross = $this->math->add($gross, $overtime, 6);
+        $gross = $this->math->add($gross, $nightOut, 6);
+        $gross = $this->math->add($gross, $tolls, 6);
         $gross = $this->math->add($gross, $additions, 6);
 
         $net = $this->math->sub($gross, $deductions, 6);

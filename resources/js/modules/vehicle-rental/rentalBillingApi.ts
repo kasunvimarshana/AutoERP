@@ -110,6 +110,7 @@ export interface RentalTelematicsSummary {
 
 export interface RentalFinancialBreakdown {
     base_rent_amount: string;
+    driver_amount?: string;
     excess_km_amount: string;
     overtime_amount: string;
     night_out_amount: string;

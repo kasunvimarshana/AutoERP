@@ -22,10 +22,13 @@ use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
+use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
+use Modules\VehicleRental\Enums\RunningChartAction;
+use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
@@ -34,6 +37,8 @@ use Modules\VehicleRental\Models\RentalExpenseAllocation;
 use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
+use Modules\VehicleRental\Services\RunningChartService;
+use Modules\VehicleRental\Services\VehicleUseService;
 use Tests\TestCase;
 
 final class OwnerSettlementBillingTest extends TestCase
@@ -489,6 +494,152 @@ final class OwnerSettlementBillingTest extends TestCase
                 'invoice_date' => '2026-09-30',
                 'due_date' => '2026-09-15',
             ]);
+        });
+    }
+
+    public function test_owner_settlement_billing_generates_ap_bill_without_preexisting_base_charge_using_agreement_terms(): void
+    {
+        [$context, $customerData, $ownerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerData): void {
+            $ownerData['starts_on'] = '2026-09-01';
+            $ownerData['ends_on'] = '2026-09-30';
+            $ownerData['agreed_on'] = '2026-09-01';
+            $ownerData['terms'] = ['base_rate' => '60000.000000'];
+            $agreements = app(AgreementService::class);
+            $ownerAg = $agreements->create(AgreementKind::Owner, $context, $ownerData);
+            $ownerAg = $agreements->change(AgreementKind::Owner, $context, $ownerAg->id, $ownerAg->row_version, AgreementAction::Activate);
+
+            // Notice: NO OwnerBaseCharge record is created upfront!
+            $settlementService = app(OwnerSettlementBillingService::class);
+            $bill = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, [
+                'start_date' => '2026-09-01',
+                'end_date' => '2026-09-30',
+                'wht_rate' => '10.000000',
+                'invoice_date' => '2026-09-30',
+            ]);
+
+            $this->assertNotNull($bill);
+            // Gross: 60,000, 10% WHT: 6,000, Net Payable: 54,000
+            $this->assertEqualsWithDelta(60000.0, (float) $bill->subtotal, 0.01);
+            $this->assertEqualsWithDelta(6000.0, (float) $bill->discount_total, 0.01);
+            $this->assertEqualsWithDelta(54000.0, (float) $bill->grand_total, 0.01);
+
+            // Lines must be itemized
+            $this->assertNotEmpty($bill->lines);
+            $this->assertStringContainsString('Gross Vehicle Lease Rent', $bill->lines->first()->description);
+        });
+    }
+
+    public function test_owner_settlement_billing_daily_basis_computes_exact_daily_rate_times_days(): void
+    {
+        [$context, $customerData, $ownerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerData): void {
+            $ownerData['starts_on'] = '2026-09-01';
+            $ownerData['ends_on'] = '2026-09-10';
+            $ownerData['agreed_on'] = '2026-09-01';
+            $ownerData['basis'] = RentalBasis::Daily->value;
+            $ownerData['terms'] = ['base_rate' => '5000.000000']; // 5,000 / day
+            $agreements = app(AgreementService::class);
+            $ownerAg = $agreements->create(AgreementKind::Owner, $context, $ownerData);
+            $ownerAg = $agreements->change(AgreementKind::Owner, $context, $ownerAg->id, $ownerAg->row_version, AgreementAction::Activate);
+
+            $settlementService = app(OwnerSettlementBillingService::class);
+            // 5 days: Sep 1 to Sep 5 = 5 days * 5,000 = 25,000
+            $bill = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, [
+                'start_date' => '2026-09-01',
+                'end_date' => '2026-09-05',
+                'wht_rate' => '0.000000',
+                'invoice_date' => '2026-09-05',
+            ]);
+
+            $this->assertNotNull($bill);
+            $this->assertEqualsWithDelta(25000.0, (float) $bill->grand_total, 0.01);
+        });
+    }
+
+    public function test_owner_settlement_billing_itemizes_running_charts_when_unbilled_cycles_absent(): void
+    {
+        [$context, $customerData, $ownerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): void {
+            $ownerData['starts_on'] = '2026-09-01';
+            $ownerData['ends_on'] = '2026-09-30';
+            $ownerData['agreed_on'] = '2026-09-01';
+            $ownerData['terms'] = [
+                'base_rate' => '50000.000000',
+                'driver_rate' => '5000.000000',
+                'included_km' => '100.000000',
+                'excess_km_rate' => '50.000000',
+                'normal_ot_rate' => '300.000000',
+                'night_out_rate' => '1500.000000',
+            ];
+            $agreements = app(AgreementService::class);
+            $ownerAg = $agreements->create(AgreementKind::Owner, $context, $ownerData);
+            $ownerAg = $agreements->change(AgreementKind::Owner, $context, $ownerAg->id, $ownerAg->row_version, AgreementAction::Activate);
+
+            $customerData['starts_on'] = '2026-09-01';
+            $customerData['agreed_on'] = '2026-09-01';
+            $customerAg = $agreements->create(AgreementKind::Customer, $context, $customerData);
+            $customerAg = $agreements->change(AgreementKind::Customer, $context, $customerAg->id, $customerAg->row_version, AgreementAction::Activate);
+
+            // Plan and handover vehicle use with owner_agreement_id
+            $uses = app(VehicleUseService::class);
+            $use = $uses->plan($context, $customerAg->id, $customerAg->row_version, [
+                'vehicle_id' => $ownerData['vehicle_id'],
+                'owner_agreement_id' => $ownerAg->id,
+                'starts_at' => '2026-09-07T08:00:00+00:00',
+                'ends_at' => '2026-09-30T18:00:00+00:00',
+            ]);
+            $use = $uses->transition($context, $use->id, $use->row_version, VehicleUseAction::Handover, [
+                'occurred_at' => '2026-09-07T08:00:00+00:00',
+                'odometer' => '10000.000000',
+                'reason' => 'Customer handover',
+            ]);
+
+            // Create and finalize a running chart with 150 km (50 excess km @ 50 = 2500), 120 normal OT mins (2 hrs @ 300 = 600), 1 night out (@ 1500 = 1500)
+            $charts = app(RunningChartService::class);
+            $chart = $charts->create($context, $use->id, (int) $use->row_version, [
+                'reference' => 'RC-OWNER-001',
+                'starts_at' => '2026-09-10T08:00:00+00:00',
+                'ends_at' => '2026-09-10T20:00:00+00:00',
+                'start_odometer' => '10000.000000',
+                'end_odometer' => '10150.000000',
+                'commercial_km' => '150.000000',
+                'normal_ot_minutes' => 120,
+                'double_ot_minutes' => 0,
+                'triple_ot_minutes' => 0,
+                'night_outs' => 1,
+            ]);
+            $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize, ['reason' => 'Trip complete']);
+
+            $settlementService = app(OwnerSettlementBillingService::class);
+            $bill = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, [
+                'start_date' => '2026-09-01',
+                'end_date' => '2026-09-30',
+                'wht_rate' => '10.000000',
+                'invoice_date' => '2026-09-30',
+            ]);
+
+            $this->assertNotNull($bill);
+            // Gross = 50,000 (base) + 5,000 (driver) + 2,500 (excess km) + 600 (OT) + 1,500 (night out) = 59,600
+            // WHT (10%) = 5,960
+            // Net Payable = 59,600 - 5,960 = 53,640
+            $this->assertEqualsWithDelta(59600.0, (float) $bill->subtotal, 0.01);
+            $this->assertEqualsWithDelta(5960.0, (float) $bill->discount_total, 0.01);
+            $this->assertEqualsWithDelta(53640.0, (float) $bill->grand_total, 0.01);
+
+            // Assert itemized lines: Base Rent, Driver Allowance, Excess KM, Normal OT, Night Out
+            $lineDescriptions = $bill->lines->pluck('description')->all();
+            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Gross Vehicle Lease Rent')));
+            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Lessor Driver Services & Allowance')));
+            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Excess Mileage Charge')));
+            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Overtime · Normal (1.5x)')));
+            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Night-Out Allowance')));
         });
     }
 }

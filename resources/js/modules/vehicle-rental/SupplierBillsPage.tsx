@@ -87,7 +87,7 @@ export default function SupplierBillsPage() {
     const [settlementModalOpen, setSettlementModalOpen] = useState(false);
     const [billPreviewOpen, setBillPreviewOpen] = useState(false);
     const [prefilledOwnerAgreementId, setPrefilledOwnerAgreementId] = useState<number | undefined>(undefined);
-    const [prefilledDates, setPrefilledDates] = useState<{ start?: string; end?: string }>({});
+    const [prefilledDates, setPrefilledDates] = useState<{ start?: string; end?: string; whtRate?: string }>({});
 
     // Draft Editing
     const [editingDoc, setEditingDoc] = useState<RentalBillingDocument | null>(null);
@@ -211,9 +211,9 @@ export default function SupplierBillsPage() {
         }
     };
 
-    const handleGenerateFromSimulation = (agreementId: number, start: string, end: string) => {
+    const handleGenerateFromSimulation = (agreementId: number, start: string, end: string, whtRate?: string) => {
         setPrefilledOwnerAgreementId(agreementId);
-        setPrefilledDates({ start, end });
+        setPrefilledDates({ start, end, whtRate });
         setSettlementModalOpen(true);
     };
 
@@ -584,6 +584,7 @@ export default function SupplierBillsPage() {
                 ownerAgreementId={prefilledOwnerAgreementId}
                 defaultStartDate={prefilledDates.start}
                 defaultEndDate={prefilledDates.end}
+                defaultWhtRate={prefilledDates.whtRate}
                 onBillGenerated={() => {
                     loadDocuments();
                     loadSummary();
@@ -595,7 +596,7 @@ export default function SupplierBillsPage() {
                 open={billPreviewOpen}
                 onClose={() => setBillPreviewOpen(false)}
                 initialAgreementId={prefilledOwnerAgreementId}
-                onProceedToGenerateBill={(agreementId, start, end) => handleGenerateFromSimulation(agreementId, start, end)}
+                onProceedToGenerateBill={(agreementId, start, end, wht) => handleGenerateFromSimulation(agreementId, start, end, wht)}
             />
 
             {/* Direct Edit Draft Bill Modal */}

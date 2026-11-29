@@ -33,6 +33,9 @@ use Modules\Payment\Services\PaymentCreationService;
 use Modules\Payment\Services\PaymentDocumentLifecycleService;
 use Modules\Payment\Services\PaymentPostingService;
 use Modules\VehicleRental\Enums\AgreementAction;
+use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
+use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
+use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\AirConditioningMode;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
@@ -2167,6 +2170,131 @@ final class TwoStageInvoicingTest extends TestCase
             $driverCount2 = $cycle->items()->where('category', BillingCycleItemCategory::DriverSalary)->count();
             $this->assertSame(1, $acCount2, 'AC differential items must not duplicate upon re-attaching charts');
             $this->assertSame(1, $driverCount2, 'Driver salary items must not duplicate upon re-attaching charts');
+        });
+    }
+
+    public function test_two_stage_invoicing_syncs_open_authorized_agreement_adjustments_and_applies_them_on_finalization(): void
+    {
+        [$context, $customerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData): void {
+            FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+
+            $customerData['starts_on'] = '2026-09-01';
+            $customerData['agreed_on'] = '2026-09-01';
+            $customerData['terms'] = [
+                'base_rate' => '30000.000000',
+            ];
+
+            $agreements = app(AgreementService::class);
+            $customerAg = $agreements->create(AgreementKind::Customer, $context, $customerData);
+            $customerAg = $agreements->change(AgreementKind::Customer, $context, $customerAg->id, (int) $customerAg->row_version, AgreementAction::Activate);
+
+            // Create open authorized adjustments (one DebitNote addition, one CreditNote deduction)
+            $adjAddition = new AgreementAdjustment;
+            $adjAddition->tenant_id = $context->tenantId;
+            $adjAddition->organization_unit_id = $context->organizationUnitId;
+            $adjAddition->customer_agreement_id = $customerAg->id;
+            $adjAddition->adjustment_type = AgreementAdjustmentType::DebitNote;
+            $adjAddition->category = AgreementAdjustmentCategory::DamageChargeback;
+            $adjAddition->status = AgreementAdjustmentStatus::Authorized;
+            $adjAddition->amount = '5000.000000';
+            $adjAddition->original_amount = '5000.000000';
+            $adjAddition->tax_amount = '0.000000';
+            $adjAddition->reason = 'Client side-mirror damage';
+            $adjAddition->actor_id = $context->actorId;
+            $adjAddition->authorized_by_user_id = $context->actorId;
+            $adjAddition->authorized_at = now();
+            $adjAddition->row_version = 1;
+            $adjAddition->save();
+
+            $adjDeduction = new AgreementAdjustment;
+            $adjDeduction->tenant_id = $context->tenantId;
+            $adjDeduction->organization_unit_id = $context->organizationUnitId;
+            $adjDeduction->customer_agreement_id = $customerAg->id;
+            $adjDeduction->adjustment_type = AgreementAdjustmentType::CreditNote;
+            $adjDeduction->category = AgreementAdjustmentCategory::CommercialRebate;
+            $adjDeduction->status = AgreementAdjustmentStatus::Authorized;
+            $adjDeduction->amount = '2000.000000';
+            $adjDeduction->original_amount = '2000.000000';
+            $adjDeduction->tax_amount = '0.000000';
+            $adjDeduction->reason = 'Goodwill courtesy discount';
+            $adjDeduction->actor_id = $context->actorId;
+            $adjDeduction->authorized_by_user_id = $context->actorId;
+            $adjDeduction->authorized_at = now();
+            $adjDeduction->row_version = 1;
+            $adjDeduction->save();
+
+            $invoicing = app(TwoStageInvoicingService::class);
+            $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $customerAg->id, [
+                'period_from' => '2026-09-01',
+                'period_until' => '2026-09-30',
+                'issue_initial_invoice' => false,
+            ]);
+
+            // Assert items were synced into cycle
+            $addItem = $cycle->items()->where('item_type', BillingCycleItemType::Addition)->where('amount', '5000.000000')->first();
+            $this->assertNotNull($addItem);
+            $this->assertSame(BillingCycleItemCategory::DamageRecharge, $addItem->category);
+
+            $dedItem = $cycle->items()->where('item_type', BillingCycleItemType::Deduction)->where('amount', '2000.000000')->first();
+            $this->assertNotNull($dedItem);
+            $this->assertSame(BillingCycleItemCategory::GoodwillDiscount, $dedItem->category);
+
+            // Finalize cycle in Mode A
+            $finalized = $invoicing->finalize($context, $cycle->id, [
+                'finalization_mode' => 'supplementary_invoice',
+                'invoice_date' => '2026-09-30',
+            ], (int) $cycle->row_version);
+
+            $this->assertSame(BillingCycleStatus::Finalized, $finalized->status);
+            $targetInvoiceId = $finalized->supplementary_invoice_id ?? $finalized->final_invoice_id;
+            $this->assertNotNull($targetInvoiceId);
+
+            $adjAddition->refresh();
+            $adjDeduction->refresh();
+            $this->assertSame(AgreementAdjustmentStatus::Applied, $adjAddition->status);
+            $this->assertSame($targetInvoiceId, $adjAddition->invoice_id);
+            $this->assertSame(AgreementAdjustmentStatus::Applied, $adjDeduction->status);
+            $this->assertSame($targetInvoiceId, $adjDeduction->invoice_id);
+
+            $this->assertDatabaseHas('vehicle_rental_agreement_adjustments_history', [
+                'adjustment_id' => $adjAddition->id,
+                'to_status' => AgreementAdjustmentStatus::Applied->value,
+            ]);
+        });
+    }
+
+    public function test_daily_basis_agreement_calculates_driver_rate_multiplied_by_custody_days(): void
+    {
+        [$context, $customerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData): void {
+            $customerData['starts_on'] = '2026-09-01';
+            $customerData['agreed_on'] = '2026-09-01';
+            $customerData['basis'] = 'daily';
+            $customerData['terms']['base_rate'] = '5000.000000';
+            $customerData['terms']['driver_rate'] = '2500.000000';
+
+            $agreements = app(AgreementService::class);
+            $customerAg = $agreements->create(AgreementKind::Customer, $context, $customerData);
+            $customerAg = $agreements->change(AgreementKind::Customer, $context, $customerAg->id, (int) $customerAg->row_version, AgreementAction::Activate);
+
+            $invoicing = app(TwoStageInvoicingService::class);
+            // 5 days: 2026-09-01 to 2026-09-05
+            $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $customerAg->id, [
+                'period_from' => '2026-09-01',
+                'period_until' => '2026-09-05',
+                'issue_initial_invoice' => false,
+            ]);
+
+            // 5 days * 2500.00 = 12500.00
+            $driverItem = $cycle->items()->where('category', BillingCycleItemCategory::DriverSalary)->first();
+            $this->assertNotNull($driverItem);
+            $this->assertSame('12500.000000', (string) $driverItem->amount);
+            $this->assertStringContainsString('5 Days', $driverItem->description);
         });
     }
 }

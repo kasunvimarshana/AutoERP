@@ -461,6 +461,14 @@ export function RentalBillingDocumentDetailModal({
                                         <MoneyDisplay value={detail.financial_breakdown?.base_rent_amount ?? detail.subtotal} />
                                     </span>
                                 </div>
+                                {Number(detail.financial_breakdown?.driver_amount) > 0 && (
+                                    <div className="flex justify-between text-slate-600">
+                                        <span>Driver Services / Allowance:</span>
+                                        <span className="font-mono font-medium text-slate-800">
+                                            <MoneyDisplay value={detail.financial_breakdown.driver_amount} />
+                                        </span>
+                                    </div>
+                                )}
                                 {Number(detail.financial_breakdown?.excess_km_amount) > 0 && (
                                     <div className="flex justify-between text-slate-600">
                                         <span>Excess Mileage Charges:</span>
@@ -514,7 +522,9 @@ export function RentalBillingDocumentDetailModal({
                                 )}
                                 {Number(detail.financial_breakdown?.wht_withheld ?? detail.wht_amount) > 0 && (
                                     <div className="flex justify-between text-amber-700">
-                                        <span>Statutory Withholding Tax (10% WHT to :3305-000):</span>
+                                        <span>
+                                            {detail.adjustments?.find(a => a.adjustment_type === 'withholding')?.name || 'Statutory Withholding Tax (WHT):'}
+                                        </span>
                                         <span className="font-mono font-medium">
                                             - <MoneyDisplay value={detail.financial_breakdown?.wht_withheld ?? detail.wht_amount} />
                                         </span>
