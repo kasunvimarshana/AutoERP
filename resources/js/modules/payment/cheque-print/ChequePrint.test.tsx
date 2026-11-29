@@ -20,9 +20,19 @@ const api = vi.hoisted(() => ({
     previewCheque: vi.fn(),
     updateChequeTemplate: vi.fn(),
     markChequePrinted: vi.fn(),
+    listChequePrintLogs: vi.fn(),
     deleteChequeTemplate: vi.fn(),
     getChequeTemplate: vi.fn(),
     createChequeTemplate: vi.fn(),
+}));
+
+vi.mock('@/modules/auth/AuthProvider', () => ({
+    useAuth: () => ({
+        user: { id: 1, name: 'Admin', role: 'super admin' },
+        roles: ['super admin'],
+        permissions: ['cheques.print', 'cheques.preview', 'cheque-templates.update'],
+        permissionsLoaded: true,
+    }),
 }));
 
 vi.mock('./chequePrintApi', async (importOriginal) => {
@@ -33,6 +43,7 @@ vi.mock('./chequePrintApi', async (importOriginal) => {
         previewCheque: api.previewCheque,
         updateChequeTemplate: api.updateChequeTemplate,
         markChequePrinted: api.markChequePrinted,
+        listChequePrintLogs: api.listChequePrintLogs,
         deleteChequeTemplate: api.deleteChequeTemplate,
         getChequeTemplate: api.getChequeTemplate,
         createChequeTemplate: api.createChequeTemplate,
@@ -109,6 +120,7 @@ function mockPayment(): ChequePrintPayment {
 describe('ChequePrint Component Suite', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        api.listChequePrintLogs.mockResolvedValue([]);
     });
 
     describe('ChequePreviewCanvas', () => {
@@ -141,6 +153,32 @@ describe('ChequePrint Component Suite', () => {
             // Clicking payee calls onSelectField
             fireEvent.click(screen.getByText('Ceylon Auto Supplies'));
             expect(onSelect).toHaveBeenCalledWith('payee');
+        });
+
+        it('renders signatory title and applies printer offsets when configured', () => {
+            const template = {
+                ...mockTemplate(),
+                metadata: {
+                    ...mockTemplate().metadata,
+                    signatory_text: 'FOR AUTOERP (PVT) LTD',
+                    signatory_x_mm: 140,
+                    signatory_y_mm: 75,
+                    printer_offset_x_mm: 2,
+                    printer_offset_y_mm: -1,
+                },
+            };
+            const payment = mockPayment();
+
+            render(
+                <ChequePreviewCanvas
+                    template={template}
+                    payment={payment}
+                />,
+            );
+
+            expect(screen.getByText('FOR AUTOERP (PVT) LTD')).toBeInTheDocument();
+            const canvas = screen.getByLabelText(`Cheque preview for ${payment.payment_number}`);
+            expect(canvas.style.transform).toBe('translate(2mm, -1mm)');
         });
     });
 
@@ -268,6 +306,43 @@ describe('ChequePrint Component Suite', () => {
                     date_x_mm: '170',
                     expected_version: 3,
                 }));
+            });
+        });
+
+        it('displays re-print warning banner when previous print logs exist', async () => {
+            const template = mockTemplate();
+            const payment = mockPayment();
+
+            api.listChequeTemplates.mockResolvedValue({ data: [template] });
+            api.previewCheque.mockResolvedValue({ payment, template });
+            api.listChequePrintLogs.mockResolvedValue([
+                {
+                    id: 1,
+                    payment_id: 50,
+                    line_id: 1,
+                    cheque_template_id: 10,
+                    printed_by_id: 2,
+                    printed_by_name: 'John Doe',
+                    printed_at: '2026-11-27T08:00:00Z',
+                    notes: 'Initial check run',
+                },
+            ]);
+
+            render(
+                <MemoryRouter initialEntries={['/payments/50/lines/1/cheque-print']}>
+                    <Routes>
+                        <Route
+                            path="/payments/:paymentId/lines/:lineId/cheque-print"
+                            element={<ChequePrintPreviewPage />}
+                        />
+                    </Routes>
+                </MemoryRouter>,
+            );
+
+            await waitFor(() => {
+                expect(screen.getByText(/Re-print mode/i)).toBeInTheDocument();
+                expect(screen.getByText(/recorded as printed/i)).toBeInTheDocument();
+                expect(screen.getByText(/1 time\(s\)/i)).toBeInTheDocument();
             });
         });
     });

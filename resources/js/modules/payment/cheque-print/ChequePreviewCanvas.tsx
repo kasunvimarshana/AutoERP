@@ -63,15 +63,32 @@ export function ChequePreviewCanvas({
     const memoX = meta.memo_x_mm;
     const memoY = meta.memo_y_mm;
 
+    const signatoryText = (meta.signatory_text as string | undefined) || payment.signatory_text;
+    const signatoryX = meta.signatory_x_mm ?? payment.signatory_x_mm;
+    const signatoryY = meta.signatory_y_mm ?? payment.signatory_y_mm;
+
+    const offsetX = Number(meta.printer_offset_x_mm ?? payment.printer_offset_x_mm ?? 0);
+    const offsetY = Number(meta.printer_offset_y_mm ?? payment.printer_offset_y_mm ?? 0);
+    const hasOffset = !isNaN(offsetX) && !isNaN(offsetY) && (offsetX !== 0 || offsetY !== 0);
+
     return (
         <>
-            <style>{`@media print { @page { size: ${template.page_width_mm}mm ${template.page_height_mm}mm; margin: 0; } }`}</style>
+            <style>{`
+                @media print {
+                    @page { size: ${template.page_width_mm}mm ${template.page_height_mm}mm; margin: 0; }
+                    body { margin: 0 !important; padding: 0 !important; background: #ffffff !important; }
+                    .no-print { display: none !important; }
+                    .cheque-print-stage { padding: 0 !important; margin: 0 !important; border: none !important; background: transparent !important; }
+                    .cheque-page { border: none !important; box-shadow: none !important; background-image: none !important; }
+                }
+            `}</style>
             <div
                 className={`cheque-page ${showGrid ? 'cheque-grid-active' : ''}`}
                 style={{
                     width: `${template.page_width_mm}mm`,
                     height: `${template.page_height_mm}mm`,
                     position: 'relative',
+                    transform: hasOffset ? `translate(${offsetX}mm, ${offsetY}mm)` : undefined,
                     backgroundImage: showGrid
                         ? 'linear-gradient(to right, rgba(148, 163, 184, 0.25) 1px, transparent 1px), linear-gradient(to bottom, rgba(148, 163, 184, 0.25) 1px, transparent 1px)'
                         : undefined,
@@ -204,6 +221,17 @@ export function ChequePreviewCanvas({
                         onClick={() => onSelectField?.('memo')}
                     >
                         {payment.memo_text ?? payment.payment_number}
+                    </div>
+                )}
+
+                {/* Signatory / Company Title */}
+                {signatoryText && signatoryX != null && signatoryY != null && (
+                    <div
+                        className="cheque-field whitespace-nowrap cursor-pointer text-xs font-semibold"
+                        style={fieldStyle(template, signatoryX, signatoryY, activeField === 'signatory')}
+                        onClick={() => onSelectField?.('signatory')}
+                    >
+                        {signatoryText}
                     </div>
                 )}
             </div>

@@ -11,6 +11,7 @@ import { endpoints } from '@/shared/api/endpoints';
 import type { ApiCollection, ApiResource } from '@/shared/types/api';
 import type {
     ChequePrintLog,
+    ChequePrintPayment,
     ChequePrintPreview,
     ChequeTemplate,
     ChequeTemplatePayload,
@@ -63,12 +64,24 @@ export const updateChequeTemplate = (id: number, payload: Partial<ChequeTemplate
 export const deleteChequeTemplate = (id: number) => apiClient.delete(`${templatesPath}/${id}`);
 
 export const previewCheque = (paymentId: number, lineId: number, templateId?: number, signal?: AbortSignal) =>
-    apiClient.get<ApiResource<ChequePrintPreview & { line?: ChequePrintPreview['payment'] }>>(`${endpoints.payments}/${paymentId}/lines/${lineId}/cheque-print/preview`, {
+    apiClient.get<ApiResource<ChequePrintPreview & { line?: ChequePrintPayment }>>(`${endpoints.payments}/${paymentId}/lines/${lineId}/cheque-print/preview`, {
         params: templateId ? { cheque_template_id: templateId } : undefined,
         signal,
     }).then((response) => {
         const data = response.data.data;
-        return data.line ? { ...data, payment: { ...data.payment, ...data.line } } : data;
+        const line = data.line;
+        if (line) {
+            return {
+                ...data,
+                payment: {
+                    ...data.payment,
+                    ...line,
+                    id: data.payment.id,
+                    line_id: line.id,
+                },
+            };
+        }
+        return data;
     });
 
 export const getChequeExportUrl = (
@@ -86,3 +99,7 @@ export const markChequePrinted = (paymentId: number, lineId: number, templateId:
         cheque_template_id: templateId,
         notes: notes || undefined,
     }).then((response) => response.data.data);
+
+export const listChequePrintLogs = (paymentId: number, lineId: number, signal?: AbortSignal) =>
+    apiClient.get<{ data: ChequePrintLog[] }>(`${endpoints.payments}/${paymentId}/lines/${lineId}/cheque-print/logs`, { signal })
+        .then((response) => response.data.data);

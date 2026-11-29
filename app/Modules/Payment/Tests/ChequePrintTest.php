@@ -75,6 +75,20 @@ final class ChequePrintTest extends TestCase
         self::assertSame('KWD', $previewKwd['line']['currency_code']);
     }
 
+    public function test_preview_wraps_long_amount_words_cleanly_into_two_lines_without_newlines(): void
+    {
+        [$payment, $line, $template] = $this->fixture(
+            PaymentDocumentStatus::Approved,
+            amount: '789654321.750000',
+        );
+
+        $preview = $this->withTenantExecutionContext((int) $payment->tenant_id, fn () => app(ChequePrintService::class)->preview($payment, $line, $template));
+
+        self::assertStringNotContainsString("\n", $preview['line']['amount_words_line_1']);
+        self::assertStringNotContainsString("\n", $preview['line']['amount_words_line_2']);
+        self::assertNotEmpty($preview['line']['amount_words_line_2']);
+    }
+
     public function test_non_approved_payment_cannot_be_printed(): void
     {
         [$payment, $line, $template] = $this->fixture(PaymentDocumentStatus::Voided);

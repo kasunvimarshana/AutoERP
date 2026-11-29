@@ -16,6 +16,7 @@ use Illuminate\Http\JsonResponse;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\Http\Requests\ChequePrintRequest;
 use Modules\Payment\Http\Resources\ChequePrintLogResource;
+use Modules\Payment\Models\ChequePrintLog;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentLine;
 use Modules\Payment\Services\ChequePrintService;
@@ -111,6 +112,25 @@ final class ChequePrintController
         );
 
         return (new ChequePrintLogResource($log))->response()->setStatusCode(201);
+    }
+
+    public function logs(
+        ChequePrintRequest $request,
+        int $payment,
+        int $line,
+    ): JsonResponse {
+        $this->authorization->assert($request->currentUserId(), $request->tenantId(), PaymentPermission::CHEQUES_PREVIEW);
+        [$row, $paymentLine] = $this->paymentLine($request, $payment, $line);
+
+        $logs = ChequePrintLog::query()
+            ->where('tenant_id', $request->tenantId())
+            ->where('payment_id', $row->getKey())
+            ->where('payment_line_id', $paymentLine->getKey())
+            ->with(['chequeTemplate', 'payment', 'printedBy'])
+            ->orderByDesc('printed_at')
+            ->get();
+
+        return response()->json(['data' => ChequePrintLogResource::collection($logs)]);
     }
 
     /** @return array{0: Payment, 1: PaymentLine} */

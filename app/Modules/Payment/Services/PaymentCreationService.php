@@ -63,6 +63,7 @@ final class PaymentCreationService
 
             $calculation = $this->calculations->calculateForCreation($data);
             $instrumentStatus = $this->initialInstrumentStatus($data);
+            $snapshots = $this->snapshots->header($data);
             $payment = new Payment();
             $payment->forceFill([
                 'tenant_id' => $data->tenantId,
@@ -72,7 +73,7 @@ final class PaymentCreationService
                 'direction' => $data->direction->value,
                 'party_type' => $data->partyType,
                 'party_id' => $data->partyId,
-                ...$this->snapshots->header($data),
+                ...$snapshots,
                 'source_type' => $data->sourceType,
                 'source_id' => $data->sourceId,
                 'original_payment_id' => $data->originalPaymentId,
@@ -86,7 +87,7 @@ final class PaymentCreationService
                 'reference_number' => $data->referenceNumber,
                 'cheque_number' => $data->chequeNumber,
                 'cheque_date' => $data->chequeDate,
-                'payee_name' => $data->payeeName,
+                'payee_name' => $data->payeeName ?? $snapshots['party_name_snapshot'] ?? null,
                 'total_amount' => $calculation->totalAmount,
                 'allocated_amount' => $calculation->allocatedAmount,
                 'unapplied_amount' => $calculation->unappliedAmount,

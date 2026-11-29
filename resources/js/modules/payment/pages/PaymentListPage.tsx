@@ -51,6 +51,7 @@ export default function PaymentListPage() {
     const view = viewKey ? paymentViews[viewKey] : undefined;
     const action = view?.action ?? { to: '/payments/create', label: 'New payment' };
     const canOpenAction = useTenantRouteAccess(action.to);
+    const canOpenChequeTemplates = useTenantRouteAccess('/payments/cheque-templates');
     const [search, setSearch] = useState('');
     const [page, setPage] = useState(1);
     const debounced = useDebounce(search);
@@ -75,7 +76,12 @@ export default function PaymentListPage() {
             <ContentHeader
                 title={view?.title ?? 'Payments'}
                 description={view?.description ?? 'Payment activity with independent document, posting, and allocation states.'}
-                actions={canOpenAction ? <LinkButton to={action.to}>{action.label}</LinkButton> : undefined}
+                actions={
+                    <div className="flex flex-wrap gap-2">
+                        {canOpenChequeTemplates && <LinkButton to="/payments/cheque-templates" variant="secondary">Cheque templates</LinkButton>}
+                        {canOpenAction && <LinkButton to={action.to}>{action.label}</LinkButton>}
+                    </div>
+                }
             />
             <div className="mb-4 max-w-md"><Input type="search" aria-label="Search payments" placeholder="Search payment or reference number" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} /></div>
             <ErrorAlert error={result.error} />

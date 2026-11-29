@@ -22,6 +22,12 @@ export interface ChequeTemplateMetadata {
     currency_code?: string;
     memo_x_mm?: number | string | null;
     memo_y_mm?: number | string | null;
+    printer_offset_x_mm?: number | string | null;
+    printer_offset_y_mm?: number | string | null;
+    signatory_text?: string | null;
+    signatory_x_mm?: number | string | null;
+    signatory_y_mm?: number | string | null;
+    amount_words_case?: 'title' | 'upper';
     [key: string]: unknown;
 }
 
@@ -101,6 +107,17 @@ export interface ChequePrintPayment {
     crossing_text?: string | null;
     show_bearer_strike?: boolean;
     memo_text?: string;
+    signatory_text?: string | null;
+    signatory_x_mm?: number | null;
+    signatory_y_mm?: number | null;
+    printer_offset_x_mm?: number | null;
+    printer_offset_y_mm?: number | null;
+    print_count?: number;
+    last_printed_at?: string | null;
+    last_printed_by?: number | null;
+    last_printed_by_name?: string | null;
+    line_id?: number;
+    is_reprint?: boolean;
     status: string;
 }
 

@@ -30,6 +30,7 @@ import { Tabs } from '@/shared/components/Tabs';
 import { Panel } from '@/shared/components/Panel';
 import { DetailGrid } from '@/shared/components/DetailGrid';
 import { RecordTable } from '@/shared/components/RecordTable';
+import { DataTable, type DataColumn } from '@/shared/components/DataTable';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
@@ -41,6 +42,7 @@ import { Button, LinkButton } from '@/shared/components/Button';
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog';
 import { Input } from '@/shared/components/Input';
 import { useDetailResourceStore } from '@/shared/state/useDetailResourceStore';
+import type { PaymentLine } from '../paymentApi';
 import { PaymentAllocationPanel } from '../components/PaymentAllocationPanel';
 import { PaymentAllocationReversalPanel } from '../components/PaymentAllocationReversalPanel';
 import { PaymentRefundPanel } from '../components/PaymentRefundPanel';
@@ -94,8 +96,72 @@ export default function PaymentDetailPage() {
     const canVoid = Boolean(capabilities.can_void) && hasPaymentPermission(auth, paymentPermissions.void);
     const canEdit = Boolean(capabilities.can_edit) && hasPaymentPermission(auth, paymentPermissions.update);
     const canDeleteDraft = value.document_status === 'draft' && hasPaymentPermission(auth, paymentPermissions.void);
-    const canPrintCheque = Boolean(capabilities.can_print_cheque) && chequeLine?.id && hasPaymentPermission(auth, paymentPermissions.chequesPrint);
+    const canPrintCheque = Boolean(capabilities.can_print_cheque) && chequeLine?.id && (hasPaymentPermission(auth, paymentPermissions.chequesPrint) || hasPaymentPermission(auth, paymentPermissions.chequesPreview));
     const reversalValid = reversalReason.trim() !== '';
+
+    const lineColumns: DataColumn<PaymentLine>[] = [
+        {
+            key: 'payment_method',
+            header: 'Method',
+            render: (row) => row.payment_method?.name ?? '-',
+        },
+        {
+            key: 'amount',
+            header: 'Amount',
+            className: 'text-right',
+            render: (row) => <MoneyDisplay value={row.amount} currency={value.currency?.code ?? undefined} />,
+        },
+        {
+            key: 'payee_reference',
+            header: 'Payee / Ref',
+            render: (row) => {
+                const meta = (row as unknown as { metadata?: Record<string, unknown> }).metadata;
+                const payee = (meta?.payee_name as string) || value.payee_name;
+                return (
+                    <div>
+                        {payee && <div className="font-medium text-slate-800">{payee}</div>}
+                        {row.reference_number && <div className="text-xs text-slate-500">{row.reference_number}</div>}
+                        {!payee && !row.reference_number && '-'}
+                    </div>
+                );
+            },
+        },
+        {
+            key: 'instrument_number',
+            header: 'Cheque / Inst #',
+            render: (row) => row.instrument_number ?? '-',
+        },
+        {
+            key: 'instrument_date',
+            header: 'Cheque Date',
+            render: (row) => row.instrument_date ? formatDate(row.instrument_date) : '-',
+        },
+        {
+            key: 'external_bank_name',
+            header: 'Bank',
+            render: (row) => row.external_bank_name ?? '-',
+        },
+        {
+            key: 'status',
+            header: 'Status',
+            render: (row) => <StatusBadge status={row.status} />,
+        },
+        {
+            key: 'actions',
+            header: '',
+            className: 'text-right',
+            render: (row) => {
+                if (row.payment_method?.method_type === 'cheque' && canPrintCheque) {
+                    return (
+                        <LinkButton to={`/payments/${id}/lines/${row.id}/cheque-print`} variant="secondary">
+                            Print cheque
+                        </LinkButton>
+                    );
+                }
+                return null;
+            },
+        },
+    ];
 
     async function refreshPaymentState() {
         const refreshed = await getPayment(id);
@@ -187,6 +253,16 @@ export default function PaymentDetailPage() {
             <Tabs tabs={tabs} active={tabState.activeTab} onChange={tabState.openTab} />
             <div className="p-5">
                 <ErrorAlert error={actionError} />
+                {canPrintCheque && (
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50 p-3.5 text-blue-900">
+                        <div className="text-sm">
+                            <span className="font-semibold">Approved Cheque Payment:</span> Cheque instrument details are ready for physical cheque printing onto bank stationery.
+                        </div>
+                        <LinkButton to={`/payments/${id}/lines/${chequeLine.id}/cheque-print`}>
+                            Print physical cheque
+                        </LinkButton>
+                    </div>
+                )}
                 {canVoid && <div className="mb-4 max-w-xl"><Input label="Void reason" value={voidReason} onChange={(event) => setVoidReason(event.target.value)} /></div>}
                 {tabState.activeTab === 'summary' && <DetailGrid items={[
                     { label: 'Document', value: <StatusBadge status={value.document_status} /> },
@@ -205,8 +281,8 @@ export default function PaymentDetailPage() {
                     { label: 'Finance posting', value: value.finance_posting_reference ?? '-' },
                     { label: 'Source', value: humanize(value.source_type) },
                 ]} />}
-                {tabState.activeTab === 'lines' && <div>
-                    <RecordTable rows={(value.lines ?? []) as unknown as Record<string, unknown>[]} fields={['payment_method', 'amount', 'cash_received_amount', 'cash_change_amount', 'cleared_amount', 'reference_number', 'card_brand', 'status', 'instrument_number', 'instrument_date', 'deposit_date', 'clearing_date', 'bounced_date', 'external_bank_name']} rowKey={(row, index) => String(row.id ?? row.reference_number ?? row.instrument_number ?? `payment-line-${index}`)} />
+                {tabState.activeTab === 'lines' && <div className="space-y-4">
+                    <DataTable rows={value.lines ?? []} columns={lineColumns} rowKey={(row) => row.id} />
                     <PaymentSettlementPanel payment={value} enabled={canSettle} onChanged={refreshPaymentState} />
                 </div>}
                 {tabState.activeTab === 'allocations' && <div>

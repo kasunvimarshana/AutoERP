@@ -19,6 +19,7 @@ import { Panel } from '@/shared/components/Panel';
 import { Select } from '@/shared/components/Select';
 import { createChequeTemplate, getChequeTemplate, updateChequeTemplate } from './chequePrintApi';
 import { ChequePreviewCanvas } from './ChequePreviewCanvas';
+import { BANK_CHEQUE_PRESETS } from './bankChequePresets';
 import type { ChequePrintPayment, ChequeTemplate, ChequeTemplatePayload } from './chequePrintTypes';
 
 const initialTemplate: ChequeTemplatePayload = {
@@ -53,9 +54,15 @@ const initialTemplate: ChequeTemplatePayload = {
         amount_words_line_2_y_mm: '62',
         amount_prefix: '**',
         amount_suffix: '**',
+        amount_words_case: 'title',
         currency_code: 'LKR',
         memo_x_mm: '25',
         memo_y_mm: '75',
+        printer_offset_x_mm: '0',
+        printer_offset_y_mm: '0',
+        signatory_text: '',
+        signatory_x_mm: '',
+        signatory_y_mm: '',
     },
 };
 
@@ -93,6 +100,22 @@ export default function ChequeTemplateFormPage() {
     const [error, setError] = useState<ApiError | null>(null);
     const [activeField, setActiveField] = useState<string | null>(null);
     const [showGrid, setShowGrid] = useState(false);
+    const [selectedPreset, setSelectedPreset] = useState<string>('');
+
+    const presetOptions = [
+        { value: '', label: '-- Select a bank layout preset --' },
+        ...BANK_CHEQUE_PRESETS.map((p) => ({ value: p.id, label: p.label })),
+    ];
+
+    function applyPreset(presetId: string) {
+        setSelectedPreset(presetId);
+        const preset = BANK_CHEQUE_PRESETS.find((p) => p.id === presetId);
+        if (!preset) return;
+        setForm({
+            ...preset.payload,
+            is_default: form.is_default,
+        });
+    }
 
     useEffect(() => {
         if (!editing) return;
@@ -137,6 +160,12 @@ export default function ChequeTemplateFormPage() {
                         currency_code: meta.currency_code ?? 'LKR',
                         memo_x_mm: meta.memo_x_mm != null ? String(meta.memo_x_mm) : '',
                         memo_y_mm: meta.memo_y_mm != null ? String(meta.memo_y_mm) : '',
+                        printer_offset_x_mm: meta.printer_offset_x_mm != null ? String(meta.printer_offset_x_mm) : '0',
+                        printer_offset_y_mm: meta.printer_offset_y_mm != null ? String(meta.printer_offset_y_mm) : '0',
+                        signatory_text: (meta.signatory_text as string) ?? '',
+                        signatory_x_mm: meta.signatory_x_mm != null ? String(meta.signatory_x_mm) : '',
+                        signatory_y_mm: meta.signatory_y_mm != null ? String(meta.signatory_y_mm) : '',
+                        amount_words_case: (meta.amount_words_case as 'title' | 'upper') ?? 'title',
                     },
                 });
             })
@@ -175,6 +204,12 @@ export default function ChequeTemplateFormPage() {
                 amount_words_line_2_y_mm: meta.amount_words_line_2_y_mm ? Number(meta.amount_words_line_2_y_mm) : null,
                 memo_x_mm: meta.memo_x_mm ? Number(meta.memo_x_mm) : null,
                 memo_y_mm: meta.memo_y_mm ? Number(meta.memo_y_mm) : null,
+                printer_offset_x_mm: meta.printer_offset_x_mm !== '' && meta.printer_offset_x_mm != null ? Number(meta.printer_offset_x_mm) : null,
+                printer_offset_y_mm: meta.printer_offset_y_mm !== '' && meta.printer_offset_y_mm != null ? Number(meta.printer_offset_y_mm) : null,
+                signatory_text: meta.signatory_text ? String(meta.signatory_text).trim() : null,
+                signatory_x_mm: meta.signatory_x_mm ? Number(meta.signatory_x_mm) : null,
+                signatory_y_mm: meta.signatory_y_mm ? Number(meta.signatory_y_mm) : null,
+                amount_words_case: (meta.amount_words_case as 'title' | 'upper') || 'title',
             };
 
             const payload: ChequeTemplatePayload = {
@@ -203,6 +238,19 @@ export default function ChequeTemplateFormPage() {
     if (loading) return <LoadingState />;
 
     // Build temporary template for live canvas
+    const isUpper = form.metadata?.amount_words_case === 'upper';
+    const liveSamplePayment: ChequePrintPayment = {
+        ...samplePayment,
+        amount_in_words: isUpper ? samplePayment.amount_in_words.toUpperCase() : samplePayment.amount_in_words,
+        amount_words_line_1: isUpper ? samplePayment.amount_words_line_1?.toUpperCase() : samplePayment.amount_words_line_1,
+        amount_words_line_2: isUpper ? samplePayment.amount_words_line_2?.toUpperCase() : samplePayment.amount_words_line_2,
+        signatory_text: form.metadata?.signatory_text ? String(form.metadata.signatory_text) : undefined,
+        signatory_x_mm: form.metadata?.signatory_x_mm ? Number(form.metadata.signatory_x_mm) : undefined,
+        signatory_y_mm: form.metadata?.signatory_y_mm ? Number(form.metadata.signatory_y_mm) : undefined,
+        printer_offset_x_mm: form.metadata?.printer_offset_x_mm ? Number(form.metadata.printer_offset_x_mm) : undefined,
+        printer_offset_y_mm: form.metadata?.printer_offset_y_mm ? Number(form.metadata.printer_offset_y_mm) : undefined,
+    };
+
     const previewTemplate: ChequeTemplate = {
         id: templateId || 0,
         row_version: rowVersion ?? 1,
@@ -230,11 +278,20 @@ export default function ChequeTemplateFormPage() {
 
     return (
         <>
-            <ContentHeader
-                title={editing ? `Edit cheque template: ${form.template_name}` : 'New cheque template'}
-                description="Measure your bank cheque layout in millimeters from the top-left corner and calibrate positioning."
-            />
-            <ErrorAlert error={error} />
+            <div className="no-print">
+                <ContentHeader
+                    title={editing ? `Edit cheque template: ${form.template_name}` : 'New cheque template'}
+                    description="Measure your bank cheque layout in millimeters from the top-left corner and calibrate positioning."
+                    actions={
+                        <div className="flex gap-2">
+                            <Button type="button" variant="secondary" onClick={() => window.print()}>
+                                Test print layout
+                            </Button>
+                        </div>
+                    }
+                />
+                <ErrorAlert error={error} />
+            </div>
 
             <form
                 className="space-y-6"
@@ -243,9 +300,22 @@ export default function ChequeTemplateFormPage() {
                     void save();
                 }}
             >
+                {/* Bank Preset Selection Banner */}
+                <div className="no-print">
+                    <Panel title="Bank Preset Quick Start">
+                        <Select
+                            label="Pre-fill layout from researched bank standards"
+                            value={selectedPreset}
+                            options={presetOptions}
+                            hint="Selecting a bank preset automatically populates standard physical dimensions, boxed date spacing, payee coordinates, and crossing rules."
+                            onChange={(e) => applyPreset(e.target.value)}
+                        />
+                    </Panel>
+                </div>
+
                 <div className="grid gap-6 lg:grid-cols-2">
                     {/* Left Column: Form Controls */}
-                    <div className="space-y-5">
+                    <div className="no-print space-y-5">
                         <Panel title="Bank & Dimensions">
                             <div className="grid gap-4 sm:grid-cols-2">
                                 <Input
@@ -464,6 +534,17 @@ export default function ChequeTemplateFormPage() {
                                     onChange={(e) => changeMeta('amount_suffix', e.target.value)}
                                 />
 
+                                <Select
+                                    label="Amount in words casing"
+                                    value={(form.metadata?.amount_words_case as string) ?? 'title'}
+                                    options={[
+                                        { value: 'title', label: 'Title Case (Twelve Thousand Only)' },
+                                        { value: 'upper', label: 'UPPERCASE (TWELVE THOUSAND ONLY)' },
+                                    ]}
+                                    hint="Uppercase amount words provide enhanced fraud protection on physical cheques."
+                                    onChange={(e) => changeMeta('amount_words_case', e.target.value)}
+                                />
+
                                 <div className="sm:col-span-2 pt-2 border-t border-slate-100">
                                     <label className="flex items-center gap-2 text-sm font-medium text-slate-700 cursor-pointer">
                                         <input
@@ -476,11 +557,59 @@ export default function ChequeTemplateFormPage() {
                                 </div>
                             </div>
                         </Panel>
+
+                        <Panel title="Signatory & Authorisation Line">
+                            <div className="grid gap-4 sm:grid-cols-2">
+                                <div className="sm:col-span-2">
+                                    <Input
+                                        label="Signatory title / Company name"
+                                        value={(form.metadata?.signatory_text as string) ?? ''}
+                                        placeholder="e.g. For ACME LOGISTICS PLC / AUTHORISED SIGNATORY"
+                                        hint="Optional company title printed above or below signature area."
+                                        onChange={(e) => changeMeta('signatory_text', e.target.value)}
+                                    />
+                                </div>
+                                <DecimalInput
+                                    label="Signatory X (mm)"
+                                    value={String(form.metadata?.signatory_x_mm ?? '')}
+                                    placeholder="e.g. 140"
+                                    onFocus={() => setActiveField('signatory')}
+                                    onChange={(e) => changeMeta('signatory_x_mm', e.target.value)}
+                                />
+                                <DecimalInput
+                                    label="Signatory Y (mm)"
+                                    value={String(form.metadata?.signatory_y_mm ?? '')}
+                                    placeholder="e.g. 70"
+                                    onFocus={() => setActiveField('signatory')}
+                                    onChange={(e) => changeMeta('signatory_y_mm', e.target.value)}
+                                />
+                            </div>
+                        </Panel>
+
+                        <Panel title="Hardware Printer Margins & Offsets">
+                            <p className="mb-3 text-xs text-slate-500">
+                                Global hardware offsets shift all fields on print to compensate for printer tray feed hardware margins.
+                            </p>
+                            <div className="grid gap-4 sm:grid-cols-2">
+                                <DecimalInput
+                                    label="Printer Offset X (mm)"
+                                    value={String(form.metadata?.printer_offset_x_mm ?? '0')}
+                                    hint="Positive shifts right, negative shifts left."
+                                    onChange={(e) => changeMeta('printer_offset_x_mm', e.target.value)}
+                                />
+                                <DecimalInput
+                                    label="Printer Offset Y (mm)"
+                                    value={String(form.metadata?.printer_offset_y_mm ?? '0')}
+                                    hint="Positive shifts down, negative shifts up."
+                                    onChange={(e) => changeMeta('printer_offset_y_mm', e.target.value)}
+                                />
+                            </div>
+                        </Panel>
                     </div>
 
                     {/* Right Column: Live Interactive Preview */}
-                    <div className="space-y-3">
-                        <div className="flex items-center justify-between">
+                    <div className="space-y-3 print:m-0 print:p-0">
+                        <div className="no-print flex items-center justify-between">
                             <span className="text-sm font-semibold text-slate-800">Live Cheque Layout Preview</span>
                             <div className="flex items-center gap-2">
                                 <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600 cursor-pointer select-none">
@@ -494,9 +623,9 @@ export default function ChequeTemplateFormPage() {
                             </div>
                         </div>
 
-                        <div className="rounded-xl border border-slate-300 bg-slate-100 p-4 overflow-auto flex justify-center shadow-inner min-h-[220px]">
+                        <div className="rounded-xl border border-slate-300 bg-slate-100 p-4 overflow-auto flex justify-center shadow-inner min-h-[220px] print:m-0 print:overflow-visible print:border-0 print:bg-white print:p-0 print:shadow-none">
                             <ChequePreviewCanvas
-                                payment={samplePayment}
+                                payment={liveSamplePayment}
                                 template={previewTemplate}
                                 showGrid={showGrid}
                                 activeField={activeField}
@@ -504,13 +633,13 @@ export default function ChequeTemplateFormPage() {
                             />
                         </div>
 
-                        <p className="text-xs text-slate-500 text-center">
+                        <p className="no-print text-xs text-slate-500 text-center">
                             Fields update live as millimeter coordinates are changed. Click on any field on the preview to inspect.
                         </p>
                     </div>
                 </div>
 
-                <div className="flex justify-end gap-3 pt-4 border-t border-slate-200">
+                <div className="no-print flex justify-end gap-3 pt-4 border-t border-slate-200">
                     <Button type="button" variant="secondary" onClick={() => navigate('/payments/cheque-templates')}>
                         Cancel
                     </Button>

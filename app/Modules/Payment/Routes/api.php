@@ -86,6 +86,10 @@ Route::prefix('api/v1/payments')->middleware($middleware)->name('api.v1.payments
         ->whereIn('format', ['html', 'print', 'pdf'])
         ->middleware($requires(PaymentPermission::CHEQUES_PREVIEW))
         ->name('lines.cheque-print.export');
+    Route::get('{payment}/lines/{line}/cheque-print/logs', [ChequePrintController::class, 'logs'])
+        ->whereNumber(['payment', 'line'])
+        ->middleware($requires(PaymentPermission::CHEQUES_PREVIEW))
+        ->name('lines.cheque-print.logs');
     Route::get('{payment}/receipt', [PaymentController::class, 'receipt'])
         ->whereNumber('payment')
         ->middleware($requires(PaymentPermission::PAYMENTS_VIEW))

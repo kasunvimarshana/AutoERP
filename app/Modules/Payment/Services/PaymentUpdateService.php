@@ -155,7 +155,7 @@ final class PaymentUpdateService
                 'reference_number' => $data->referenceNumber,
                 'cheque_number' => $data->chequeNumber,
                 'cheque_date' => $data->chequeDate,
-                'payee_name' => $data->payeeName,
+                'payee_name' => $data->payeeName ?? $snapshots['party_name_snapshot'] ?? $locked->payee_name,
                 'total_amount' => $calculation->totalAmount,
                 'allocated_amount' => $calculation->allocatedAmount,
                 'unapplied_amount' => $calculation->unappliedAmount,

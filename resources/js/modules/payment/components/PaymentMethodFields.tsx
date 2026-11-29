@@ -22,6 +22,7 @@ export function PaymentMethodFields({ kind, metadata, disabled = false, hideRefe
     return (
         <div className="mt-4 grid gap-4 md:grid-cols-4">
             {kind === 'cheque' && <>
+                <Input label="Payee name" placeholder="Defaults to party name" value={metadata.payee_name ?? ''} disabled={disabled} onChange={(event) => onChange('payee_name', event.target.value)} />
                 <Input label="Cheque number" value={metadata.cheque_number ?? ''} disabled={disabled} onChange={(event) => onChange('cheque_number', event.target.value)} />
                 <Input label="Cheque date" type="date" value={metadata.cheque_date ?? ''} disabled={disabled} onChange={(event) => onChange('cheque_date', event.target.value)} />
                 <Input label="External bank" value={metadata.bank_account ?? ''} disabled={disabled} onChange={(event) => onChange('bank_account', event.target.value)} />

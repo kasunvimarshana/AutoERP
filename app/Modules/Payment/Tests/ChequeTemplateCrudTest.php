@@ -16,6 +16,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use LogicException;
+use Modules\Payment\Database\Seeders\PaymentSeeder;
 use Modules\Payment\Enums\PaymentAllocationState;
 use Modules\Payment\Enums\PaymentDocumentStatus;
 use Modules\Payment\Enums\PaymentInstrumentStatus;
@@ -112,12 +113,49 @@ final class ChequeTemplateCrudTest extends TestCase
             'amount_words_x_mm' => '20.000',
             'amount_words_y_mm' => '50.000',
             'font_size' => '12.00',
+            'metadata' => [
+                'crossing_x_mm' => 220.0,
+                'amount_words_line_2_y_mm' => 95.0,
+            ],
         ];
 
         $response = $this->withTenantExecutionContext($tenantId, fn () => $this->postJson('api/v1/payments/cheque-templates', $payload));
 
         $response->assertUnprocessable();
-        $response->assertJsonValidationErrors(['date_x_mm', 'payee_y_mm']);
+        $response->assertJsonValidationErrors([
+            'date_x_mm',
+            'payee_y_mm',
+            'metadata.crossing_x_mm',
+            'metadata.amount_words_line_2_y_mm',
+        ]);
+    }
+
+    public function test_cheque_template_rejects_invalid_font_family(): void
+    {
+        $tenantId = $this->tenantId();
+        $this->actingAsSuperAdmin($tenantId);
+
+        $payload = [
+            'tenant_id' => $tenantId,
+            'template_name' => 'CSS Injection Cheque',
+            'page_width_mm' => '200.000',
+            'page_height_mm' => '90.000',
+            'date_x_mm' => '150.000',
+            'date_y_mm' => '10.000',
+            'payee_x_mm' => '20.000',
+            'payee_y_mm' => '30.000',
+            'amount_x_mm' => '150.000',
+            'amount_y_mm' => '40.000',
+            'amount_words_x_mm' => '20.000',
+            'amount_words_y_mm' => '50.000',
+            'font_size' => '12.00',
+            'font_family' => 'Arial; } </style><script>alert(1)</script>',
+        ];
+
+        $response = $this->withTenantExecutionContext($tenantId, fn () => $this->postJson('api/v1/payments/cheque-templates', $payload));
+
+        $response->assertUnprocessable();
+        $response->assertJsonValidationErrors(['font_family']);
     }
 
     public function test_setting_new_default_template_atomically_clears_previous_default(): void
@@ -326,6 +364,201 @@ final class ChequeTemplateCrudTest extends TestCase
         $this->expectExceptionMessage('Payments with printed cheques cannot be deleted.');
 
         $this->withTenantExecutionContext($tenantId, fn () => $payment->delete());
+    }
+
+    public function test_cheque_print_logs_endpoint_returns_history(): void
+    {
+        $tenantId = $this->tenantId();
+        $admin = $this->actingAsSuperAdmin($tenantId);
+
+        $template = $this->createTemplate($tenantId, 'Log Template', isDefault: false);
+        [$payment, $line] = $this->paymentFixture($tenantId);
+
+        $this->withTenantExecutionContext($tenantId, fn () => ChequePrintLog::query()->create([
+            'tenant_id' => $tenantId,
+            'payment_id' => $payment->id,
+            'payment_line_id' => $line->id,
+            'cheque_template_id' => $template->id,
+            'printed_by' => $admin->id,
+            'printed_at' => now(),
+            'print_status' => 'printed',
+            'notes' => 'First print test run',
+        ]));
+
+        $response = $this->withTenantExecutionContext($tenantId, fn () => $this->getJson("/api/v1/payments/{$payment->id}/lines/{$line->id}/cheque-print/logs?tenant_id={$tenantId}"));
+        $response->assertOk();
+        $response->assertJsonCount(1, 'data');
+        $response->assertJsonPath('data.0.print_status', 'printed');
+        $response->assertJsonPath('data.0.notes', 'First print test run');
+        $response->assertJsonPath('data.0.printed_by', $admin->id);
+        $response->assertJsonPath('data.0.printed_by_name', $admin->name);
+    }
+
+    public function test_cheque_preview_prioritizes_payment_currency_and_formats_last_printed_by_name(): void
+    {
+        $tenantId = $this->tenantId();
+        $admin = $this->actingAsSuperAdmin($tenantId);
+
+        $template = $this->createTemplate($tenantId, 'Currency Priority Template', isDefault: false);
+        $this->withTenantExecutionContext($tenantId, fn () => $template->update(['metadata' => array_merge($template->metadata ?? [], ['currency_code' => 'LKR'])]));
+
+        [$payment, $line] = $this->paymentFixture($tenantId);
+
+        $this->withTenantExecutionContext($tenantId, fn () => ChequePrintLog::query()->create([
+            'tenant_id' => $tenantId,
+            'payment_id' => $payment->id,
+            'payment_line_id' => $line->id,
+            'cheque_template_id' => $template->id,
+            'printed_by' => $admin->id,
+            'printed_at' => now(),
+            'print_status' => 'printed',
+            'notes' => 'Initial run',
+        ]));
+
+        $response = $this->withTenantExecutionContext($tenantId, fn () => $this->getJson("/api/v1/payments/{$payment->id}/lines/{$line->id}/cheque-print/preview?tenant_id={$tenantId}&cheque_template_id={$template->id}"));
+        $response->assertOk();
+        $response->assertJsonPath('data.line.print_count', 1);
+        $response->assertJsonPath('data.line.is_reprint', true);
+        $response->assertJsonPath('data.line.last_printed_by', $admin->id);
+        $response->assertJsonPath('data.line.last_printed_by_name', $admin->name);
+    }
+
+    public function test_cheque_preview_supports_signatory_printer_offset_and_uppercase_words(): void
+    {
+        $tenantId = $this->tenantId();
+        $this->actingAsSuperAdmin($tenantId);
+
+        $template = $this->withTenantExecutionContext($tenantId, fn () => ChequeTemplate::query()->create([
+            'tenant_id' => $tenantId,
+            'row_version' => 1,
+            'bank_name' => 'Commercial Bank of Ceylon',
+            'template_name' => 'Custom Commercial Bank',
+            'page_width_mm' => '203.200',
+            'page_height_mm' => '88.900',
+            'date_x_mm' => '152.000',
+            'date_y_mm' => '11.000',
+            'payee_x_mm' => '25.000',
+            'payee_y_mm' => '28.500',
+            'amount_x_mm' => '152.000',
+            'amount_y_mm' => '42.000',
+            'amount_words_x_mm' => '32.000',
+            'amount_words_y_mm' => '37.000',
+            'font_size' => '11.00',
+            'font_family' => 'Arial',
+            'is_default' => false,
+            'is_active' => true,
+            'metadata' => [
+                'date_format' => 'd/m/Y',
+                'crossing_type' => 'ac_payee',
+                'amount_prefix' => '**',
+                'amount_suffix' => '**',
+                'amount_words_case' => 'upper',
+                'printer_offset_x_mm' => 2.5,
+                'printer_offset_y_mm' => -1.0,
+                'signatory_text' => 'For ACME HOLDINGS PLC',
+                'signatory_x_mm' => 140.0,
+                'signatory_y_mm' => 70.0,
+            ],
+        ]));
+
+        [$payment, $line] = $this->paymentFixture($tenantId);
+
+        $response = $this->withTenantExecutionContext($tenantId, fn () => $this->getJson("/api/v1/payments/{$payment->id}/lines/{$line->id}/cheque-print/preview?tenant_id={$tenantId}&cheque_template_id={$template->id}"));
+        $response->assertOk();
+        $response->assertJsonPath('data.line.signatory_text', 'For ACME HOLDINGS PLC');
+        $response->assertJsonPath('data.line.printer_offset_x_mm', 2.5);
+        $response->assertJsonPath('data.line.printer_offset_y_mm', -1);
+        $response->assertJsonPath('data.line.amount_words_line_1', 'TWELVE THOUSAND FIVE HUNDRED ONLY');
+    }
+
+    public function test_payee_name_falls_back_to_party_name_snapshot(): void
+    {
+        $tenantId = $this->tenantId();
+        $this->actingAsSuperAdmin($tenantId);
+
+        $template = $this->createTemplate($tenantId, 'Fallback Template', isDefault: false);
+
+        [$payment, $line] = $this->withTenantExecutionContext($tenantId, function () use ($tenantId): array {
+            $method = PaymentMethod::query()->create([
+                'tenant_id' => $tenantId,
+                'code' => 'CHQ-FB-'.Str::upper(Str::random(6)),
+                'name' => 'Cheque Method FB',
+                'method_type' => PaymentMethodType::Cheque->value,
+                'direction_allowed' => 'outbound',
+                'requires_reference' => true,
+                'requires_instrument_details' => true,
+                'is_active' => true,
+            ]);
+
+            $p = new Payment;
+            $p->forceFill([
+                'tenant_id' => $tenantId,
+                'payment_number' => 'PAY-FB-'.Str::upper(Str::random(4)),
+                'payment_type' => 'supplier_payment',
+                'direction' => 'outbound',
+                'document_status' => PaymentDocumentStatus::Approved->value,
+                'allocation_status' => PaymentAllocationState::Unallocated->value,
+                'posting_status' => PaymentPostingStatus::Posted->value,
+                'instrument_status' => PaymentInstrumentStatus::Pending->value,
+                'payment_date' => '2026-06-11',
+                'reference_number' => 'CHQ-8801',
+                'cheque_number' => '8801',
+                'cheque_date' => '2026-06-11',
+                'payee_name' => null,
+                'party_name_snapshot' => 'Ceylon Tea Exporters Ltd.',
+                'total_amount' => '5000.000000',
+                'allocated_amount' => '0.000000',
+                'unapplied_amount' => '5000.000000',
+                'refunded_amount' => '0.000000',
+            ]);
+            $p->save();
+
+            $l = new PaymentLine;
+            $l->forceFill([
+                'tenant_id' => $tenantId,
+                'payment_id' => $p->getKey(),
+                'line_number' => 1,
+                'payment_method_id' => $method->getKey(),
+                'payment_method_code_snapshot' => (string) $method->code,
+                'payment_method_name_snapshot' => (string) $method->name,
+                'payment_method_type_snapshot' => PaymentMethodType::Cheque->value,
+                'requires_reference_snapshot' => true,
+                'requires_instrument_details_snapshot' => true,
+                'reference_number' => 'CHQ-8801',
+                'instrument_direction' => 'issued',
+                'instrument_number' => '8801',
+                'instrument_date' => '2026-06-11',
+                'amount' => '5000.000000',
+                'cleared_amount' => '0.000000',
+                'status' => 'pending',
+            ]);
+            $l->save();
+
+            return [$p, $l];
+        });
+
+        $response = $this->withTenantExecutionContext($tenantId, fn () => $this->getJson("/api/v1/payments/{$payment->id}/lines/{$line->id}/cheque-print/preview?tenant_id={$tenantId}&cheque_template_id={$template->id}"));
+        $response->assertOk();
+        $response->assertJsonPath('data.line.payee_name', 'Ceylon Tea Exporters Ltd.');
+    }
+
+    public function test_payment_seeder_seeds_bank_cheque_templates(): void
+    {
+        $tenantId = $this->tenantId();
+        $this->actingAsSuperAdmin($tenantId);
+
+        $this->seed(PaymentSeeder::class);
+
+        $count = DB::table('cheque_templates')->where('tenant_id', $tenantId)->count();
+        self::assertGreaterThanOrEqual(5, $count);
+
+        $cts = DB::table('cheque_templates')->where('tenant_id', $tenantId)->where('template_name', 'Standard CTS-2010 Cheque')->first();
+        self::assertNotNull($cts);
+        self::assertTrue((bool) $cts->is_default);
+
+        $comBank = DB::table('cheque_templates')->where('tenant_id', $tenantId)->where('template_name', 'Commercial Bank Standard Cheque')->first();
+        self::assertNotNull($comBank);
+        self::assertSame('Commercial Bank of Ceylon', $comBank->bank_name);
     }
 
     private function actingAsSuperAdmin(int $tenantId): UserModel

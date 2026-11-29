@@ -20,6 +20,7 @@ import { Select } from '@/shared/components/Select';
 import { useApi } from '@/shared/hooks/useApi';
 import {
     getChequeExportUrl,
+    listChequePrintLogs,
     listChequeTemplates,
     markChequePrinted,
     previewCheque,
@@ -32,8 +33,13 @@ import {
     type ChequeTemplate,
 } from './chequePrintTypes';
 import { formatBusinessDateTime } from '@/shared/utils/businessDate';
+import { useAuth } from '@/modules/auth/AuthProvider';
+import { hasPaymentPermission, paymentPermissions } from '../paymentPermissions';
 
 export default function ChequePrintPreviewPage() {
+    const auth = useAuth();
+    const canMarkPrinted = hasPaymentPermission(auth, paymentPermissions.chequesPrint);
+    const canUpdateTemplate = hasPaymentPermission(auth, paymentPermissions.templatesUpdate);
     const params = useParams();
     const paymentId = Number(params.paymentId);
     const lineId = Number(params.lineId);
@@ -48,6 +54,11 @@ export default function ChequePrintPreviewPage() {
         (signal) => previewCheque(paymentId, lineId, selectedTemplateId ?? undefined, signal),
         [paymentId, lineId, selectedTemplateId],
         selectedTemplateId !== null,
+    );
+
+    const printLogs = useApi(
+        (signal) => listChequePrintLogs(paymentId, lineId, signal),
+        [paymentId, lineId],
     );
 
     const [adjustedTemplate, setAdjustedTemplate] = useState<ChequeTemplate | null>(null);
@@ -70,6 +81,18 @@ export default function ChequePrintPreviewPage() {
         } as ChequeTemplate);
     }
 
+    function changeOffset(axis: 'x' | 'y', value: string) {
+        if (!activeTemplate) return;
+        const metaKey = axis === 'x' ? 'printer_offset_x_mm' : 'printer_offset_y_mm';
+        setAdjustedTemplate({
+            ...activeTemplate,
+            metadata: {
+                ...activeTemplate.metadata,
+                [metaKey]: value ? Number(value) : null,
+            },
+        } as ChequeTemplate);
+    }
+
     async function saveAlignment() {
         if (!activeTemplate) return;
         setBusy(true);
@@ -82,6 +105,7 @@ export default function ChequePrintPreviewPage() {
 
             await updateChequeTemplate(activeTemplate.id, {
                 ...coordinatePayload,
+                metadata: activeTemplate.metadata,
                 expected_version: activeTemplate.row_version,
             });
 
@@ -102,6 +126,7 @@ export default function ChequePrintPreviewPage() {
         try {
             const log = await markChequePrinted(paymentId, lineId, activeTemplate.id, notes);
             setMessage(`Cheque successfully recorded as printed at ${formatBusinessDateTime(log.printed_at)}.`);
+            printLogs.reload();
         } catch (error) {
             setActionError(toApiError(error));
         } finally {
@@ -133,6 +158,21 @@ export default function ChequePrintPreviewPage() {
                 {message && (
                     <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm font-medium text-emerald-800">
                         {message}
+                    </div>
+                )}
+                {printLogs.data && printLogs.data.length > 0 ? (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 flex items-center justify-between">
+                        <div>
+                            <span className="font-bold">Notice:</span> This cheque has been recorded as printed <strong>{printLogs.data.length} time(s)</strong>.
+                            Last printed on {formatBusinessDateTime(printLogs.data[0].printed_at)} {printLogs.data[0].printed_by_name ? `by ${printLogs.data[0].printed_by_name}` : ''}.
+                        </div>
+                        <span className="rounded bg-amber-200 px-2 py-0.5 text-xs font-semibold uppercase text-amber-800">
+                            Re-print mode
+                        </span>
+                    </div>
+                ) : (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-600">
+                        Status: Cheque has not yet been marked as printed.
                     </div>
                 )}
 
@@ -170,13 +210,15 @@ export default function ChequePrintPreviewPage() {
                         >
                             Print
                         </Button>
-                        <Button
-                            loading={busy}
-                            disabled={!preview.data}
-                            onClick={() => void markPrinted()}
-                        >
-                            Mark printed
-                        </Button>
+                        {canMarkPrinted && (
+                            <Button
+                                loading={busy}
+                                disabled={!preview.data}
+                                onClick={() => void markPrinted()}
+                            >
+                                Mark printed
+                            </Button>
+                        )}
                     </div>
                 </Panel>
             </div>
@@ -245,6 +287,23 @@ export default function ChequePrintPreviewPage() {
                                         />
                                     </div>
                                 ))}
+
+                                <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_160px_160px] sm:items-end rounded-lg p-2 bg-slate-50/80 border border-slate-200">
+                                    <div>
+                                        <div className="text-sm font-semibold text-slate-800">Hardware Printer Offset</div>
+                                        <div className="text-xs text-slate-500">Global shift (X right, Y down) for feed tray hardware margin alignment</div>
+                                    </div>
+                                    <DecimalInput
+                                        label="Offset X (mm)"
+                                        value={String(activeTemplate.metadata?.printer_offset_x_mm ?? '0')}
+                                        onChange={(event) => changeOffset('x', event.target.value)}
+                                    />
+                                    <DecimalInput
+                                        label="Offset Y (mm)"
+                                        value={String(activeTemplate.metadata?.printer_offset_y_mm ?? '0')}
+                                        onChange={(event) => changeOffset('y', event.target.value)}
+                                    />
+                                </div>
                             </div>
                             <div className="mt-5 flex justify-end gap-3 pt-4 border-t border-slate-100">
                                 <Button
@@ -254,13 +313,15 @@ export default function ChequePrintPreviewPage() {
                                 >
                                     Reset to saved
                                 </Button>
-                                <Button
-                                    loading={busy}
-                                    disabled={!adjustedTemplate}
-                                    onClick={() => void saveAlignment()}
-                                >
-                                    Save alignment to template
-                                </Button>
+                                {canUpdateTemplate && (
+                                    <Button
+                                        loading={busy}
+                                        disabled={!adjustedTemplate}
+                                        onClick={() => void saveAlignment()}
+                                    >
+                                        Save alignment to template
+                                    </Button>
+                                )}
                             </div>
                         </Panel>
                     </div>

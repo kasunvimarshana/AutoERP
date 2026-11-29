@@ -128,6 +128,7 @@ export interface PaymentLinePayload {
     external_bank_branch?: string;
     instrument_number?: string;
     instrument_date?: string;
+    payee_name?: string;
     notes?: string;
 }
 

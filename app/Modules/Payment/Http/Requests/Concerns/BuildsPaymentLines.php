@@ -33,6 +33,7 @@ trait BuildsPaymentLines
             'lines.*.external_bank_branch' => ['nullable', 'string', 'max:150'],
             'lines.*.instrument_number' => ['nullable', 'string', 'max:150'],
             'lines.*.instrument_date' => ['nullable', 'date'],
+            'lines.*.payee_name' => ['nullable', 'string', 'max:255'],
             'lines.*.notes' => ['nullable', 'string'],
             'lines.*.cleared_amount' => ['prohibited'],
             'lines.*.status' => ['prohibited'],
@@ -61,6 +62,7 @@ trait BuildsPaymentLines
             metadata: array_filter([
                 'cash_received_amount' => $row['cash_received_amount'] ?? null,
                 'card_brand' => $row['card_brand'] ?? null,
+                'payee_name' => $row['payee_name'] ?? null,
             ], static fn (mixed $value): bool => $value !== null),
         ), $this->input('lines'));
     }

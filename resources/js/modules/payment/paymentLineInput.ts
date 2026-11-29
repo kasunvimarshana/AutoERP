@@ -35,6 +35,7 @@ export function linePayload(line: PaymentLineDraft & { cashReceivedAmount?: stri
         payload.instrument_number = line.metadata.cheque_number?.trim() || undefined;
         payload.instrument_date = line.metadata.cheque_date || undefined;
         payload.external_bank_name = line.metadata.bank_account?.trim() || undefined;
+        payload.payee_name = line.metadata.payee_name?.trim() || undefined;
     }
     if (kind === 'bank_transfer') {
         payload.instrument_number = line.metadata.transfer_reference?.trim() || line.reference.trim() || undefined;

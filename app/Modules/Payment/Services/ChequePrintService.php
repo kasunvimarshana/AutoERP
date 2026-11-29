@@ -41,12 +41,17 @@ final class ChequePrintService
         $formattedDate = $chequeDate instanceof CarbonInterface ? $chequeDate->format($dateFormat) : (string) $chequeDate;
         $amount = (string) $line->amount;
         $metadata = is_array($line->metadata) ? $line->metadata : [];
-        $payeeName = (string) ($metadata['payee_name'] ?? $payment->payee_name);
+        $payeeName = (string) (
+            $metadata['payee_name']
+            ?? $payment->payee_name
+            ?? $payment->party_name_snapshot
+            ?? ''
+        );
 
         $tMeta = is_array($template->metadata) ? $template->metadata : [];
         $prefix = (string) ($tMeta['amount_prefix'] ?? '**');
         $suffix = (string) ($tMeta['amount_suffix'] ?? '**');
-        $currencyCode = (string) ($tMeta['currency_code'] ?? $payment->currency?->code ?? 'LKR');
+        $currencyCode = (string) ($payment->currency?->code ?? $tMeta['currency_code'] ?? 'LKR');
         $decimalPlaces = (int) ($payment->currency?->decimal_places
             ?? ($this->currencies !== null ? $this->currencies->getDecimalPlaces(code: $currencyCode) : null)
             ?? match (strtoupper($currencyCode)) {
@@ -65,13 +70,16 @@ final class ChequePrintService
         $formattedAmount = $prefix.($negative ? '-' : '').$whole.($decimalPlaces > 0 ? '.'.str_pad($fraction, $decimalPlaces, '0') : '').$suffix;
 
         $amountWords = $this->amountInWords->convert($amount, $currencyCode, $decimalPlaces);
+        if (($tMeta['amount_words_case'] ?? 'title') === 'upper') {
+            $amountWords = mb_strtoupper($amountWords);
+        }
         $wordsLine1 = $amountWords;
         $wordsLine2 = '';
         if (mb_strlen($amountWords) > 45) {
             $wrapped = wordwrap($amountWords, 45, "\n");
             $lines = explode("\n", $wrapped, 2);
             $wordsLine1 = $lines[0];
-            $wordsLine2 = $lines[1] ?? '';
+            $wordsLine2 = isset($lines[1]) ? trim(str_replace("\n", ' ', $lines[1])) : '';
         }
 
         $rawDigits = preg_replace('/\D/', '', $formattedDate) ?? '';
@@ -83,6 +91,30 @@ final class ChequePrintService
             'not_negotiable' => 'NOT NEGOTIABLE',
             default => null,
         };
+
+        $signatoryText = isset($tMeta['signatory_text']) && trim((string) $tMeta['signatory_text']) !== ''
+            ? (string) $tMeta['signatory_text']
+            : null;
+        $signatoryX = isset($tMeta['signatory_x_mm']) ? (float) $tMeta['signatory_x_mm'] : null;
+        $signatoryY = isset($tMeta['signatory_y_mm']) ? (float) $tMeta['signatory_y_mm'] : null;
+
+        $printerOffsetX = (float) ($tMeta['printer_offset_x_mm'] ?? 0);
+        $printerOffsetY = (float) ($tMeta['printer_offset_y_mm'] ?? 0);
+
+        $printCount = ChequePrintLog::query()
+            ->where('tenant_id', $payment->tenant_id)
+            ->where('payment_id', $payment->getKey())
+            ->where('payment_line_id', $line->getKey())
+            ->count();
+        $lastPrintedLog = $printCount > 0
+            ? ChequePrintLog::query()
+                ->where('tenant_id', $payment->tenant_id)
+                ->where('payment_id', $payment->getKey())
+                ->where('payment_line_id', $line->getKey())
+                ->with('printedBy')
+                ->latest('printed_at')
+                ->first()
+            : null;
 
         return [
             'payment' => [
@@ -117,6 +149,16 @@ final class ChequePrintService
                 'memo_text' => (string) $payment->payment_number,
                 'external_bank_name' => $line->external_bank_name,
                 'external_bank_branch' => $line->external_bank_branch,
+                'signatory_text' => $signatoryText,
+                'signatory_x_mm' => $signatoryX,
+                'signatory_y_mm' => $signatoryY,
+                'printer_offset_x_mm' => $printerOffsetX,
+                'printer_offset_y_mm' => $printerOffsetY,
+                'print_count' => $printCount,
+                'last_printed_at' => $lastPrintedLog?->printed_at?->toIso8601String(),
+                'last_printed_by' => $lastPrintedLog?->printed_by,
+                'last_printed_by_name' => $lastPrintedLog?->relationLoaded('printedBy') && $lastPrintedLog->printedBy ? (string) ($lastPrintedLog->printedBy->name ?? $lastPrintedLog->printedBy->email ?? '') : null,
+                'is_reprint' => $printCount > 0,
             ],
             'template' => array_merge($template->toArray(), (new ChequeTemplateResource($template))->resolve()),
         ];
@@ -165,7 +207,13 @@ final class ChequePrintService
         }
 
         $metadata = is_array($line->metadata) ? $line->metadata : [];
-        if (trim((string) ($metadata['payee_name'] ?? $payment->payee_name)) === '') {
+        $payeeName = (string) (
+            $metadata['payee_name']
+            ?? $payment->payee_name
+            ?? $payment->party_name_snapshot
+            ?? ''
+        );
+        if (trim($payeeName) === '') {
             throw new InvalidArgumentException('Cheque line requires a payee name.');
         }
         if (trim((string) ($line->instrument_number ?? $payment->cheque_number)) === '') {

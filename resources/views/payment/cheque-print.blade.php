@@ -28,7 +28,7 @@ Phone: +94713525253
             padding: 0;
             background: #f1f5f9;
             color: #000;
-            font-family: {{ $template['font_family'] ?: 'Arial, sans-serif' }};
+            font-family: {{ preg_replace('/[^a-zA-Z0-9\s,\-_\'"]/', '', $template['font_family'] ?? '') ?: 'Arial, sans-serif' }};
             font-size: {{ (float) ($template['font_size'] ?? 12) }}pt;
             line-height: 1.2;
             -webkit-print-color-adjust: exact;
@@ -187,7 +187,7 @@ Phone: +94713525253
     @endif
 
     <div class="cheque-viewport">
-        <div class="cheque-canvas">
+        <div class="cheque-canvas" style="@if(!empty($line['printer_offset_x_mm']) || !empty($line['printer_offset_y_mm'])) transform: translate({{ (float) ($line['printer_offset_x_mm'] ?? 0) }}mm, {{ (float) ($line['printer_offset_y_mm'] ?? 0) }}mm); @endif">
             {{-- Crossing (A/C Payee Only / Not Negotiable) --}}
             @if (($line['crossing_type'] ?? '') !== 'none' && !empty($line['crossing_text']))
                 @php
@@ -273,6 +273,13 @@ Phone: +94713525253
             @if (!empty($template['metadata']['memo_x_mm']) && !empty($template['metadata']['memo_y_mm']))
                 <div class="field" style="left: {{ (float) $template['metadata']['memo_x_mm'] }}mm; top: {{ (float) $template['metadata']['memo_y_mm'] }}mm; font-size: {{ max(8, (float) $template['font_size'] - 3) }}pt;">
                     {{ $line['memo_text'] ?? '' }}
+                </div>
+            @endif
+
+            {{-- Signatory / Company Title (if configured) --}}
+            @if (!empty($line['signatory_text']) && !empty($line['signatory_x_mm']) && !empty($line['signatory_y_mm']))
+                <div class="field" style="left: {{ (float) $line['signatory_x_mm'] }}mm; top: {{ (float) $line['signatory_y_mm'] }}mm; font-size: {{ max(7, (float) $template['font_size'] - 3) }}pt; font-weight: 600;">
+                    {{ $line['signatory_text'] }}
                 </div>
             @endif
         </div>

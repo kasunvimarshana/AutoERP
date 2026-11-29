@@ -41,7 +41,7 @@ final class UpsertChequeTemplateRequest extends TenantScopedRequest
             'cheque_number_x_mm' => ['nullable', 'numeric', 'min:0', 'max:1000'],
             'cheque_number_y_mm' => ['nullable', 'numeric', 'min:0', 'max:1000'],
             'font_size' => array_merge($required, ['numeric', 'between:6,72']),
-            'font_family' => ['nullable', 'string', 'max:255'],
+            'font_family' => ['nullable', 'string', 'max:255', 'regex:/^[a-zA-Z0-9\s,\-_\'\"]+$/'],
             'is_default' => ['nullable', 'boolean'],
             'is_active' => ['nullable', 'boolean'],
             'metadata' => ['nullable', 'array'],
@@ -60,6 +60,12 @@ final class UpsertChequeTemplateRequest extends TenantScopedRequest
             'metadata.currency_code' => ['nullable', 'string', 'max:10'],
             'metadata.memo_x_mm' => ['nullable', 'numeric', 'min:0', 'max:1000'],
             'metadata.memo_y_mm' => ['nullable', 'numeric', 'min:0', 'max:1000'],
+            'metadata.printer_offset_x_mm' => ['nullable', 'numeric', 'between:-100,100'],
+            'metadata.printer_offset_y_mm' => ['nullable', 'numeric', 'between:-100,100'],
+            'metadata.signatory_text' => ['nullable', 'string', 'max:255'],
+            'metadata.signatory_x_mm' => ['nullable', 'numeric', 'min:0', 'max:1000'],
+            'metadata.signatory_y_mm' => ['nullable', 'numeric', 'min:0', 'max:1000'],
+            'metadata.amount_words_case' => ['nullable', 'string', 'in:title,upper'],
         ];
     }
 
@@ -70,7 +76,18 @@ final class UpsertChequeTemplateRequest extends TenantScopedRequest
             $height = $this->filled('page_height_mm') ? (float) $this->input('page_height_mm') : null;
 
             if ($width !== null) {
-                $xFields = ['date_x_mm', 'payee_x_mm', 'amount_x_mm', 'amount_words_x_mm', 'cheque_number_x_mm'];
+                $xFields = [
+                    'date_x_mm',
+                    'payee_x_mm',
+                    'amount_x_mm',
+                    'amount_words_x_mm',
+                    'cheque_number_x_mm',
+                    'metadata.crossing_x_mm',
+                    'metadata.bearer_x_mm',
+                    'metadata.amount_words_line_2_x_mm',
+                    'metadata.memo_x_mm',
+                    'metadata.signatory_x_mm',
+                ];
                 foreach ($xFields as $field) {
                     if ($this->filled($field) && (float) $this->input($field) > $width) {
                         $v->errors()->add($field, sprintf('The %s position cannot exceed the page width (%.2f mm).', $field, $width));
@@ -79,7 +96,18 @@ final class UpsertChequeTemplateRequest extends TenantScopedRequest
             }
 
             if ($height !== null) {
-                $yFields = ['date_y_mm', 'payee_y_mm', 'amount_y_mm', 'amount_words_y_mm', 'cheque_number_y_mm'];
+                $yFields = [
+                    'date_y_mm',
+                    'payee_y_mm',
+                    'amount_y_mm',
+                    'amount_words_y_mm',
+                    'cheque_number_y_mm',
+                    'metadata.crossing_y_mm',
+                    'metadata.bearer_y_mm',
+                    'metadata.amount_words_line_2_y_mm',
+                    'metadata.memo_y_mm',
+                    'metadata.signatory_y_mm',
+                ];
                 foreach ($yFields as $field) {
                     if ($this->filled($field) && (float) $this->input($field) > $height) {
                         $v->errors()->add($field, sprintf('The %s position cannot exceed the page height (%.2f mm).', $field, $height));
