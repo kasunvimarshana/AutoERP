@@ -46,6 +46,35 @@ final class ChequePrintTest extends TestCase
         self::assertSame('11/06/2026', $preview['line']['formatted_cheque_date']);
     }
 
+    public function test_preview_formats_cheque_according_to_currency_precision(): void
+    {
+        // 1. JPY (0 decimals)
+        [$paymentJpy, $lineJpy, $templateJpy] = $this->fixture(
+            PaymentDocumentStatus::Approved,
+            amount: '500.600000',
+            templateMetadata: ['date_format' => 'd/m/Y', 'currency_code' => 'JPY', 'amount_prefix' => '¥', 'amount_suffix' => '***'],
+        );
+
+        $service = app(ChequePrintService::class);
+        $previewJpy = $this->withTenantExecutionContext((int) $paymentJpy->tenant_id, fn () => $service->preview($paymentJpy, $lineJpy, $templateJpy));
+
+        self::assertSame('¥501***', $previewJpy['line']['formatted_amount']);
+        self::assertSame('Five Hundred One Only', $previewJpy['line']['amount_in_words']);
+        self::assertSame('JPY', $previewJpy['line']['currency_code']);
+
+        // 2. KWD (3 decimals)
+        [$paymentKwd, $lineKwd, $templateKwd] = $this->fixture(
+            PaymentDocumentStatus::Approved,
+            amount: '1.250000',
+            templateMetadata: ['date_format' => 'd/m/Y', 'currency_code' => 'KWD', 'amount_prefix' => 'KD ', 'amount_suffix' => ' /-'],
+        );
+
+        $previewKwd = $this->withTenantExecutionContext((int) $paymentKwd->tenant_id, fn () => $service->preview($paymentKwd, $lineKwd, $templateKwd));
+        self::assertSame('KD 1.250 /-', $previewKwd['line']['formatted_amount']);
+        self::assertSame('One and Two Hundred Fifty Fils Only', $previewKwd['line']['amount_in_words']);
+        self::assertSame('KWD', $previewKwd['line']['currency_code']);
+    }
+
     public function test_non_approved_payment_cannot_be_printed(): void
     {
         [$payment, $line, $template] = $this->fixture(PaymentDocumentStatus::Voided);
@@ -78,15 +107,18 @@ final class ChequePrintTest extends TestCase
     }
 
     /**
+     * @param  array<string, mixed>  $templateMetadata
      * @return array{0: Payment, 1: PaymentLine, 2: ChequeTemplate}
      */
     private function fixture(
         PaymentDocumentStatus $documentStatus,
         PaymentPostingStatus $postingStatus = PaymentPostingStatus::NotPosted,
+        string $amount = '12500.000000',
+        array $templateMetadata = ['date_format' => 'd/m/Y'],
     ): array {
         $tenantId = $this->tenantId();
 
-        return $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $documentStatus, $postingStatus): array {
+        return $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $documentStatus, $postingStatus, $amount, $templateMetadata): array {
             $method = PaymentMethod::query()->create([
                 'tenant_id' => $tenantId,
                 'code' => 'CHQ-'.Str::upper(Str::random(6)),
@@ -112,9 +144,9 @@ final class ChequePrintTest extends TestCase
                 'cheque_number' => '1001',
                 'cheque_date' => '2026-06-11',
                 'payee_name' => 'ABC Supplier',
-                'total_amount' => '12500.000000',
+                'total_amount' => $amount,
                 'allocated_amount' => '0.000000',
-                'unapplied_amount' => '12500.000000',
+                'unapplied_amount' => $amount,
                 'refunded_amount' => '0.000000',
             ]);
             $payment->save();
@@ -133,7 +165,7 @@ final class ChequePrintTest extends TestCase
                 'instrument_direction' => 'issued',
                 'instrument_number' => '1001',
                 'instrument_date' => '2026-06-11',
-                'amount' => '12500.000000',
+                'amount' => $amount,
                 'cleared_amount' => '0.000000',
                 'status' => 'pending',
             ]);
@@ -158,7 +190,7 @@ final class ChequePrintTest extends TestCase
                 'font_family' => 'Arial',
                 'is_default' => true,
                 'is_active' => true,
-                'metadata' => ['date_format' => 'd/m/Y'],
+                'metadata' => $templateMetadata,
             ]);
 
             return [$payment, $line, $template];

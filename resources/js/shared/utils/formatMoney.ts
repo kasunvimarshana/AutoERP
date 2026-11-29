@@ -6,27 +6,116 @@
  * Phone: +94713525253
  */
 
-export function formatMoney(value?: string | number | null, currency = 'LKR'): string {
-    const decimal = normalizeDecimal(value, 2, 3);
-    const symbol = currencySymbol(currency);
-    return `${symbol}${symbol.length > 1 ? ' ' : ''}${decimal.sign}${groupInteger(decimal.integer)}.${decimal.fraction}`;
+import { resolveCurrencyDecimalPlaces, type CurrencyLike } from './currency';
+
+/**
+ * Formats a monetary amount according to the currency's decimal precision and conventions.
+ *
+ * @param value Raw monetary decimal string or number
+ * @param currency Currency code string (e.g. 'LKR', 'USD', 'JPY') or CurrencyLike object
+ * @param decimalPlaces Optional explicit decimal places override
+ */
+export function formatMoney(
+    value?: string | number | null,
+    currency: string | CurrencyLike = 'LKR',
+    decimalPlaces?: number,
+): string {
+    const currencyCode = typeof currency === 'object' ? (currency.code ?? 'LKR') : currency;
+    const places = decimalPlaces !== undefined
+        ? Math.max(0, decimalPlaces)
+        : resolveCurrencyDecimalPlaces(currency);
+
+    const decimal = normalizeDecimalWithPlaces(value, places);
+    const symbol = currencySymbol(currencyCode);
+    const fractionPart = places > 0 ? `.${decimal.fraction}` : '';
+
+    return `${symbol}${symbol.length > 1 ? ' ' : ''}${decimal.sign}${groupInteger(decimal.integer)}${fractionPart}`;
 }
 
-function normalizeDecimal(value: string | number | null | undefined, minimumFractionDigits: number, maximumFractionDigits: number) {
+/**
+ * Exact decimal normalization with half-up rounding.
+ */
+function normalizeDecimalWithPlaces(
+    value: string | number | null | undefined,
+    places: number,
+): { sign: string; integer: string; fraction: string } {
     const raw = String(value ?? '0').trim();
     const match = raw.match(/^(-)?(\d+)(?:\.(\d+))?$/);
-    if (!match) return { sign: '', integer: '0', fraction: '00' };
+    if (!match) {
+        return {
+            sign: '',
+            integer: '0',
+            fraction: places > 0 ? '0'.repeat(places) : '',
+        };
+    }
 
-    const fraction = (match[3] ?? '').slice(0, maximumFractionDigits).padEnd(minimumFractionDigits, '0');
-    const trimmed = fraction.length > minimumFractionDigits
-        ? fraction.replace(/0+$/, '').padEnd(minimumFractionDigits, '0')
-        : fraction;
+    const sign = match[1] ? '-' : '';
+    let wholeStr = match[2].replace(/^0+(?=\d)/, '') || '0';
+    const fractionRaw = match[3] ?? '';
+
+    if (places === 0) {
+        if (fractionRaw.length > 0) {
+            const firstDigit = Number(fractionRaw[0]);
+            if (firstDigit >= 5) {
+                wholeStr = incrementIntegerString(wholeStr);
+            }
+        }
+        return {
+            sign: wholeStr === '0' ? '' : sign,
+            integer: wholeStr,
+            fraction: '',
+        };
+    }
+
+    if (fractionRaw.length <= places) {
+        return {
+            sign: wholeStr === '0' && fractionRaw.replace(/0/g, '') === '' ? '' : sign,
+            integer: wholeStr,
+            fraction: fractionRaw.padEnd(places, '0'),
+        };
+    }
+
+    // Fraction has more digits than target places: apply half-up rounding
+    const targetFraction = fractionRaw.slice(0, places);
+    const nextDigit = Number(fractionRaw[places]);
+
+    if (nextDigit >= 5) {
+        const incrementedFraction = incrementIntegerString(targetFraction);
+        if (incrementedFraction.length > places) {
+            // Rollover: e.g. 99 + 1 = 100 with places = 2 -> integer increments by 1
+            wholeStr = incrementIntegerString(wholeStr);
+            return {
+                sign: wholeStr === '0' ? '' : sign,
+                integer: wholeStr,
+                fraction: '0'.repeat(places),
+            };
+        }
+        return {
+            sign: wholeStr === '0' && incrementedFraction.replace(/0/g, '') === '' ? '' : sign,
+            integer: wholeStr,
+            fraction: incrementedFraction.padStart(places, '0'),
+        };
+    }
 
     return {
-        sign: match[1] ? '-' : '',
-        integer: match[2].replace(/^0+(?=\d)/, '') || '0',
-        fraction: trimmed,
+        sign: wholeStr === '0' && targetFraction.replace(/0/g, '') === '' ? '' : sign,
+        integer: wholeStr,
+        fraction: targetFraction,
     };
+}
+
+function incrementIntegerString(str: string): string {
+    const digits = str.split('').map(Number);
+    let carry = 1;
+    for (let i = digits.length - 1; i >= 0 && carry > 0; i--) {
+        const sum = digits[i] + carry;
+        digits[i] = sum % 10;
+        carry = Math.floor(sum / 10);
+    }
+    if (carry > 0) {
+        digits.unshift(carry);
+    }
+    return digits.join('');
 }
 
 function groupInteger(value: string): string {

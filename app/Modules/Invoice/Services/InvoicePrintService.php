@@ -36,6 +36,7 @@ use Modules\Invoice\Models\InvoiceAdjustment;
 use Modules\Invoice\Models\InvoiceDocumentSnapshot;
 use Modules\Invoice\Models\InvoiceLayout;
 use Modules\Invoice\Models\InvoiceLine;
+use Modules\ReferenceData\Contracts\CurrencyDirectoryInterface;
 
 final class InvoicePrintService
 {
@@ -60,6 +61,7 @@ final class InvoicePrintService
         private readonly InvoiceLayoutResolverInterface $layoutResolver,
         private readonly ?TimezoneResolverInterface $timezoneResolver = null,
         private readonly ?InvoiceCustomBladeRenderer $customBladeRenderer = null,
+        private readonly ?CurrencyDirectoryInterface $currencies = null,
     ) {}
 
     /** @return Builder<Invoice> */
@@ -69,6 +71,7 @@ final class InvoicePrintService
             ->with([
                 'tenant',
                 'organizationUnit',
+                'currency',
                 'documentSnapshot',
                 'adjustments',
                 'lines' => static fn ($query) => $query->orderBy('line_number'),
@@ -368,23 +371,33 @@ final class InvoicePrintService
     private function money(mixed $value, array $currency): array
     {
         $raw = $this->decimalString($value);
+        $scale = (int) ($currency['scale'] ?? self::MONEY_SCALE);
 
         return [
             'raw' => $raw,
-            'display' => trim(($currency['prefix'] ?? '').' '.$this->formatDecimal($raw, self::MONEY_SCALE)),
+            'display' => trim(($currency['prefix'] ?? '').' '.$this->formatDecimal($raw, $scale)),
         ];
     }
 
-    /** @return array{code:?string, symbol:?string, prefix:string} */
+    /** @return array{code:?string, symbol:?string, prefix:string, scale:int} */
     private function currency(Invoice $invoice): array
     {
         $symbol = $this->nullableString($invoice->currency_symbol_snapshot);
         $code = $this->nullableString($invoice->currency_code_snapshot);
+        $scale = (int) ($invoice->currency?->decimal_places
+            ?? ($code !== null && $this->currencies !== null ? $this->currencies->getDecimalPlaces(currencyId: $invoice->currency_id, code: $code) : null)
+            ?? match ($code) {
+                'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' => 0,
+                'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 3,
+                'CLF', 'UYW' => 4,
+                default => self::MONEY_SCALE,
+            });
 
         return [
             'code' => $code,
             'symbol' => $symbol,
             'prefix' => $symbol ?? $code ?? '',
+            'scale' => $scale,
         ];
     }
 
@@ -550,14 +563,9 @@ final class InvoicePrintService
             return number_format((float) $decimal, $scale);
         }
 
-        $increment = '0.'.str_repeat('0', $scale).'5';
-        $rounded = bcadd($decimal, str_starts_with($decimal, '-') ? '-'.$increment : $increment, $scale);
-        if (bccomp($rounded, '0', $scale) === 0) {
-            $rounded = '0'.($scale > 0 ? '.'.str_repeat('0', $scale) : '');
-        }
-
-        $negative = str_starts_with($rounded, '-');
-        $absolute = ltrim($rounded, '-');
+        $rounded = $this->math->round($decimal, $scale);
+        $negative = $this->math->isNegative($rounded);
+        $absolute = $negative ? substr($rounded, 1) : $rounded;
         [$whole, $fraction] = array_pad(explode('.', $absolute, 2), 2, '');
         $whole = $whole === '' ? '0' : $whole;
         $whole = preg_replace('/\B(?=(\d{3})+(?!\d))/', ',', $whole) ?? $whole;

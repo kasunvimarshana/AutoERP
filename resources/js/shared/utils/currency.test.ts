@@ -7,7 +7,12 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { findDefaultCurrency, resolveDefaultCurrencyId, type CurrencyLike } from './currency';
+import {
+    findDefaultCurrency,
+    resolveCurrencyDecimalPlaces,
+    resolveDefaultCurrencyId,
+    type CurrencyLike,
+} from './currency';
 
 describe('currency utilities', () => {
     describe('findDefaultCurrency', () => {
@@ -71,6 +76,46 @@ describe('currency utilities', () => {
         it('returns string ID or empty string', () => {
             expect(resolveDefaultCurrencyId([])).toBe('');
             expect(resolveDefaultCurrencyId([{ id: 42, code: 'USD', is_active: true }])).toBe('42');
+        });
+    });
+
+    describe('resolveCurrencyDecimalPlaces', () => {
+        it('resolves zero decimal places for zero-minor-unit currencies like JPY, KRW, VND', () => {
+            expect(resolveCurrencyDecimalPlaces('JPY')).toBe(0);
+            expect(resolveCurrencyDecimalPlaces('KRW')).toBe(0);
+            expect(resolveCurrencyDecimalPlaces('VND')).toBe(0);
+            expect(resolveCurrencyDecimalPlaces('jpy')).toBe(0);
+        });
+
+        it('resolves three decimal places for currencies like KWD, BHD, OMR', () => {
+            expect(resolveCurrencyDecimalPlaces('KWD')).toBe(3);
+            expect(resolveCurrencyDecimalPlaces('BHD')).toBe(3);
+            expect(resolveCurrencyDecimalPlaces('OMR')).toBe(3);
+        });
+
+        it('resolves standard two decimal places for standard currencies like USD, EUR, LKR', () => {
+            expect(resolveCurrencyDecimalPlaces('USD')).toBe(2);
+            expect(resolveCurrencyDecimalPlaces('EUR')).toBe(2);
+            expect(resolveCurrencyDecimalPlaces('LKR')).toBe(2);
+            expect(resolveCurrencyDecimalPlaces('GBP')).toBe(2);
+        });
+
+        it('prioritizes explicit decimal_places property on CurrencyLike object', () => {
+            expect(resolveCurrencyDecimalPlaces({ id: 1, code: 'USD', decimal_places: 4 })).toBe(4);
+            expect(resolveCurrencyDecimalPlaces({ id: 2, code: 'JPY', decimal_places: 0 })).toBe(0);
+            expect(resolveCurrencyDecimalPlaces({ id: 3, code: 'XYZ', decimal_places: 3 })).toBe(3);
+        });
+
+        it('falls back to ISO lookup if CurrencyLike object decimal_places is null or omitted', () => {
+            expect(resolveCurrencyDecimalPlaces({ id: 1, code: 'JPY' })).toBe(0);
+            expect(resolveCurrencyDecimalPlaces({ id: 2, code: 'KWD' })).toBe(3);
+            expect(resolveCurrencyDecimalPlaces({ id: 3, code: 'USD' })).toBe(2);
+        });
+
+        it('falls back to configured fallback for unknown or null currencies', () => {
+            expect(resolveCurrencyDecimalPlaces(null, 2)).toBe(2);
+            expect(resolveCurrencyDecimalPlaces(undefined, 3)).toBe(3);
+            expect(resolveCurrencyDecimalPlaces('UNKNOWN', 2)).toBe(2);
         });
     });
 });

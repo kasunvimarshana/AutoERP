@@ -13,10 +13,12 @@ declare(strict_types=1);
 namespace Modules\Invoice\Services;
 
 use InvalidArgumentException;
+use Modules\Core\Services\DecimalMath;
+use Modules\ReferenceData\Contracts\CurrencyDirectoryInterface;
 
 final class InvoiceAmountInWordsFormatter
 {
-    private const SCALE = 2;
+    private const DEFAULT_SCALE = 2;
 
     /** @var array<int, string> */
     private const SMALL = [
@@ -35,17 +37,25 @@ final class InvoiceAmountInWordsFormatter
     /** @var array<int, string> */
     private const GROUPS = ['', 'Thousand', 'Million', 'Billion', 'Trillion', 'Quadrillion'];
 
-    public function format(mixed $amount, ?string $currencyCode): string
+    public function __construct(
+        private readonly ?DecimalMath $math = null,
+        private readonly ?CurrencyDirectoryInterface $currencies = null,
+    ) {}
+
+    public function format(mixed $amount, ?string $currencyCode, ?int $decimalPlaces = null): string
     {
         $decimal = trim((string) $amount);
         if (preg_match('/^-?\d+(?:\.\d+)?$/D', $decimal) !== 1) {
             throw new InvalidArgumentException('Invoice total must be a plain decimal value.');
         }
 
-        $negativeInput = str_starts_with($decimal, '-');
-        $absoluteInput = ltrim($decimal, '-');
-        $absolute = bcadd($absoluteInput, '0.005', self::SCALE);
-        $negative = $negativeInput && bccomp($absolute, '0', self::SCALE) !== 0;
+        $currency = strtoupper(trim((string) $currencyCode));
+        $scale = $decimalPlaces ?? $this->resolveScale($currency);
+        $math = $this->math ?? new DecimalMath;
+
+        $rounded = $math->round($decimal, $scale);
+        $negative = $math->isNegative($rounded);
+        $absolute = $negative ? substr($rounded, 1) : $rounded;
         [$whole, $fraction] = array_pad(explode('.', $absolute, 2), 2, '');
         $whole = ltrim($whole, '0');
         $whole = $whole === '' ? '0' : $whole;
@@ -53,12 +63,35 @@ final class InvoiceAmountInWordsFormatter
             throw new InvalidArgumentException('Invoice total is too large to format in words.');
         }
 
-        $currency = strtoupper(trim((string) $currencyCode));
         $prefix = $currency === '' ? '' : $currency.' ';
         $words = ($negative ? 'Minus ' : '').$this->wholeNumber($whole);
-        $minor = str_pad(substr($fraction, 0, self::SCALE), self::SCALE, '0');
 
-        return $prefix.$words.' and '.$minor.'/100 Only';
+        if ($scale === 0) {
+            return $prefix.$words.' Only';
+        }
+
+        $minor = str_pad(substr($fraction, 0, $scale), $scale, '0');
+        $denominator = bcpow('10', (string) $scale);
+
+        return $prefix.$words.' and '.$minor.'/'.$denominator.' Only';
+    }
+
+    private function resolveScale(string $currency): int
+    {
+        if ($currency === '') {
+            return self::DEFAULT_SCALE;
+        }
+
+        if ($this->currencies !== null) {
+            return $this->currencies->getDecimalPlaces(code: $currency);
+        }
+
+        return match ($currency) {
+            'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' => 0,
+            'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 3,
+            'CLF', 'UYW' => 4,
+            default => self::DEFAULT_SCALE,
+        };
     }
 
     private function wholeNumber(string $digits): string

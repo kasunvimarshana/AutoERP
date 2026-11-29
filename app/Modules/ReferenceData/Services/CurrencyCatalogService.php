@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Audit\Contracts\AuditRecorderInterface;
 use Modules\Core\Contracts\TenantExecutionContextInterface;
+use Modules\ReferenceData\Contracts\CurrencyDirectoryInterface;
 use Modules\ReferenceData\Models\CurrencyModel;
 
 final class CurrencyCatalogService extends AbstractCatalogService
@@ -24,8 +25,33 @@ final class CurrencyCatalogService extends AbstractCatalogService
     public function __construct(
         AuditRecorderInterface $audit,
         private readonly TenantExecutionContextInterface $executionContext,
+        private readonly ?CurrencyDirectoryInterface $currencies = null,
     ) {
         parent::__construct($audit);
+    }
+
+    public function create(array $data): Model
+    {
+        $model = parent::create($data);
+        $this->currencies?->clearCache();
+
+        return $model;
+    }
+
+    public function update(int $id, int $expectedVersion, array $data): Model
+    {
+        $model = parent::update($id, $expectedVersion, $data);
+        $this->currencies?->clearCache();
+
+        return $model;
+    }
+
+    public function setActive(int $id, int $expectedVersion, bool $isActive): Model
+    {
+        $model = parent::setActive($id, $expectedVersion, $isActive);
+        $this->currencies?->clearCache();
+
+        return $model;
     }
 
     protected function modelClass(): string
@@ -40,11 +66,16 @@ final class CurrencyCatalogService extends AbstractCatalogService
 
     protected function normalizeCreate(array $data): array
     {
+        $code = strtoupper(trim((string) $data['code']));
+        $defaultDecimals = EloquentCurrencyDirectory::ISO_4217_DECIMAL_PLACES[$code] ?? 2;
+
         return [
-            'code' => strtoupper(trim((string) $data['code'])),
+            'code' => $code,
             'name' => trim((string) $data['name']),
             'symbol' => $this->nullableString($data['symbol'] ?? null),
-            'decimal_places' => (int) ($data['decimal_places'] ?? 2),
+            'decimal_places' => isset($data['decimal_places'])
+                ? (int) $data['decimal_places']
+                : $defaultDecimals,
             'is_active' => (bool) ($data['is_active'] ?? true),
         ];
     }
@@ -58,6 +89,9 @@ final class CurrencyCatalogService extends AbstractCatalogService
         }
         if (array_key_exists('symbol', $data)) {
             $attributes['symbol'] = $this->nullableString($data['symbol']);
+        }
+        if (array_key_exists('decimal_places', $data)) {
+            $attributes['decimal_places'] = (int) $data['decimal_places'];
         }
 
         return $attributes;

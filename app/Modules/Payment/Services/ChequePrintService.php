@@ -23,12 +23,14 @@ use Modules\Payment\Models\ChequePrintLog;
 use Modules\Payment\Models\ChequeTemplate;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentLine;
+use Modules\ReferenceData\Contracts\CurrencyDirectoryInterface;
 
 final class ChequePrintService
 {
     public function __construct(
         private readonly DecimalMath $math,
         private readonly AmountInWordsService $amountInWords,
+        private readonly ?CurrencyDirectoryInterface $currencies = null,
     ) {}
 
     public function preview(Payment $payment, PaymentLine $line, ChequeTemplate $template): array
@@ -44,9 +46,25 @@ final class ChequePrintService
         $tMeta = is_array($template->metadata) ? $template->metadata : [];
         $prefix = (string) ($tMeta['amount_prefix'] ?? '**');
         $suffix = (string) ($tMeta['amount_suffix'] ?? '**');
-        $formattedAmount = $prefix.number_format((float) $amount, 2).$suffix;
+        $currencyCode = (string) ($tMeta['currency_code'] ?? $payment->currency?->code ?? 'LKR');
+        $decimalPlaces = (int) ($payment->currency?->decimal_places
+            ?? ($this->currencies !== null ? $this->currencies->getDecimalPlaces(code: $currencyCode) : null)
+            ?? match (strtoupper($currencyCode)) {
+                'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' => 0,
+                'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 3,
+                'CLF', 'UYW' => 4,
+                default => 2,
+            });
 
-        $amountWords = $this->amountInWords->convert($amount);
+        $roundedAmount = $this->math->round($amount, $decimalPlaces);
+        $negative = $this->math->isNegative($roundedAmount);
+        $absolute = $negative ? substr($roundedAmount, 1) : $roundedAmount;
+        [$whole, $fraction] = array_pad(explode('.', $absolute, 2), 2, '');
+        $whole = $whole === '' ? '0' : $whole;
+        $whole = preg_replace('/\B(?=(\d{3})+(?!\d))/', ',', $whole) ?? $whole;
+        $formattedAmount = $prefix.($negative ? '-' : '').$whole.($decimalPlaces > 0 ? '.'.str_pad($fraction, $decimalPlaces, '0') : '').$suffix;
+
+        $amountWords = $this->amountInWords->convert($amount, $currencyCode, $decimalPlaces);
         $wordsLine1 = $amountWords;
         $wordsLine2 = '';
         if (mb_strlen($amountWords) > 45) {
@@ -92,7 +110,7 @@ final class ChequePrintService
                 'cheque_date' => $chequeDate instanceof CarbonInterface ? $chequeDate->toDateString() : $chequeDate,
                 'formatted_cheque_date' => $formattedDate,
                 'date_digits' => $dateDigits,
-                'currency_code' => (string) ($tMeta['currency_code'] ?? 'LKR'),
+                'currency_code' => $currencyCode,
                 'crossing_type' => $crossingType,
                 'crossing_text' => $crossingText,
                 'show_bearer_strike' => (bool) ($tMeta['bearer_strike_through'] ?? true),

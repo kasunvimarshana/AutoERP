@@ -19,7 +19,7 @@ final class UpdateCurrencyRequest extends ManageReferenceDataRequest
         return [
             'expected_version' => ['required', 'integer', 'min:1'],
             'code' => ['prohibited'],
-            'decimal_places' => ['prohibited'],
+            'decimal_places' => ['sometimes', 'integer', 'min:0', 'max:8'],
             'name' => ['sometimes', 'required', 'string', 'max:150'],
             'symbol' => ['sometimes', 'nullable', 'string', 'max:16'],
             'is_active' => ['prohibited'],

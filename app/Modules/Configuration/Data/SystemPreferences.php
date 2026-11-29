@@ -23,6 +23,7 @@ final readonly class SystemPreferences
         public string $dateFormat,
         public string $timeFormat,
         public string $currency,
+        public int $currencyDecimalPlaces,
         public int $sessionTimeoutMinutes,
         public int $passwordExpiryDays,
         public ?string $maintenanceNotice,

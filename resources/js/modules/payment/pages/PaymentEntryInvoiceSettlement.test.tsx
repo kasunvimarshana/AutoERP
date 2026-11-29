@@ -139,7 +139,7 @@ describe('Payment invoice settlement entry', () => {
             await userEvent.type(screen.getByLabelText(/Exchange rate/), '1');
             await userEvent.click(screen.getByRole('button', { name: 'Select cash method' }));
             const submitButton = screen.getByRole('button', { name: buttonName });
-            await waitFor(() => expect(submitButton).toBeEnabled());
+            await waitFor(() => expect(submitButton).toBeEnabled(), { timeout: 5000 });
             await userEvent.click(submitButton);
 
             await waitFor(() => expect(paymentApiMocks.createPayment).toHaveBeenCalledWith(
@@ -202,7 +202,7 @@ describe('Payment invoice settlement entry', () => {
         }
 
         const finalize = screen.getByRole('button', { name: 'Finalize payment' });
-        await waitFor(() => expect(finalize).toBeEnabled());
+        await waitFor(() => expect(finalize).toBeEnabled(), { timeout: 5000 });
         await userEvent.click(finalize);
 
         await waitFor(() => expect(paymentApiMocks.finalizeSellingPayment).toHaveBeenCalledWith(

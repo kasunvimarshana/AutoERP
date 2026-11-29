@@ -169,7 +169,11 @@ final class PaymentReceiptService
         $unapplied = (string) ($payment->unapplied_amount ?? $payment->unappliedBalance?->unapplied_amount ?? '0.000000');
         $wordsText = '';
         try {
-            $wordsText = $this->words->convert((string) $payment->total_amount);
+            $wordsText = $this->words->convert(
+                (string) $payment->total_amount,
+                $curCode,
+                $payment->currency?->decimal_places,
+            );
         } catch (\Throwable) {
             $wordsText = '';
         }

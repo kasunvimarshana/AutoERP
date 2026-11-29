@@ -16,10 +16,12 @@ use BackedEnum;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Modules\Core\Services\DecimalMath;
 use Modules\OrganizationUnit\Contracts\OrganizationUnitLegalProfileReaderInterface;
 use Modules\Purchase\Enums\PurchaseOrderStatus;
 use Modules\Purchase\Models\PurchaseOrder;
 use Modules\Purchase\Models\PurchaseOrderLine;
+use Modules\ReferenceData\Contracts\CurrencyDirectoryInterface;
 use Modules\Supplier\Models\Supplier;
 use Modules\Supplier\Models\SupplierAddress;
 use Modules\Supplier\Models\SupplierContact;
@@ -36,6 +38,8 @@ final class PurchaseOrderPrintService
 
     public function __construct(
         private readonly OrganizationUnitLegalProfileReaderInterface $organizationProfiles,
+        private readonly ?DecimalMath $math = null,
+        private readonly ?CurrencyDirectoryInterface $currencies = null,
     ) {}
 
     /** @return Builder<PurchaseOrder> */
@@ -213,20 +217,33 @@ final class PurchaseOrderPrintService
         ])));
     }
 
-    /** @return array{code:?string,prefix:string} */
+    /** @return array{code:?string,prefix:string,decimal_places:int} */
     private function currency(PurchaseOrder $order): array
     {
         $code = $this->nullableString($order->currency?->code);
         $symbol = $this->nullableString($order->currency?->symbol);
+        $decimalPlaces = (int) ($order->currency?->decimal_places
+            ?? ($code !== null && $this->currencies !== null ? $this->currencies->getDecimalPlaces(code: $code) : null)
+            ?? match ($code) {
+                'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' => 0,
+                'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 3,
+                'CLF', 'UYW' => 4,
+                default => self::MONEY_SCALE,
+            });
 
-        return ['code' => $code, 'prefix' => $symbol ?? $code ?? ''];
+        return [
+            'code' => $code,
+            'prefix' => $symbol ?? $code ?? '',
+            'decimal_places' => $decimalPlaces,
+        ];
     }
 
     /** @return array{raw:string,amount:string,display:string} */
     private function money(mixed $value, array $currency): array
     {
         $raw = $this->nullableString($value) ?? '0.000000';
-        $amount = $this->formatDecimal($raw, self::MONEY_SCALE);
+        $scale = (int) ($currency['decimal_places'] ?? self::MONEY_SCALE);
+        $amount = $this->formatDecimal($raw, $scale);
 
         return [
             'raw' => $raw,
@@ -269,7 +286,20 @@ final class PurchaseOrderPrintService
 
     private function formatDecimal(mixed $value, int $scale): string
     {
-        return number_format((float) ($this->nullableString($value) ?? '0'), $scale, '.', ',');
+        $decimal = $this->nullableString($value) ?? '0.000000';
+        if (preg_match('/^-?\d+(?:\.\d+)?$/', $decimal) !== 1) {
+            return number_format((float) $decimal, $scale, '.', ',');
+        }
+
+        $math = $this->math ?? new DecimalMath;
+        $rounded = $math->round($decimal, $scale);
+        $negative = $math->isNegative($rounded);
+        $absolute = $negative ? substr($rounded, 1) : $rounded;
+        [$whole, $fraction] = array_pad(explode('.', $absolute, 2), 2, '');
+        $whole = $whole === '' ? '0' : $whole;
+        $whole = preg_replace('/\B(?=(\d{3})+(?!\d))/', ',', $whole) ?? $whole;
+
+        return ($negative ? '-' : '').$whole.($scale > 0 ? '.'.str_pad($fraction, $scale, '0') : '');
     }
 
     private function nullableString(mixed $value): ?string

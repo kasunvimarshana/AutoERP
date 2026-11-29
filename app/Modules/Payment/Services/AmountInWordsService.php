@@ -13,9 +13,16 @@ declare(strict_types=1);
 namespace Modules\Payment\Services;
 
 use InvalidArgumentException;
+use Modules\Core\Services\DecimalMath;
+use Modules\ReferenceData\Contracts\CurrencyDirectoryInterface;
 
 final class AmountInWordsService
 {
+    public function __construct(
+        private readonly ?DecimalMath $math = null,
+        private readonly ?CurrencyDirectoryInterface $currencies = null,
+    ) {}
+
     private const SMALL = [
         0 => 'zero',
         1 => 'one',
@@ -52,24 +59,54 @@ final class AmountInWordsService
 
     private const SCALES = ['', 'thousand', 'million', 'billion', 'trillion', 'quadrillion', 'quintillion'];
 
-    public function convert(string $amount): string
+    public function convert(string $amount, ?string $currency = null, ?int $decimalPlaces = null): string
     {
         $normalized = trim(str_replace(',', '', $amount));
-        if (! preg_match('/^\d+(?:\.\d+)?$/', $normalized)) {
-            throw new InvalidArgumentException('Amount must be a non-negative decimal value.');
+        if (! preg_match('/^-?\d+(?:\.\d+)?$/', $normalized)) {
+            throw new InvalidArgumentException('Amount must be a decimal value.');
         }
 
-        [$whole, $fraction] = array_pad(explode('.', $normalized, 2), 2, '');
+        $code = strtoupper(trim((string) $currency));
+        $places = $decimalPlaces ?? ($this->currencies !== null && $code !== ''
+            ? $this->currencies->getDecimalPlaces(code: $code)
+            : match ($code) {
+                'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' => 0,
+                'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 3,
+                'CLF', 'UYW' => 4,
+                default => 2,
+            });
+
+        $math = $this->math ?? new DecimalMath;
+        $rounded = $math->round($normalized, $places);
+        $negative = $math->isNegative($rounded);
+        $absolute = $negative ? substr($rounded, 1) : $rounded;
+
+        [$whole, $fraction] = array_pad(explode('.', $absolute, 2), 2, '');
         $whole = ltrim($whole, '0');
-        $wholeWords = $this->wholeNumberWords($whole === '' ? '0' : $whole);
-        $cents = (int) str_pad(substr($fraction, 0, 2), 2, '0');
-        $words = $wholeWords;
+        $wholeFormatted = ucwords($this->wholeNumberWords($whole === '' ? '0' : $whole), " \t\r\n\f\v-");
+        $prefix = $negative ? 'Minus ' : '';
 
-        if ($cents > 0) {
-            $words .= ' and '.$this->underThousandWords($cents).' cents';
+        if ($places === 0) {
+            return $prefix.$wholeFormatted.' Only';
         }
 
-        return ucwords($words).' Only';
+        $fractionDigits = str_pad(substr($fraction, 0, $places), $places, '0');
+        $minorValue = (int) $fractionDigits;
+
+        if ($minorValue === 0) {
+            return $prefix.$wholeFormatted.' Only';
+        }
+
+        if ($places === 2) {
+            $minorWords = ucwords($this->underThousandWords($minorValue), " \t\r\n\f\v-").' Cents';
+        } elseif ($places === 3 && in_array($code, ['KWD', 'BHD', 'OMR', 'IQD', 'JOD'], true)) {
+            $minorWords = ucwords($this->underThousandWords($minorValue), " \t\r\n\f\v-").' Fils';
+        } else {
+            $denominator = bcpow('10', (string) $places);
+            $minorWords = $fractionDigits.'/'.$denominator;
+        }
+
+        return $prefix.$wholeFormatted.' and '.$minorWords.' Only';
     }
 
     private function wholeNumberWords(string $number): string

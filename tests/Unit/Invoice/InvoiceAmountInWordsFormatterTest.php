@@ -38,6 +38,9 @@ final class InvoiceAmountInWordsFormatterTest extends TestCase
         yield 'half up rounding' => ['1.235000', 'USD', 'USD One and 24/100 Only'];
         yield 'negative' => ['-12.345000', 'USD', 'USD Minus Twelve and 35/100 Only'];
         yield 'no currency' => ['10.010000', null, 'Ten and 01/100 Only'];
+        yield 'zero decimal jpy' => ['500.000000', 'JPY', 'JPY Five Hundred Only'];
+        yield 'zero decimal jpy rounded' => ['500.600000', 'JPY', 'JPY Five Hundred One Only'];
+        yield 'three decimal kwd' => ['1.250000', 'KWD', 'KWD One and 250/1000 Only'];
     }
 
     public function test_it_rejects_non_decimal_input(): void
@@ -46,5 +49,12 @@ final class InvoiceAmountInWordsFormatterTest extends TestCase
         $this->expectExceptionMessage('Invoice total must be a plain decimal value.');
 
         (new InvoiceAmountInWordsFormatter)->format('1e3', 'LKR');
+    }
+
+    public function test_it_respects_explicit_decimal_places(): void
+    {
+        $formatter = new InvoiceAmountInWordsFormatter;
+        self::assertSame('USD Ten and 500/1000 Only', $formatter->format('10.500000', 'USD', 3));
+        self::assertSame('USD Ten Only', $formatter->format('10.490000', 'USD', 0));
     }
 }

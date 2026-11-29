@@ -25,11 +25,11 @@ export const DecimalInput = forwardRef<HTMLInputElement, DecimalInputProps>(func
     ref,
 ) {
     const [focused, setFocused] = useState(false);
-    const [inputValue, setInputValue] = useState(() => formatDecimalInputDisplay(value as string | number | undefined));
+    const [inputValue, setInputValue] = useState(() => formatDecimalInputDisplay(value as string | number | undefined, maxFractionDigits));
 
     useEffect(() => {
-        if (!focused) setInputValue(formatDecimalInputDisplay(value as string | number | undefined));
-    }, [focused, value]);
+        if (!focused) setInputValue(formatDecimalInputDisplay(value as string | number | undefined, maxFractionDigits));
+    }, [focused, value, maxFractionDigits]);
 
     return (
         <Input
@@ -44,7 +44,9 @@ export const DecimalInput = forwardRef<HTMLInputElement, DecimalInputProps>(func
             }}
             onChange={(event) => {
                 let next = normalizeDecimalInput(event.target.value);
-                if (maxFractionDigits !== undefined) {
+                if (maxFractionDigits === 0) {
+                    next = next.split('.')[0] ?? '';
+                } else if (maxFractionDigits !== undefined) {
                     const [integer, fraction] = next.split('.');
                     if (fraction !== undefined) {
                         next = `${integer}.${fraction.slice(0, Math.max(0, maxFractionDigits))}`;
@@ -61,7 +63,7 @@ export const DecimalInput = forwardRef<HTMLInputElement, DecimalInputProps>(func
                     event.target.value = finalized;
                     onChange(event);
                 }
-                setInputValue(formatDecimalInputDisplay(finalized));
+                setInputValue(formatDecimalInputDisplay(finalized, maxFractionDigits));
                 setFocused(false);
                 onBlur?.(event);
             }}

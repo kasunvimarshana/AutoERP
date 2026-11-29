@@ -34,6 +34,8 @@ final class ConfigurationKey
 
     public const LOCALIZATION_CURRENCY = 'localization.currency';
 
+    public const LOCALIZATION_CURRENCY_DECIMAL_PLACES = 'localization.currency_decimal_places';
+
     // Email & Mailer Settings
     public const MAIL_MAILER = 'mail.mailer';
 

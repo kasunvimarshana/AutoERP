@@ -15,6 +15,8 @@ use Modules\Configuration\Constants\ConfigurationScope;
 use Modules\Configuration\Constants\ConfigurationValueType;
 
 return [
+    'default_currency_decimal_places' => 2,
+
     'definitions' => [
         // Branding & Identity
         ConfigurationKey::BRANDING_DISPLAY_NAME => [
@@ -154,6 +156,25 @@ return [
             ],
             'default' => 'USD',
             'options' => ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CNY', 'INR', 'LKR', 'CHF', 'NZD', 'SGD'],
+            'nullable' => false,
+            'sensitive' => false,
+            'runtime_mutable' => true,
+            'inherit_organization_hierarchy' => true,
+        ],
+        ConfigurationKey::LOCALIZATION_CURRENCY_DECIMAL_PLACES => [
+            'label' => 'Default currency decimal precision',
+            'description' => 'Default decimal places used for monetary display and calculations when currency-specific precision is not defined (0 to 8 decimals).',
+            'owner' => 'Configuration',
+            'version' => 1,
+            'type' => ConfigurationValueType::INTEGER,
+            'scopes' => [
+                ConfigurationScope::GLOBAL,
+                ConfigurationScope::TENANT,
+                ConfigurationScope::ORGANIZATION_UNIT,
+            ],
+            'default' => 2,
+            'minimum' => '0',
+            'maximum' => '8',
             'nullable' => false,
             'sensitive' => false,
             'runtime_mutable' => true,

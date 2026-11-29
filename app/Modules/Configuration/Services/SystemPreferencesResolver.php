@@ -33,6 +33,7 @@ final class SystemPreferencesResolver implements SystemPreferencesResolverInterf
         $dateFormat = (string) $this->resolver->value(ConfigurationKey::LOCALIZATION_DATE_FORMAT, $tenantId, $organizationUnitId);
         $timeFormat = (string) $this->resolver->value(ConfigurationKey::LOCALIZATION_TIME_FORMAT, $tenantId, $organizationUnitId);
         $currency = (string) $this->resolver->value(ConfigurationKey::LOCALIZATION_CURRENCY, $tenantId, $organizationUnitId);
+        $currencyDecimalPlaces = (int) ($this->resolver->value(ConfigurationKey::LOCALIZATION_CURRENCY_DECIMAL_PLACES, $tenantId, $organizationUnitId) ?? 2);
         $sessionTimeout = (int) $this->resolver->value(ConfigurationKey::SYSTEM_SESSION_TIMEOUT_MINUTES, $tenantId, $organizationUnitId);
         $passwordExpiry = (int) $this->resolver->value(ConfigurationKey::SYSTEM_PASSWORD_EXPIRY_DAYS, $tenantId, $organizationUnitId);
         $maintenanceNotice = $this->resolver->value(ConfigurationKey::SYSTEM_MAINTENANCE_NOTICE, $tenantId, $organizationUnitId);
@@ -46,6 +47,7 @@ final class SystemPreferencesResolver implements SystemPreferencesResolverInterf
             dateFormat: $dateFormat,
             timeFormat: $timeFormat,
             currency: $currency,
+            currencyDecimalPlaces: $currencyDecimalPlaces,
             sessionTimeoutMinutes: $sessionTimeout,
             passwordExpiryDays: $passwordExpiry,
             maintenanceNotice: $maintenanceNotice !== null ? (string) $maintenanceNotice : null,

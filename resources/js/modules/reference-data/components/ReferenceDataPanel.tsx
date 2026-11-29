@@ -19,6 +19,7 @@ import { Select } from '@/shared/components/Select';
 import { useApi } from '@/shared/hooks/useApi';
 import { useDebounce } from '@/shared/hooks/useDebounce';
 import { businessTimeZoneLabel } from '@/shared/utils/businessDate';
+import { resolveCurrencyDecimalPlaces } from '@/shared/utils/currency';
 import {
     createReferenceRecord,
     listReferenceRecords,
@@ -152,6 +153,7 @@ function ReferenceForm({ catalog, record, submitting, error, onCancel, onSubmit 
     const [code, setCode] = useState(record?.code ?? (catalog === 'timezones' ? record?.name ?? '' : ''));
     const [name, setName] = useState(catalog === 'timezones' ? record?.display_name ?? '' : record?.name ?? '');
     const [extra, setExtra] = useState(extraValue(catalog, record));
+    const [decimalPlaces, setDecimalPlaces] = useState(String(record?.decimal_places ?? (catalog === 'currencies' ? 2 : '')));
 
     return (
         <form className="space-y-4" onSubmit={(event) => {
@@ -166,7 +168,7 @@ function ReferenceForm({ catalog, record, submitting, error, onCancel, onSubmit 
             if (catalog === 'countries') payload.phone_code = extra || null;
             if (catalog === 'currencies') {
                 payload.symbol = extra || null;
-                if (record === null) payload.decimal_places = 2;
+                payload.decimal_places = Math.max(0, Math.min(8, parseInt(decimalPlaces, 10) || 0));
             }
             if (catalog === 'languages') payload.native_name = extra || null;
             void onSubmit(payload);
@@ -178,7 +180,13 @@ function ReferenceForm({ catalog, record, submitting, error, onCancel, onSubmit 
                 disabled={record !== null}
                 required
                 hint={catalog === 'timezones' ? `Example: ${businessTimeZoneLabel()}` : 'Codes become permanent after creation.'}
-                onChange={(event) => setCode(event.target.value)}
+                onChange={(event) => {
+                    const newCode = event.target.value;
+                    setCode(newCode);
+                    if (catalog === 'currencies' && record === null && newCode.trim().length === 3) {
+                        setDecimalPlaces(String(resolveCurrencyDecimalPlaces(newCode.trim())));
+                    }
+                }}
             />
             <Input label={catalog === 'timezones' ? 'Display name' : 'Name'} value={name} required onChange={(event) => setName(event.target.value)} />
             {catalog !== 'timezones' && (
@@ -187,6 +195,19 @@ function ReferenceForm({ catalog, record, submitting, error, onCancel, onSubmit 
                     value={extra}
                     placeholder={catalog === 'countries' ? '+94' : undefined}
                     onChange={(event) => setExtra(event.target.value)}
+                />
+            )}
+            {catalog === 'currencies' && (
+                <Input
+                    label="Decimal precision (places)"
+                    type="number"
+                    min="0"
+                    max="8"
+                    step="1"
+                    value={decimalPlaces}
+                    required
+                    hint="Minor units precision (e.g. 0 for JPY, 2 for USD/LKR, 3 for KWD)."
+                    onChange={(event) => setDecimalPlaces(event.target.value)}
                 />
             )}
             <div className="flex justify-end gap-2">
