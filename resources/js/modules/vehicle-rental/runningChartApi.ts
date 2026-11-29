@@ -18,6 +18,17 @@ export const getChart = (id: number, signal?: AbortSignal) => apiClient.get<ApiR
 export const getNestedChart = (useId: number, chartId: number, signal?: AbortSignal) => apiClient.get<ApiResource<RunningChart>>(`${USE_API}/${useId}/running-charts/${chartId}`, { signal }).then(r => r.data.data);
 export const createChart = (use: { id: number; row_version: number }, facts: ChartFacts, corrects?: number) => apiClient.post<ApiResource<RunningChart>>(`${USE_API}/${use.id}/running-charts`, { ...facts, expected_version: use.row_version, corrects_chart_id: corrects ?? null }).then(r => r.data.data);
 export const createChartDirect = (vehicleUseId: number, expectedVersion: number, facts: ChartFacts, corrects?: number) => apiClient.post<ApiResource<RunningChart>>(CHART_API, { ...facts, vehicle_use_id: vehicleUseId, expected_version: expectedVersion, corrects_chart_id: corrects ?? null }).then(r => r.data.data);
+export const createChartByAgreement = (
+    params: { customerAgreementId?: number; ownerAgreementId?: number; expectedVersion?: number },
+    facts: ChartFacts,
+    corrects?: number
+) => apiClient.post<ApiResource<RunningChart>>(CHART_API, {
+    ...facts,
+    customer_agreement_id: params.customerAgreementId,
+    owner_agreement_id: params.ownerAgreementId,
+    expected_version: params.expectedVersion ?? 1,
+    corrects_chart_id: corrects ?? null,
+}).then(r => r.data.data);
 export const updateChart = (chart: RunningChart, facts: ChartFacts) => apiClient.put<ApiResource<RunningChart>>(`${CHART_API}/${chart.id}`, { ...facts, expected_version: chart.row_version }).then(r => r.data.data);
 export const updateNestedChart = (useId: number, chart: RunningChart, facts: ChartFacts) => apiClient.put<ApiResource<RunningChart>>(`${USE_API}/${useId}/running-charts/${chart.id}`, { ...facts, expected_version: chart.row_version }).then(r => r.data.data);
 export const deleteChart = (chartId: number) => apiClient.delete(`${CHART_API}/${chartId}`).then(r => r.data);

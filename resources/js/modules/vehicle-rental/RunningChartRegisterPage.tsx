@@ -33,8 +33,10 @@ import {
     COUNT_LABELS,
     DISTANCE_LABELS,
     DriverIdentitySource,
+    ENTRY_TYPE_LABELS,
     formatMinutes,
     RunningChartAction,
+    RunningChartEntryType,
     RunningChartStatus,
     type ChartRegisterFilters,
     type ChartRegisterRow,
@@ -76,6 +78,11 @@ export default function RunningChartRegisterPage() {
         const k = new URLSearchParams(window.location.search).get('kind');
         return k === 'customer' || k === 'owner' || k === 'internal' ? k : '';
     });
+    const [entryTypeFilter, setEntryTypeFilter] = useState<RunningChartEntryType | ''>(() => {
+        if (typeof window === 'undefined') return '';
+        const t = new URLSearchParams(window.location.search).get('entry_type');
+        return Object.values(RunningChartEntryType).includes(t as RunningChartEntryType) ? (t as RunningChartEntryType) : '';
+    });
     const [from, setFrom] = useState(() => {
         if (typeof window === 'undefined') return '';
         return new URLSearchParams(window.location.search).get('from') ?? '';
@@ -90,12 +97,16 @@ export default function RunningChartRegisterPage() {
         const searchParam = params.get('search')?.trim();
         const statusParam = params.get('status') ?? params.get('chart_status');
         const kindParam = params.get('kind');
+        const entryTypeParam = params.get('entry_type');
         const fromParam = params.get('from');
         const untilParam = params.get('until');
         const initial: ChartRegisterFilters = {};
         if (searchParam) initial.search = searchParam;
         if (statusParam && Object.values(RunningChartStatus).includes(statusParam as RunningChartStatus)) {
             initial.chart_status = statusParam as RunningChartStatus;
+        }
+        if (entryTypeParam && Object.values(RunningChartEntryType).includes(entryTypeParam as RunningChartEntryType)) {
+            initial.entry_type = entryTypeParam as RunningChartEntryType;
         }
         if (kindParam === 'customer' || kindParam === 'owner' || kindParam === 'internal') {
             initial.kind = kindParam;
@@ -128,6 +139,7 @@ export default function RunningChartRegisterPage() {
         initialOdometer?: string;
         initialStartTime?: string;
         initialDriver?: InitialDriverState;
+        initialEntryType?: RunningChartEntryType;
     } | null>(null);
     const [action, setAction] = useState<{ chart: RunningChart; type: RunningChartAction; use?: VehicleUse } | null>(null);
     const [reason, setReason] = useState('');
@@ -135,6 +147,7 @@ export default function RunningChartRegisterPage() {
 
     // Quick vehicle selection for new running chart creation
     const [recording, setRecording] = useState(false);
+    const [recordingScope, setRecordingScope] = useState<'all' | RunningChartEntryType>('all');
     const [vehicleStatus, setVehicleStatus] = useState<string>(VehicleUseStatus.InCustody);
     const [vehicleSearch, setVehicleSearch] = useState<string>('');
     const [custodyUses, setCustodyUses] = useState<VehicleUse[]>([]);
@@ -161,7 +174,7 @@ export default function RunningChartRegisterPage() {
         setRevision(v => v + 1);
     }
 
-    function syncUrl(nextSearch: string, nextStatus: string, nextFrom: string, nextUntil: string, nextKind: string) {
+    function syncUrl(nextSearch: string, nextStatus: string, nextFrom: string, nextUntil: string, nextKind: string, nextEntryType: string) {
         if (typeof window === 'undefined') return;
         const url = new URL(window.location.href);
         if (nextSearch.trim()) url.searchParams.set('search', nextSearch.trim());
@@ -171,6 +184,8 @@ export default function RunningChartRegisterPage() {
         url.searchParams.delete('chart_status');
         if (nextKind) url.searchParams.set('kind', nextKind);
         else url.searchParams.delete('kind');
+        if (nextEntryType) url.searchParams.set('entry_type', nextEntryType);
+        else url.searchParams.delete('entry_type');
         if (nextFrom) url.searchParams.set('from', nextFrom);
         else url.searchParams.delete('from');
         if (nextUntil) url.searchParams.set('until', nextUntil);
@@ -197,8 +212,9 @@ export default function RunningChartRegisterPage() {
                 from: from ? timestampWithOffset(from) : undefined,
                 until: until ? timestampWithOffset(until) : undefined,
                 ...(kind ? { kind } : {}),
+                ...(entryTypeFilter ? { entry_type: entryTypeFilter } : {}),
             };
-            syncUrl(search, status, from, until, kind);
+            syncUrl(search, status, from, until, kind, entryTypeFilter);
             setLoading(true);
             setError(null);
             setPage(1);
@@ -212,8 +228,8 @@ export default function RunningChartRegisterPage() {
 
     function clearFilters() {
         const needsReload = error !== null || page !== 1 || Object.values(filters).some(value => value !== undefined);
-        setSearch(''); setStatus(''); setKind(''); setFrom(''); setUntil(''); setSelected(null); setHistory(null); setError(null);
-        syncUrl('', '', '', '', '');
+        setSearch(''); setStatus(''); setKind(''); setEntryTypeFilter(''); setFrom(''); setUntil(''); setSelected(null); setHistory(null); setError(null);
+        syncUrl('', '', '', '', '', '');
         if (needsReload) { setLoading(true); setFilters({}); setPage(1); }
     }
 
@@ -268,8 +284,9 @@ export default function RunningChartRegisterPage() {
         }
     }
 
-    async function handleStartRecording() {
+    async function handleStartRecording(scope: 'all' | RunningChartEntryType = 'all') {
         setRecording(true);
+        setRecordingScope(scope);
         setSelectedCustodyId('');
         setVehicleStatus(VehicleUseStatus.InCustody);
         setVehicleSearch('');
@@ -299,14 +316,26 @@ export default function RunningChartRegisterPage() {
                     externalReference: latestDriverChart.driver?.source === DriverIdentitySource.External ? latestDriverChart.driver.reference : undefined,
                 } : undefined;
 
+                const initialEntryType = recordingScope !== 'all'
+                    ? recordingScope
+                    : Boolean(found.customer_agreement && found.owner_agreement)
+                    ? RunningChartEntryType.Combined
+                    : Boolean(found.customer_agreement)
+                    ? RunningChartEntryType.Customer
+                    : RunningChartEntryType.Owner;
+
                 setEditor({
                     use: found,
                     initialOdometer,
                     initialStartTime,
                     initialDriver,
+                    initialEntryType,
                 });
             } catch {
-                setEditor({ use: found });
+                setEditor({
+                    use: found,
+                    initialEntryType: recordingScope !== 'all' ? recordingScope : undefined,
+                });
             } finally {
                 setLoading(false);
             }
@@ -422,7 +451,7 @@ export default function RunningChartRegisterPage() {
                             Reload
                         </Button>
                         {canManage && (
-                            <Button disabled={loading || saving || !!editor || recording} onClick={handleStartRecording}>
+                            <Button disabled={loading || saving || !!editor || recording} onClick={() => void handleStartRecording('all')}>
                                 Record Running Chart
                             </Button>
                         )}
@@ -433,8 +462,74 @@ export default function RunningChartRegisterPage() {
             {recording && (
                 <Panel title="Select vehicle dispatch for new running chart">
                     <div className="space-y-4">
+                        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
+                            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 mr-1">Data-entry option:</span>
+                            <button
+                                type="button"
+                                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                                    recordingScope === 'all'
+                                        ? 'bg-slate-900 text-white'
+                                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                }`}
+                                onClick={() => {
+                                    setRecordingScope('all');
+                                    setSelectedCustodyId('');
+                                }}
+                            >
+                                All Dispatches
+                            </button>
+                            <button
+                                type="button"
+                                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                                    recordingScope === RunningChartEntryType.Combined
+                                        ? 'bg-indigo-600 text-white'
+                                        : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                                }`}
+                                onClick={() => {
+                                    setRecordingScope(RunningChartEntryType.Combined);
+                                    setSelectedCustodyId('');
+                                }}
+                            >
+                                Combined Entry (Customer & Owner)
+                            </button>
+                            <button
+                                type="button"
+                                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                                    recordingScope === RunningChartEntryType.Customer
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                                }`}
+                                onClick={() => {
+                                    setRecordingScope(RunningChartEntryType.Customer);
+                                    setSelectedCustodyId('');
+                                }}
+                            >
+                                Customer-specific Entry
+                            </button>
+                            <button
+                                type="button"
+                                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                                    recordingScope === RunningChartEntryType.Owner
+                                        ? 'bg-purple-600 text-white'
+                                        : 'bg-purple-50 text-purple-700 hover:bg-purple-100'
+                                }`}
+                                onClick={() => {
+                                    setRecordingScope(RunningChartEntryType.Owner);
+                                    setSelectedCustodyId('');
+                                }}
+                            >
+                                Owner-specific Entry
+                            </button>
+                        </div>
+
                         <p className="text-sm text-slate-600">
-                            Choose a vehicle dispatch to record its running chart facts. You can search by plate or filter between in-custody, recently returned, and planned dispatches.
+                            {recordingScope === RunningChartEntryType.Combined
+                                ? 'Recording a combined running chart: single operation recording trip facts that simultaneously satisfy both Customer billing and Owner settlement for subleased vehicles.'
+                                : recordingScope === RunningChartEntryType.Customer
+                                ? 'Recording a Customer-specific running chart: physical usage strictly attributed to customer billing (e.g. customer rental on company fleet, or customer-only charges).'
+                                : recordingScope === RunningChartEntryType.Owner
+                                ? 'Recording an Owner-specific running chart: physical usage strictly attributed to owner lease settlement (e.g. owner vehicle repositioning or maintenance).'
+                                : 'Choose a vehicle dispatch to record its running chart facts. You can search by plate or filter between in-custody, recently returned, and planned dispatches.'}
                         </p>
                         <div className="grid gap-3 sm:grid-cols-2">
                             <Input
@@ -470,27 +565,51 @@ export default function RunningChartRegisterPage() {
                             <p className="text-sm text-slate-500">
                                 No matching vehicle dispatches found. Try adjusting your search query or selecting a different dispatch status.
                             </p>
-                        ) : (
-                            <div className="space-y-3">
-                                <Select
-                                    label="Vehicle dispatch"
-                                    value={selectedCustodyId}
-                                    onChange={e => setSelectedCustodyId(e.target.value ? Number(e.target.value) : '')}
-                                    options={custodyUses.map(u => ({
-                                        value: u.id,
-                                        label: `${u.vehicle.label} · ${u.customer_agreement ? `Customer: ${u.customer_agreement.party_name} (${u.customer_agreement.reference})` : 'Internal Company Use'} [${USE_LABELS[u.status]}]${u.owner_agreement ? ` · Owner: ${u.owner_agreement.party_name}` : ' (Company supply)'}`,
-                                    }))}
-                                />
-                                <div className="flex flex-wrap gap-2">
-                                    <Button disabled={!selectedCustodyId} onClick={handleProceedWithVehicle}>
-                                        Proceed with selected vehicle
-                                    </Button>
-                                    <Button variant="secondary" onClick={() => setRecording(false)}>
-                                        Cancel
-                                    </Button>
+                        ) : (() => {
+                            const matchingUses = custodyUses.filter(u => {
+                                if (recordingScope === RunningChartEntryType.Combined) {
+                                    return Boolean(u.customer_agreement && u.owner_agreement);
+                                }
+                                if (recordingScope === RunningChartEntryType.Customer) {
+                                    return Boolean(u.customer_agreement);
+                                }
+                                if (recordingScope === RunningChartEntryType.Owner) {
+                                    return Boolean(u.owner_agreement);
+                                }
+                                return true;
+                            });
+
+                            if (matchingUses.length === 0) {
+                                return (
+                                    <p className="text-sm text-amber-600 bg-amber-50 border border-amber-200 rounded-lg p-3">
+                                        No dispatches match the selected scope ({ENTRY_TYPE_LABELS[recordingScope as RunningChartEntryType] ?? 'All'}).
+                                        Try selecting "All Dispatches" or another entry option.
+                                    </p>
+                                );
+                            }
+
+                            return (
+                                <div className="space-y-3">
+                                    <Select
+                                        label="Vehicle dispatch"
+                                        value={selectedCustodyId}
+                                        onChange={e => setSelectedCustodyId(e.target.value ? Number(e.target.value) : '')}
+                                        options={matchingUses.map(u => ({
+                                            value: u.id,
+                                            label: `${u.vehicle.label} · ${u.customer_agreement ? `Customer: ${u.customer_agreement.party_name} (${u.customer_agreement.reference})` : 'Internal Company Use'} [${USE_LABELS[u.status]}]${u.owner_agreement ? ` · Owner: ${u.owner_agreement.party_name}` : ' (Company supply)'}`,
+                                        }))}
+                                    />
+                                    <div className="flex flex-wrap gap-2">
+                                        <Button disabled={!selectedCustodyId} onClick={handleProceedWithVehicle}>
+                                            Proceed with selected vehicle
+                                        </Button>
+                                        <Button variant="secondary" onClick={() => setRecording(false)}>
+                                            Cancel
+                                        </Button>
+                                    </div>
                                 </div>
-                            </div>
-                        )}
+                            );
+                        })()}
                     </div>
                 </Panel>
             )}
@@ -503,6 +622,7 @@ export default function RunningChartRegisterPage() {
                     initialOdometer={editor.initialOdometer}
                     initialStartTime={editor.initialStartTime}
                     initialDriver={editor.initialDriver}
+                    initialEntryType={editor.initialEntryType}
                     onSaved={reload}
                     onCancel={() => setEditor(null)}
                 />
@@ -562,7 +682,17 @@ export default function RunningChartRegisterPage() {
                         value={kind}
                         onChange={event => setKind(event.target.value as 'customer' | 'owner' | 'internal' | '')}
                     />
-                    <div className="hidden md:block" />
+                    <Select
+                        label="Entry scope"
+                        options={[
+                            { value: '', label: 'All entry scopes' },
+                            { value: RunningChartEntryType.Combined, label: ENTRY_TYPE_LABELS[RunningChartEntryType.Combined] },
+                            { value: RunningChartEntryType.Customer, label: ENTRY_TYPE_LABELS[RunningChartEntryType.Customer] },
+                            { value: RunningChartEntryType.Owner, label: ENTRY_TYPE_LABELS[RunningChartEntryType.Owner] },
+                        ]}
+                        value={entryTypeFilter}
+                        onChange={event => setEntryTypeFilter(event.target.value as RunningChartEntryType | '')}
+                    />
                     <Input
                         label="Period start (optional)"
                         type="datetime-local"
@@ -622,6 +752,21 @@ export default function RunningChartRegisterPage() {
                                             {row.reference} · {row.vehicle_use.vehicle_label}
                                         </h2>
                                         <StatusBadge status={row.status} />
+                                        {row.entry_type === RunningChartEntryType.Combined && (
+                                            <span className="inline-flex items-center rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700 border border-indigo-200" title="Covers both Customer and Owner billing">
+                                                Combined
+                                            </span>
+                                        )}
+                                        {row.entry_type === RunningChartEntryType.Customer && (
+                                            <span className="inline-flex items-center rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-700 border border-emerald-200" title="Applies strictly to Customer billing">
+                                                Customer
+                                            </span>
+                                        )}
+                                        {row.entry_type === RunningChartEntryType.Owner && (
+                                            <span className="inline-flex items-center rounded-md bg-purple-50 px-2 py-0.5 text-xs font-semibold text-purple-700 border border-purple-200" title="Applies strictly to Owner settlement">
+                                                Owner
+                                            </span>
+                                        )}
                                         {row.status === RunningChartStatus.Draft && (
                                             exceedsReturn ? (
                                                 <span className="inline-flex items-center rounded-md bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-700 border border-rose-200">
@@ -685,6 +830,11 @@ export default function RunningChartRegisterPage() {
                                     {row.normal_ot_minutes !== null && row.normal_ot_minutes > 0 && (
                                         <p className="sm:col-span-2 text-indigo-700 font-medium">
                                             Normal Overtime: {row.normal_ot_minutes} mins ({formatMinutes(row.normal_ot_minutes)})
+                                            {row.entry_type === RunningChartEntryType.Combined && row.calculated_customer_ot_minutes !== null && row.calculated_owner_ot_minutes !== null && (
+                                                <span className="ml-2 text-xs text-slate-600 font-normal">
+                                                    (Customer OT: {row.calculated_customer_ot_minutes}m · Owner OT: {row.calculated_owner_ot_minutes}m)
+                                                </span>
+                                            )}
                                         </p>
                                     )}
                                 </div>
@@ -709,7 +859,7 @@ export default function RunningChartRegisterPage() {
                                         {selected === row.id ? 'Hide details' : 'Review ' + row.reference}
                                     </Button>
 
-                                    {row.customer_agreement?.id && (
+                                    {row.applies_to_customer !== false && row.customer_agreement?.id && (
                                         <Button
                                             type="button"
                                             variant="secondary"
@@ -721,7 +871,7 @@ export default function RunningChartRegisterPage() {
                                         </Button>
                                     )}
 
-                                    {row.owner_agreement !== null && (
+                                    {row.applies_to_owner !== false && row.owner_agreement !== null && (
                                         <Button
                                             type="button"
                                             variant="secondary"

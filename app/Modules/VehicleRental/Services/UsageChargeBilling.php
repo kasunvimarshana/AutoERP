@@ -23,6 +23,7 @@ use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\MileagePolicy;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\UsageChargeComponent;
 use Modules\VehicleRental\Enums\UsageChargePolicy;
@@ -197,6 +198,12 @@ final class UsageChargeBilling
         $field = $kind->value.'_agreement_id';
         if ($chart->vehicleUse->$field === null) {
             throw ValidationException::withMessages(['agreement' => ["This vehicle use has no {$kind->value} agreement."]]);
+        }
+        if ($kind === AgreementKind::Customer && $chart->entry_type === RunningChartEntryType::Owner) {
+            throw ValidationException::withMessages(['chart' => ['This running chart is an owner-specific entry and cannot generate customer usage charges.']]);
+        }
+        if ($kind === AgreementKind::Owner && $chart->entry_type === RunningChartEntryType::Customer) {
+            throw ValidationException::withMessages(['chart' => ['This running chart is a customer-specific entry and cannot generate owner usage charges.']]);
         }
 
         return [$chart, $this->agreements->find($kind, $context, (int) $chart->vehicleUse->$field)];

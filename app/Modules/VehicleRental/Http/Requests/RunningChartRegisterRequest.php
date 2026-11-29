@@ -16,6 +16,7 @@ use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 
 final class RunningChartRegisterRequest extends TenantScopedRequest
@@ -25,7 +26,7 @@ final class RunningChartRegisterRequest extends TenantScopedRequest
         parent::prepareForValidation();
 
         $merges = [];
-        foreach (['search', 'chart_status', 'from', 'until', 'per_page', 'page', 'customer_agreement_id', 'owner_agreement_id', 'vehicle_use_id', 'kind'] as $field) {
+        foreach (['search', 'chart_status', 'from', 'until', 'per_page', 'page', 'customer_agreement_id', 'owner_agreement_id', 'vehicle_use_id', 'kind', 'entry_type'] as $field) {
             if ($this->has($field) && is_string($this->input($field)) && trim($this->input($field)) === '') {
                 $merges[$field] = null;
             }
@@ -41,6 +42,7 @@ final class RunningChartRegisterRequest extends TenantScopedRequest
         return [
             'search' => ['nullable', 'string', 'max:255'],
             'chart_status' => ['nullable', 'string', Rule::enum(RunningChartStatus::class)],
+            'entry_type' => ['nullable', 'string', Rule::enum(RunningChartEntryType::class)],
             'from' => ['nullable', 'string'],
             'until' => ['nullable', 'string'],
             'customer_agreement_id' => ['nullable', 'integer', 'min:1'],

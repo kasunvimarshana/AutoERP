@@ -58,6 +58,7 @@ use Modules\VehicleRental\Enums\BillingFinalizationMode;
 use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\VehicleUseStatus;
 use Modules\VehicleRental\Models\AgreementAdjustment;
@@ -267,6 +268,12 @@ final class TwoStageInvoicingService
             ->where('ends_at', '>=', $cycle->period_from->startOfDay())
             ->with(['vehicleUse.vehicle']);
 
+        if ($cycle->customer_agreement_id !== null) {
+            $query->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
+        } else {
+            $query->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]);
+        }
+
         $charts = $query->orderBy('starts_at')->get();
 
         $finalizedInOtherCycles = BillingCycleChart::query()
@@ -360,6 +367,12 @@ final class TwoStageInvoicingService
                 }
                 if ($chart->status !== RunningChartStatus::Finalized) {
                     throw ValidationException::withMessages(['chart_ids' => ["Running chart {$chart->reference} must be finalized before attaching to a billing cycle."]]);
+                }
+                if ($cycle->customer_agreement_id !== null && $chart->entry_type === RunningChartEntryType::Owner) {
+                    throw ValidationException::withMessages(['chart_ids' => ["Running chart {$chart->reference} is an owner-specific entry and cannot be attached to a customer billing cycle."]]);
+                }
+                if ($cycle->owner_agreement_id !== null && $chart->entry_type === RunningChartEntryType::Customer) {
+                    throw ValidationException::withMessages(['chart_ids' => ["Running chart {$chart->reference} is a customer-specific entry and cannot be attached to an owner billing cycle."]]);
                 }
             }
 
@@ -3633,7 +3646,8 @@ final class TwoStageInvoicingService
         if ($includeCharts) {
             $chartQuery = RunningChart::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
-                ->whereHas('vehicleUse', fn ($q) => $q->where('customer_agreement_id', $agreement->id));
+                ->whereHas('vehicleUse', fn ($q) => $q->where('customer_agreement_id', $agreement->id))
+                ->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
 
             if (! empty($input['running_chart_ids'])) {
                 $chartQuery->whereIn('id', (array) $input['running_chart_ids']);

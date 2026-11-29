@@ -15,7 +15,7 @@ import { QuantityDisplay } from '@/shared/components/QuantityDisplay';
 import { useApi } from '@/shared/hooks/useApi';
 import { humanize } from '@/shared/utils/object';
 import { chartHistory } from './runningChartApi';
-import { AC_LABELS, COUNT_LABELS, DISTANCE_LABELS, DriverIdentitySource } from './runningCharts';
+import { AC_LABELS, COUNT_LABELS, DISTANCE_LABELS, DriverIdentitySource, ENTRY_TYPE_LABELS, RunningChartEntryType } from './runningCharts';
 
 export function RunningChartHistoryPanel({ id }: { id: number }) {
     const [page, setPage] = useState(1);
@@ -28,9 +28,22 @@ export function RunningChartHistoryPanel({ id }: { id: number }) {
                 {history.data.data.length === 0 && <p className="text-sm text-slate-500">No Running Chart history has been recorded.</p>}
                 {history.data.data.map((row) => (
                     <article key={row.version} className="space-y-3 rounded-lg border border-slate-200 p-3">
-                        <div>
-                            <p className="font-medium">Revision {row.version} · {humanize(row.action)}</p>
-                            <p className="text-sm text-slate-600">{row.actor.name} · {formatBusinessDateTime(row.recorded_at)}</p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                                <p className="font-medium">Revision {row.version} · {humanize(row.action)}</p>
+                                <p className="text-sm text-slate-600">{row.actor.name} · {formatBusinessDateTime(row.recorded_at)}</p>
+                            </div>
+                            {row.facts.entry_type && (
+                                <span className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium border ${
+                                    row.facts.entry_type === RunningChartEntryType.Combined
+                                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                        : row.facts.entry_type === RunningChartEntryType.Customer
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-purple-50 text-purple-700 border-purple-200'
+                                }`}>
+                                    {ENTRY_TYPE_LABELS[row.facts.entry_type as RunningChartEntryType] ?? row.facts.entry_type}
+                                </span>
+                            )}
                         </div>
                         {row.reason && <p><span className="font-medium">Reason:</span> {row.reason}</p>}
                         <p>{row.facts.reference} · {formatBusinessDateTime(row.facts.starts_at)} — {formatBusinessDateTime(row.facts.ends_at)}</p>

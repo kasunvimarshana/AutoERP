@@ -23,6 +23,7 @@ use Modules\VehicleRental\Enums\DriverMode;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartAction;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Models\CustomerAgreement;
 use Modules\VehicleRental\Models\OwnerAgreement;
@@ -192,12 +193,20 @@ final class RunningChartReportService
         $startUtc = $start->setTimezone(OperationalFields::UTC);
         $endUtc = $end->setTimezone(OperationalFields::UTC);
 
-        $charts = RunningChart::query()
+        $chartQuery = RunningChart::query()
             ->forTenant($context->tenantId)
             ->whereIn('vehicle_use_id', $useIds)
             ->where('starts_at', '>=', $startUtc->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
             ->where('starts_at', '<=', $endUtc->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
-            ->whereIn('status', [RunningChartStatus::Draft->value, RunningChartStatus::Finalized->value])
+            ->whereIn('status', [RunningChartStatus::Draft->value, RunningChartStatus::Finalized->value]);
+
+        if ($isOwnerSheet) {
+            $chartQuery->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]);
+        } else {
+            $chartQuery->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
+        }
+
+        $charts = $chartQuery
             ->with(['vehicleUse.vehicle', 'vehicleUse.customerAgreement.customer'])
             ->orderBy('starts_at')
             ->get();
@@ -347,6 +356,7 @@ final class RunningChartReportService
                     'garage_km' => $dayGarage > 0 ? number_format($dayGarage, 1, '.', '') : '',
                     'remarks' => $remarks,
                     'driver_name' => $driverName,
+                    'entry_type' => $firstChart->entry_type?->value ?? RunningChartEntryType::Combined->value,
                     'is_active_day' => true,
                     'is_replacement_day' => $isReplacementDay,
                 ];

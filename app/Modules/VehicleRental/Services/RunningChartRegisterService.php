@@ -19,6 +19,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\RunningChartAction;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Models\RunningChart;
 
@@ -29,7 +30,7 @@ final class RunningChartRegisterService
     public function list(AgreementContext $context, array $filters, int $perPage): LengthAwarePaginator
     {
         $this->authorization->assertChart($context, RunningChartAction::Create, false);
-        foreach (['from', 'until', 'chart_status', 'search', 'customer_agreement_id', 'owner_agreement_id', 'vehicle_use_id', 'kind'] as $key) {
+        foreach (['from', 'until', 'chart_status', 'search', 'customer_agreement_id', 'owner_agreement_id', 'vehicle_use_id', 'kind', 'entry_type'] as $key) {
             if (isset($filters[$key]) && is_string($filters[$key]) && trim($filters[$key]) === '') {
                 $filters[$key] = null;
             }
@@ -37,6 +38,7 @@ final class RunningChartRegisterService
         $filters = Validator::make($filters, [
             'search' => ['nullable', 'string', 'max:255'],
             'chart_status' => ['nullable', Rule::enum(RunningChartStatus::class)],
+            'entry_type' => ['nullable', Rule::enum(RunningChartEntryType::class)],
             'from' => ['nullable', 'string'], 'until' => ['nullable', 'string'],
             'customer_agreement_id' => ['nullable', 'integer', 'min:1'],
             'owner_agreement_id' => ['nullable', 'integer', 'min:1'],
@@ -53,16 +55,19 @@ final class RunningChartRegisterService
         return RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
             ->with(['vehicleUse.customerAgreement', 'vehicleUse.ownerAgreement', 'vehicleUse.replacesUse', 'vehicleUse.replacedByUse', 'vehicleUse.vehicle', 'correctsChart', 'correctedByChart'])
             ->when($filters['chart_status'] ?? null, fn ($q, $status) => $q->where('status', $status))
+            ->when($filters['entry_type'] ?? null, fn ($q, $entryType) => $q->where('entry_type', $entryType))
             ->when($from !== null, fn ($q) => $q->where('ends_at', '>', OperationalTime::database($from)))
             ->when($until !== null, fn ($q) => $q->where('starts_at', '<', OperationalTime::database($until)))
             ->when($filters['vehicle_use_id'] ?? null, fn ($q, $useId) => $q->where('vehicle_use_id', (int) $useId))
-            ->when($filters['customer_agreement_id'] ?? null, fn ($q, $custAgId) => $q->whereHas('vehicleUse', fn ($u) => $u->where('customer_agreement_id', (int) $custAgId)))
-            ->when($filters['owner_agreement_id'] ?? null, fn ($q, $ownerAgId) => $q->whereHas('vehicleUse', fn ($u) => $u->where('owner_agreement_id', (int) $ownerAgId)))
+            ->when($filters['customer_agreement_id'] ?? null, fn ($q, $custAgId) => $q->whereHas('vehicleUse', fn ($u) => $u->where('customer_agreement_id', (int) $custAgId))->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]))
+            ->when($filters['owner_agreement_id'] ?? null, fn ($q, $ownerAgId) => $q->whereHas('vehicleUse', fn ($u) => $u->where('owner_agreement_id', (int) $ownerAgId))->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]))
             ->when($filters['kind'] ?? null, function ($q, $kind) {
                 if ($kind === AgreementKind::Owner->value) {
-                    $q->whereHas('vehicleUse', fn ($u) => $u->whereNotNull('owner_agreement_id'));
+                    $q->whereHas('vehicleUse', fn ($u) => $u->whereNotNull('owner_agreement_id'))
+                        ->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]);
                 } elseif ($kind === AgreementKind::Customer->value) {
-                    $q->whereHas('vehicleUse', fn ($u) => $u->whereNotNull('customer_agreement_id'));
+                    $q->whereHas('vehicleUse', fn ($u) => $u->whereNotNull('customer_agreement_id'))
+                        ->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
                 } elseif ($kind === 'internal') {
                     $q->whereHas('vehicleUse', fn ($u) => $u->whereNull('customer_agreement_id'));
                 }

@@ -41,6 +41,7 @@ use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\RentalBasis;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\UsageChargeSource;
 use Modules\VehicleRental\Models\BillingCycle;
@@ -486,9 +487,11 @@ final class RentalBillingDocumentService
                 ->where('ends_at', '>=', $pStart);
 
             if ($isCust) {
-                $chartsQuery->whereHas('vehicleUse', fn ($q) => $q->where('customer_agreement_id', $agrId));
+                $chartsQuery->whereHas('vehicleUse', fn ($q) => $q->where('customer_agreement_id', $agrId))
+                    ->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
             } else {
-                $chartsQuery->whereHas('vehicleUse', fn ($q) => $q->where('owner_agreement_id', $agrId));
+                $chartsQuery->whereHas('vehicleUse', fn ($q) => $q->where('owner_agreement_id', $agrId))
+                    ->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]);
             }
 
             $charts = $chartsQuery->with(['vehicleUse.vehicle'])->get();
@@ -1476,6 +1479,7 @@ final class RentalBillingDocumentService
         $charts = RunningChart::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->whereHas('vehicleUse', fn ($q) => $q->where('customer_agreement_id', $agreement->id))
+            ->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value])
             ->where('starts_at', '<=', $periodEnd)
             ->where('ends_at', '>=', $periodStart)
             ->get();

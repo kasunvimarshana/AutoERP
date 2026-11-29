@@ -20,8 +20,12 @@ use Modules\Hr\Services\EmployeeQueryService;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Constants\RunningChartFields;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\AirConditioningMode;
 use Modules\VehicleRental\Enums\DriverIdentitySource;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
+use Modules\VehicleRental\Enums\VehicleUseStatus;
+use Modules\VehicleRental\Models\VehicleUse;
 
 final class RunningChartValidation
 {
@@ -30,7 +34,7 @@ final class RunningChartValidation
         private readonly RentalCalendar $calendar,
     ) {}
 
-    public function validate(array $input, AgreementContext $context): array
+    public function validate(array $input, AgreementContext $context, ?VehicleUse $use = null): array
     {
         foreach (RunningChartFields::MUTABLE as $field) {
             if ($field === 'starts_at' || $field === 'ends_at') {
@@ -45,6 +49,7 @@ final class RunningChartValidation
 
         $rules = [
             'reference' => ['required', 'string', 'max:'.AgreementFields::REFERENCE_LENGTH],
+            'entry_type' => ['nullable', Rule::enum(RunningChartEntryType::class)],
             'starts_at' => ['required', 'string'],
             'ends_at' => ['required', 'string'],
             'ac_mode' => ['nullable', Rule::enum(AirConditioningMode::class)],
@@ -77,6 +82,54 @@ final class RunningChartValidation
             }
         }
         $this->driverIdentity($data, $context);
+
+        $entryType = null;
+        if (! empty($data['entry_type'])) {
+            $entryType = RunningChartEntryType::tryFrom((string) $data['entry_type']);
+        }
+
+        if ($use !== null) {
+            if ($use->status === VehicleUseStatus::Cancelled) {
+                throw ValidationException::withMessages(['status' => ['Cannot record running chart on a cancelled vehicle dispatch.']]);
+            }
+
+            $use->loadMissing(['customerAgreement', 'ownerAgreement']);
+
+            $hasCustomer = $use->customer_agreement_id !== null;
+            $hasOwner = $use->owner_agreement_id !== null;
+
+            if ($entryType === RunningChartEntryType::Customer && ! $hasCustomer) {
+                throw ValidationException::withMessages(['entry_type' => ['This vehicle assignment has no customer agreement for a customer-specific entry.']]);
+            }
+
+            if ($entryType === RunningChartEntryType::Owner && ! $hasOwner) {
+                throw ValidationException::withMessages(['entry_type' => ['This vehicle assignment has no owner agreement for an owner-specific entry.']]);
+            }
+
+            if ($entryType === null || $entryType === RunningChartEntryType::Combined) {
+                if ($hasCustomer && ! $hasOwner) {
+                    $entryType = RunningChartEntryType::Customer;
+                } elseif ($hasOwner && ! $hasCustomer) {
+                    $entryType = RunningChartEntryType::Owner;
+                } else {
+                    $entryType = RunningChartEntryType::Combined;
+                }
+            }
+
+            if (($entryType === RunningChartEntryType::Customer || $entryType === RunningChartEntryType::Combined)
+                && $use->customerAgreement?->status === AgreementStatus::Draft) {
+                throw ValidationException::withMessages(['entry_type' => ['Activate the customer agreement before recording running charts.']]);
+            }
+
+            if (($entryType === RunningChartEntryType::Owner || $entryType === RunningChartEntryType::Combined)
+                && $use->ownerAgreement?->status === AgreementStatus::Draft) {
+                throw ValidationException::withMessages(['entry_type' => ['Activate the owner agreement before recording running charts.']]);
+            }
+        } elseif ($entryType === null) {
+            $entryType = RunningChartEntryType::Combined;
+        }
+
+        $data['entry_type'] = $entryType->value;
 
         $timezone = $this->calendar->timezone($context);
         $start = OperationalTime::parse($data['starts_at'], 'starts_at')->setTimezone($timezone);

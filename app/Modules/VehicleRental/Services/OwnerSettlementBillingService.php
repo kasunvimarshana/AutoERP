@@ -45,6 +45,7 @@ use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
@@ -450,6 +451,7 @@ final class OwnerSettlementBillingService
             $charts = RunningChart::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->whereHas('vehicleUse', fn ($q) => $q->where('owner_agreement_id', $agreement->id))
+                ->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value])
                 ->where('starts_at', '<=', $periodEnd)
                 ->where('ends_at', '>=', $periodStart)
                 ->where('status', RunningChartStatus::Finalized)

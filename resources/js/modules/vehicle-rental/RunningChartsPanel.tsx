@@ -20,7 +20,7 @@ import { StatusBadge } from '@/shared/components/StatusBadge';
 import { ApiError, toApiError } from '@/shared/api/apiError';
 import type { PaginationMeta } from '@/shared/types/pagination';
 import { VehicleUseStatus, localTimestampValue, type VehicleUse } from './vehicleUse';
-import { AC_LABELS, CHART_ACTION_CONFIRM_LABELS, CHART_PERMISSION, COUNT_LABELS, DISTANCE_LABELS, DriverIdentitySource, formatMinutes, RunningChartAction, RunningChartStatus, type RunningChart } from './runningCharts';
+import { AC_LABELS, CHART_ACTION_CONFIRM_LABELS, CHART_PERMISSION, COUNT_LABELS, DISTANCE_LABELS, DriverIdentitySource, formatMinutes, RunningChartAction, RunningChartEntryType, RunningChartStatus, type RunningChart } from './runningCharts';
 import { exportRunningChartReport, listCharts, transitionChart } from './runningChartApi';
 import { UsageChargePanel } from './UsageChargePanel';
 import { RunningChartEditor } from './RunningChartEditor';
@@ -172,6 +172,19 @@ export function RunningChartsPanel({ use }: { use: VehicleUse }) {
                     <div className="flex flex-wrap items-center gap-2">
                         <p className="font-semibold text-slate-900">{chart.reference}</p>
                         <StatusBadge status={chart.status} />
+                        {chart.entry_type === RunningChartEntryType.Combined ? (
+                            <span className="inline-flex items-center rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700 border border-indigo-200">
+                                Combined (Customer & Owner)
+                            </span>
+                        ) : chart.entry_type === RunningChartEntryType.Customer ? (
+                            <span className="inline-flex items-center rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700 border border-emerald-200">
+                                Customer-specific
+                            </span>
+                        ) : chart.entry_type === RunningChartEntryType.Owner ? (
+                            <span className="inline-flex items-center rounded-md bg-purple-50 px-2 py-0.5 text-xs font-medium text-purple-700 border border-purple-200">
+                                Owner-specific
+                            </span>
+                        ) : null}
                         {chart.status === RunningChartStatus.Draft && (
                             exceedsReturn ? (
                                 <span className="inline-flex items-center rounded-md bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-700 border border-rose-200">

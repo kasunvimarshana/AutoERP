@@ -14,6 +14,7 @@ namespace Modules\VehicleRental\Services;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Validation\ValidationException;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\VehicleUseStatus;
 use Modules\VehicleRental\Models\RunningChart;
@@ -26,7 +27,7 @@ final class OdometerContinuity
 
     private const CHART_OBSERVATIONS = ['starts_at' => 'start_odometer', 'ends_at' => 'end_odometer'];
 
-    public function assertReading(int $tenant, int $vehicle, string $at, ?string $reading): void
+    public function assertReading(int $tenant, int $vehicle, string $at, ?string $reading, ?RunningChartEntryType $entryType = null): void
     {
         if ($reading === null) {
             return;
@@ -36,6 +37,12 @@ final class OdometerContinuity
             ->whereIn('status', [VehicleUseStatus::InCustody->value, VehicleUseStatus::Returned->value]);
         $charts = RunningChart::query()->forTenant($tenant)->where('status', RunningChartStatus::Finalized->value)
             ->whereHas('vehicleUse', fn ($q) => $q->where('vehicle_id', $vehicle)->where('tenant_id', $tenant));
+
+        if ($entryType === RunningChartEntryType::Customer) {
+            $charts->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
+        } elseif ($entryType === RunningChartEntryType::Owner) {
+            $charts->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]);
+        }
 
         foreach (self::CUSTODY_OBSERVATIONS as $timeColumn => $readingColumn) {
             $this->assertConsistent(clone $uses, $timeColumn, $readingColumn, $at, $reading);

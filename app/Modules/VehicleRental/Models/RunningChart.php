@@ -21,6 +21,7 @@ use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Models\HrEmployee;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Enums\DriverIdentitySource;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 
 final class RunningChart extends TenantOwnedModel
@@ -31,6 +32,7 @@ final class RunningChart extends TenantOwnedModel
     {
         return array_merge(parent::casts(), [
             'status' => RunningChartStatus::class,
+            'entry_type' => RunningChartEntryType::class,
             'driver_identity_source' => DriverIdentitySource::class,
             'row_version' => 'integer',
             'vehicle_use_version' => 'integer',
@@ -83,6 +85,33 @@ final class RunningChart extends TenantOwnedModel
     public function totalKm(): ?string
     {
         return $this->start_odometer === null || $this->end_odometer === null ? null : bcsub($this->end_odometer, $this->start_odometer, AgreementFields::DECIMAL_SCALE);
+    }
+
+    public function isCombined(): bool
+    {
+        return $this->entry_type === RunningChartEntryType::Combined;
+    }
+
+    public function isCustomer(): bool
+    {
+        return $this->entry_type === RunningChartEntryType::Customer;
+    }
+
+    public function isOwner(): bool
+    {
+        return $this->entry_type === RunningChartEntryType::Owner;
+    }
+
+    public function appliesToCustomer(): bool
+    {
+        return $this->entry_type !== RunningChartEntryType::Owner
+            && $this->vehicleUse?->customer_agreement_id !== null;
+    }
+
+    public function appliesToOwner(): bool
+    {
+        return $this->entry_type !== RunningChartEntryType::Customer
+            && $this->vehicleUse?->owner_agreement_id !== null;
     }
 
     protected static function booted(): void

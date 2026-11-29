@@ -14,6 +14,7 @@ use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 use Modules\VehicleRental\Constants\AgreementFields;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 
 return new class extends Migration
@@ -28,6 +29,7 @@ return new class extends Migration
             $table->unsignedBigInteger('vehicle_use_version');
             $table->string('reference', AgreementFields::REFERENCE_LENGTH);
             $table->unsignedBigInteger('row_version')->default(AgreementFields::INITIAL_VERSION);
+            $table->string('entry_type', 32)->default(RunningChartEntryType::Combined->value);
             $table->string('status')->default(RunningChartStatus::Draft->value);
             $table->dateTime('starts_at');
             $table->dateTime('ends_at');
@@ -56,6 +58,7 @@ return new class extends Migration
             $table->unique(['tenant_id', 'reference'], 'vrc_reference_uk');
             $table->unique('corrects_chart_id', 'vrc_correction_uk');
             $table->index(['tenant_id', 'vehicle_use_id', 'starts_at'], 'vrc_period_ix');
+            $table->index(['tenant_id', 'entry_type', 'starts_at'], 'vrc_entry_type_ix');
             $table->index(['tenant_id', 'driver_employee_id', 'starts_at', 'ends_at'], 'vrc_driver_employee_period_ix');
             $table->index(['tenant_id', 'driver_identity_source', 'driver_reference_snapshot', 'starts_at', 'ends_at'], 'vrc_driver_external_period_ix');
             $table->foreign(['organization_unit_id', 'tenant_id'], 'vrc_org_fk')->references(['id', 'tenant_id'])->on('organization_units')->restrictOnDelete();

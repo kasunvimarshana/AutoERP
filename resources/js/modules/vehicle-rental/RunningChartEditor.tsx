@@ -28,6 +28,7 @@ import {
     DRIVER_EMPLOYEE_API,
     DriverIdentitySource,
     formatMinutes,
+    RunningChartEntryType,
     type ChartFacts,
     type RunningChart,
 } from './runningCharts';
@@ -63,6 +64,7 @@ export function RunningChartEditor({
     initialDriver,
     initialOdometer,
     initialStartTime,
+    initialEntryType,
     onSaved,
     onCancel,
 }: {
@@ -72,11 +74,31 @@ export function RunningChartEditor({
     initialDriver?: InitialDriverState;
     initialOdometer?: string;
     initialStartTime?: string;
+    initialEntryType?: RunningChartEntryType;
     onSaved: () => void;
     onCancel: () => void;
 }) {
     const custodyStart = use.handed_over_at ? localTimestampValue(use.handed_over_at) : (use.starts_at ? localTimestampValue(use.starts_at) : undefined);
     const custodyEnd = use.returned_at ? localTimestampValue(use.returned_at) : (use.ends_at ? localTimestampValue(use.ends_at) : undefined);
+
+    const hasCustomer = Boolean(use.customer_agreement);
+    const hasOwner = Boolean(use.owner_agreement);
+
+    const [entryType, setEntryType] = useState<RunningChartEntryType>(() => {
+        if (chart?.entry_type) {
+            return chart.entry_type as RunningChartEntryType;
+        }
+        if (initialEntryType) {
+            return initialEntryType;
+        }
+        if (hasCustomer && !hasOwner) {
+            return RunningChartEntryType.Customer;
+        }
+        if (hasOwner && !hasCustomer) {
+            return RunningChartEntryType.Owner;
+        }
+        return RunningChartEntryType.Combined;
+    });
 
     const [reference, setReference] = useState(correction ? '' : chart?.reference ?? '');
     const [start, setStart] = useState(() => {
@@ -127,22 +149,43 @@ export function RunningChartEditor({
     const isWithDriver = use.customer_agreement?.driver_mode === 'with_driver'
         || use.owner_agreement?.driver_mode === 'with_driver';
 
-    const agreementWorkingHours = (use.customer_agreement?.driver_mode === 'with_driver' ? use.customer_agreement.working_hours : null)
-        ?? (use.owner_agreement?.driver_mode === 'with_driver' ? use.owner_agreement.working_hours : null)
-        ?? use.customer_agreement?.working_hours
-        ?? use.customer_agreement?.terms?.working_hours
-        ?? use.owner_agreement?.working_hours
-        ?? use.owner_agreement?.terms?.working_hours
-        ?? null;
+    const getAgreedHoursForType = (type: RunningChartEntryType): string => {
+        let agreed: string | null = null;
+        if (type === RunningChartEntryType.Owner) {
+            agreed = (use.owner_agreement?.driver_mode === 'with_driver' ? use.owner_agreement.working_hours : null)
+                ?? use.owner_agreement?.working_hours
+                ?? use.owner_agreement?.terms?.working_hours
+                ?? null;
+        } else if (type === RunningChartEntryType.Customer) {
+            agreed = (use.customer_agreement?.driver_mode === 'with_driver' ? use.customer_agreement.working_hours : null)
+                ?? use.customer_agreement?.working_hours
+                ?? use.customer_agreement?.terms?.working_hours
+                ?? null;
+        } else {
+            agreed = (use.customer_agreement?.driver_mode === 'with_driver' ? use.customer_agreement.working_hours : null)
+                ?? (use.owner_agreement?.driver_mode === 'with_driver' ? use.owner_agreement.working_hours : null)
+                ?? use.customer_agreement?.working_hours
+                ?? use.customer_agreement?.terms?.working_hours
+                ?? use.owner_agreement?.working_hours
+                ?? use.owner_agreement?.terms?.working_hours
+                ?? null;
+        }
+        const parsed = agreed ? parseFloat(agreed) : NaN;
+        return !isNaN(parsed) && parsed > 0 ? String(parsed) : String(DEFAULT_WORKING_HOURS_BASELINE);
+    };
 
-    const parsedAgreedHours = agreementWorkingHours ? parseFloat(agreementWorkingHours) : NaN;
     const initialBaseline = chart?.agreed_baseline_hours && parseFloat(String(chart.agreed_baseline_hours)) > 0
         ? String(parseFloat(String(chart.agreed_baseline_hours)))
-        : !isNaN(parsedAgreedHours) && parsedAgreedHours > 0
-        ? String(parsedAgreedHours)
-        : String(DEFAULT_WORKING_HOURS_BASELINE);
+        : getAgreedHoursForType(entryType);
 
     const [baselineHours, setBaselineHours] = useState<string>(initialBaseline);
+
+    function handleScopeChange(nextType: RunningChartEntryType) {
+        setEntryType(nextType);
+        const nextAgreed = getAgreedHoursForType(nextType);
+        setBaselineHours(nextAgreed);
+        setIsOtManuallyAdjusted(false);
+    }
 
     const tripDurationMinutes = (() => {
         if (!start || !end) return 0;
@@ -347,6 +390,7 @@ export function RunningChartEditor({
             };
             const facts: ChartFacts = {
                 ...(trimmedReference ? { reference: trimmedReference } : (isReferenceRequired ? { reference: '' } : {})),
+                entry_type: entryType,
                 starts_at: timestampWithOffset(start),
                 ends_at: timestampWithOffset(end),
                 start_odometer: parseDistance(values.start_odometer),
@@ -422,6 +466,88 @@ export function RunningChartEditor({
         <h4 className="font-semibold">{correction ? `Correct ${chart?.reference}` : chart ? 'Edit draft Running Chart' : 'Record Running Chart'}</h4>
         <p>Record actual usage in {operationalTimeZoneLabel()}. Leave unknown observations blank; enter zero only when verified.</p><ErrorAlert error={error} inline />
         <fieldset disabled={saving} className="space-y-4">
+            {hasCustomer && hasOwner ? (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                    <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+                        Entry Scope & Commercial Applicability
+                    </label>
+                    <div className="grid grid-cols-3 gap-2">
+                        <button
+                            type="button"
+                            className={`flex flex-col items-center justify-center p-2.5 rounded-lg border text-center transition ${
+                                entryType === RunningChartEntryType.Combined
+                                    ? 'border-indigo-600 bg-indigo-50 text-indigo-950 font-semibold ring-2 ring-indigo-500'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                            onClick={() => handleScopeChange(RunningChartEntryType.Combined)}
+                        >
+                            <span className="text-xs font-semibold">Combined Entry</span>
+                            <span className="text-[11px] text-slate-500">Customer & Owner</span>
+                        </button>
+                        <button
+                            type="button"
+                            className={`flex flex-col items-center justify-center p-2.5 rounded-lg border text-center transition ${
+                                entryType === RunningChartEntryType.Customer
+                                    ? 'border-emerald-600 bg-emerald-50 text-emerald-950 font-semibold ring-2 ring-emerald-500'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                            onClick={() => handleScopeChange(RunningChartEntryType.Customer)}
+                        >
+                            <span className="text-xs font-semibold">Customer Only</span>
+                            <span className="text-[11px] text-slate-500">Billable to Customer</span>
+                        </button>
+                        <button
+                            type="button"
+                            className={`flex flex-col items-center justify-center p-2.5 rounded-lg border text-center transition ${
+                                entryType === RunningChartEntryType.Owner
+                                    ? 'border-purple-600 bg-purple-50 text-purple-950 font-semibold ring-2 ring-purple-500'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                            onClick={() => handleScopeChange(RunningChartEntryType.Owner)}
+                        >
+                            <span className="text-xs font-semibold">Owner Only</span>
+                            <span className="text-[11px] text-slate-500">Settled with Owner</span>
+                        </button>
+                    </div>
+                    <p className="text-xs text-slate-600">
+                        {entryType === RunningChartEntryType.Combined && (
+                            'Shared physical trip: records usage simultaneously for Customer billing and Owner settlement.'
+                        )}
+                        {entryType === RunningChartEntryType.Customer && (
+                            'Customer-specific entry: will be billed to customer and strictly excluded from Owner settlement.'
+                        )}
+                        {entryType === RunningChartEntryType.Owner && (
+                            'Owner-specific entry (e.g. positioning / garage transit): settled with owner and excluded from Customer billing.'
+                        )}
+                    </p>
+                </div>
+            ) : (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 flex items-center justify-between text-xs text-slate-700">
+                    <div>
+                        <span className="font-semibold text-slate-900">
+                            {hasCustomer
+                                ? 'Customer Entry'
+                                : hasOwner
+                                ? 'Owner Entry'
+                                : 'Internal Fleet Entry'}
+                        </span>
+                        <span className="text-slate-500 ml-1.5">
+                            {hasCustomer
+                                ? `(Company fleet vehicle: ${use.customer_agreement?.party_name ?? 'Customer'})`
+                                : hasOwner
+                                ? `(Vehicle in owner custody: ${use.owner_agreement?.party_name ?? 'Owner'})`
+                                : '(Internal company fleet operations)'}
+                        </span>
+                    </div>
+                    <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-slate-200 text-slate-800">
+                        {hasCustomer
+                            ? 'Customer-specific'
+                            : hasOwner
+                            ? 'Owner-specific'
+                            : 'Internal fleet'}
+                    </span>
+                </div>
+            )}
             <Input label="Chart reference" required={isReferenceRequired} value={reference} onChange={e => setReference(e.target.value)} error={error?.fields.reference?.[0]} hint={!isReferenceRequired ? 'Leave blank to automatically generate a unique chart reference' : undefined} />
             <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
