@@ -36,6 +36,8 @@ final class FinanceSeederTest extends TestCase
 
     private const ACCOUNT_CUSTOMER_ADVANCE = '2300';
 
+    private const ACCOUNT_PURCHASE_EXPENSE = '5100';
+
     public function test_default_posting_profiles_are_seeded_for_the_protected_root_organization_unit(): void
     {
         $tenantId = $this->createTenant('AUTOERP');
@@ -56,6 +58,7 @@ final class FinanceSeederTest extends TestCase
             FinancePostingProfileCode::CustomerAdvance->value,
             FinancePostingProfileCode::SupplierAdvance->value,
             FinancePostingProfileCode::RentalDeposit->value,
+            FinancePostingProfileCode::SupplierRentalInvoice->value,
         ] as $profileCode) {
             $this->assertDatabaseHas('finance_posting_profiles', [
                 'tenant_id' => $tenantId,
@@ -79,6 +82,7 @@ final class FinanceSeederTest extends TestCase
         $this->assertActiveAssignment($tenantId, $organizationUnitId, FinanceAccountRoleCode::Payable->value, self::ACCOUNT_PAYABLE);
         $this->assertActiveAssignment($tenantId, $organizationUnitId, FinanceAccountRoleCode::SupplierAdvance->value, self::ACCOUNT_SUPPLIER_ADVANCE);
         $this->assertActiveAssignment($tenantId, $organizationUnitId, FinanceAccountRoleCode::CustomerAdvance->value, self::ACCOUNT_CUSTOMER_ADVANCE);
+        $this->assertActiveAssignment($tenantId, $organizationUnitId, FinanceAccountRoleCode::RentalExpense->value, self::ACCOUNT_PURCHASE_EXPENSE);
 
         foreach ([
             FinanceAccountRoleCode::CustomerDeposit->value => FinanceSystemAccountCode::CUSTOMER_SECURITY_DEPOSIT,
@@ -143,6 +147,12 @@ final class FinanceSeederTest extends TestCase
             FinancePostingProfileCode::PurchaseInvoice->value => [
                 FinanceAccountRoleCode::Expense->value,
                 FinanceAccountRoleCode::GoodsReceivedNotInvoiced->value,
+                FinanceAccountRoleCode::Payable->value,
+                FinanceAccountRoleCode::TaxReceivable->value,
+                FinanceAccountRoleCode::WithholdingPayable->value,
+            ],
+            FinancePostingProfileCode::SupplierRentalInvoice->value => [
+                FinanceAccountRoleCode::RentalExpense->value,
                 FinanceAccountRoleCode::Payable->value,
                 FinanceAccountRoleCode::TaxReceivable->value,
                 FinanceAccountRoleCode::WithholdingPayable->value,
