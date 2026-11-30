@@ -22,13 +22,27 @@ final class OwnerSettlementBillRequest extends TenantScopedRequest
     {
         return [
             'owner_agreement_id' => ['required', 'integer', 'min:1'],
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
-            'start_date' => ['required', 'date'],
-            'end_date' => ['required', 'date', 'after_or_equal:start_date'],
-            'invoice_date' => ['sometimes', 'date'],
-            'due_date' => ['nullable', 'date', 'after_or_equal:invoice_date'],
-            'wht_rate' => ['sometimes', 'numeric', 'min:0', 'max:100'],
-            'exchange_rate' => ['sometimes', 'numeric', 'gt:0'],
+            'expected_version' => ['required_with:line_overrides', 'integer', 'min:1'],
+            'start_date' => ['required', 'date_format:Y-m-d'],
+            'end_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:start_date'],
+            'invoice_date' => ['sometimes', 'date_format:Y-m-d'],
+            'due_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:invoice_date'],
+            'wht_rate' => ['sometimes', 'decimal:0,6', 'min:0', 'max:100'],
+            'exchange_rate' => ['sometimes', 'decimal:0,6', 'gt:0'],
+            'preview_token' => ['required_with:line_overrides', 'string', 'regex:/\A[a-f0-9]{64}\z/'],
+            ...self::lineOverrideRules(),
+        ];
+    }
+
+    public static function lineOverrideRules(): array
+    {
+        return [
+            'line_overrides' => ['sometimes', 'array', 'max:100'],
+            'line_overrides.*' => ['required', 'array:line_number,original_key,amount,reason'],
+            'line_overrides.*.line_number' => ['required', 'integer', 'min:1', 'distinct'],
+            'line_overrides.*.original_key' => ['required', 'string', 'regex:/\A[a-f0-9]{64}\z/'],
+            'line_overrides.*.amount' => ['required', 'decimal:0,6', 'regex:/\A\d{1,14}(?:\.\d{1,6})?\z/'],
+            'line_overrides.*.reason' => ['required', 'string', 'max:255'],
         ];
     }
 

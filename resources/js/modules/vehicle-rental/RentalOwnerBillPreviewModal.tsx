@@ -263,7 +263,7 @@ export function RentalOwnerBillPreviewModal({
                                 <div className="text-xs text-slate-500 max-w-sm space-y-1">
                                     <div className="font-semibold text-slate-700">Statutory & Reconciliation Policy</div>
                                     <p>
-                                        Under Inland Revenue Act statutory regulations, {preview.wht_rate}% Withholding Tax is deducted directly from gross lease rent. Fleet maintenance chargebacks are capped at non-taxable net capacity.
+                                        Withholding is calculated at {preview.wht_rate}% of gross payable. Confirmed deductions are limited by the remaining amount.
                                     </p>
                                 </div>
 

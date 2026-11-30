@@ -379,7 +379,15 @@ export function RentalBillingDocumentDetailModal({
                                         return (
                                             <tr key={line.id || idx} className="hover:bg-slate-50/50">
                                                 <td className="py-2 px-3 text-center text-slate-400">{line.line_number}</td>
-                                                <td className="py-2 px-3 font-medium text-slate-900">{line.description}</td>
+                                                <td className="py-2 px-3 font-medium text-slate-900">
+                                                    {line.description}
+                                                    {line.formula && <p className="mt-1 text-xs text-slate-600">{line.formula}</p>}
+                                                    {line.override_reason && (
+                                                        <p className="mt-1 text-xs text-slate-600">
+                                                            Calculated amount {line.generated_amount}. Changed because {line.override_reason}
+                                                        </p>
+                                                    )}
+                                                </td>
                                                 <td className="py-2 px-3 text-right font-mono">{line.quantity}</td>
                                                 <td className="py-2 px-3 text-right font-mono"><MoneyDisplay value={line.unit_price} /></td>
                                                 {hasLineDiscounts && (

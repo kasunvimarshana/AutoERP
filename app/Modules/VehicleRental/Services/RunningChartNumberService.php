@@ -12,9 +12,9 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
-use Illuminate\Support\Facades\DB;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Models\RunningChart;
 use RuntimeException;
 
 final class RunningChartNumberService
@@ -54,8 +54,8 @@ final class RunningChartNumberService
 
             $candidate = (string) $result->valueOrFail()['generated_number'];
 
-            $exists = DB::table('vehicle_rental_running_charts')
-                ->where('tenant_id', $context->tenantId)
+            $exists = RunningChart::query()
+                ->forTenant($context->tenantId)
                 ->where('reference', $candidate)
                 ->exists();
 

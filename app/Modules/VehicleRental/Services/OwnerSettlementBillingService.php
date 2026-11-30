@@ -14,7 +14,9 @@ namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Finance\Enums\FinanceAccountRoleCode;
@@ -35,12 +37,14 @@ use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceCreationService;
-use Modules\Invoice\Services\TaxedSourceInvoiceFactory;
-use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
+use Modules\VehicleRental\Enums\AgreementStatus;
+use Modules\VehicleRental\Enums\BaseChargeSource;
+use Modules\VehicleRental\Enums\BaseRentPolicy;
+use Modules\VehicleRental\Enums\BillingCycleItemType;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
@@ -49,6 +53,7 @@ use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
+use Modules\VehicleRental\Enums\UsageChargeSource;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
 use Modules\VehicleRental\Models\BillingCycle;
@@ -64,11 +69,16 @@ final class OwnerSettlementBillingService
 {
     private const WHOLE_CHARGE = '1.000000';
 
+    public const SOURCE_TYPE = 'vehicle_rental_owner_settlement';
+
+    public const CHART_SOURCE_TYPE = 'vehicle_rental_owner_settlement_chart';
+
     public function __construct(
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
-        private readonly TaxedSourceInvoiceFactory $invoiceFactory,
         private readonly InvoiceCreationService $invoiceService,
+        private readonly RentalCalendar $calendar,
+        private readonly BaseRentPreview $baseRentPreview,
     ) {}
 
     public function generateOwnerSettlementBill(
@@ -84,8 +94,9 @@ final class OwnerSettlementBillingService
             throw ValidationException::withMessages(['dates' => ['Specify both start date and end date for the owner settlement bill.']]);
         }
 
-        $start = CarbonImmutable::parse($startDate)->startOfDay();
-        $end = CarbonImmutable::parse($endDate)->endOfDay();
+        $timezone = $this->calendar->timezone($context);
+        $start = CarbonImmutable::parse($startDate, $timezone)->startOfDay();
+        $end = CarbonImmutable::parse($endDate, $timezone)->endOfDay();
         if ($end->lessThan($start)) {
             throw ValidationException::withMessages(['end_date' => ['End date must be on or after start date.']]);
         }
@@ -93,7 +104,7 @@ final class OwnerSettlementBillingService
         return DB::transaction(function () use ($context, $ownerAgreementId, $input, $startDate, $start, $end): Invoice {
             $agreement = OwnerAgreement::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
-                ->with(['party', 'vehicle.make', 'vehicle.model'])
+                ->with(['party', 'vehicle.make', 'vehicle.model', 'currency'])
                 ->lockForUpdate()
                 ->findOrFail($ownerAgreementId);
 
@@ -107,7 +118,7 @@ final class OwnerSettlementBillingService
                 ->where('organization_unit_id', $context->organizationUnitId)
                 ->whereNotIn('status', [InvoiceStatus::Cancelled->value, InvoiceStatus::Void->value, InvoiceStatus::Reversed->value])
                 ->whereHas('sources', fn ($sq) => $sq
-                    ->where('source_type', 'vehicle_rental_owner_settlement')
+                    ->where('source_type', self::SOURCE_TYPE)
                     ->where('source_id', $agreement->id)
                 )
                 ->with(['sources', 'lines', 'documentSnapshot'])
@@ -152,24 +163,28 @@ final class OwnerSettlementBillingService
                 }
             }
 
-            $whtRate = isset($input['wht_rate']) && is_numeric($input['wht_rate'])
-                ? (string) $input['wht_rate']
-                : '0.000000';
+            $whtRate = $this->math->normalize((string) ($input['wht_rate'] ?? '0'));
 
-            $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $context, lockExpenseAllocations: true);
+            $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $context, lockExpenseAllocations: true, lineOverrides: $input['line_overrides'] ?? []);
 
+            if (isset($input['preview_token']) && ! hash_equals($this->previewToken($agreement, $start, $end, $facts), $input['preview_token'])) {
+                throw new ConflictHttpException('The settlement calculation changed. Refresh the preview before creating a bill.');
+            }
+            if ($this->math->isPositive($facts['unapplied_deductions'])) {
+                throw ValidationException::withMessages(['settlement' => ['Confirmed deductions exceed the amount available after withholding. Review the deduction records before creating the bill.']]);
+            }
             if ($this->math->compare($facts['gross_payable'], '0.000000') <= 0) {
                 throw ValidationException::withMessages(['settlement' => ['No payable rental charges found for the specified settlement period.']]);
             }
 
-            $invoiceDate = (string) ($input['invoice_date'] ?? now()->toDateString());
+            $invoiceDate = (string) ($input['invoice_date'] ?? $this->calendar->today($context)->toDateString());
             $dueDate = ! empty($input['due_date']) ? (string) $input['due_date'] : null;
             if ($dueDate !== null && $dueDate < $invoiceDate) {
                 throw ValidationException::withMessages(['due_date' => ['Due date must be on or after invoice date.']]);
             }
             $exchangeRate = (string) ($input['exchange_rate'] ?? '1.000000');
 
-            $sourceType = 'vehicle_rental_owner_settlement';
+            $sourceType = self::SOURCE_TYPE;
             $sourceId = (int) $agreement->id;
             $vehicleNo = $agreement->vehicle?->registration_number ?? $agreement->vehicle?->vehicle_number ?? 'Fleet Vehicle';
             $description = 'Lessor Settlement · '.$agreement->reference.' · '.$vehicleNo.' ('.$start->format('d/m/Y').' To '.$end->format('d/m/Y').')';
@@ -278,6 +293,13 @@ final class OwnerSettlementBillingService
                         sourceSubtotal: $grossPayable,
                         sourceGrandTotal: $netPayable,
                     ),
+                    ...$facts['charts']->map(fn (RunningChart $chart): InvoiceSourceData => new InvoiceSourceData(
+                        tenantId: $context->tenantId,
+                        organizationUnitId: $context->organizationUnitId,
+                        sourceType: self::CHART_SOURCE_TYPE,
+                        sourceId: $chart->id,
+                        sourceDocumentNumber: $chart->reference,
+                    ))->all(),
                 ],
                 sourceLines: $facts['source_lines'],
                 purchaserReferenceFields: $referenceFields,
@@ -328,18 +350,27 @@ final class OwnerSettlementBillingService
         });
     }
 
-    public function calculateOwnerSettlementFacts(
+    private function calculateOwnerSettlementFacts(
         OwnerAgreement $agreement,
         CarbonImmutable $start,
         CarbonImmutable $end,
         string $whtRate,
         AgreementContext $context,
         bool $lockExpenseAllocations = false,
+        array $lineOverrides = [],
     ): array {
         $startDate = $start->toDateString();
         $endDate = $end->toDateString();
-        $sourceType = 'vehicle_rental_owner_settlement';
+        $coverageEnd = $this->calendar->coverageEnd($agreement, $context);
+        if ($agreement->status === AgreementStatus::Draft || $startDate < $agreement->starts_on->toDateString()
+            || ($coverageEnd !== null && $endDate > $coverageEnd)) {
+            throw ValidationException::withMessages(['start_date' => ['Select a settlement period fully covered by an active or closed owner agreement.']]);
+        }
+        $sourceType = self::SOURCE_TYPE;
         $sourceId = (int) $agreement->id;
+        // Source allocations are grouped by agreement and line identity. A later
+        // settlement month must have its own set of itemized source lines.
+        $periodLineBase = (int) $start->format('Ym') * 1_000_000;
         $vehicleNo = $agreement->vehicle?->registration_number ?? $agreement->vehicle?->vehicle_number ?? 'Fleet Vehicle';
         $daysInPeriod = (int) $start->startOfDay()->diffInDays($end->startOfDay()) + 1;
 
@@ -350,6 +381,7 @@ final class OwnerSettlementBillingService
             ->whereNull('voided_at')
             ->where('period_from', '<=', $endDate)
             ->where('period_until', '>=', $startDate)
+            ->orderBy('id')
             ->get();
 
         $basePayable = '0.000000';
@@ -364,7 +396,19 @@ final class OwnerSettlementBillingService
             ->whereNull('voided_at')
             ->where('period_from', '<=', $endDate)
             ->where('period_until', '>=', $startDate)
+            ->orderBy('id')
             ->get();
+
+        foreach ([BaseChargeSource::Owner->value => $baseCharges, UsageChargeSource::Owner->value => $usageCharges] as $type => $charges) {
+            if ($charges->contains(fn ($charge): bool => $charge->period_from < $startDate || $charge->period_until > $endDate)) {
+                throw ValidationException::withMessages(['settlement' => ['An existing assessed charge crosses the settlement boundary. Select a period that covers the entire charge.']]);
+            }
+            if ($charges->isNotEmpty() && $this->liveInvoices($context)
+                ->whereHas('sources', fn (Builder $source) => $source->where('source_type', $type)->whereIn('source_id', $charges->modelKeys()))
+                ->exists()) {
+                throw ValidationException::withMessages(['settlement' => ['A live Owner bill already covers an assessed charge for the selected period. Review existing bills before generating a settlement.']]);
+            }
+        }
 
         $usagePayable = '0.000000';
         foreach ($usageCharges as $charge) {
@@ -372,42 +416,68 @@ final class OwnerSettlementBillingService
         }
 
         // Also check unbilled owner BillingCycles if no owner base charges exist
-        $unbilledOwnerCycles = collect();
+        $overlappingCycles = BillingCycle::query()
+            ->forContext($context->tenantId, $context->organizationUnitId)
+            ->where('owner_agreement_id', $agreement->id)
+            ->where('period_from', '<=', $endDate)
+            ->where('period_until', '>=', $startDate)
+            ->where('status', '!=', BillingCycleStatus::Cancelled)
+            ->with('items')
+            ->orderBy('id')
+            ->when($lockExpenseAllocations, fn (Builder $query) => $query->lockForUpdate())
+            ->get();
+        if ($overlappingCycles->contains(fn (BillingCycle $cycle): bool => $cycle->initial_invoice_id !== null
+            || $cycle->final_invoice_id !== null || $cycle->supplementary_invoice_id !== null
+            || $cycle->status === BillingCycleStatus::Finalized)) {
+            throw ValidationException::withMessages(['settlement' => ['An Owner billing cycle has already recorded billing for this period. Review its documents first.']]);
+        }
+        if ($overlappingCycles->contains(fn (BillingCycle $cycle): bool => $cycle->period_from->toDateString() < $startDate
+            || $cycle->period_until->toDateString() > $endDate)) {
+            throw ValidationException::withMessages(['settlement' => ['Select a settlement period that covers the complete Owner billing cycle.']]);
+        }
+        if ($overlappingCycles->isNotEmpty() && ($baseCharges->isNotEmpty() || $usageCharges->isNotEmpty())) {
+            throw ValidationException::withMessages(['settlement' => ['This period has both a billing cycle and assessed charges. Reconcile the overlapping sources before creating one bill.']]);
+        }
+        $unbilledOwnerCycles = $overlappingCycles;
+        $cycleCharges = [];
+        $cycleDeductions = [];
         if ($baseCharges->isEmpty()) {
-            $unbilledOwnerCycles = BillingCycle::query()
-                ->forContext($context->tenantId, $context->organizationUnitId)
-                ->where('owner_agreement_id', $agreement->id)
-                ->where('period_from', '<=', $endDate)
-                ->where('period_until', '>=', $startDate)
-                ->where('status', '!=', BillingCycleStatus::Cancelled)
-                ->whereNull('initial_invoice_id')
-                ->whereNull('final_invoice_id')
-                ->whereNull('supplementary_invoice_id')
-                ->get();
-
             foreach ($unbilledOwnerCycles as $oCycle) {
                 $basePayable = $this->math->add($basePayable, (string) $oCycle->base_rent_amount, 6);
-                $cycleUsage = $this->math->add((string) $oCycle->excess_km_amount, (string) $oCycle->overtime_amount, 6);
-                $cycleUsage = $this->math->add($cycleUsage, (string) $oCycle->night_out_amount, 6);
-                $cycleUsage = $this->math->add($cycleUsage, (string) $oCycle->tolls_amount, 6);
-                $cycleUsage = $this->math->add($cycleUsage, (string) $oCycle->additions_amount, 6);
-                $usagePayable = $this->math->add($usagePayable, $cycleUsage, 6);
+                foreach ([
+                    'Excess mileage' => $oCycle->excess_km_amount,
+                    'Driver overtime' => $oCycle->overtime_amount,
+                    'Night-out allowance' => $oCycle->night_out_amount,
+                    'Tolls' => $oCycle->tolls_amount,
+                ] as $label => $amount) {
+                    if ($this->math->isPositive($amount)) {
+                        $cycleCharges[] = ['label' => $label.' ('.$oCycle->cycle_number.')', 'amount' => $amount];
+                    }
+                }
+                foreach ($oCycle->items as $item) {
+                    if (str_starts_with($item->description, 'Adjustment [ADJ-')) {
+                        continue;
+                    }
+                    $adjustedItem = ['label' => $item->description, 'amount' => (string) $item->amount];
+                    if ($item->item_type === BillingCycleItemType::Addition) {
+                        $cycleCharges[] = $adjustedItem;
+                    } else {
+                        $cycleDeductions[] = $adjustedItem;
+                    }
+                }
             }
+            $usagePayable = $this->math->add($usagePayable, $this->math->sum(array_column($cycleCharges, 'amount')));
         }
 
         // Pro-rate base rent if terms exist and base charges were empty and unbilled cycles were empty
-        if ($this->math->compare($basePayable, '0.000000') === 0 && isset($agreement->terms['base_rate'])) {
-            $rate = (string) $agreement->terms['base_rate'];
-            if ($agreement->basis === RentalBasis::Daily || ($agreement->basis?->value ?? '') === 'daily') {
-                $basePayable = $this->math->mul($rate, (string) $daysInPeriod, 6);
-            } else {
-                $daysInMonth = (int) $start->daysInMonth;
-                if ($daysInPeriod >= $daysInMonth) {
-                    $basePayable = $rate;
-                } else {
-                    $basePayable = $this->math->div($this->math->mul($rate, (string) $daysInPeriod, 6), (string) $daysInMonth, 6);
-                }
-            }
+        if ($baseCharges->isEmpty() && $unbilledOwnerCycles->isEmpty() && isset($agreement->terms['base_rate'])) {
+            $basePreview = $this->baseRentPreview->calculate(AgreementKind::Owner, $context, $agreement->id, [
+                'policy' => BaseRentPolicy::ActualCalendarDays->value,
+                'expected_version' => $agreement->row_version,
+                'from' => $startDate,
+                'until' => $endDate,
+            ]);
+            $basePayable = $basePreview['base_rent'];
         }
 
         // Driver services from agreement terms if not already captured in base charge or billing cycle
@@ -446,18 +516,22 @@ final class OwnerSettlementBillingService
         $nightOutRate = (string) ($agreement->terms['night_out_rate'] ?? '0.000000');
         $tollsAmount = '0.000000';
         $telematics = null;
+        $charts = new Collection;
 
         if ($usageCharges->isEmpty() && $unbilledOwnerCycles->isEmpty()) {
-            $periodStart = $start->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT);
-            $periodEnd = $end->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT);
+            $periodStart = OperationalTime::database($start);
+            $periodEnd = OperationalTime::database($end->addDay()->startOfDay());
 
             $charts = RunningChart::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->whereHas('vehicleUse', fn ($q) => $q->where('owner_agreement_id', $agreement->id))
                 ->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value])
-                ->where('starts_at', '<=', $periodEnd)
-                ->where('ends_at', '>=', $periodStart)
+                ->where('starts_at', '>=', $periodStart)
+                ->where('ends_at', '<=', $periodEnd)
                 ->where('status', RunningChartStatus::Finalized)
+                ->with('vehicleUse.vehicle')
+                ->orderBy('id')
+                ->when($lockExpenseAllocations, fn (Builder $query) => $query->lockForUpdate())
                 ->get();
 
             if ($charts->isNotEmpty()) {
@@ -494,9 +568,9 @@ final class OwnerSettlementBillingService
                 $doubleOtHours = $this->math->div((string) $doubleOt, '60', 6);
                 $tripleOtHours = $this->math->div((string) $tripleOt, '60', 6);
 
-                $normalAmt = $this->math->mul($normalOtHours, $normalOtRate, 6);
-                $doubleAmt = $this->math->mul($doubleOtHours, $doubleOtRate, 6);
-                $tripleAmt = $this->math->mul($tripleOtHours, $tripleOtRate, 6);
+                $normalAmt = OvertimeCalculator::price($this->math, $normalOt, $normalOtRate);
+                $doubleAmt = OvertimeCalculator::price($this->math, $doubleOt, $doubleOtRate);
+                $tripleAmt = OvertimeCalculator::price($this->math, $tripleOt, $tripleOtRate);
                 $overtimeAmount = $this->math->add($normalAmt, $this->math->add($doubleAmt, $tripleAmt, 6), 6);
 
                 $nightOutsCount = $nightOuts;
@@ -505,9 +579,12 @@ final class OwnerSettlementBillingService
                 $chartIds = $charts->pluck('id')->all();
                 $tollExpenses = RentalExpense::query()
                     ->forTenant($context->tenantId)
+                    ->where('organization_unit_id', $context->organizationUnitId)
                     ->whereIn('running_chart_id', $chartIds)
                     ->where('expense_type', RentalExpenseType::Toll)
-                    ->whereNotIn('status', [RentalExpenseStatus::Rejected, RentalExpenseStatus::Reversed])
+                    ->whereIn('status', [RentalExpenseStatus::Approved, RentalExpenseStatus::Allocated])
+                    ->where('currency_id', $agreement->currency_id)
+                    ->whereBetween('expense_date', [$startDate, $endDate])
                     ->get();
 
                 foreach ($tollExpenses as $te) {
@@ -537,10 +614,12 @@ final class OwnerSettlementBillingService
             ->where('owner_agreement_id', $agreement->id)
             ->where('status', AgreementAdjustmentStatus::Authorized->value)
             ->whereNull('invoice_id')
+            ->orderBy('id')
+            ->when($lockExpenseAllocations, fn (Builder $query) => $query->lockForUpdate())
             ->get();
 
         $adjustmentAdditions = '0.000000';
-        $adjustmentDeductions = '0.000000';
+        $adjustmentDeductions = $this->math->sum(array_column($cycleDeductions, 'amount'));
         foreach ($agreementAdjustments as $adj) {
             if ($adj->adjustment_type === AgreementAdjustmentType::DebitNote) {
                 $adjustmentAdditions = $this->math->add($adjustmentAdditions, (string) $adj->amount, 6);
@@ -552,9 +631,6 @@ final class OwnerSettlementBillingService
         $grossPayable = $this->math->add($basePayable, $driverSalaryAmount, 6);
         $grossPayable = $this->math->add($grossPayable, $usagePayable, 6);
         $grossPayable = $this->math->add($grossPayable, $adjustmentAdditions, 6);
-
-        // Calculate Withholding Tax
-        $whtAmount = $this->math->div($this->math->mul($grossPayable, $whtRate, 6), '100.000000', 6);
 
         // Fetch maintenance expense chargebacks
         $expenseAllocations = RentalExpenseAllocation::query()
@@ -578,6 +654,109 @@ final class OwnerSettlementBillingService
             $maintenanceDeductions = $this->math->add($maintenanceDeductions, (string) $alloc->total_amount, 6);
         }
 
+        $periodLabel = $startDate.' to '.$endDate;
+        $charges = [];
+        foreach ($baseCharges as $charge) {
+            $charges[] = [
+                'label' => 'Assessed base lease rent ('.$charge->period_from.' to '.$charge->period_until.')',
+                'amount' => (string) $charge->amount,
+                'formula' => 'Amount recorded on the agreement base charge for this period.',
+            ];
+        }
+        if ($baseCharges->isEmpty()) {
+            $charges[] = [
+                'label' => 'Gross Vehicle Lease Rent ('.$periodLabel.')',
+                'amount' => $basePayable,
+                'formula' => 'Agreement rental rate prorated over the covered calendar days.',
+            ];
+        }
+        $charges[] = [
+            'label' => 'Lessor Driver Services & Allowance ('.$periodLabel.')',
+            'amount' => $driverSalaryAmount,
+            'formula' => 'Agreed driver rate prorated over the covered calendar days.',
+        ];
+        foreach ($usageCharges as $charge) {
+            $charges[] = [
+                'label' => $charge->calculation['description'] ?? 'Assessed usage ('.$charge->period_from.' to '.$charge->period_until.')',
+                'amount' => (string) $charge->amount,
+                'formula' => 'Amount recorded on the agreement usage charge.',
+            ];
+        }
+        if ($usageCharges->isEmpty()) {
+            array_push($charges,
+                ['label' => 'Excess Mileage Charge', 'amount' => $excessKmAmount, 'formula' => $excessKm.' km above the included allowance ? '.$excessRate.'/km'],
+                ['label' => 'Driver Overtime - Normal', 'amount' => $normalAmt, 'formula' => ($normalOt ?? 0).' minutes ? '.$normalOtRate.'/hour ? 60'],
+                ['label' => 'Driver Overtime - Double', 'amount' => $doubleAmt, 'formula' => ($doubleOt ?? 0).' minutes ? '.$doubleOtRate.'/hour ? 60'],
+                ['label' => 'Driver Overtime - Triple', 'amount' => $tripleAmt, 'formula' => ($tripleOt ?? 0).' minutes ? '.$tripleOtRate.'/hour ? 60'],
+                ['label' => 'Driver Night-Out Allowance', 'amount' => $nightOutAmount, 'formula' => $nightOutsCount.' nights ? '.$nightOutRate.'/night'],
+                ['label' => 'Reimbursable Expressway Tolls & Parking Charges', 'amount' => $tollsAmount, 'formula' => 'Sum of approved tolls linked to these charts, within the settlement period and currency.'],
+                ...$cycleCharges,
+            );
+        }
+        foreach ($agreementAdjustments->where('adjustment_type', AgreementAdjustmentType::DebitNote) as $adjustment) {
+            $charges[] = [
+                'label' => $adjustment->reference.' - '.$adjustment->reason,
+                'amount' => (string) $adjustment->amount,
+                'can_override' => false,
+            ];
+        }
+
+        $lines = [];
+        $sourceLines = [];
+        $previewLines = [];
+        foreach ($charges as $charge) {
+            $amount = $charge['amount'];
+            if (! $this->math->isPositive($amount)) {
+                continue;
+            }
+            $lineNumber = count($lines) + 1;
+            $sourceLineId = $periodLineBase + $lineNumber;
+            $description = Str::limit($charge['label'], 255, '');
+            $lines[] = new InvoiceLineData(
+                lineNumber: $lineNumber,
+                description: $description,
+                quantity: self::WHOLE_CHARGE,
+                unitPrice: $amount,
+                lineType: InvoiceLineType::Charge,
+                sourceLineType: $sourceType,
+                sourceLineId: $sourceLineId,
+                metadata: isset($charge['formula']) ? ['rental_formula' => $charge['formula']] : null,
+            );
+            $sourceLines[] = new InvoiceSourceLineData(
+                tenantId: $context->tenantId,
+                organizationUnitId: $context->organizationUnitId,
+                sourceType: $sourceType,
+                sourceId: $sourceId,
+                sourceLineType: $sourceType,
+                sourceLineId: $sourceLineId,
+                sourceQuantity: self::WHOLE_CHARGE,
+                invoicedQuantity: self::WHOLE_CHARGE,
+                sourceUnitPrice: $amount,
+                sourceLineTotal: $amount,
+                invoicedLineTotal: $amount,
+            );
+            $previewLines[] = [
+                'line_number' => $lineNumber,
+                'description' => $description,
+                'quantity' => self::WHOLE_CHARGE,
+                'unit_price' => $amount,
+                'discount_amount' => '0.000000',
+                'line_total' => $amount,
+                'formula' => $charge['formula'] ?? null,
+                'can_override' => $charge['can_override'] ?? true,
+            ];
+        }
+
+        $manualVariance = $this->applyLineOverrides($lines, $sourceLines, $previewLines, $lineOverrides);
+        $grossPayable = $this->math->add($grossPayable, $manualVariance);
+
+        // Calculate Withholding Tax
+        $whtBeforeRounding = $this->math->div($this->math->mul($grossPayable, $whtRate, DecimalMath::SCALE * 2), 100, DecimalMath::SCALE + 1);
+        $whtAmount = $this->math->normalize($this->math->roundToCurrency($whtBeforeRounding, $agreement->currency->decimal_places));
+        if ($this->math->compare($whtAmount, $grossPayable) > 0) {
+            $whtAmount = $grossPayable;
+        }
+
         // Non-tax deductions capping: ensure deductions do not exceed max(0, grossPayable - whtAmount)
         $maxDeductionsCapacity = $this->math->compare($grossPayable, $whtAmount) > 0
             ? $this->math->sub($grossPayable, $whtAmount, 6)
@@ -591,468 +770,15 @@ final class OwnerSettlementBillingService
         $applicableAdjDeductions = $this->math->compare($adjustmentDeductions, $remainingCapacityAfterMaint) > 0
             ? $remainingCapacityAfterMaint
             : $adjustmentDeductions;
+        $unappliedDeductions = $this->math->sub(
+            $this->math->add($maintenanceDeductions, $adjustmentDeductions),
+            $this->math->add($applicableMaintenance, $applicableAdjDeductions),
+        );
 
         $totalDeductions = $this->math->add($whtAmount, $this->math->add($applicableMaintenance, $applicableAdjDeductions, 6), 6);
         $netPayable = $this->math->sub($grossPayable, $totalDeductions, 6);
         if ($this->math->compare($netPayable, '0.000000') < 0) {
             $netPayable = '0.000000';
-        }
-
-        $lines = [];
-        $sourceLines = [];
-        $previewLines = [];
-        $lineNum = 1;
-
-        if ($baseCharges->isNotEmpty()) {
-            foreach ($baseCharges as $charge) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = 'Lessor Base Lease Rent · Charge #'.$charge->id.' ('.$charge->period_from.' To '.$charge->period_until.')';
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: (string) $charge->amount,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: (string) $charge->amount,
-                    sourceLineTotal: (string) $charge->amount,
-                    invoicedLineTotal: (string) $charge->amount,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => (string) $charge->amount,
-                    'discount_amount' => '0.000000',
-                    'line_total' => (string) $charge->amount,
-                ];
-                $lineNum++;
-            }
-        } elseif ($this->math->compare($basePayable, '0.000000') > 0) {
-            $srcLineId = ($sourceId * 1000) + $lineNum;
-            $desc = 'Gross Vehicle Lease Rent · '.$agreement->reference.' · '.$vehicleNo.' ('.$start->format('d/m/Y').' To '.$end->format('d/m/Y').')';
-            $lines[] = new InvoiceLineData(
-                lineNumber: $lineNum,
-                description: $desc,
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: $basePayable,
-                lineType: InvoiceLineType::Charge,
-                discountAmount: '0.000000',
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-            );
-            $sourceLines[] = new InvoiceSourceLineData(
-                tenantId: $context->tenantId,
-                organizationUnitId: $context->organizationUnitId,
-                sourceType: $sourceType,
-                sourceId: $sourceId,
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: $basePayable,
-                sourceLineTotal: $basePayable,
-                invoicedLineTotal: $basePayable,
-            );
-            $previewLines[] = [
-                'line_number' => $lineNum,
-                'description' => $desc,
-                'quantity' => '1.000000',
-                'unit_price' => $basePayable,
-                'discount_amount' => '0.000000',
-                'line_total' => $basePayable,
-            ];
-            $lineNum++;
-        }
-
-        if ($this->math->compare($driverSalaryAmount, '0.000000') > 0) {
-            $srcLineId = ($sourceId * 1000) + $lineNum;
-            $desc = 'Lessor Driver Services & Allowance · '.$agreement->reference.' ('.$start->format('d/m/Y').' To '.$end->format('d/m/Y').')';
-            $lines[] = new InvoiceLineData(
-                lineNumber: $lineNum,
-                description: $desc,
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: $driverSalaryAmount,
-                lineType: InvoiceLineType::Charge,
-                discountAmount: '0.000000',
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-            );
-            $sourceLines[] = new InvoiceSourceLineData(
-                tenantId: $context->tenantId,
-                organizationUnitId: $context->organizationUnitId,
-                sourceType: $sourceType,
-                sourceId: $sourceId,
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: $driverSalaryAmount,
-                sourceLineTotal: $driverSalaryAmount,
-                invoicedLineTotal: $driverSalaryAmount,
-            );
-            $previewLines[] = [
-                'line_number' => $lineNum,
-                'description' => $desc,
-                'quantity' => '1.000000',
-                'unit_price' => $driverSalaryAmount,
-                'discount_amount' => '0.000000',
-                'line_total' => $driverSalaryAmount,
-            ];
-            $lineNum++;
-        }
-
-        if ($usageCharges->isNotEmpty()) {
-            foreach ($usageCharges as $charge) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = 'Lessor Operational Usage & Overtime · Charge #'.$charge->id.' ('.$charge->period_from.' To '.$charge->period_until.')';
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: (string) $charge->amount,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: (string) $charge->amount,
-                    sourceLineTotal: (string) $charge->amount,
-                    invoicedLineTotal: (string) $charge->amount,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => (string) $charge->amount,
-                    'discount_amount' => '0.000000',
-                    'line_total' => (string) $charge->amount,
-                ];
-                $lineNum++;
-            }
-        } else {
-            if ($this->math->compare($excessKmAmount, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = "Excess Mileage Charge · {$excessKm} km @ {$excessRate}/km";
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $excessKmAmount,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $excessKmAmount,
-                    sourceLineTotal: $excessKmAmount,
-                    invoicedLineTotal: $excessKmAmount,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => $excessKmAmount,
-                    'discount_amount' => '0.000000',
-                    'line_total' => $excessKmAmount,
-                ];
-                $lineNum++;
-            }
-
-            if ($this->math->compare($normalAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = "Driver Overtime · Normal (1.5x) · {$normalOtHours} hrs @ {$normalOtRate}/hr";
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $normalAmt,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $normalAmt,
-                    sourceLineTotal: $normalAmt,
-                    invoicedLineTotal: $normalAmt,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => $normalAmt,
-                    'discount_amount' => '0.000000',
-                    'line_total' => $normalAmt,
-                ];
-                $lineNum++;
-            }
-
-            if ($this->math->compare($doubleAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = "Driver Overtime · Double (2.0x) · {$doubleOtHours} hrs @ {$doubleOtRate}/hr";
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $doubleAmt,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $doubleAmt,
-                    sourceLineTotal: $doubleAmt,
-                    invoicedLineTotal: $doubleAmt,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => $doubleAmt,
-                    'discount_amount' => '0.000000',
-                    'line_total' => $doubleAmt,
-                ];
-                $lineNum++;
-            }
-
-            if ($this->math->compare($tripleAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = "Driver Overtime · Triple (3.0x) · {$tripleOtHours} hrs @ {$tripleOtRate}/hr";
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $tripleAmt,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $tripleAmt,
-                    sourceLineTotal: $tripleAmt,
-                    invoicedLineTotal: $tripleAmt,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => $tripleAmt,
-                    'discount_amount' => '0.000000',
-                    'line_total' => $tripleAmt,
-                ];
-                $lineNum++;
-            }
-
-            if ($this->math->compare($nightOutAmount, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = "Driver Night-Out Allowance · {$nightOutsCount} Nights @ {$nightOutRate}";
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $nightOutAmount,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $nightOutAmount,
-                    sourceLineTotal: $nightOutAmount,
-                    invoicedLineTotal: $nightOutAmount,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => $nightOutAmount,
-                    'discount_amount' => '0.000000',
-                    'line_total' => $nightOutAmount,
-                ];
-                $lineNum++;
-            }
-
-            if ($this->math->compare($tollsAmount, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = 'Reimbursable Expressway Tolls & Parking Charges';
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $tollsAmount,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $tollsAmount,
-                    sourceLineTotal: $tollsAmount,
-                    invoicedLineTotal: $tollsAmount,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => $tollsAmount,
-                    'discount_amount' => '0.000000',
-                    'line_total' => $tollsAmount,
-                ];
-                $lineNum++;
-            }
-
-            $accountedUsage = $this->math->add(
-                $excessKmAmount,
-                $this->math->add($normalAmt, $this->math->add($doubleAmt, $this->math->add($tripleAmt, $this->math->add($nightOutAmount, $tollsAmount, 6), 6), 6), 6),
-                6
-            );
-            $unaccountedUsage = $this->math->sub($usagePayable, $accountedUsage, 6);
-            if ($this->math->compare($unaccountedUsage, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNum;
-                $desc = 'Lessor Operational Usage Charges ('.$start->format('d/m/Y').' To '.$end->format('d/m/Y').')';
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNum,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $unaccountedUsage,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $unaccountedUsage,
-                    sourceLineTotal: $unaccountedUsage,
-                    invoicedLineTotal: $unaccountedUsage,
-                );
-                $previewLines[] = [
-                    'line_number' => $lineNum,
-                    'description' => $desc,
-                    'quantity' => '1.000000',
-                    'unit_price' => $unaccountedUsage,
-                    'discount_amount' => '0.000000',
-                    'line_total' => $unaccountedUsage,
-                ];
-                $lineNum++;
-            }
-        }
-
-        foreach ($agreementAdjustments->where('adjustment_type', AgreementAdjustmentType::DebitNote) as $adj) {
-            $srcLineId = ($sourceId * 1000) + $lineNum;
-            $desc = 'Lessor Addition · '.$adj->category->value.' ('.$adj->reason.')';
-            $lines[] = new InvoiceLineData(
-                lineNumber: $lineNum,
-                description: $desc,
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: (string) $adj->amount,
-                lineType: InvoiceLineType::Charge,
-                discountAmount: '0.000000',
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-            );
-            $sourceLines[] = new InvoiceSourceLineData(
-                tenantId: $context->tenantId,
-                organizationUnitId: $context->organizationUnitId,
-                sourceType: $sourceType,
-                sourceId: $sourceId,
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: (string) $adj->amount,
-                sourceLineTotal: (string) $adj->amount,
-                invoicedLineTotal: (string) $adj->amount,
-            );
-            $previewLines[] = [
-                'line_number' => $lineNum,
-                'description' => $desc,
-                'quantity' => '1.000000',
-                'unit_price' => (string) $adj->amount,
-                'discount_amount' => '0.000000',
-                'line_total' => (string) $adj->amount,
-            ];
-            $lineNum++;
         }
 
         $hasWht = $this->math->compare($whtAmount, '0.000000') > 0;
@@ -1069,6 +795,7 @@ final class OwnerSettlementBillingService
                 adjustmentType: AdjustmentType::Withholding,
                 effect: AdjustmentEffect::Decrease,
                 amount: $whtAmount,
+                rate: $whtRate,
                 isSystemGenerated: true,
             );
             $previewAdjustments[] = [
@@ -1079,40 +806,43 @@ final class OwnerSettlementBillingService
             ];
         }
 
-        if ($hasMaintenance) {
-            $adjustments[] = new InvoiceAdjustmentData(
-                name: 'Fleet Maintenance Recovery',
-                adjustmentType: AdjustmentType::Discount,
-                effect: AdjustmentEffect::Decrease,
-                amount: $applicableMaintenance,
-                isSystemGenerated: true,
-            );
-            $previewAdjustments[] = [
-                'name' => 'Fleet Maintenance Recovery',
-                'type' => 'discount',
-                'effect' => 'decrease',
-                'amount' => $applicableMaintenance,
-            ];
+        $deductionLines = [];
+        if ($this->math->isZero($unappliedDeductions)) {
+            foreach ($expenseAllocations->load('expense') as $allocation) {
+                $deductionLines[] = ['label' => 'Maintenance recovery ('.$allocation->expense->expense_number.')', 'amount' => (string) $allocation->total_amount];
+            }
+            foreach ($agreementAdjustments->where('adjustment_type', AgreementAdjustmentType::CreditNote) as $adjustment) {
+                $deductionLines[] = ['label' => $adjustment->reference.' - '.$adjustment->reason, 'amount' => (string) $adjustment->amount];
+            }
+            array_push($deductionLines, ...$cycleDeductions);
+        } else {
+            if ($hasMaintenance) {
+                $deductionLines[] = ['label' => 'Fleet maintenance recovery', 'amount' => $applicableMaintenance];
+            }
+            if ($hasAdjDeductions) {
+                $deductionLines[] = ['label' => 'Contractual agreement deductions', 'amount' => $applicableAdjDeductions];
+            }
         }
-
-        if ($hasAdjDeductions) {
+        foreach ($deductionLines as $deduction) {
+            $label = Str::limit($deduction['label'], 120, '');
             $adjustments[] = new InvoiceAdjustmentData(
-                name: 'Contractual Agreement Deductions',
+                name: $label,
                 adjustmentType: AdjustmentType::Discount,
                 effect: AdjustmentEffect::Decrease,
-                amount: $applicableAdjDeductions,
+                amount: $deduction['amount'],
                 isSystemGenerated: true,
             );
             $previewAdjustments[] = [
-                'name' => 'Contractual Agreement Deductions',
+                'name' => $label,
                 'type' => 'discount',
                 'effect' => 'decrease',
-                'amount' => $applicableAdjDeductions,
+                'amount' => $deduction['amount'],
             ];
         }
 
         return [
             'gross_payable' => $grossPayable,
+            'manual_variance' => $manualVariance,
             'base_payable' => $basePayable,
             'driver_amount' => $driverSalaryAmount,
             'usage_payable' => $usagePayable,
@@ -1137,6 +867,7 @@ final class OwnerSettlementBillingService
             'wht_amount' => $whtAmount,
             'maintenance_deductions' => $applicableMaintenance,
             'adjustment_deductions' => $applicableAdjDeductions,
+            'unapplied_deductions' => $unappliedDeductions,
             'total_deductions' => $totalDeductions,
             'net_payable' => $netPayable,
             'lines' => $lines,
@@ -1150,6 +881,7 @@ final class OwnerSettlementBillingService
             'expense_allocations' => $expenseAllocations,
             'agreement_adjustments' => $agreementAdjustments,
             'telematics' => $telematics,
+            'charts' => $charts,
         ];
     }
 
@@ -1166,22 +898,21 @@ final class OwnerSettlementBillingService
             throw ValidationException::withMessages(['dates' => ['Specify both start date and end date for the owner settlement bill preview.']]);
         }
 
-        $start = CarbonImmutable::parse($startDate)->startOfDay();
-        $end = CarbonImmutable::parse($endDate)->endOfDay();
+        $timezone = $this->calendar->timezone($context);
+        $start = CarbonImmutable::parse($startDate, $timezone)->startOfDay();
+        $end = CarbonImmutable::parse($endDate, $timezone)->endOfDay();
         if ($end->lessThan($start)) {
             throw ValidationException::withMessages(['end_date' => ['End date must be on or after start date.']]);
         }
 
         $agreement = OwnerAgreement::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
-            ->with(['party', 'vehicle.make', 'vehicle.model'])
+            ->with(['party', 'vehicle.make', 'vehicle.model', 'currency'])
             ->findOrFail($ownerAgreementId);
 
-        $whtRate = isset($input['wht_rate']) && is_numeric($input['wht_rate'])
-            ? (string) $input['wht_rate']
-            : '10.000000';
+        $whtRate = $this->math->normalize((string) ($input['wht_rate'] ?? '0'));
 
-        $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $context);
+        $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $context, lineOverrides: $input['line_overrides'] ?? []);
 
         $partyCode = $agreement->party?->code ?? $agreement->party?->supplier_number ?? '-';
         $partyPhone = $agreement->party?->phone ?? $agreement->party?->mobile ?? null;
@@ -1189,6 +920,7 @@ final class OwnerSettlementBillingService
 
         $breakdownData = [
             'gross_payable' => $facts['gross_payable'],
+            'manual_variance' => $facts['manual_variance'],
             'base_payable' => $facts['base_payable'],
             'base_rent_amount' => $facts['base_payable'],
             'driver_amount' => $facts['driver_amount'],
@@ -1214,6 +946,7 @@ final class OwnerSettlementBillingService
             'wht_amount' => $facts['wht_amount'],
             'maintenance_deductions' => $facts['maintenance_deductions'],
             'adjustment_deductions' => $facts['adjustment_deductions'],
+            'unapplied_deductions' => $facts['unapplied_deductions'],
             'total_deductions' => $facts['total_deductions'],
             'net_payable' => $facts['net_payable'],
         ];
@@ -1223,7 +956,9 @@ final class OwnerSettlementBillingService
             'direction' => 'inbound',
             'is_preview' => true,
             'persisted' => false,
-            'document_date' => now()->toDateString(),
+            'document_date' => $this->calendar->today($context)->toDateString(),
+            'preview_token' => $this->previewToken($agreement, $start, $end, $facts),
+            'currency_code' => $agreement->currency_code_snapshot,
             'party' => [
                 'id' => $agreement->party?->id,
                 'type' => 'supplier',
@@ -1240,6 +975,7 @@ final class OwnerSettlementBillingService
             'agreement' => [
                 'id' => $agreement->id,
                 'reference' => $agreement->reference,
+                'version' => $agreement->row_version,
                 'starts_on' => $agreement->starts_on?->toDateString(),
                 'ends_on' => $agreement->ends_on?->toDateString(),
                 'vehicle' => $agreement->vehicle ? [
@@ -1265,5 +1001,116 @@ final class OwnerSettlementBillingService
             'breakdown' => $breakdownData,
             'notes' => 'Pro-forma settlement preview. Gross: '.$facts['gross_payable'].', WHT: '.$facts['wht_amount'].', Net Payable: '.$facts['net_payable'],
         ];
+    }
+
+    /** Each settlement line is one assessed charge. Preserve its original source amount. */
+    private function applyLineOverrides(array &$lines, array &$sourceLines, array &$previewLines, array $overrides): string
+    {
+        $variance = '0.000000';
+        foreach ($overrides as $override) {
+            $index = (int) $override['line_number'] - 1;
+            $line = $lines[$index] ?? null;
+            $source = $sourceLines[$index] ?? null;
+            if ($line === null || $source === null
+                || ! hash_equals(hash('sha256', $line->description.'|'.$line->unitPrice), $override['original_key'])) {
+                throw new ConflictHttpException('One of the overridden charges changed. Review the current itemized charges before continuing.');
+            }
+            if (($previewLines[$index]['can_override'] ?? true) === false) {
+                throw ValidationException::withMessages(['line_overrides' => ['Authorized agreement adjustments must be corrected through their own workflow.']]);
+            }
+            $amount = $this->math->normalize((string) $override['amount']);
+            $variance = $this->math->add($variance, $this->math->sub($amount, $line->unitPrice));
+
+            $lines[$index] = new InvoiceLineData(
+                lineNumber: $line->lineNumber,
+                description: $line->description,
+                quantity: $line->quantity,
+                unitPrice: $amount,
+                lineType: $line->lineType,
+                sourceLineType: $line->sourceLineType,
+                sourceLineId: $line->sourceLineId,
+                metadata: [
+                    ...($line->metadata ?? []),
+                    'rental_original_amount' => $line->unitPrice,
+                    'rental_override_reason' => $override['reason'],
+                ],
+            );
+            $sourceLines[$index] = new InvoiceSourceLineData(
+                tenantId: $source->tenantId,
+                organizationUnitId: $source->organizationUnitId,
+                sourceType: $source->sourceType,
+                sourceId: $source->sourceId,
+                sourceLineType: $source->sourceLineType,
+                sourceLineId: $source->sourceLineId,
+                sourceQuantity: $source->sourceQuantity,
+                invoicedQuantity: $source->invoicedQuantity,
+                sourceUnitPrice: $source->sourceUnitPrice,
+                sourceLineTotal: $source->sourceLineTotal,
+                invoicedLineTotal: $amount,
+            );
+            $previewLines[$index]['unit_price'] = $amount;
+            $previewLines[$index]['line_total'] = $amount;
+            $previewLines[$index]['override_reason'] = $override['reason'];
+        }
+
+        foreach ($previewLines as $index => &$preview) {
+            $preview['can_override'] ??= true;
+            $preview['generated_amount'] = $sourceLines[$index]->sourceUnitPrice;
+            $preview['original_key'] = hash('sha256', $preview['description'].'|'.$preview['generated_amount']);
+        }
+
+        return $variance;
+    }
+
+    private function previewToken(OwnerAgreement $agreement, CarbonImmutable $start, CarbonImmutable $end, array $facts): string
+    {
+        return hash('sha256', json_encode([
+            $agreement->id,
+            $agreement->row_version,
+            $start->toDateString(),
+            $end->toDateString(),
+            $facts['wht_rate'],
+            $facts['preview_lines'],
+            $facts['preview_adjustments'],
+            $facts['unapplied_deductions'],
+            $facts['expense_allocations']->modelKeys(),
+            $facts['agreement_adjustments']->modelKeys(),
+            $facts['charts']->modelKeys(),
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    public function assertNoLiveSettlement(AgreementContext $context, int $agreementId, string $from, string $until): void
+    {
+        $alreadySettled = $this->liveInvoices($context)
+            ->whereHas('sources', fn (Builder $source) => $source->where('source_type', self::SOURCE_TYPE)->where('source_id', $agreementId))
+            ->whereHas('documentSnapshot', fn (Builder $snapshot) => $snapshot
+                ->where('supply_period_start', '<=', $until)
+                ->where('supply_period_end', '>=', $from))
+            ->lockForUpdate()
+            ->first(['id']) !== null;
+
+        if ($alreadySettled) {
+            throw new ConflictHttpException('An active Owner settlement bill already covers this period.');
+        }
+    }
+
+    public function assertChartCanReverse(AgreementContext $context, RunningChart $chart): void
+    {
+        $bill = $this->liveInvoices($context)
+            ->whereHas('sources', fn (Builder $source) => $source->where('source_type', self::CHART_SOURCE_TYPE)->where('source_id', $chart->id))
+            ->lockForUpdate()
+            ->first(['id']);
+
+        if ($bill !== null) {
+            throw new ConflictHttpException('Release the Owner settlement bill linked to this chart before reversing it.');
+        }
+    }
+
+    private function liveInvoices(AgreementContext $context): Builder
+    {
+        return Invoice::query()
+            ->where('tenant_id', $context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
+            ->whereNotIn('status', [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed]);
     }
 }

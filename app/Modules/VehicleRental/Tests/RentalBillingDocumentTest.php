@@ -120,6 +120,7 @@ final class RentalBillingDocumentTest extends TestCase
             $custAg = $agreements->create(AgreementKind::Customer, $context, $customerData);
             $custAg = $agreements->change(AgreementKind::Customer, $context, $custAg->id, $custAg->row_version, AgreementAction::Activate);
 
+            $ownerData['starts_on'] = '2026-09-01';
             $ownAg = $agreements->create(AgreementKind::Owner, $context, $ownerData);
             $ownAg = $agreements->change(AgreementKind::Owner, $context, $ownAg->id, $ownAg->row_version, AgreementAction::Activate);
 
@@ -1343,6 +1344,7 @@ final class RentalBillingDocumentTest extends TestCase
 
             $agreements = app(AgreementService::class);
             $ownerAg = $agreements->create(AgreementKind::Owner, $context, array_merge($ownerData, [
+                'starts_on' => '2026-09-01',
                 'terms' => [
                     'base_rate' => '50000.000000',
                 ],
@@ -1350,6 +1352,12 @@ final class RentalBillingDocumentTest extends TestCase
             $ownerAg = $agreements->change(AgreementKind::Owner, $context, $ownerAg->id, $ownerAg->row_version, AgreementAction::Activate);
             $ownerAgId = $ownerAg->id;
         });
+
+        $this->postJson('/api/v1/vehicle-rental/billing/owner-bill-preview', [
+            'owner_agreement_id' => $ownerAgId,
+            'start_date' => '2026-08-31',
+            'end_date' => '2026-09-30',
+        ])->assertUnprocessable()->assertJsonValidationErrors('start_date');
 
         // Hit owner bill preview endpoint
         $res = $this->postJson('/api/v1/vehicle-rental/billing/owner-bill-preview', [

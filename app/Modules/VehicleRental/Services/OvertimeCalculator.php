@@ -13,12 +13,18 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
+use Modules\Core\Services\DecimalMath;
 
 final class OvertimeCalculator
 {
     public const DEFAULT_BASELINE_HOURS = 8.0;
 
     public const MINUTES_PER_HOUR = 60;
+
+    public static function price(DecimalMath $math, int $minutes, string $hourlyRate): string
+    {
+        return $math->div($math->mul($hourlyRate, $minutes), self::MINUTES_PER_HOUR);
+    }
 
     /**
      * Calculate overtime minutes from trip duration and baseline agreed working hours.

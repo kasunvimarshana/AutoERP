@@ -14,6 +14,7 @@ namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -43,12 +44,15 @@ use Modules\Payment\Services\PaymentAllocationReversalService;
 use Modules\Payment\Services\PaymentAllocationService;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Constants\AgreementFields;
+use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
+use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\AirConditioningMode;
+use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleItemType;
@@ -60,6 +64,7 @@ use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
+use Modules\VehicleRental\Enums\UsageChargeSource;
 use Modules\VehicleRental\Enums\VehicleUseStatus;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
@@ -67,7 +72,11 @@ use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\BillingCycleChart;
 use Modules\VehicleRental\Models\BillingCycleItem;
 use Modules\VehicleRental\Models\CustomerAgreement;
+use Modules\VehicleRental\Models\CustomerBaseCharge;
+use Modules\VehicleRental\Models\CustomerUsageCharge;
 use Modules\VehicleRental\Models\OwnerAgreement;
+use Modules\VehicleRental\Models\OwnerBaseCharge;
+use Modules\VehicleRental\Models\OwnerUsageCharge;
 use Modules\VehicleRental\Models\RentalExpense;
 use Modules\VehicleRental\Models\RunningChart;
 use Modules\VehicleRental\Models\VehicleRentalReassignment;
@@ -77,6 +86,16 @@ use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 final class TwoStageInvoicingService
 {
     private const WHOLE_CHARGE = '1.000000';
+
+    private const OVERRIDE_PREFIX = 'Charge override [';
+
+    public const OVERRIDABLE_CHARGES = [
+        'base_rent_amount' => 'Base rent',
+        'excess_km_amount' => 'Excess mileage',
+        'overtime_amount' => 'Driver overtime',
+        'night_out_amount' => 'Night-out allowance',
+        'tolls_amount' => 'Tolls',
+    ];
 
     public function __construct(
         private readonly DecimalMath $math,
@@ -89,6 +108,9 @@ final class TwoStageInvoicingService
         private readonly PaymentAllocationService $allocationService,
         private readonly PaymentAllocationReversalService $allocationReversalService,
         private readonly BillingCycleNumberService $cycleNumberService,
+        private readonly RentalCalendar $calendar,
+        private readonly OwnerSettlementBillingService $ownerSettlements,
+        private readonly RentalChargeDocuments $chargeDocuments,
     ) {}
 
     public function createCycle(
@@ -116,6 +138,21 @@ final class TwoStageInvoicingService
             $agreement = $customer
                 ? CustomerAgreement::query()->forContext($context->tenantId, $context->organizationUnitId)->lockForUpdate()->findOrFail($agreementId)
                 : OwnerAgreement::query()->forContext($context->tenantId, $context->organizationUnitId)->lockForUpdate()->findOrFail($agreementId);
+            if ($agreement->status === AgreementStatus::Draft) {
+                throw ValidationException::withMessages(['agreement' => ['Activate the agreement before creating a billing cycle.']]);
+            }
+            if (! $customer) {
+                $this->ownerSettlements->assertNoLiveSettlement($context, $agreementId, $periodFrom, $periodUntil);
+            }
+            $baseCharge = $customer ? CustomerBaseCharge::class : OwnerBaseCharge::class;
+            $charges = $baseCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+                ->where('agreement_id', $agreementId)
+                ->whereNull('voided_at')
+                ->where('period_from', '<=', $periodUntil)
+                ->where('period_until', '>=', $periodFrom)
+                ->pluck('id')
+                ->all();
+            $this->chargeDocuments->assertChargesHaveNoLiveDocuments($context, BaseChargeSource::forKind($kind)->value, $charges);
 
             $foreignCol = $customer ? 'customer_agreement_id' : 'owner_agreement_id';
             $overlapExists = BillingCycle::query()
@@ -230,7 +267,7 @@ final class TwoStageInvoicingService
             }
 
             if ($billingMode === BillingCycleMode::WithoutRunningChart) {
-                $this->syncAgreementAdjustmentsToCycle($cycle, $context);
+                $this->syncAgreementAdjustmentsToCycle($cycle);
                 $cycle->save();
             }
 
@@ -259,13 +296,14 @@ final class TwoStageInvoicingService
         $attachedChartIds = $cycle->charts->pluck('running_chart_id')->all();
         $agreementId = $cycle->customer_agreement_id ?? $cycle->owner_agreement_id;
         $foreignKey = $cycle->customer_agreement_id !== null ? 'customer_agreement_id' : 'owner_agreement_id';
+        [$start, $exclusiveEnd] = $this->chartWindow($context, $cycle);
 
         $query = RunningChart::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->where('status', RunningChartStatus::Finalized)
             ->whereHas('vehicleUse', fn ($q) => $q->where($foreignKey, $agreementId))
-            ->where('starts_at', '<=', $cycle->period_until->endOfDay())
-            ->where('ends_at', '>=', $cycle->period_from->startOfDay())
+            ->where('starts_at', '>=', $start)
+            ->where('ends_at', '<=', $exclusiveEnd)
             ->with(['vehicleUse.vehicle']);
 
         if ($cycle->customer_agreement_id !== null) {
@@ -346,27 +384,32 @@ final class TwoStageInvoicingService
             $terms = $agreement?->terms ?? [];
             $agreementId = $cycle->customer_agreement_id ?? $cycle->owner_agreement_id;
             $foreignKey = $cycle->customer_agreement_id !== null ? 'customer_agreement_id' : 'owner_agreement_id';
-
-            // Existing chart attachments
-            $cycle->charts()->delete();
+            if ($cycle->items()->where('description', 'like', self::OVERRIDE_PREFIX.'%')->exists()) {
+                throw ValidationException::withMessages(['chart_ids' => ['Remove the draft charge overrides before recalculating chart charges.']]);
+            }
 
             $charts = RunningChart::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->whereIn('id', $chartIds)
                 ->with(['vehicleUse.vehicle'])
+                ->orderBy('id')
+                ->lockForUpdate()
                 ->get();
 
             if (count($chartIds) !== $charts->count()) {
                 throw ValidationException::withMessages(['chart_ids' => ['One or more running charts could not be found.']]);
             }
 
-            // Verify agreement ownership and finalized status
+            [$start, $exclusiveEnd] = $this->chartWindow($context, $cycle);
             foreach ($charts as $chart) {
                 if ((int) ($chart->vehicleUse?->$foreignKey ?? 0) !== (int) $agreementId) {
                     throw ValidationException::withMessages(['chart_ids' => ['One or more running charts do not belong to this agreement.']]);
                 }
                 if ($chart->status !== RunningChartStatus::Finalized) {
                     throw ValidationException::withMessages(['chart_ids' => ["Running chart {$chart->reference} must be finalized before attaching to a billing cycle."]]);
+                }
+                if (OperationalTime::database($chart->starts_at) < $start || OperationalTime::database($chart->ends_at) > $exclusiveEnd) {
+                    throw ValidationException::withMessages(['chart_ids' => ["Running chart {$chart->reference} must fall entirely within the billing cycle period."]]);
                 }
                 if ($cycle->customer_agreement_id !== null && $chart->entry_type === RunningChartEntryType::Owner) {
                     throw ValidationException::withMessages(['chart_ids' => ["Running chart {$chart->reference} is an owner-specific entry and cannot be attached to a customer billing cycle."]]);
@@ -394,12 +437,22 @@ final class TwoStageInvoicingService
             if ($alreadyFinalized) {
                 throw ValidationException::withMessages(['chart_ids' => ['One or more running charts are already finalized in another billing cycle.']]);
             }
+            $usageCharge = $kind === AgreementKind::Customer ? CustomerUsageCharge::class : OwnerUsageCharge::class;
+            $charges = $usageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+                ->where('agreement_id', $agreementId)
+                ->whereIn('running_chart_id', $chartIds)
+                ->whereNull('voided_at')
+                ->pluck('id')
+                ->all();
+            $this->chargeDocuments->assertChargesHaveNoLiveDocuments($context, UsageChargeSource::forKind($kind)->value, $charges);
+            $cycle->charts()->delete();
 
             // Defect 4: Toll expenses aggregation
             $chartIds = $charts->pluck('id')->all();
             $useIds = $charts->pluck('vehicle_use_id')->filter()->unique()->all();
             $tollExpenses = (empty($chartIds) && empty($useIds)) ? collect() : RentalExpense::query()
                 ->forTenant($context->tenantId)
+                ->where('organization_unit_id', $context->organizationUnitId)
                 ->where(function (Builder $q) use ($chartIds, $useIds) {
                     if (! empty($chartIds)) {
                         $q->whereIn('running_chart_id', $chartIds);
@@ -411,7 +464,9 @@ final class TwoStageInvoicingService
                     }
                 })
                 ->where('expense_type', RentalExpenseType::Toll)
-                ->whereNotIn('status', [RentalExpenseStatus::Rejected, RentalExpenseStatus::Reversed])
+                ->whereIn('status', [RentalExpenseStatus::Approved, RentalExpenseStatus::Allocated])
+                ->where('currency_id', $cycle->currency_id)
+                ->whereBetween('expense_date', [$cycle->period_from->toDateString(), $cycle->period_until->toDateString()])
                 ->get();
 
             $tollExpensesByChart = $tollExpenses->whereNotNull('running_chart_id')->groupBy('running_chart_id');
@@ -568,7 +623,7 @@ final class TwoStageInvoicingService
             }
 
             // Sync authorized agreement adjustments to cycle
-            $this->syncAgreementAdjustmentsToCycle($cycle, $context);
+            $this->syncAgreementAdjustmentsToCycle($cycle);
 
             // Excess KM calculation
             $excessKm = '0.000000';
@@ -578,14 +633,11 @@ final class TwoStageInvoicingService
             $excessKmAmount = $this->math->mul($excessKm, $excessKmRate, 6);
 
             // OT calculation
-            $normalOtHours = $this->math->div((string) $totalNormalOtMinutes, '60', 6);
-            $normalOtAmount = $this->math->mul($normalOtHours, $normalOtRatePerHour, 6);
+            $normalOtAmount = OvertimeCalculator::price($this->math, $totalNormalOtMinutes, $normalOtRatePerHour);
 
-            $doubleOtHours = $this->math->div((string) $totalDoubleOtMinutes, '60', 6);
-            $doubleOtAmount = $this->math->mul($doubleOtHours, $doubleOtRatePerHour, 6);
+            $doubleOtAmount = OvertimeCalculator::price($this->math, $totalDoubleOtMinutes, $doubleOtRatePerHour);
 
-            $tripleOtHours = $this->math->div((string) $totalTripleOtMinutes, '60', 6);
-            $tripleOtAmount = $this->math->mul($tripleOtHours, $tripleOtRatePerHour, 6);
+            $tripleOtAmount = OvertimeCalculator::price($this->math, $totalTripleOtMinutes, $tripleOtRatePerHour);
 
             $overtimeAmount = $this->math->add($normalOtAmount, $doubleOtAmount, 6);
             $overtimeAmount = $this->math->add($overtimeAmount, $tripleOtAmount, 6);
@@ -628,11 +680,17 @@ final class TwoStageInvoicingService
                 throw ValidationException::withMessages(['cycle' => ['Cannot add items to a finalized or cancelled cycle.']]);
             }
 
+            if (isset($data['adjustment_target'])) {
+                $data = $this->replacementChargeItem($cycle, $data);
+            }
             $itemType = BillingCycleItemType::from((string) $data['item_type']);
             $category = BillingCycleItemCategory::from((string) $data['category']);
-            $quantity = (string) ($data['quantity'] ?? '1.000000');
-            $unitRate = (string) ($data['unit_rate'] ?? '0.000000');
+            $quantity = (string) ($data['quantity'] ?? self::WHOLE_CHARGE);
+            $unitRate = (string) $data['unit_rate'];
             $amount = $this->math->mul($quantity, $unitRate, 6);
+            if (! preg_match(AgreementFields::DECIMAL_PATTERN, $amount)) {
+                throw ValidationException::withMessages(['unit_rate' => ['Quantity multiplied by unit rate is outside the supported amount range.']]);
+            }
             $vehicleId = ! empty($data['vehicle_id']) ? (int) $data['vehicle_id'] : null;
             $driverEmployeeId = ! empty($data['driver_employee_id']) ? (int) $data['driver_employee_id'] : null;
 
@@ -655,6 +713,29 @@ final class TwoStageInvoicingService
 
             return $item->load(['vehicle', 'driver']);
         });
+    }
+
+    private function replacementChargeItem(BillingCycle $cycle, array $data): array
+    {
+        $target = $data['adjustment_target'];
+        $label = self::OVERRIDABLE_CHARGES[$target];
+        $prefix = self::OVERRIDE_PREFIX.$label.']';
+        if ($cycle->items()->where('description', 'like', $prefix.'%')->exists()) {
+            throw ValidationException::withMessages(['adjustment_target' => ['Remove the existing override for this charge before adding a replacement.']]);
+        }
+        $original = (string) $cycle->{$target};
+        $replacement = $this->math->normalize((string) $data['replacement_amount']);
+        $difference = $this->math->sub($replacement, $original);
+        if ($this->math->isZero($difference)) {
+            throw ValidationException::withMessages(['replacement_amount' => ['Enter a different amount to change the calculated charge.']]);
+        }
+
+        return [
+            'item_type' => $this->math->isNegative($difference) ? BillingCycleItemType::Deduction->value : BillingCycleItemType::Addition->value,
+            'category' => BillingCycleItemCategory::Other->value,
+            'unit_rate' => $this->math->abs($difference),
+            'description' => Str::limit($prefix.' '.$original.' to '.$replacement.' - '.$data['description'], 255),
+        ];
     }
 
     public function removeItem(
@@ -702,13 +783,19 @@ final class TwoStageInvoicingService
             throw ValidationException::withMessages(['cycle' => ['Cannot preview final stage of a cancelled billing cycle.']]);
         }
 
-        if ($cycle->status !== BillingCycleStatus::Finalized) {
-            $this->syncAgreementAdjustmentsToCycle($cycle, $context);
-            $cycle->load(['items.vehicle', 'items.driver']);
-        }
-
         $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
         $this->authorization->assertBilling($context, $kind);
+
+        if ($cycle->status !== BillingCycleStatus::Finalized) {
+            $items = $cycle->items->reject(fn (BillingCycleItem $item): bool => str_starts_with($item->description, 'Adjustment [ADJ-'));
+            foreach ($this->openAgreementAdjustments($cycle)->get() as $adjustment) {
+                $items->push($this->adjustmentItem($cycle, $adjustment)
+                    ->setRelation('vehicle', null)
+                    ->setRelation('driver', null));
+            }
+            $cycle->setRelation('items', $items);
+            $this->recalculateCycleTotals($cycle, $items);
+        }
 
         $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
         $terms = $agreement?->terms ?? [];
@@ -1156,6 +1243,7 @@ final class TwoStageInvoicingService
         return [
             'cycle_id' => $cycle->id,
             'cycle_number' => $cycle->cycle_number,
+            'preview_token' => $this->financialReviewToken($cycle, $cycle->items),
             'status' => $cycle->status->value,
             'period_from' => $cycle->period_from?->format('Y-m-d'),
             'period_until' => $cycle->period_until?->format('Y-m-d'),
@@ -1355,7 +1443,7 @@ final class TwoStageInvoicingService
                 throw ValidationException::withMessages(['cycle' => ['Billing cycle is already finalized.']]);
             }
 
-            // Assert none of the attached charts have already been finalized in another cycle
+            // Assert none of the attached charts have already been finalized in another cycle.
             $attachedChartIds = $cycle->charts()->pluck('running_chart_id')->all();
             if (! empty($attachedChartIds)) {
                 $alreadyFinalized = BillingCycleChart::query()
@@ -1376,13 +1464,15 @@ final class TwoStageInvoicingService
                     throw ValidationException::withMessages(['cycle' => ['One or more running charts attached to this billing cycle have already been finalized in another billing cycle.']]);
                 }
 
-                $hasNonFinalized = RunningChart::query()
-                    ->where('tenant_id', $context->tenantId)
+                $finalizedCharts = RunningChart::query()
+                    ->forContext($context->tenantId, $context->organizationUnitId)
                     ->whereIn('id', $attachedChartIds)
-                    ->where('status', '!=', RunningChartStatus::Finalized)
-                    ->exists();
+                    ->where('status', RunningChartStatus::Finalized)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get(['id']);
 
-                if ($hasNonFinalized) {
+                if ($finalizedCharts->count() !== count($attachedChartIds)) {
                     throw ValidationException::withMessages(['cycle' => ['One or more running charts attached to this billing cycle are reversed or no longer finalized. Update attached charts before finalizing.']]);
                 }
             }
@@ -1395,8 +1485,10 @@ final class TwoStageInvoicingService
 
             $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
 
-            $this->syncAgreementAdjustmentsToCycle($cycle, $context);
-            $cycle->refresh();
+            $openAdjustments = $this->syncAgreementAdjustmentsToCycle($cycle, lock: true);
+            if (isset($data['preview_token']) && ! hash_equals($this->financialReviewToken($cycle, $cycle->items()->get()), $data['preview_token'])) {
+                throw new ConflictHttpException('The billing calculation changed. Refresh the preview before finalizing.');
+            }
 
             if ($finalizationMode === BillingFinalizationMode::SupplementaryInvoice) {
                 // If initial_invoice_id is null (issue_initial_invoice was false), base rent was never billed.
@@ -1439,15 +1531,19 @@ final class TwoStageInvoicingService
                         if ($this->math->compare($netBilled, '0.000000') < 0) {
                             $netBilled = '0.000000';
                         }
-                        $cycle->tax_amount = $cycle->initialInvoice ? (string) $cycle->initialInvoice->tax_total : '0.000000';
+                        $cycle->tax_amount = $this->math->sub((string) ($cycle->initialInvoice?->tax_total ?? '0'), (string) $creditNote->tax_total);
                         $cycle->total_billed_amount = $netBilled;
 
                         // Allocate credit note against initial invoice if initial invoice is posted and has open balance
                         if ($cycle->initialInvoice && in_array($cycle->initialInvoice->status, [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid], true)) {
+                            if ($creditNote->status !== InvoiceStatus::Posted) {
+                                throw ValidationException::withMessages(['cycle' => ['Post the credit note through a configured Rental posting profile before applying it to a posted invoice.']]);
+                            }
                             $cycle->initialInvoice->refresh();
                             $initRemaining = (string) ($cycle->initialInvoice->balance?->remaining_amount ?? $cycle->initialInvoice->balance_due ?? '0.000000');
                             if ($this->math->compare($initRemaining, '0.000000') > 0) {
-                                $allocAmount = $this->math->compare($absDelta, $initRemaining) > 0 ? $initRemaining : $absDelta;
+                                $creditTotal = (string) $creditNote->grand_total;
+                                $allocAmount = $this->math->compare($creditTotal, $initRemaining) > 0 ? $initRemaining : $creditTotal;
                                 $this->balanceUpdater->allocateCredit($cycle->initialInvoice, 'invoice', $creditNote->id, $allocAmount);
                             }
                         }
@@ -1481,21 +1577,11 @@ final class TwoStageInvoicingService
             }
 
             // Link any pre-existing authorized agreement adjustments to the finalized billing invoice
-            $targetInvoiceId = $cycle->final_invoice_id ?? $cycle->supplementary_invoice_id ?? $cycle->initial_invoice_id;
+            $targetInvoiceId = $cycle->final_invoice_id ?? $cycle->supplementary_invoice_id;
+            if ($targetInvoiceId === null && $openAdjustments->isNotEmpty()) {
+                throw ValidationException::withMessages(['cycle' => ['The adjustments result in no supplementary document. Use a consolidated invoice to record the adjustment breakdown.']]);
+            }
             if ($targetInvoiceId !== null) {
-                $adjustmentsQuery = AgreementAdjustment::query()
-                    ->where('tenant_id', $context->tenantId)
-                    ->where('organization_unit_id', $context->organizationUnitId)
-                    ->where('status', AgreementAdjustmentStatus::Authorized->value)
-                    ->whereNull('invoice_id');
-
-                if ($cycle->customer_agreement_id !== null) {
-                    $adjustmentsQuery->where('customer_agreement_id', $cycle->customer_agreement_id);
-                } else {
-                    $adjustmentsQuery->where('owner_agreement_id', $cycle->owner_agreement_id);
-                }
-
-                $openAdjustments = $adjustmentsQuery->get();
                 foreach ($openAdjustments as $adj) {
                     $adj->invoice_id = $targetInvoiceId;
                     $adj->status = AgreementAdjustmentStatus::Applied;
@@ -1696,70 +1782,63 @@ final class TwoStageInvoicingService
         ];
     }
 
-    private function syncAgreementAdjustmentsToCycle(BillingCycle $cycle, AgreementContext $context): void
+    private function openAgreementAdjustments(BillingCycle $cycle): Builder
     {
-        if (in_array($cycle->status, [BillingCycleStatus::Finalized, BillingCycleStatus::Cancelled], true)) {
-            return;
-        }
-
-        $query = AgreementAdjustment::query()
-            ->where('tenant_id', $context->tenantId)
-            ->where('organization_unit_id', $context->organizationUnitId)
+        return AgreementAdjustment::query()
+            ->where('tenant_id', $cycle->tenant_id)
+            ->where('organization_unit_id', $cycle->organization_unit_id)
+            ->where($cycle->customer_agreement_id !== null ? 'customer_agreement_id' : 'owner_agreement_id', $cycle->customer_agreement_id ?? $cycle->owner_agreement_id)
             ->where('status', AgreementAdjustmentStatus::Authorized->value)
-            ->whereNull('invoice_id');
-
-        if ($cycle->customer_agreement_id !== null) {
-            $query->where('customer_agreement_id', $cycle->customer_agreement_id);
-        } elseif ($cycle->owner_agreement_id !== null) {
-            $query->where('owner_agreement_id', $cycle->owner_agreement_id);
-        } else {
-            return;
-        }
-
-        $openAdjustments = $query->get();
-
-        // Delete existing adjustment items for this cycle to remain idempotent
-        $cycle->items()
-            ->where('description', 'like', 'Adjustment [ADJ-%')
-            ->delete();
-
-        foreach ($openAdjustments as $adj) {
-            $itemType = $adj->adjustment_type === AgreementAdjustmentType::DebitNote
-                ? BillingCycleItemType::Addition
-                : BillingCycleItemType::Deduction;
-
-            $category = match ($adj->category) {
-                AgreementAdjustmentCategory::CommercialRebate => BillingCycleItemCategory::GoodwillDiscount,
-                AgreementAdjustmentCategory::DowntimeCompensation => BillingCycleItemCategory::DowntimeRebate,
-                AgreementAdjustmentCategory::DamageChargeback => BillingCycleItemCategory::DamageRecharge,
-                default => ($itemType === BillingCycleItemType::Addition
-                    ? BillingCycleItemCategory::Other
-                    : BillingCycleItemCategory::Deduction),
-            };
-
-            $item = new BillingCycleItem;
-            $item->tenant_id = $context->tenantId;
-            $item->billing_cycle_id = $cycle->id;
-            $item->item_type = $itemType;
-            $item->category = $category;
-            $item->description = "Adjustment [{$adj->reference}] · {$adj->category->label()}: {$adj->reason}";
-            $item->quantity = self::WHOLE_CHARGE;
-            $item->unit_rate = (string) $adj->amount;
-            $item->amount = (string) $adj->amount;
-            $item->save();
-        }
-
-        $this->recalculateCycleTotals($cycle);
-        $cycle->save();
+            ->whereNull('invoice_id')
+            ->orderBy('id');
     }
 
-    private function recalculateCycleTotals(BillingCycle $cycle): void
+    /** @return Collection<int, AgreementAdjustment> */
+    private function syncAgreementAdjustmentsToCycle(BillingCycle $cycle, bool $lock = false): Collection
     {
-        $items = $cycle->items()->get();
+        $openAdjustments = $this->openAgreementAdjustments($cycle)
+            ->when($lock, fn (Builder $query) => $query->lockForUpdate())
+            ->get();
 
+        $cycle->items()->where('description', 'like', 'Adjustment [ADJ-%')->delete();
+        foreach ($openAdjustments as $adjustment) {
+            $this->adjustmentItem($cycle, $adjustment)->save();
+        }
+        $this->recalculateCycleTotals($cycle);
+
+        return $openAdjustments;
+    }
+
+    private function adjustmentItem(BillingCycle $cycle, AgreementAdjustment $adjustment): BillingCycleItem
+    {
+        $itemType = $adjustment->adjustment_type === AgreementAdjustmentType::DebitNote
+            ? BillingCycleItemType::Addition
+            : BillingCycleItemType::Deduction;
+        $category = match ($adjustment->category) {
+            AgreementAdjustmentCategory::CommercialRebate => BillingCycleItemCategory::GoodwillDiscount,
+            AgreementAdjustmentCategory::DowntimeCompensation => BillingCycleItemCategory::DowntimeRebate,
+            AgreementAdjustmentCategory::DamageChargeback => BillingCycleItemCategory::DamageRecharge,
+            default => $itemType === BillingCycleItemType::Addition ? BillingCycleItemCategory::Other : BillingCycleItemCategory::Deduction,
+        };
+
+        $item = new BillingCycleItem;
+        $item->tenant_id = $cycle->tenant_id;
+        $item->billing_cycle_id = $cycle->id;
+        $item->item_type = $itemType;
+        $item->category = $category;
+        $item->description = Str::limit("Adjustment [{$adjustment->reference}] - {$adjustment->category->label()}: {$adjustment->reason}", 255);
+        $item->quantity = self::WHOLE_CHARGE;
+        $item->unit_rate = (string) $adjustment->amount;
+        $item->amount = (string) $adjustment->amount;
+
+        return $item;
+    }
+
+    private function recalculateCycleTotals(BillingCycle $cycle, ?iterable $items = null): void
+    {
         $additions = '0.000000';
         $deductions = '0.000000';
-        foreach ($items as $item) {
+        foreach ($items ?? $cycle->items()->get() as $item) {
             if ($item->item_type === BillingCycleItemType::Addition) {
                 $additions = $this->math->add($additions, (string) $item->amount, 6);
             } else {
@@ -2519,9 +2598,9 @@ final class TwoStageInvoicingService
             $doubleHours = $this->math->div((string) $totDoubleMin, '60', 6);
             $tripleHours = $this->math->div((string) $totTripleMin, '60', 6);
 
-            $normalAmt = $this->math->mul($normalHours, $normalOtRate, 6);
-            $doubleAmt = $this->math->mul($doubleHours, $doubleOtRate, 6);
-            $tripleAmt = $this->math->mul($tripleHours, $tripleOtRate, 6);
+            $normalAmt = OvertimeCalculator::price($this->math, $totNormalMin, $normalOtRate);
+            $doubleAmt = OvertimeCalculator::price($this->math, $totDoubleMin, $doubleOtRate);
+            $tripleAmt = OvertimeCalculator::price($this->math, $totTripleMin, $tripleOtRate);
             $itemizedOtSum = $this->math->add($this->math->add($normalAmt, $doubleAmt, 6), $tripleAmt, 6);
 
             if ($this->math->compare($normalAmt, '0.000000') > 0) {
@@ -2866,9 +2945,9 @@ final class TwoStageInvoicingService
             $doubleHours = $this->math->div((string) $totDoubleMin, '60', 6);
             $tripleHours = $this->math->div((string) $totTripleMin, '60', 6);
 
-            $normalAmt = $this->math->mul($normalHours, $normalOtRate, 6);
-            $doubleAmt = $this->math->mul($doubleHours, $doubleOtRate, 6);
-            $tripleAmt = $this->math->mul($tripleHours, $tripleOtRate, 6);
+            $normalAmt = OvertimeCalculator::price($this->math, $totNormalMin, $normalOtRate);
+            $doubleAmt = OvertimeCalculator::price($this->math, $totDoubleMin, $doubleOtRate);
+            $tripleAmt = OvertimeCalculator::price($this->math, $totTripleMin, $tripleOtRate);
             $itemizedOtSum = $this->math->add($this->math->add($normalAmt, $doubleAmt, 6), $tripleAmt, 6);
 
             if ($this->math->compare($normalAmt, '0.000000') > 0) {
@@ -3708,13 +3787,13 @@ final class TwoStageInvoicingService
 
         // Multi-tier OT
         $normalOtHours = $this->math->div((string) $totalNormalOtMinutes, '60', 6);
-        $normalOtAmount = $this->math->mul($normalOtHours, $normalOtRate, 6);
+        $normalOtAmount = OvertimeCalculator::price($this->math, $totalNormalOtMinutes, $normalOtRate);
 
         $doubleOtHours = $this->math->div((string) $totalDoubleOtMinutes, '60', 6);
-        $doubleOtAmount = $this->math->mul($doubleOtHours, $doubleOtRate, 6);
+        $doubleOtAmount = OvertimeCalculator::price($this->math, $totalDoubleOtMinutes, $doubleOtRate);
 
         $tripleOtHours = $this->math->div((string) $totalTripleOtMinutes, '60', 6);
-        $tripleOtAmount = $this->math->mul($tripleOtHours, $tripleOtRate, 6);
+        $tripleOtAmount = OvertimeCalculator::price($this->math, $totalTripleOtMinutes, $tripleOtRate);
 
         $overtimeAmount = $this->math->add($normalOtAmount, $doubleOtAmount, 6);
         $overtimeAmount = $this->math->add($overtimeAmount, $tripleOtAmount, 6);
@@ -4066,6 +4145,38 @@ final class TwoStageInvoicingService
             'vehicle_attributions' => $vehicleAttributions,
             'driver_attributions' => $driverAttributions,
         ];
+    }
+
+    /** @return array{string, string} */
+    private function chartWindow(AgreementContext $context, BillingCycle $cycle): array
+    {
+        $timezone = $this->calendar->timezone($context);
+        $start = CarbonImmutable::parse($cycle->period_from->toDateString(), $timezone);
+        $end = CarbonImmutable::parse($cycle->period_until->toDateString(), $timezone)->addDay();
+
+        return [
+            $start->utc()->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT),
+            $end->utc()->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT),
+        ];
+    }
+
+    private function financialReviewToken(BillingCycle $cycle, Collection $items): string
+    {
+        $details = $items->map(fn (BillingCycleItem $item): string => json_encode([
+            $item->item_type->value,
+            $item->category->value,
+            $item->description,
+            $item->quantity,
+            $item->unit_rate,
+            $item->amount,
+        ], JSON_THROW_ON_ERROR))->sort()->values()->all();
+
+        return hash('sha256', json_encode([
+            $cycle->id,
+            $cycle->row_version,
+            $cycle->net_subtotal,
+            $details,
+        ], JSON_THROW_ON_ERROR));
     }
 
     private function assertCycleVersion(BillingCycle $cycle, int $expectedVersion): void

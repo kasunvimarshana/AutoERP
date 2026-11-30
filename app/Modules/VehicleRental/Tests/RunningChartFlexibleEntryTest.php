@@ -320,7 +320,7 @@ final class RunningChartFlexibleEntryTest extends TestCase
                 $context,
                 $use->owner_agreement_id,
                 [
-                    'start_date' => '2026-09-01',
+                    'start_date' => '2026-09-07',
                     'end_date' => '2026-09-30',
                     'wht_rate' => '0.000000',
                 ]
@@ -382,7 +382,7 @@ final class RunningChartFlexibleEntryTest extends TestCase
                 'reference' => 'REG-OWN',
                 'entry_type' => RunningChartEntryType::Owner->value,
                 'starts_at' => '2026-09-07T10:10:00+05:30',
-                'ends_at' => '2026-09-07T11:00:00+05:30',
+                'ends_at' => '2026-09-07T11:01:00+05:30',
                 'start_odometer' => '110',
                 'end_odometer' => '120',
             ]));
@@ -534,7 +534,7 @@ final class RunningChartFlexibleEntryTest extends TestCase
                 'reference' => 'CHART-COMB-DUP',
                 'entry_type' => RunningChartEntryType::Combined->value,
                 'starts_at' => '2026-09-07T10:00:00+05:30',
-                'ends_at' => '2026-09-07T11:00:00+05:30',
+                'ends_at' => '2026-09-07T11:02:00+05:30',
                 'start_odometer' => '110',
                 'end_odometer' => '120',
             ]));

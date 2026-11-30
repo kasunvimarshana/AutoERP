@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Enums;
 enum RunningChartStatus: string
 {
     case Draft = 'draft';
+    case Discarded = 'discarded';
     case Finalized = 'finalized';
     case Reversed = 'reversed';
 }

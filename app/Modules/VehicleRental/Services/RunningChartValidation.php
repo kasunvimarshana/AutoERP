@@ -34,7 +34,7 @@ final class RunningChartValidation
         private readonly RentalCalendar $calendar,
     ) {}
 
-    public function validate(array $input, AgreementContext $context, ?VehicleUse $use = null): array
+    public function validate(array $input, AgreementContext $context, ?VehicleUse $use = null, bool $generateReference = false): array
     {
         foreach (RunningChartFields::MUTABLE as $field) {
             if ($field === 'starts_at' || $field === 'ends_at') {
@@ -48,7 +48,7 @@ final class RunningChartValidation
         }
 
         $rules = [
-            'reference' => ['required', 'string', 'max:'.AgreementFields::REFERENCE_LENGTH],
+            'reference' => [$generateReference ? 'nullable' : 'required', 'string', 'max:'.AgreementFields::REFERENCE_LENGTH],
             'entry_type' => ['nullable', Rule::enum(RunningChartEntryType::class)],
             'starts_at' => ['required', 'string'],
             'ends_at' => ['required', 'string'],

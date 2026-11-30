@@ -39,9 +39,11 @@ use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\AgreementStatus;
+use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Models\Agreement;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
+use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\RentalCharge;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
@@ -59,6 +61,7 @@ final class RentalChargeDocuments
         private readonly InvoiceBalanceUpdater $balanceUpdater,
         private readonly DecimalMath $math,
         private readonly RentalCalendar $calendar,
+        private readonly OwnerSettlementBillingService $ownerSettlements,
     ) {}
 
     public function issue(AgreementKind $kind, AgreementContext $context, Agreement $agreement, RentalCharge $charge, string $sourceType, string $description, array $data): Invoice
@@ -66,6 +69,20 @@ final class RentalChargeDocuments
         $this->assertCommercialCoverage($agreement, $charge, $context);
 
         $customer = $kind === AgreementKind::Customer;
+        [$from, $until] = $this->commercialPeriod($charge, $context);
+        $cycleAlreadyCoversCharge = BillingCycle::query()
+            ->forContext($context->tenantId, $context->organizationUnitId)
+            ->where($customer ? 'customer_agreement_id' : 'owner_agreement_id', $agreement->id)
+            ->where('status', '!=', BillingCycleStatus::Cancelled)
+            ->where('period_from', '<=', $until)
+            ->where('period_until', '>=', $from)
+            ->exists();
+        if ($cycleAlreadyCoversCharge) {
+            throw new ConflictHttpException('A billing cycle already covers this charge period. Manage the charge from that billing cycle.');
+        }
+        if (! $customer) {
+            $this->ownerSettlements->assertNoLiveSettlement($context, $agreement->id, $from, $until);
+        }
         $source = new CreateInvoiceData(tenantId: $context->tenantId, organizationUnitId: $context->organizationUnitId,
             invoiceType: $customer ? InvoiceType::Sales : InvoiceType::Purchase, direction: $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound,
             invoiceDate: $data['invoice_date'], dueDate: $data['due_date'] ?? null, currencyId: $agreement->currency_id, exchangeRate: $data['exchange_rate'],
@@ -83,6 +100,22 @@ final class RentalChargeDocuments
         return $this->invoices->create($this->factory->prepare($source,
             $customer ? FinancePostingProfileCode::CustomerRentalInvoice : FinancePostingProfileCode::SupplierRentalInvoice,
             $customer ? FinanceAccountRoleCode::RentalRevenue : FinanceAccountRoleCode::RentalExpense));
+    }
+
+    /** @param list<int> $chargeIds */
+    public function assertChargesHaveNoLiveDocuments(AgreementContext $context, string $sourceType, array $chargeIds): void
+    {
+        if ($chargeIds === []) {
+            return;
+        }
+        $documents = $this->sources->documents($context->tenantId, $context->organizationUnitId, $sourceType, $chargeIds);
+        foreach ($documents as $chargeDocuments) {
+            foreach ($chargeDocuments as $document) {
+                if (! in_array($document['status'], [InvoiceStatus::Cancelled->value, InvoiceStatus::Void->value, InvoiceStatus::Reversed->value], true)) {
+                    throw new ConflictHttpException('An active document already bills one of the selected charges. Review its billing history first.');
+                }
+            }
+        }
     }
 
     public function issueAdjustment(

@@ -159,7 +159,7 @@ final class BillingCycleController
         $item = $this->invoicingService->addItem(
             $request->context(),
             $cycle,
-            $request->all(),
+            $request->validated(),
             $request->expectedVersion()
         );
 
@@ -193,7 +193,7 @@ final class BillingCycleController
         $record = $this->invoicingService->finalize(
             $request->context(),
             $cycle,
-            $request->all(),
+            $request->validated(),
             $request->expectedVersion()
         );
 

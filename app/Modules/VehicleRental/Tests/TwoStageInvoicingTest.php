@@ -77,15 +77,23 @@ final class TwoStageInvoicingTest extends TestCase
             $ownerData['agreed_on'] = '2026-09-01';
             $agreements = app(AgreementService::class);
             $agreement = $agreements->create(AgreementKind::Customer, $context, $customerData);
-            $agreement = $agreements->change(AgreementKind::Customer, $context, $agreement->id, $agreement->row_version, AgreementAction::Activate);
 
             $invoicing = app(TwoStageInvoicingService::class);
-            $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $agreement->id, [
+            $input = [
                 'period_from' => '2026-09-01',
                 'period_until' => '2026-09-30',
                 'issue_initial_invoice' => true,
                 'invoice_date' => '2026-09-01',
-            ]);
+            ];
+            try {
+                $invoicing->createCycle(AgreementKind::Customer, $context, $agreement->id, $input);
+                self::fail('A draft agreement produced a billing cycle.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('agreement', $exception->errors());
+                $this->assertDatabaseCount('vehicle_rental_billing_cycles', 0);
+            }
+            $agreement = $agreements->change(AgreementKind::Customer, $context, $agreement->id, $agreement->row_version, AgreementAction::Activate);
+            $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $agreement->id, $input);
 
             $this->assertSame(BillingCycleStatus::Stage1Generated, $cycle->status);
             $this->assertNotNull($cycle->initial_invoice_id);
@@ -2242,15 +2250,29 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertNotNull($dedItem);
             $this->assertSame(BillingCycleItemCategory::GoodwillDiscount, $dedItem->category);
 
-            // Finalize cycle in Mode A
+            $override = $invoicing->addItem($context, $cycle->id, [
+                'adjustment_target' => 'base_rent_amount',
+                'replacement_amount' => '29000.000000',
+                'description' => 'Agreed correction to monthly rent',
+            ], $cycle->row_version);
+            $this->assertSame(BillingCycleItemType::Deduction, $override->item_type);
+            $this->assertSame('1000.000000', $override->amount);
+            $cycle->refresh();
+            $itemIds = $cycle->items()->orderBy('id')->pluck('id')->all();
+            $preview = $invoicing->previewFinalStage($context, $cycle->id);
+            $this->assertSame('32000.000000', $preview['net_subtotal']);
+            $this->assertSame($itemIds, $cycle->items()->orderBy('id')->pluck('id')->all());
+
             $finalized = $invoicing->finalize($context, $cycle->id, [
                 'finalization_mode' => 'supplementary_invoice',
                 'invoice_date' => '2026-09-30',
+                'preview_token' => $preview['preview_token'],
             ], (int) $cycle->row_version);
 
             $this->assertSame(BillingCycleStatus::Finalized, $finalized->status);
             $targetInvoiceId = $finalized->supplementary_invoice_id ?? $finalized->final_invoice_id;
             $this->assertNotNull($targetInvoiceId);
+            $this->assertSame('32000.000000', $finalized->supplementaryInvoice->grand_total);
 
             $adjAddition->refresh();
             $adjDeduction->refresh();

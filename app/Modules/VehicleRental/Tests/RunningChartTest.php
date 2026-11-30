@@ -81,7 +81,16 @@ final class RunningChartTest extends TestCase
         $this->custodyFixture(function ($context, $use, $facts): void {
             $s = app(RunningChartService::class);
             $first = $s->create($context, $use->id, $use->row_version, $facts);
-            $second = $s->create($context, $use->id, $use->row_version, array_replace($facts, ['reference' => 'SECOND']));
+            try {
+                $s->create($context, $use->id, $use->row_version, array_replace($facts, ['reference' => 'DUPLICATE']));
+                self::fail('An identical draft was saved twice.');
+            } catch (ConflictHttpException $e) {
+                self::assertStringContainsString('A draft already records', $e->getMessage());
+            }
+            $second = $s->create($context, $use->id, $use->row_version, array_replace($facts, [
+                'reference' => 'SECOND',
+                'ends_at' => '2026-09-07T16:59:00+05:30',
+            ]));
             $s->change($context, $first->id, $first->row_version, RunningChartAction::Finalize);
             foreach ([[$second, RunningChartAction::Finalize], [$first, RunningChartAction::Reverse]] as [$chart, $action]) {
                 try {
@@ -390,6 +399,20 @@ final class RunningChartTest extends TestCase
 
             $this->tenantDeleteJson($context->tenantId, '/api/v1/vehicle-rental/vehicle-uses/'.$use->id.'/running-charts/'.$chart->id)
                 ->assertStatus(405);
+
+            $discard = '/api/v1/vehicle-rental/running-charts/'.$chart->id.'/discard';
+            $this->tenantPostJson($context->tenantId, $discard, ['expected_version' => $chart->row_version + 1, 'reason' => 'Incorrect vehicle'])
+                ->assertConflict();
+            $this->tenantPostJson($context->tenantId, $discard, ['expected_version' => $chart->row_version, 'reason' => 'Incorrect vehicle'])
+                ->assertOk()
+                ->assertJsonPath('data.status', 'discarded');
+            $this->assertDatabaseHas('vehicle_rental_running_chart_history', [
+                'running_chart_id' => $chart->id,
+                'action' => 'discard',
+                'reason' => 'Incorrect vehicle',
+            ]);
+            $replacement = $service->create($context, $use->id, $use->row_version, array_replace($facts, ['reference' => 'REPLACEMENT-DRAFT']));
+            $this->assertSame(RunningChartStatus::Draft, $replacement->status);
         });
     }
 

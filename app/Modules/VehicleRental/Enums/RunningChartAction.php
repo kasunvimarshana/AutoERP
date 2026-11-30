@@ -16,6 +16,7 @@ enum RunningChartAction: string
 {
     case Create = 'create';
     case Update = 'update';
+    case Discard = 'discard';
     case Finalize = 'finalize';
     case Reverse = 'reverse';
 }

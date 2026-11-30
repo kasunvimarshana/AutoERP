@@ -28,7 +28,7 @@ final class OwnerSettlementBillController
         $invoice = $this->billingService->generateOwnerSettlementBill(
             $request->context(),
             $agreementId,
-            $request->all()
+            $request->validated()
         );
 
         return (new InvoiceResource($invoice))->response()->setStatusCode(Response::HTTP_CREATED);

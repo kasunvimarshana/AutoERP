@@ -15,8 +15,11 @@ namespace Modules\VehicleRental\Http\Requests;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
+use Modules\VehicleRental\Enums\BillingCycleItemType;
+use Modules\VehicleRental\Services\TwoStageInvoicingService;
 
 final class BillingCycleRequest extends TenantScopedRequest
 {
@@ -24,28 +27,34 @@ final class BillingCycleRequest extends TenantScopedRequest
     {
         $requiresVersion = (($this->isMethod('POST') && ! str_ends_with($this->path(), 'billing-cycles') && ! str_ends_with($this->path(), 'preview')) || $this->isMethod('DELETE'));
 
+        $item = $this->isMethod('POST') && str_ends_with($this->path(), '/items');
+        $manualItem = $item && ! $this->filled('adjustment_target');
+
         return [
             'expected_version' => $requiresVersion
                 ? ['required', 'integer', 'min:1']
                 : ['sometimes', 'required', 'integer', 'min:1'],
-            'period_from' => ['sometimes', 'required', 'date'],
-            'period_until' => ['sometimes', 'required', 'date', 'after_or_equal:period_from'],
+            'period_from' => ['sometimes', 'required', 'date_format:'.AgreementFields::DATE_FORMAT],
+            'period_until' => ['sometimes', 'required', 'date_format:'.AgreementFields::DATE_FORMAT, 'after_or_equal:period_from'],
             'billing_mode' => ['sometimes', 'string', 'in:without_running_chart,with_running_chart,monthly,weekly,daily,custom'],
             'finalization_mode' => ['sometimes', 'string', 'in:supplementary_invoice,consolidated_revision,supplementary,consolidated'],
             'chart_ids' => ['sometimes', 'array'],
-            'chart_ids.*' => ['integer', 'min:1'],
-            'item_type' => ['sometimes', 'string', 'in:addition,deduction'],
-            'category' => ['sometimes', 'required', Rule::enum(BillingCycleItemCategory::class)],
-            'quantity' => ['sometimes', 'numeric', 'gt:0'],
-            'unit_rate' => ['sometimes', 'numeric'],
-            'description' => ['sometimes', 'string', 'max:255'],
+            'chart_ids.*' => ['integer', 'min:1', 'distinct'],
+            'item_type' => [Rule::requiredIf($manualItem), Rule::enum(BillingCycleItemType::class)],
+            'category' => [Rule::requiredIf($manualItem), Rule::enum(BillingCycleItemCategory::class)],
+            'quantity' => ['sometimes', 'numeric', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
+            'unit_rate' => [Rule::requiredIf($manualItem), 'regex:'.AgreementFields::DECIMAL_PATTERN],
+            'description' => [Rule::requiredIf($item && ! $manualItem), 'string', 'max:255', 'not_regex:/\A(?:Adjustment \[ADJ-|Charge override \[)/i'],
+            'adjustment_target' => ['sometimes', 'string', Rule::in(array_keys(TwoStageInvoicingService::OVERRIDABLE_CHARGES))],
+            'replacement_amount' => ['required_with:adjustment_target', 'regex:'.AgreementFields::DECIMAL_PATTERN],
+            'preview_token' => ['sometimes', 'string', 'regex:/\A[a-f0-9]{64}\z/'],
             'vehicle_id' => ['nullable', 'integer', 'min:1'],
             'driver_employee_id' => ['nullable', 'integer', 'min:1'],
             'notes' => ['nullable', 'string', 'max:1000'],
             'reason' => ['nullable', 'string', 'max:1000'],
             'issue_initial_invoice' => ['sometimes', 'boolean'],
-            'invoice_date' => ['sometimes', 'date'],
-            'due_date' => ['nullable', 'date', 'after_or_equal:invoice_date'],
+            'invoice_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],
+            'due_date' => ['nullable', 'date_format:'.AgreementFields::DATE_FORMAT, 'after_or_equal:invoice_date'],
             'exchange_rate' => ['sometimes', 'numeric', 'gt:0'],
         ];
     }

@@ -12,13 +12,13 @@ import { MemoryRouter } from 'react-router-dom';
 import { ApiError } from '@/shared/api/apiError';
 import { configureBusinessTimeZone, formatBusinessDateTime } from '@/shared/utils/businessDate';
 import RunningChartRegisterPage from './RunningChartRegisterPage';
-import { listChartRegister, listCharts } from './runningChartApi';
+import { createChart, listChartRegister, listCharts } from './runningChartApi';
 import { listVehicleUseRegister } from './vehicleUseApi';
 import { VehicleUseStatus, type VehicleUse } from './vehicleUse';
-import { CHART_PERMISSION, DriverIdentitySource, RunningChartStatus, type ChartRegisterRow } from './runningCharts';
+import { CHART_PERMISSION, DriverIdentitySource, RunningChartEntryType, RunningChartStatus, type ChartRegisterRow } from './runningCharts';
 const session = vi.hoisted(() => ({ roles: [] as string[], permissions: [] as string[], permissionsLoaded: true }));
 vi.mock('@/modules/auth/AuthProvider', () => ({ useAuth: () => session }));
-vi.mock('./runningChartApi', () => ({ listChartRegister: vi.fn(), chartHistory: vi.fn(), listCharts: vi.fn(), exportRunningChartReport: vi.fn(), transitionChart: vi.fn() }));
+vi.mock('./runningChartApi', () => ({ createChart: vi.fn(), listChartRegister: vi.fn(), chartHistory: vi.fn(), listCharts: vi.fn(), exportRunningChartReport: vi.fn(), transitionChart: vi.fn() }));
 vi.mock('./vehicleUseApi', () => ({ getVehicleUse: vi.fn(), listVehicleUseRegister: vi.fn() }));
 const row: ChartRegisterRow = {
     id: 9, row_version: 2, reference: 'CHART-A', status: RunningChartStatus.Finalized,
@@ -141,7 +141,7 @@ describe('Running Chart register', () => {
         expect(screen.getByRole('button', { name: 'Print Sheet' })).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Print Owner Sheet' })).toBeInTheDocument();
     });
-    it('opens quick vehicle dispatch selector with status filtering and prefilled chart editor', async () => {
+    it.each(['subleased', 'internal'])('opens the dispatch selector and saves the %s vehicle under the right entry scope', async supply => {
         session.permissions = [CHART_PERMISSION.manage];
         const mockUse: VehicleUse = {
             id: 42,
@@ -155,8 +155,8 @@ describe('Running Chart register', () => {
             return_odometer: null,
             notes: null,
             vehicle: { id: 7, label: 'WP-TEST-7777' },
-            customer_agreement: { id: 1, reference: 'CUST-AG-1', party_name: 'Test Customer', version: 1 },
-            owner_agreement: { id: 2, reference: 'OWN-AG-2', party_name: 'Test Owner', version: 1 },
+            customer_agreement: supply === 'subleased' ? { id: 1, reference: 'CUST-AG-1', party_name: 'Test Customer', version: 1 } : null,
+            owner_agreement: supply === 'subleased' ? { id: 2, reference: 'OWN-AG-2', party_name: 'Test Owner', version: 1 } : null,
             replaces_use: null,
             replaced_by_use: null,
         };
@@ -222,5 +222,8 @@ describe('Running Chart register', () => {
         expect(await screen.findByRole('heading', { name: 'Record Running Chart' })).toBeInTheDocument();
         expect(screen.getByLabelText('Start odometer')).toHaveValue('1350.000000');
         expect(screen.getByLabelText('Usage start')).toHaveValue('2026-09-07T14:00');
+        fireEvent.change(screen.getByLabelText('Usage end'), { target: { value: '2026-09-07T15:00' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+        await waitFor(() => expect(createChart).toHaveBeenCalledWith(mockUse, expect.objectContaining({ entry_type: RunningChartEntryType.Combined }), undefined));
     });
 });

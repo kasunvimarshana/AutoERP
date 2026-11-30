@@ -22,6 +22,7 @@ vi.mock('./agreementApi', () => ({
 
 const mockBillPreview: rentalBillingApi.RentalOwnerBillPreview = {
     bill_number: 'PROFORMA-SETTLE-AGR-OWN-200',
+    preview_token: 'a'.repeat(64),
     direction: 'inbound',
     document_date: '2026-09-30',
     supplier: {
@@ -31,6 +32,7 @@ const mockBillPreview: rentalBillingApi.RentalOwnerBillPreview = {
     agreement: {
         id: 200,
         reference: 'AGR-OWN-200',
+        version: 2,
         starts_on: '2026-09-01',
         ends_on: '2026-12-31',
         vehicle: {
@@ -70,6 +72,7 @@ const mockBillPreview: rentalBillingApi.RentalOwnerBillPreview = {
         },
     ],
     financial_breakdown: {
+        unapplied_deductions: '0.000000',
         gross_payable: '50000.000000',
         base_payable: '50000.000000',
         usage_payable: '0.000000',

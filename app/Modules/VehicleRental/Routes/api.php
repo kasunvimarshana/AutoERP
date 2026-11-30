@@ -223,8 +223,8 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
     Route::delete('vehicle-uses/{use}/running-charts/{chart}', [RunningChartController::class, 'destroy'])->whereNumber(['use', 'chart']);
     Route::get('running-charts/{chart}/history', [RunningChartController::class, 'history'])->whereNumber('chart');
     Route::get('vehicle-uses/{use}/running-charts/{chart}/history', [RunningChartController::class, 'history'])->whereNumber(['use', 'chart']);
-    Route::post('running-charts/{chart}/{action}', [RunningChartController::class, 'transition'])->whereNumber('chart')->whereIn('action', [RunningChartAction::Finalize->value, RunningChartAction::Reverse->value]);
-    Route::post('vehicle-uses/{use}/running-charts/{chart}/{action}', [RunningChartController::class, 'transition'])->whereNumber(['use', 'chart'])->whereIn('action', [RunningChartAction::Finalize->value, RunningChartAction::Reverse->value]);
+    Route::post('running-charts/{chart}/{action}', [RunningChartController::class, 'transition'])->whereNumber('chart')->whereIn('action', [RunningChartAction::Finalize->value, RunningChartAction::Reverse->value, RunningChartAction::Discard->value]);
+    Route::post('vehicle-uses/{use}/running-charts/{chart}/{action}', [RunningChartController::class, 'transition'])->whereNumber(['use', 'chart'])->whereIn('action', [RunningChartAction::Finalize->value, RunningChartAction::Reverse->value, RunningChartAction::Discard->value]);
 
     Route::get('vehicles/available', [VehicleUseController::class, 'available']);
 

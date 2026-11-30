@@ -10,17 +10,40 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OwnerSettlementModal } from './OwnerSettlementModal';
 import * as agreementApi from './agreementApi';
+import { previewRentalOwnerBill, type RentalOwnerBillPreview } from './rentalBillingApi';
 
 vi.mock('./agreementApi', () => ({
     generateOwnerSettlementBill: vi.fn(),
 }));
+vi.mock('./rentalBillingApi', () => ({ previewRentalOwnerBill: vi.fn() }));
+
+function billReview(unappliedDeductions = '0.000000'): RentalOwnerBillPreview {
+    return {
+        bill_number: 'PROFORMA-AG-OWN',
+        preview_token: 'a'.repeat(64),
+        direction: 'inbound',
+        document_date: '2026-09-30',
+        supplier: null,
+        agreement: { id: 4, reference: 'AG-OWN-004', version: 2 },
+        period: { from: '2026-09-01', until: '2026-09-30' },
+        wht_rate: '0.000000',
+        lines: [{ line_number: 1, description: 'Owner lease rent', quantity: '1', unit_price: '5000', discount_amount: '0', line_total: '5000' }],
+        adjustments: [],
+        financial_breakdown: {
+            gross_payable: '5000', base_payable: '5000', usage_payable: '0', adjustment_additions: '0', wht_amount: '0',
+            maintenance_deductions: '0', adjustment_deductions: '0', unapplied_deductions: unappliedDeductions, total_deductions: '0', net_payable: '5000',
+        },
+        notes: '',
+    };
+}
 
 describe('OwnerSettlementModal', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        vi.mocked(previewRentalOwnerBill).mockResolvedValue(billReview());
     });
 
-    it('renders with default 10% WHT rate and generates an inbound AP supplier bill', async () => {
+    it('reviews itemized charges and uses the review token when creating a draft', async () => {
         const viGenerate = vi.mocked(agreementApi.generateOwnerSettlementBill).mockResolvedValue({
             id: 88,
             invoice_number: 'BILL-2026-0088',
@@ -37,6 +60,7 @@ describe('OwnerSettlementModal', () => {
                 ownerAgreementReference="AG-OWN-004"
                 defaultStartDate="2026-09-01"
                 defaultEndDate="2026-09-30"
+                defaultWhtRate="10"
                 onBillGenerated={onBillGenerated}
             />,
         );
@@ -44,8 +68,10 @@ describe('OwnerSettlementModal', () => {
         expect(screen.getByText(/Generate Inbound AP Supplier Bill · AG-OWN-004/i)).toBeInTheDocument();
         expect(screen.getByDisplayValue('10')).toBeInTheDocument();
 
-        const submitBtn = screen.getByRole('button', { name: /Generate Inbound AP Bill/i });
-        fireEvent.click(submitBtn);
+        fireEvent.click(screen.getByRole('button', { name: /Review owner bill/i }));
+        expect(await screen.findByText('Owner lease rent')).toBeInTheDocument();
+        expect(viGenerate).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: /Create owner bill draft/i }));
 
         await waitFor(() => {
             expect(viGenerate).toHaveBeenCalledWith(
@@ -53,7 +79,9 @@ describe('OwnerSettlementModal', () => {
                     owner_agreement_id: 4,
                     start_date: '2026-09-01',
                     end_date: '2026-09-30',
-                    wht_rate: 10,
+                    wht_rate: '10',
+                    expected_version: 2,
+                    preview_token: 'a'.repeat(64),
                 }),
             );
             expect(onBillGenerated).toHaveBeenCalledWith({
@@ -65,7 +93,7 @@ describe('OwnerSettlementModal', () => {
         });
     });
 
-    it('preserves 0% WHT rate when explicitly entered without coercing to 10%', async () => {
+    it('requires a fresh review after a withholding rate edit', async () => {
         const viGenerate = vi.mocked(agreementApi.generateOwnerSettlementBill).mockResolvedValue({
             id: 89,
             invoice_number: 'BILL-2026-0089',
@@ -82,19 +110,61 @@ describe('OwnerSettlementModal', () => {
             />,
         );
 
-        const whtInput = screen.getByLabelText(/WHT Rate/i);
-        fireEvent.change(whtInput, { target: { value: '0' } });
-
-        const submitBtn = screen.getByRole('button', { name: /Generate Inbound AP Bill/i });
-        fireEvent.click(submitBtn);
+        fireEvent.click(screen.getByRole('button', { name: /Review owner bill/i }));
+        await screen.findByRole('button', { name: /Create owner bill draft/i });
+        fireEvent.change(screen.getByLabelText(/WHT Rate/i), { target: { value: '5.25' } });
+        expect(screen.getByText('Net payable from last review')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /Review owner bill/i }));
+        fireEvent.click(await screen.findByRole('button', { name: /Create owner bill draft/i }));
 
         await waitFor(() => {
             expect(viGenerate).toHaveBeenCalledWith(
                 expect.objectContaining({
                     owner_agreement_id: 5,
-                    wht_rate: 0,
+                    wht_rate: '5.25',
                 }),
             );
         });
+    });
+
+    it('prevents draft creation when a confirmed deduction would be partly applied', async () => {
+        vi.mocked(previewRentalOwnerBill).mockResolvedValue(billReview('250.00'));
+        render(<OwnerSettlementModal open onClose={vi.fn()} ownerAgreementId={4} />);
+        fireEvent.click(screen.getByRole('button', { name: /Review owner bill/i }));
+        expect(await screen.findByRole('alert')).toHaveTextContent('Confirmed deductions exceed');
+        expect(screen.getByRole('button', { name: /Create owner bill draft/i })).toBeDisabled();
+        expect(agreementApi.generateOwnerSettlementBill).not.toHaveBeenCalled();
+    });
+
+    it('reviews a replacement charge and keeps its reason when the withholding rate changes', async () => {
+        const original = billReview();
+        original.lines[0] = {
+            ...original.lines[0],
+            can_override: true,
+            generated_amount: '5000.000000',
+            original_key: 'b'.repeat(64),
+        };
+        const updated = {
+            ...original,
+            preview_token: 'c'.repeat(64),
+            lines: [{ ...original.lines[0], unit_price: '4500.000000', line_total: '4500.000000' }],
+        };
+        vi.mocked(previewRentalOwnerBill).mockResolvedValueOnce(original).mockResolvedValueOnce(updated);
+        vi.mocked(agreementApi.generateOwnerSettlementBill).mockResolvedValue({ id: 90, invoice_number: 'BILL-2026-0090' });
+        render(<OwnerSettlementModal open onClose={vi.fn()} ownerAgreementId={4} />);
+
+        fireEvent.click(screen.getByRole('button', { name: /Review owner bill/i }));
+        fireEvent.change(await screen.findByLabelText('Amount for Owner lease rent'), { target: { value: '4500' } });
+        fireEvent.change(screen.getByLabelText('Reason for changing Owner lease rent'), { target: { value: 'Agreed rent correction' } });
+        fireEvent.change(screen.getByLabelText(/WHT Rate/i), { target: { value: '5' } });
+        expect(screen.getByLabelText('Reason for changing Owner lease rent')).toHaveValue('Agreed rent correction');
+        fireEvent.click(screen.getByRole('button', { name: /Review owner bill/i }));
+        fireEvent.click(await screen.findByRole('button', { name: /Create owner bill draft/i }));
+
+        expect(agreementApi.generateOwnerSettlementBill).toHaveBeenCalledWith(expect.objectContaining({
+            preview_token: 'c'.repeat(64),
+            wht_rate: '5',
+            line_overrides: [{ line_number: 1, original_key: 'b'.repeat(64), amount: '4500', reason: 'Agreed rent correction' }],
+        }));
     });
 });

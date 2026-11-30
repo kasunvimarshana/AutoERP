@@ -448,6 +448,7 @@ export interface EligibleRunningChart {
 
 export interface BillingCyclePreview {
     cycle_id: number;
+    preview_token?: string;
     cycle_number: string;
     status: string;
     period_from: string;
@@ -554,6 +555,10 @@ export const addCycleItem = (cycleId: number, payload: {
     unit_rate: string;
     vehicle_id?: number | null;
     driver_employee_id?: number | null;
+} | {
+    adjustment_target: string;
+    replacement_amount: string;
+    description: string;
 }, expectedVersion: number) =>
     apiClient.post<ApiResource<BillingCycleItem>>(`${AGREEMENT_API}/billing-cycles/${cycleId}/items`, {
         ...payload,
@@ -572,6 +577,7 @@ export const finalizeBillingCycle = (cycleId: number, payload: {
     finalization_mode?: string;
     invoice_date?: string;
     due_date?: string | null;
+    preview_token?: string;
 }, expectedVersion: number) =>
     apiClient.post<ApiResource<BillingCycle>>(`${AGREEMENT_API}/billing-cycles/${cycleId}/finalize`, {
         ...payload,
@@ -622,11 +628,14 @@ export const listReassignments = (customerAgreementId?: number) =>
 export const generateOwnerSettlementBill = (payload: {
     owner_agreement_id: number;
     expected_version?: number;
+    preview_token?: string;
     start_date: string;
     end_date: string;
     wht_rate?: number | string;
     invoice_date?: string;
     due_date?: string | null;
+    exchange_rate?: string;
+    line_overrides?: import('./rentalBillingApi').OwnerBillLineOverride[];
 }) =>
     apiClient.post<ApiResource<{ id: number; invoice_number: string }>>(`${AGREEMENT_API}/owner-settlement-bill`, payload).then(r => r.data.data);
 

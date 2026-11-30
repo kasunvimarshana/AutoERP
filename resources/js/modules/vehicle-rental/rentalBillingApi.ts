@@ -72,6 +72,9 @@ export interface RentalBillingLine {
     tax_total: string;
     grand_total: string;
     line_type: string;
+    formula?: string | null;
+    generated_amount?: string | null;
+    override_reason?: string | null;
 }
 
 export interface RentalBillingAdjustment {
@@ -345,6 +348,14 @@ export interface RentalOwnerBillPreviewRequest {
     end_date: string;
     wht_rate?: string | number;
     include_maintenance_chargebacks?: boolean;
+    line_overrides?: OwnerBillLineOverride[];
+}
+
+export interface OwnerBillLineOverride {
+    line_number: number;
+    original_key: string;
+    amount: string;
+    reason: string;
 }
 
 export interface RentalOwnerBillAdjustment {
@@ -356,6 +367,8 @@ export interface RentalOwnerBillAdjustment {
 
 export interface RentalOwnerBillPreview {
     bill_number: string;
+    preview_token: string;
+    currency_code?: string;
     direction: 'inbound';
     document_date: string;
     supplier: {
@@ -365,6 +378,7 @@ export interface RentalOwnerBillPreview {
     agreement: {
         id: number;
         reference: string;
+        version: number;
         starts_on?: string | null;
         ends_on?: string | null;
         vehicle?: {
@@ -379,16 +393,24 @@ export interface RentalOwnerBillPreview {
         until: string;
     };
     wht_rate: string;
-    lines: RentalQuotationLine[];
+    lines: Array<RentalQuotationLine & {
+        original_key?: string;
+        generated_amount?: string;
+        can_override?: boolean;
+        override_reason?: string;
+        formula?: string | null;
+    }>;
     adjustments: RentalOwnerBillAdjustment[];
     financial_breakdown: {
         gross_payable: string;
+        manual_variance?: string;
         base_payable: string;
         usage_payable: string;
         adjustment_additions: string;
         wht_amount: string;
         maintenance_deductions: string;
         adjustment_deductions: string;
+        unapplied_deductions: string;
         total_deductions: string;
         net_payable: string;
     };

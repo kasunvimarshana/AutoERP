@@ -97,7 +97,7 @@ export function RunningChartsPanel({ use }: { use: VehicleUse }) {
         setSaving(true);
         setError(null);
         try {
-            await transitionChart(action.chart, action.type, action.type === RunningChartAction.Reverse ? reason.trim() : undefined);
+            await transitionChart(action.chart, action.type, action.type === RunningChartAction.Finalize ? undefined : reason.trim());
             reload();
         } catch (failure) {
             setError(toApiError(failure));
@@ -256,6 +256,7 @@ export function RunningChartsPanel({ use }: { use: VehicleUse }) {
                                     Finalize usage
                                 </Button>
                             )}
+                            {canManage && chart.status === RunningChartStatus.Draft && <Button variant="secondary" onClick={() => choose(chart, RunningChartAction.Discard)}>Discard draft</Button>}
                             {hasPermission(auth, CHART_PERMISSION.reverse) && chart.status === RunningChartStatus.Finalized && <Button variant="danger" onClick={() => choose(chart, RunningChartAction.Reverse)}>Reverse usage</Button>}
                             {canManage && chart.status === RunningChartStatus.Reversed && !chart.corrected_by_chart && <Button onClick={() => setEditor({ chart, correction: true })}>Create correction</Button>}
                             {canManage && chart.status === RunningChartStatus.Draft && (
@@ -310,7 +311,7 @@ export function RunningChartsPanel({ use }: { use: VehicleUse }) {
             );
         })}
         {!loading && !error && !rows.length && <p className="text-sm text-slate-500">No Running Charts recorded.</p>}<Pagination meta={meta} disabled={loading || saving} onPageChange={value => { setLoading(true); setPage(value); setAction(null); }} />
-        {action && <form onSubmit={submit} aria-label="Confirm chart action" className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm"><p className="text-sm text-slate-700">{action.type === RunningChartAction.Finalize ? 'Finalize physical evidence. This does not create charges.' : 'Reverse physical evidence and retain its original history.'} · {action.chart.reference}</p>{action.type === RunningChartAction.Reverse && <Textarea label="Reversal reason" required value={reason} onChange={e => setReason(e.target.value)} error={error?.fields.reason?.[0]} />}<div className="flex flex-wrap gap-2"><Button type="submit" variant={action.type === RunningChartAction.Reverse ? 'danger' : 'primary'} loading={saving} disabled={action.type === RunningChartAction.Reverse && !reason.trim()}>{CHART_ACTION_CONFIRM_LABELS[action.type]}</Button><Button variant="secondary" disabled={saving} onClick={() => setAction(null)}>Cancel</Button></div></form>}
+        {action && <form onSubmit={submit} aria-label="Confirm chart action" className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm"><p className="text-sm text-slate-700">{action.type === RunningChartAction.Finalize ? 'Finalize physical evidence. This does not create charges.' : action.type === RunningChartAction.Discard ? 'Discard this draft and retain its history.' : 'Reverse physical evidence and retain its original history.'} · {action.chart.reference}</p>{action.type !== RunningChartAction.Finalize && <Textarea label={action.type === RunningChartAction.Discard ? 'Discard reason' : 'Reversal reason'} required value={reason} onChange={e => setReason(e.target.value)} error={error?.fields.reason?.[0]} />}<div className="flex flex-wrap gap-2"><Button type="submit" variant={action.type === RunningChartAction.Finalize ? 'primary' : 'danger'} loading={saving} disabled={action.type !== RunningChartAction.Finalize && !reason.trim()}>{CHART_ACTION_CONFIRM_LABELS[action.type]}</Button><Button variant="secondary" disabled={saving} onClick={() => setAction(null)}>Cancel</Button></div></form>}
         {reassignChart && (
             <ReassignDriverModal
                 open={Boolean(reassignChart)}

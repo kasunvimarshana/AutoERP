@@ -47,6 +47,14 @@ interface Props {
 
 type WizardTab = 'overview' | 'charts' | 'items' | 'finalize';
 
+const calculatedCharges = {
+    base_rent_amount: { label: 'Base rent', formula: 'Agreement rate prorated over covered calendar days.' },
+    excess_km_amount: { label: 'Excess mileage', formula: 'Kilometres above the included allowance multiplied by the agreement rate.' },
+    overtime_amount: { label: 'Driver overtime', formula: 'Minutes in each overtime tier multiplied by its hourly rate, divided by 60.' },
+    night_out_amount: { label: 'Night-out allowance', formula: 'Recorded nights multiplied by the agreement rate per night.' },
+    tolls_amount: { label: 'Tolls', formula: 'Approved toll expenses for the attached trips in the billing period and currency.' },
+} as const;
+
 export function BillingCycleWizardModal({
     open,
     onClose,
@@ -88,6 +96,7 @@ export function BillingCycleWizardModal({
     const [unitRate, setUnitRate] = useState('');
     const [itemVehicleId, setItemVehicleId] = useState('');
     const [itemDriverId, setItemDriverId] = useState('');
+    const [chargeTarget, setChargeTarget] = useState<keyof typeof calculatedCharges | ''>('');
 
     // Finalize / Preview State
     const [preview, setPreview] = useState<BillingCyclePreview | null>(null);
@@ -220,17 +229,13 @@ export function BillingCycleWizardModal({
 
         const ids = Array.from(selectedChartIds);
 
-        if (ids.length === 0) {
-            setError(toApiError(new Error('Please select at least one Running Chart to attach.')));
-            return;
-        }
-
+        setPreview(null);
         setSubmitting(true);
         setError(null);
         try {
             const updated = await attachCycleCharts(currentCycle.id, ids, currentCycle.row_version);
             setCurrentCycle(updated);
-            setFeedback('Running charts attached successfully.');
+            setFeedback(ids.length === 0 ? 'Running charts removed from the cycle.' : 'Running chart selection saved.');
             if (onCycleUpdated) onCycleUpdated(updated);
             await loadCandidates(currentCycle.id);
         } catch (err) {
@@ -246,8 +251,13 @@ export function BillingCycleWizardModal({
 
         setSubmitting(true);
         setError(null);
+        setPreview(null);
         try {
-            await addCycleItem(currentCycle.id, {
+            await addCycleItem(currentCycle.id, chargeTarget ? {
+                adjustment_target: chargeTarget,
+                replacement_amount: unitRate,
+                description: description.trim(),
+            } : {
                 item_type: itemType,
                 category,
                 description: description.trim(),
@@ -258,6 +268,7 @@ export function BillingCycleWizardModal({
             }, currentCycle.row_version);
 
             setDescription('');
+            setChargeTarget('');
             setUnitRate('');
             setQuantity('1.000');
             setItemVehicleId('');
@@ -275,6 +286,7 @@ export function BillingCycleWizardModal({
         if (!currentCycle) return;
         setSubmitting(true);
         setError(null);
+        setPreview(null);
         try {
             await removeCycleItem(currentCycle.id, item.id, currentCycle.row_version);
             setFeedback('Item removed.');
@@ -311,6 +323,7 @@ export function BillingCycleWizardModal({
                 finalization_mode: finalizeMode,
                 invoice_date: finalInvoiceDate,
                 due_date: finalDueDate || null,
+                preview_token: preview?.preview_token,
             }, currentCycle.row_version);
 
             setCurrentCycle(updated);
@@ -661,9 +674,8 @@ export function BillingCycleWizardModal({
                                                 variant="primary"
                                                 onClick={() => handleAttachCharts()}
                                                 loading={submitting}
-                                                disabled={selectedChartIds.size === 0}
                                             >
-                                                Confirm Attached Charts ({selectedChartIds.size})
+                                                Save Chart Selection ({selectedChartIds.size})
                                             </Button>
                                         </div>
                                     </div>
@@ -728,7 +740,42 @@ export function BillingCycleWizardModal({
                                 {!isFinalized && (
                                     <form onSubmit={handleAddItem} className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
                                         <h4 className="text-sm font-bold text-slate-900">Add Line Item Adjustment</h4>
-                                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                                        <Select
+                                            label="Charge to adjust"
+                                            value={chargeTarget}
+                                            onChange={event => {
+                                                const target = event.target.value as typeof chargeTarget;
+                                                setChargeTarget(target);
+                                                setUnitRate(target ? currentCycle[target] : '');
+                                            }}
+                                            options={[
+                                                { value: '', label: 'New addition or deduction' },
+                                                ...Object.entries(calculatedCharges).map(([value, charge]) => ({ value, label: charge.label })),
+                                            ]}
+                                        />
+                                        {chargeTarget ? (
+                                            <div className="grid gap-3 sm:grid-cols-2">
+                                                <Input
+                                                    label={'Replacement amount (' + cur + ')'}
+                                                    type="number"
+                                                    min="0"
+                                                    step="0.000001"
+                                                    value={unitRate}
+                                                    onChange={event => setUnitRate(event.target.value)}
+                                                    hint={calculatedCharges[chargeTarget].formula + ' Calculated amount ' + currentCycle[chargeTarget]}
+                                                    required
+                                                />
+                                                <Input
+                                                    label="Reason for the adjustment"
+                                                    value={description}
+                                                    onChange={event => setDescription(event.target.value)}
+                                                    maxLength={180}
+                                                    required
+                                                />
+                                            </div>
+                                        ) : (
+                                            <>
+                                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                                             <Select
                                                 label="Item Type"
                                                 value={itemType}
@@ -779,6 +826,7 @@ export function BillingCycleWizardModal({
                                             <Input
                                                 label={`Unit Rate (${cur})`}
                                                 type="number"
+                                                min="0"
                                                 step="0.000001"
                                                 value={unitRate}
                                                 onChange={e => setUnitRate(e.target.value)}
@@ -805,9 +853,11 @@ export function BillingCycleWizardModal({
                                                 ]}
                                             />
                                         </div>
+                                            </>
+                                        )}
                                         <div className="flex justify-end pt-2">
                                             <Button type="submit" variant="primary" loading={submitting} disabled={!description.trim() || !unitRate}>
-                                                Add Item
+                                                {chargeTarget ? 'Save amount adjustment' : 'Add Item'}
                                             </Button>
                                         </div>
                                     </form>

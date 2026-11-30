@@ -125,6 +125,9 @@ final class RunningChart extends TenantOwnedModel
             if ($originalStatus === RunningChartStatus::Reversed->value) {
                 throw new LogicException('Reversed Running Charts cannot be modified.');
             }
+            if ($originalStatus === RunningChartStatus::Discarded->value) {
+                throw new LogicException('Discarded Running Charts cannot be modified.');
+            }
             if ($originalStatus === RunningChartStatus::Finalized->value) {
                 if ($record->isDirty('status') && $record->status !== RunningChartStatus::Reversed) {
                     throw new LogicException('Finalized Running Charts can only transition to Reversed.');

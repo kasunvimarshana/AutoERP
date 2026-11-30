@@ -34,4 +34,10 @@ enum RunningChartEntryType: string
     {
         return array_column(self::cases(), 'value');
     }
+
+    /** @return list<string> */
+    public function overlappingTypes(): array
+    {
+        return $this === self::Combined ? self::values() : [$this->value, self::Combined->value];
+    }
 }

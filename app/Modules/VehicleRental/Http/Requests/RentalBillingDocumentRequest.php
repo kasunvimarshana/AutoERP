@@ -74,12 +74,13 @@ final class RentalBillingDocumentRequest extends TenantScopedRequest
             return [
                 'owner_agreement_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
                 'agreement_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
-                'start_date' => ['sometimes', 'nullable', 'date'],
-                'end_date' => ['sometimes', 'nullable', 'date'],
-                'period_from' => ['sometimes', 'nullable', 'date'],
-                'period_until' => ['sometimes', 'nullable', 'date'],
-                'wht_rate' => ['sometimes', 'nullable', 'numeric', 'min:0', 'max:100'],
+                'start_date' => ['sometimes', 'nullable', 'date_format:Y-m-d'],
+                'end_date' => ['sometimes', 'nullable', 'date_format:Y-m-d'],
+                'period_from' => ['sometimes', 'nullable', 'date_format:Y-m-d'],
+                'period_until' => ['sometimes', 'nullable', 'date_format:Y-m-d'],
+                'wht_rate' => ['sometimes', 'nullable', 'decimal:0,6', 'min:0', 'max:100'],
                 'include_maintenance_chargebacks' => ['sometimes', 'boolean'],
+                ...OwnerSettlementBillRequest::lineOverrideRules(),
             ];
         }
 

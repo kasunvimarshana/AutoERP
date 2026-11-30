@@ -92,7 +92,7 @@ final class VehicleDriverReassignmentService
             $hasOverlap = RunningChart::query()
                 ->forTenant($context->tenantId)
                 ->where('id', '!=', $chart->id)
-                ->where('status', '!=', RunningChartStatus::Reversed)
+                ->whereIn('status', [RunningChartStatus::Draft, RunningChartStatus::Finalized])
                 ->where('driver_employee_id', $driver->id)
                 ->where('starts_at', '<', $chart->ends_at)
                 ->where('ends_at', '>', $chart->starts_at)
@@ -326,7 +326,7 @@ final class VehicleDriverReassignmentService
             // Assert driver has no overlapping running chart after effective cutover
             $hasOverlap = RunningChart::query()
                 ->forTenant($context->tenantId)
-                ->where('status', '!=', RunningChartStatus::Reversed)
+                ->whereIn('status', [RunningChartStatus::Draft, RunningChartStatus::Finalized])
                 ->where('driver_employee_id', $driver->id)
                 ->where('starts_at', '<=', OperationalTime::database($effective->addHours(12)))
                 ->where('ends_at', '>=', OperationalTime::database($effective))

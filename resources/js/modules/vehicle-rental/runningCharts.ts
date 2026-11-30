@@ -8,8 +8,8 @@
 
 import { AGREEMENT_API } from './agreements';
 import type { VehicleUse } from './vehicleUse';
-export enum RunningChartStatus { Draft = 'draft', Finalized = 'finalized', Reversed = 'reversed' }
-export enum RunningChartAction { Finalize = 'finalize', Reverse = 'reverse' }
+export enum RunningChartStatus { Draft = 'draft', Finalized = 'finalized', Reversed = 'reversed', Discarded = 'discarded' }
+export enum RunningChartAction { Finalize = 'finalize', Reverse = 'reverse', Discard = 'discard' }
 export enum RunningChartEntryType {
     Combined = 'combined',
     Customer = 'customer',
@@ -20,13 +20,13 @@ export enum DriverIdentitySource { Employee = 'employee', External = 'external' 
 export const CHART_API = `${AGREEMENT_API}/running-charts`;
 export const DRIVER_EMPLOYEE_API = `${AGREEMENT_API}/driver-employees`;
 export const CHART_PERMISSION = { view: 'vehicle-rental.running-charts.view', manage: 'vehicle-rental.running-charts.manage', finalize: 'vehicle-rental.running-charts.finalize', reverse: 'vehicle-rental.running-charts.reverse' } as const;
-export const CHART_LABELS = { [RunningChartStatus.Draft]: 'Draft', [RunningChartStatus.Finalized]: 'Finalized', [RunningChartStatus.Reversed]: 'Reversed' };
+export const CHART_LABELS = { [RunningChartStatus.Draft]: 'Draft', [RunningChartStatus.Finalized]: 'Finalized', [RunningChartStatus.Reversed]: 'Reversed', [RunningChartStatus.Discarded]: 'Discarded' };
 export const ENTRY_TYPE_LABELS: Record<RunningChartEntryType, string> = {
     [RunningChartEntryType.Combined]: 'Combined (Customer & Owner)',
     [RunningChartEntryType.Customer]: 'Customer-specific',
     [RunningChartEntryType.Owner]: 'Owner-specific',
 };
-export const CHART_ACTION_CONFIRM_LABELS = { [RunningChartAction.Finalize]: 'Confirm finalization', [RunningChartAction.Reverse]: 'Confirm reversal' };
+export const CHART_ACTION_CONFIRM_LABELS = { [RunningChartAction.Finalize]: 'Confirm finalization', [RunningChartAction.Reverse]: 'Confirm reversal', [RunningChartAction.Discard]: 'Discard draft' };
 export const DISTANCE_LABELS = { start_odometer: 'Start odometer', end_odometer: 'End odometer', garage_km: 'Garage distance (km)', commercial_km: 'Commercial distance (km)' } as const;
 export const COUNT_LABELS = { normal_ot_minutes: 'Normal OT (minutes)', double_ot_minutes: 'Double OT (minutes)', triple_ot_minutes: 'Triple OT (minutes)', night_outs: 'Night-outs' } as const;
 export interface ChartFacts {

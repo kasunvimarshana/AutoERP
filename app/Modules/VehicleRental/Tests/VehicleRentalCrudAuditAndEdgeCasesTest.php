@@ -61,6 +61,7 @@ use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
 use Modules\VehicleRental\Services\VehicleDriverReassignmentService;
 use Modules\VehicleRental\Services\VehicleUseService;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Tests\Support\FinancePostingFixture;
 use Tests\TestCase;
 
@@ -788,6 +789,7 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
     {
         [$context, $customerData, $ownerData] = $this->loginFixture(modules: [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE]);
         FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+        $ownerData['starts_on'] = '2026-09-01';
         $ownerAg = $this->activate('owner', $ownerData);
 
         // Seed an owner base charge so settlement has a payable balance
@@ -1338,7 +1340,7 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
         )->assertOk()->assertJsonPath('data.status', 'finalized');
     }
 
-    public function test_reversing_running_chart_detaches_from_draft_billing_cycles(): void
+    public function test_reversing_running_chart_requires_detaching_it_from_draft_billing_cycles(): void
     {
         $this->mock(RentalAuthorization::class, function ($mock): void {
             $mock->shouldReceive('assert')->zeroOrMoreTimes();
@@ -1367,7 +1369,7 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
                 'billing_mode' => 'with_running_chart',
             ]);
 
-            $twoStage->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
+            $cycle = $twoStage->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
 
             $this->assertDatabaseHas('vehicle_rental_billing_cycle_charts', [
                 'tenant_id' => $context->tenantId,
@@ -1375,7 +1377,14 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
                 'running_chart_id' => $chart->id,
             ]);
 
-            // Reversing the running chart automatically detaches it from the draft cycle
+            try {
+                $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Reverse, reason: 'Incorrect reading');
+                $this->fail('A chart still included in a draft billing calculation was reversed.');
+            } catch (ConflictHttpException $exception) {
+                $this->assertStringContainsString('open billing cycle', $exception->getMessage());
+            }
+            $cycle = $twoStage->attachRunningCharts($context, $cycle->id, [], $cycle->row_version);
+            $this->assertSame('0.000000', $cycle->overtime_amount);
             $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Reverse, reason: 'Incorrect reading');
 
             $this->assertDatabaseMissing('vehicle_rental_billing_cycle_charts', [

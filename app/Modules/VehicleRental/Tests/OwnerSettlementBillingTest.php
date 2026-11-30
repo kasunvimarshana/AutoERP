@@ -39,6 +39,7 @@ use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\VehicleUseService;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Tests\TestCase;
 
 final class OwnerSettlementBillingTest extends TestCase
@@ -87,6 +88,61 @@ final class OwnerSettlementBillingTest extends TestCase
             // Gross is 50,000, 10% WHT discount is 5,000, Net Payable is 45,000
             $this->assertEqualsWithDelta(45000.0, (float) $bill->grand_total, 0.01);
             $this->assertEqualsWithDelta(5000.0, (float) $bill->discount_total, 0.01);
+        });
+    }
+
+    public function test_reviewed_owner_settlements_have_independent_source_lines_each_month(): void
+    {
+        [$context, , $ownerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerData): void {
+            $ownerData['starts_on'] = '2026-09-01';
+            $ownerData['ends_on'] = '2026-10-31';
+            $ownerData['terms'] = ['base_rate' => '50000.000000'];
+            $agreements = app(AgreementService::class);
+            $agreement = $agreements->create(AgreementKind::Owner, $context, $ownerData);
+            $agreement = $agreements->change(AgreementKind::Owner, $context, $agreement->id, $agreement->row_version, AgreementAction::Activate);
+            $service = app(OwnerSettlementBillingService::class);
+            $lineIds = [];
+
+            foreach (['2026-09' => 30, '2026-10' => 31] as $month => $days) {
+                $input = ['start_date' => $month.'-01', 'end_date' => $month.'-'.$days, 'invoice_date' => $month.'-'.$days];
+                $review = $service->previewOwnerSettlementBill($context, $agreement->id, $input);
+                $this->assertSame('0.000000', $review['wht_rate']);
+
+                if ($lineIds === []) {
+                    try {
+                        $service->generateOwnerSettlementBill($context, $agreement->id, $input + ['preview_token' => str_repeat('a', 64)]);
+                        self::fail('A stale preview was accepted.');
+                    } catch (ConflictHttpException $exception) {
+                        $this->assertStringContainsString('calculation changed', $exception->getMessage());
+                    }
+                }
+
+                if ($month === '2026-10') {
+                    $input['line_overrides'] = [[
+                        'line_number' => 1,
+                        'original_key' => $review['lines'][0]['original_key'],
+                        'amount' => '48000.000000',
+                        'reason' => 'Agreed adjustment to the October rent',
+                    ]];
+                    $review = $service->previewOwnerSettlementBill($context, $agreement->id, $input);
+                    $this->assertSame('-2000.000000', $review['financial_breakdown']['manual_variance']);
+                }
+                $invoice = $service->generateOwnerSettlementBill($context, $agreement->id, $input + [
+                    'preview_token' => $review['preview_token'],
+                    'expected_version' => $review['agreement']['version'],
+                ]);
+                $this->assertSame($month === '2026-10' ? '48000.000000' : '50000.000000', $invoice->grand_total);
+                if ($month === '2026-10') {
+                    $this->assertSame('50000.000000', $invoice->sourceLines->sole()->source_line_total);
+                    $this->assertSame('Agreed adjustment to the October rent', $invoice->lines->sole()->metadata['rental_override_reason']);
+                }
+                $lineIds[] = $invoice->sourceLines->sole()->source_line_id;
+            }
+
+            $this->assertCount(2, array_unique($lineIds));
         });
     }
 
@@ -207,7 +263,7 @@ final class OwnerSettlementBillingTest extends TestCase
         });
     }
 
-    public function test_owner_settlement_posting_plan_balanced_when_maintenance_equals_or_exceeds_gross(): void
+    public function test_owner_settlement_exposes_excess_deductions_and_preserves_the_pending_allocation(): void
     {
         [$context, $customerData, $ownerData] = $this->fixture();
         $this->grant($context, array_keys(RentalAuthorization::descriptions()));
@@ -265,27 +321,26 @@ final class OwnerSettlementBillingTest extends TestCase
             $alloc->save();
 
             $settlementService = app(OwnerSettlementBillingService::class);
-            $bill = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, [
+            $input = [
                 'start_date' => '2026-09-01',
                 'end_date' => '2026-09-30',
                 'wht_rate' => '10.000000',
                 'invoice_date' => '2026-09-30',
-            ]);
+            ];
+            $preview = $settlementService->previewOwnerSettlementBill($context, $ownerAg->id, $input);
+            $this->assertSame('15000.000000', $preview['financial_breakdown']['unapplied_deductions']);
 
-            $this->assertNotNull($bill);
-            // Net Payable must be exactly 0.00 (not negative!)
-            $this->assertEqualsWithDelta(0.0, (float) $bill->grand_total, 0.01);
+            try {
+                $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, $input);
+                self::fail('A partly applied deduction was accepted.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('settlement', $exception->errors());
+            }
 
-            // Maintenance capped to 45,000 + WHT 5,000 = 50,000 discount total
-            $this->assertEqualsWithDelta(50000.0, (float) $bill->discount_total, 0.01);
-
-            // Verify posting lines: Debit RentalExpense (50,000) = Credit WHT (5,000) + Credit RentalExpense (45,000)
-            $lines = $bill->postingPlan->lines;
-            $this->assertCount(3, $lines); // No zero-side payable line!
-            $debits = collect($lines)->sum(fn ($l) => (float) (is_array($l) ? ($l['debit'] ?? 0) : $l->debit));
-            $credits = collect($lines)->sum(fn ($l) => (float) (is_array($l) ? ($l['credit'] ?? 0) : $l->credit));
-            $this->assertEqualsWithDelta(50000.0, $debits, 0.01);
-            $this->assertEqualsWithDelta(50000.0, $credits, 0.01);
+            $alloc->refresh();
+            $this->assertNull($alloc->invoice_id);
+            $this->assertSame(RentalExpenseAllocationStatus::Confirmed, $alloc->status);
+            $this->assertDatabaseCount('invoices', 0);
         });
     }
 
@@ -638,7 +693,7 @@ final class OwnerSettlementBillingTest extends TestCase
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Gross Vehicle Lease Rent')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Lessor Driver Services & Allowance')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Excess Mileage Charge')));
-            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Overtime · Normal (1.5x)')));
+            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Overtime - Normal')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Night-Out Allowance')));
         });
     }

@@ -301,8 +301,10 @@ export default function RunningChartRegisterPage() {
             setLoading(true);
             try {
                 const chartsRes = await listCharts(found.id, 1);
-                const recentCharts = chartsRes.data;
-                const latestDriverChart = recentCharts.find(r => r.driver_identity_source !== null);
+                const recentCharts = chartsRes.data.filter(chart => chart.status === RunningChartStatus.Finalized && (
+                    recordingScope === 'all' || chart.entry_type === recordingScope || chart.entry_type === RunningChartEntryType.Combined
+                ));
+                const latestDriverChart = recentCharts.find(r => r.driver != null);
                 const latestChartWithOdo = recentCharts.find(r => r.end_odometer !== null);
                 const initialOdometer = latestChartWithOdo?.end_odometer ?? found.handover_odometer ?? undefined;
                 const latestChart = recentCharts.find(r => r.ends_at !== null);
@@ -316,20 +318,12 @@ export default function RunningChartRegisterPage() {
                     externalReference: latestDriverChart.driver?.source === DriverIdentitySource.External ? latestDriverChart.driver.reference : undefined,
                 } : undefined;
 
-                const initialEntryType = recordingScope !== 'all'
-                    ? recordingScope
-                    : Boolean(found.customer_agreement && found.owner_agreement)
-                    ? RunningChartEntryType.Combined
-                    : Boolean(found.customer_agreement)
-                    ? RunningChartEntryType.Customer
-                    : RunningChartEntryType.Owner;
-
                 setEditor({
                     use: found,
                     initialOdometer,
                     initialStartTime,
                     initialDriver,
-                    initialEntryType,
+                    initialEntryType: recordingScope !== 'all' ? recordingScope : undefined,
                 });
             } catch {
                 setEditor({
@@ -394,7 +388,7 @@ export default function RunningChartRegisterPage() {
         setSaving(true);
         setError(null);
         try {
-            await transitionChart(action.chart, action.type, action.type === RunningChartAction.Reverse ? reason.trim() : undefined);
+            await transitionChart(action.chart, action.type, action.type === RunningChartAction.Finalize ? undefined : reason.trim());
             reload();
         } catch (failure) {
             setError(toApiError(failure));
@@ -633,12 +627,12 @@ export default function RunningChartRegisterPage() {
                     <p className="text-sm text-slate-700">
                         {action.type === RunningChartAction.Finalize
                             ? 'Finalize physical evidence. This locks physical facts as immutable evidence and enables usage billing.'
-                            : 'Reverse physical evidence and retain its original history.'}{' '}
+                            : action.type === RunningChartAction.Discard ? 'Discard this draft and retain its history.' : 'Reverse physical evidence and retain its original history.'}{' '}
                         · {action.chart.reference}
                     </p>
-                    {action.type === RunningChartAction.Reverse && (
+                    {action.type !== RunningChartAction.Finalize && (
                         <Textarea
-                            label="Reversal reason"
+                            label={action.type === RunningChartAction.Discard ? 'Discard reason' : 'Reversal reason'}
                             required
                             value={reason}
                             onChange={e => setReason(e.target.value)}
@@ -648,9 +642,9 @@ export default function RunningChartRegisterPage() {
                     <div className="flex flex-wrap gap-2">
                         <Button
                             type="submit"
-                            variant={action.type === RunningChartAction.Reverse ? 'danger' : 'primary'}
+                            variant={action.type === RunningChartAction.Finalize ? 'primary' : 'danger'}
                             loading={saving}
-                            disabled={action.type === RunningChartAction.Reverse && !reason.trim()}
+                            disabled={action.type !== RunningChartAction.Finalize && !reason.trim()}
                         >
                             {CHART_ACTION_CONFIRM_LABELS[action.type]}
                         </Button>
@@ -920,6 +914,11 @@ export default function RunningChartRegisterPage() {
                                                     }}
                                                 >
                                                     Finalize usage
+                                                </Button>
+                                            )}
+                                            {canManage && row.status === RunningChartStatus.Draft && (
+                                                <Button variant="secondary" onClick={() => chooseAction(row, RunningChartAction.Discard)}>
+                                                    Discard draft
                                                 </Button>
                                             )}
                                             {canReverse && row.status === RunningChartStatus.Finalized && (

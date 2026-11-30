@@ -35,7 +35,7 @@ final class RunningChartController
 
     public function destroy(AgreementRequest $request, ?int $first = null, ?int $second = null): JsonResponse
     {
-        throw new MethodNotAllowedHttpException([], 'Running charts cannot be deleted to preserve physical usage evidence. Use chart reversal instead.');
+        throw new MethodNotAllowedHttpException([], 'Discard draft charts or reverse finalized charts to retain their history.');
     }
 
     public function register(RunningChartRegisterRequest $request, RunningChartRegisterService $register): AnonymousResourceCollection
@@ -108,8 +108,9 @@ final class RunningChartController
         $useId = $third !== null ? $first : null;
         $chartId = $third !== null ? (int) $second : $first;
         $action = $third ?? (string) $second;
+        $data = $request->validate(['reason' => ['nullable', 'string']]);
 
-        return new RunningChartResource($this->charts->change($request->context(), $chartId, $request->expectedVersion(), RunningChartAction::from($action), reason: $request->input('reason'), useId: $useId));
+        return new RunningChartResource($this->charts->change($request->context(), $chartId, $request->expectedVersion(), RunningChartAction::from($action), reason: $data['reason'] ?? null, useId: $useId));
     }
 
     public function history(AgreementRequest $request, int $first, ?int $second = null): AnonymousResourceCollection

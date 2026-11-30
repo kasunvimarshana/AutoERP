@@ -46,6 +46,7 @@ final class RunningChartService
         private readonly OdometerContinuity $odometerContinuity,
         private readonly RunningChartNumberService $numbers,
         private readonly RentalCalendar $calendar,
+        private readonly OwnerSettlementBillingService $ownerSettlements,
     ) {}
 
     public function list(AgreementContext $context, int $useId, int $perPage): LengthAwarePaginator
@@ -79,10 +80,6 @@ final class RunningChartService
         $this->authorization->assertChart($context, RunningChartAction::Create, true);
         $this->contextValidation->assertContext($context);
 
-        if (empty(trim((string) ($input['reference'] ?? '')))) {
-            $input['reference'] = $this->numbers->next($context, $input['starts_at'] ?? null);
-        }
-
         return $this->atomic(function () use ($context, $useId, $expectedUseVersion, $input, $corrects): RunningChart {
             $use = $this->lockedUse($context, $useId);
             $this->version($use->row_version, $expectedUseVersion);
@@ -92,8 +89,14 @@ final class RunningChartService
                     throw ValidationException::withMessages(['corrects_chart_id' => ['Select a reversed chart from the same vehicle use.']]);
                 }
             }
-            $data = $this->validation->validate($input, $context, $use);
+            $reference = $input['reference'] ?? null;
+            $generateReference = $reference === null || (is_string($reference) && trim($reference) === '');
+            $data = $this->validation->validate($generateReference ? array_replace($input, ['reference' => null]) : $input, $context, $use, $generateReference);
             $this->assertCoverage($use, $data['starts_at'], $data['ends_at']);
+            $this->assertUniqueChartPeriod($use, $data);
+            if ($generateReference) {
+                $data['reference'] = $this->numbers->next($context, $this->calendar->civilDate($context, OperationalTime::parse($data['starts_at_input'], 'starts_at')));
+            }
             $chart = new RunningChart;
             $chart->forceFill(array_merge($data, ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId, 'vehicle_use_id' => $useId, 'vehicle_use_version' => $use->row_version, 'corrects_chart_id' => $corrects, 'status' => RunningChartStatus::Draft, 'row_version' => AgreementFields::INITIAL_VERSION]))->save();
             $this->record($chart, $context, RunningChartAction::Create);
@@ -127,8 +130,8 @@ final class RunningChartService
                 $existing = [
                     'reference' => $chart->reference,
                     'entry_type' => $chart->entry_type?->value,
-                    'starts_at' => $chart->starts_at->toIso8601String(),
-                    'ends_at' => $chart->ends_at->toIso8601String(),
+                    'starts_at' => $chart->starts_at_input,
+                    'ends_at' => $chart->ends_at_input,
                     'start_odometer' => $chart->start_odometer,
                     'end_odometer' => $chart->end_odometer,
                     'garage_km' => $chart->garage_km,
@@ -146,12 +149,21 @@ final class RunningChartService
                     'notes' => $chart->notes,
                 ];
                 $mergedInput = array_merge($existing, $input);
-                if (empty(trim((string) ($mergedInput['reference'] ?? '')))) {
+                $reference = $mergedInput['reference'];
+                if ($reference === null || (is_string($reference) && trim($reference) === '')) {
                     $mergedInput['reference'] = $chart->reference;
                 }
                 $data = $this->validation->validate($mergedInput, $context, $use);
                 $this->assertCoverage($use, $data['starts_at'], $data['ends_at']);
+                if ($chart->entry_type->value !== $data['entry_type']
+                    || $chart->getRawOriginal('starts_at') !== $data['starts_at']
+                    || $chart->getRawOriginal('ends_at') !== $data['ends_at']) {
+                    $this->assertUniqueChartPeriod($use, $data, $chart->id);
+                }
                 $chart->forceFill($data);
+            } elseif ($action === RunningChartAction::Discard && $chart->status === RunningChartStatus::Draft) {
+                Validator::make(['reason' => trim($reason ?? '')], ['reason' => ['required', 'string', 'max:'.AgreementFields::NOTES_LENGTH]])->validate();
+                $chart->status = RunningChartStatus::Discarded;
             } elseif ($action === RunningChartAction::Finalize && $chart->status === RunningChartStatus::Draft) {
                 if ($use->status === VehicleUseStatus::Planned) {
                     throw ValidationException::withMessages(['status' => ['Hand over the vehicle before finalizing running charts.']]);
@@ -183,12 +195,9 @@ final class RunningChartService
 
                 $chart->starts_at = $startsAt;
                 $chart->ends_at = $endsAt;
-                $timeline = RunningChart::query()->forTenant($context->tenantId)->whereKeyNot($chart->id)->where('status', RunningChartStatus::Finalized->value)->whereHas('vehicleUse', fn ($q) => $q->where('vehicle_id', $use->vehicle_id));
-                if ($chart->entry_type === RunningChartEntryType::Customer) {
-                    $timeline->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
-                } elseif ($chart->entry_type === RunningChartEntryType::Owner) {
-                    $timeline->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]);
-                }
+                $timeline = RunningChart::query()->forTenant($context->tenantId)->whereKeyNot($chart->id)->where('status', RunningChartStatus::Finalized->value)
+                    ->whereIn('entry_type', $chart->entry_type->overlappingTypes())
+                    ->whereHas('vehicleUse', fn ($q) => $q->where('vehicle_id', $use->vehicle_id));
                 if ((clone $timeline)->where('starts_at', '<', $chart->ends_at)->where('ends_at', '>', $chart->starts_at)->lockForUpdate()->first(['id']) !== null) {
                     throw new ConflictHttpException('Finalized usage already covers this vehicle period.');
                 }
@@ -213,11 +222,17 @@ final class RunningChartService
                     throw new ConflictHttpException('Cannot reverse a running chart that has been billed in a finalized billing cycle.');
                 }
 
-                BillingCycleChart::query()
+                $isAttachedToOpenCycle = BillingCycleChart::query()
                     ->where('tenant_id', $context->tenantId)
                     ->where('running_chart_id', $chart->id)
-                    ->whereHas('billingCycle', fn ($q) => $q->where('status', '!=', BillingCycleStatus::Finalized))
-                    ->delete();
+                    ->whereHas('billingCycle', fn ($q) => $q->where('status', '!=', BillingCycleStatus::Cancelled))
+                    ->lockForUpdate()
+                    ->first(['id']) !== null;
+
+                if ($isAttachedToOpenCycle) {
+                    throw new ConflictHttpException('Remove this running chart from the open billing cycle before reversing it.');
+                }
+                $this->ownerSettlements->assertChartCanReverse($context, $chart);
 
                 foreach ([CustomerUsageCharge::class, OwnerUsageCharge::class] as $charges) {
                     if ($charges::query()->forTenant($context->tenantId)->where('running_chart_id', $chart->id)->whereNull('voided_at')->lockForUpdate()->exists()) {
@@ -235,6 +250,27 @@ final class RunningChartService
 
             return $chart->load(['vehicleUse.customerAgreement', 'vehicleUse.ownerAgreement', 'correctsChart', 'correctedByChart']);
         });
+    }
+
+    private function assertUniqueChartPeriod(VehicleUse $use, array $data, ?int $exceptId = null): void
+    {
+        // The vehicle and dispatch rows are already locked. Use a locking read so
+        // a create that waited on the vehicle sees the preceding committed chart.
+        $duplicate = RunningChart::query()->forContext($use->tenant_id, $use->organization_unit_id)
+            ->where('vehicle_use_id', $use->id)
+            ->whereIn('status', [RunningChartStatus::Draft, RunningChartStatus::Finalized])
+            ->whereIn('entry_type', RunningChartEntryType::from($data['entry_type'])->overlappingTypes())
+            ->where('starts_at', $data['starts_at'])
+            ->where('ends_at', $data['ends_at'])
+            ->when($exceptId !== null, fn ($query) => $query->whereKeyNot($exceptId))
+            ->lockForUpdate()
+            ->first(['id', 'status']);
+
+        if ($duplicate !== null) {
+            throw new ConflictHttpException($duplicate->status === RunningChartStatus::Draft
+                ? 'A draft already records this vehicle period for the selected billing side. Open the existing chart to edit it.'
+                : 'A finalized chart already records this vehicle period for the selected billing side. Review the existing chart.');
+        }
     }
 
     private function lockDriverTimeline(AgreementContext $context, RunningChart $chart): void
