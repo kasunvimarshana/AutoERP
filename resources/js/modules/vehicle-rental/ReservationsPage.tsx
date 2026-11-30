@@ -7,13 +7,15 @@
  */
 
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/modules/auth/AuthProvider';
 import { hasPermission } from '@/modules/auth/accessControl';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { Button } from '@/shared/components/Button';
 import { Input } from '@/shared/components/Input';
+import { Select } from '@/shared/components/Select';
 import { ContentHeader } from '@/shared/components/ContentHeader';
+import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Pagination } from '@/shared/components/Pagination';
@@ -23,6 +25,7 @@ import { formatBusinessDateTime } from '@/shared/utils/businessDate';
 import type { PaginationMeta } from '@/shared/types/pagination';
 import {
     listReservations,
+    getReservation,
     transitionReservation,
     convertReservation,
     ReservationStatus,
@@ -30,16 +33,31 @@ import {
     type RentalReservation,
 } from './reservationApi';
 import { ReservationEditor } from './ReservationEditor';
+import { AgreementKind, agreementPermissions } from './agreements';
+
+const emptyFilters = { search: '', status: '', date_from: '', date_to: '' };
+const statusOptions = [
+    { value: ReservationStatus.Draft, label: 'Draft' },
+    { value: ReservationStatus.Pending, label: 'Pending' },
+    { value: ReservationStatus.Confirmed, label: 'Confirmed' },
+    { value: ReservationStatus.Converted, label: 'Converted' },
+    { value: ReservationStatus.Cancelled, label: 'Cancelled' },
+    { value: ReservationStatus.Expired, label: 'Expired' },
+];
 
 export default function ReservationsPage() {
     const auth = useAuth();
     const canManage = hasPermission(auth, RESERVATION_PERMISSION.manage);
-
-    const initialVehicleId = (() => {
-        if (typeof window === 'undefined') return undefined;
-        const id = new URLSearchParams(window.location.search).get('vehicle_id');
-        return id ? Number(id) : undefined;
-    })();
+    const canConvert = canManage && hasPermission(auth, agreementPermissions[AgreementKind.Customer].manage);
+    const canViewAgreement = hasPermission(auth, agreementPermissions[AgreementKind.Customer].view);
+    const [searchParams, setSearchParams] = useSearchParams();
+    const linkedVehicleId = Number(searchParams.get('vehicle_id'));
+    const initialVehicleId = canManage && Number.isSafeInteger(linkedVehicleId) && linkedVehicleId > 0 ? linkedVehicleId : undefined;
+    const initialTime = (key: string) => {
+        const value = searchParams.get(key);
+        return value && Number.isFinite(Date.parse(value)) ? value : undefined;
+    };
+    const { confirm, confirmDialog } = useConfirmDialog();
 
     const [rows, setRows] = useState<RentalReservation[]>([]);
     const [meta, setMeta] = useState<PaginationMeta>();
@@ -50,14 +68,16 @@ export default function ReservationsPage() {
 
     const [editing, setEditing] = useState<RentalReservation | 'new' | null>(initialVehicleId ? 'new' : null);
     const [selected, setSelected] = useState<RentalReservation | null>(null);
+    const [detailError, setDetailError] = useState<ApiError | null>(null);
     const [actionLoading, setActionLoading] = useState(false);
-    const [search, setSearch] = useState('');
-    const [query, setQuery] = useState('');
+    const [createdAgreementReference, setCreatedAgreementReference] = useState<string | null>(null);
+    const [filters, setFilters] = useState(emptyFilters);
+    const [appliedFilters, setAppliedFilters] = useState(emptyFilters);
+    const canClearFilters = Object.values(filters).some(Boolean) || Object.values(appliedFilters).some(Boolean);
 
     useEffect(() => {
         const controller = new AbortController();
-        const filters = query ? { search: query } : undefined;
-        listReservations(page, controller.signal, filters)
+        listReservations(page, controller.signal, appliedFilters)
             .then(result => {
                 if (!controller.signal.aborted) {
                     setRows(result.data);
@@ -76,14 +96,28 @@ export default function ReservationsPage() {
                 if (!controller.signal.aborted) setLoading(false);
             });
         return () => controller.abort();
-    }, [page, revision, query]);
+    }, [page, revision, appliedFilters]);
+
+    const selectedId = selected?.id;
+    useEffect(() => {
+        if (selectedId === undefined) return;
+        const controller = new AbortController();
+        getReservation(selectedId, controller.signal)
+            .then(row => {
+                if (!controller.signal.aborted) setSelected(row);
+            })
+            .catch(failure => {
+                if (!controller.signal.aborted) setDetailError(toApiError(failure));
+            });
+        return () => controller.abort();
+    }, [selectedId]);
 
     function handleCloseEditor() {
         setEditing(null);
-        if (typeof window !== 'undefined' && window.location.search.includes('vehicle_id')) {
-            const url = new URL(window.location.href);
-            url.searchParams.delete('vehicle_id');
-            window.history.replaceState({}, '', url.toString());
+        if (searchParams.has('vehicle_id')) {
+            const next = new URLSearchParams(searchParams);
+            for (const key of ['vehicle_id', 'starts_at', 'ends_at']) next.delete(key);
+            setSearchParams(next, { replace: true });
         }
     }
 
@@ -96,25 +130,39 @@ export default function ReservationsPage() {
 
     async function handleTransition(reservation: RentalReservation, next: ReservationStatus) {
         setActionLoading(true);
-        setError(null);
+        setDetailError(null);
         try {
             await transitionReservation(reservation.id, reservation.row_version, next);
             reload();
         } catch (failure) {
-            setError(toApiError(failure));
+            setDetailError(toApiError(failure));
         } finally {
             setActionLoading(false);
         }
     }
 
     async function handleConvert(reservation: RentalReservation) {
+        const approved = await confirm({
+            title: 'Review agreement from reservation',
+            confirmLabel: 'Create draft agreement',
+            danger: false,
+            message: (
+                <div className="space-y-2">
+                    <p>The draft copies {reservation.customer.name}, {reservation.currency.code}, the rental mode, and the booking dates in the workspace timezone. It uses today as the agreement date, generates a reference, and records the originating reservation in the notes.</p>
+                    <p>The {reservation.billing_cycle} base rate will be <MoneyDisplay value={reservation.estimated_amount} currency={reservation.currency.code} /> from the rent estimate. The deposit requirement will be <MoneyDisplay value={reservation.estimated_deposit_amount} currency={reservation.currency.code} /> from the deposit estimate. Included kilometres, excess-kilometre rate, normal overtime rate, and night-out rate start at zero.</p>
+                    {reservation.requested_vehicle && <p>Conversion releases the hold on {reservation.requested_vehicle.label}. Plan the vehicle assignment from the agreement when it is ready.</p>}
+                </div>
+            ),
+        });
+        if (!approved) return;
         setActionLoading(true);
-        setError(null);
+        setDetailError(null);
         try {
-            await convertReservation(reservation.id, reservation.row_version, {});
+            const agreement = await convertReservation(reservation.id, reservation.row_version, {});
+            setCreatedAgreementReference(agreement.reference);
             reload();
         } catch (failure) {
-            setError(toApiError(failure));
+            setDetailError(toApiError(failure));
         } finally {
             setActionLoading(false);
         }
@@ -139,13 +187,28 @@ export default function ReservationsPage() {
                 }
             />
 
+            {confirmDialog}
             <ErrorAlert error={error} inline />
+            {createdAgreementReference && (
+                <p role="status" className="mt-4 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-900">
+                    Draft agreement {canViewAgreement ? (
+                        <Link
+                            className="font-semibold underline"
+                            to={`/vehicle-rental/customer/agreements?search=${encodeURIComponent(createdAgreementReference)}`}
+                        >
+                            {createdAgreementReference}
+                        </Link>
+                    ) : createdAgreementReference} created.
+                </p>
+            )}
 
             {editing !== null && (
                 <ReservationEditor
                     key={editing === 'new' ? 'new' : editing.id}
                     reservation={editing === 'new' ? undefined : editing}
                     initialVehicleId={editing === 'new' ? initialVehicleId : undefined}
+                    initialStartAt={editing === 'new' && initialVehicleId ? initialTime('starts_at') : undefined}
+                    initialEndAt={editing === 'new' && initialVehicleId ? initialTime('ends_at') : undefined}
                     onSaved={reload}
                     onCancel={handleCloseEditor}
                 />
@@ -154,29 +217,39 @@ export default function ReservationsPage() {
             <form
                 onSubmit={event => {
                     event.preventDefault();
+                    setLoading(true);
                     setPage(1);
-                    setQuery(search.trim());
+                    setSelected(null);
+                    setAppliedFilters({ ...filters, search: filters.search.trim() });
                 }}
-                className="mt-4 flex flex-wrap items-center gap-2"
+                className="mt-4 flex flex-wrap items-end gap-3"
             >
-                <div className="w-80">
+                <div className="w-full sm:w-64">
                     <Input
                         name="search"
-                        placeholder="Search by reservation, customer, or vehicle…"
-                        value={search}
-                        onChange={event => setSearch(event.target.value)}
+                        label="Search reservations"
+                        placeholder="Reference, customer, or vehicle"
+                        value={filters.search}
+                        onChange={event => setFilters({ ...filters, search: event.target.value })}
                     />
                 </div>
+                <Select label="Status" value={filters.status} onChange={event => setFilters({ ...filters, status: event.target.value })} options={statusOptions} placeholder="All statuses" />
+                <Input label="Requested start from" type="date" value={filters.date_from} max={filters.date_to || undefined} onChange={event => setFilters({ ...filters, date_from: event.target.value })} />
+                <Input label="Requested start through" type="date" value={filters.date_to} min={filters.date_from || undefined} onChange={event => setFilters({ ...filters, date_to: event.target.value })} />
                 <Button type="submit" variant="secondary" disabled={loading}>
                     Search
                 </Button>
-                {query && (
+                {canClearFilters && (
                     <Button
                         type="button"
                         variant="ghost"
+                        disabled={loading}
                         onClick={() => {
-                            setSearch('');
-                            setQuery('');
+                            setFilters(emptyFilters);
+                            if (appliedFilters === emptyFilters) return;
+                            setLoading(true);
+                            setAppliedFilters(emptyFilters);
+                            setSelected(null);
                             setPage(1);
                         }}
                     >
@@ -219,7 +292,7 @@ export default function ReservationsPage() {
                                         <Button
                                             variant="secondary"
                                             disabled={actionLoading || editing !== null}
-                                            onClick={() => setSelected(selected?.id === row.id ? null : row)}
+                                            onClick={() => { setDetailError(null); setSelected(selected?.id === row.id ? null : row); }}
                                         >
                                             {selected?.id === row.id ? 'Close' : 'Details'}
                                         </Button>
@@ -236,6 +309,7 @@ export default function ReservationsPage() {
 
             {selected && (
                 <section className="mt-5 space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-sm" aria-label="Reservation details">
+                    <ErrorAlert error={detailError} inline />
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                         <div>
                             <h2 className="text-xl font-semibold text-slate-900">{selected.reservation_number} · {selected.customer.name}</h2>
@@ -253,7 +327,7 @@ export default function ReservationsPage() {
                             <span className="font-medium text-slate-900">{selected.requested_vehicle?.label ?? selected.requested_vehicle_category?.name ?? 'Not specified'}</span>
                         </div>
                         <div className="rounded-lg bg-slate-50 p-3">
-                            <span className="block text-xs font-semibold uppercase text-slate-500">Estimated Total</span>
+                            <span className="block text-xs font-semibold uppercase text-slate-500">Estimated {selected.billing_cycle} rate</span>
                             <span className="font-medium text-slate-900"><MoneyDisplay value={selected.estimated_amount} currency={selected.currency.code} /></span>
                         </div>
                         <div className="rounded-lg bg-slate-50 p-3">
@@ -268,13 +342,27 @@ export default function ReservationsPage() {
 
                     {selected.converted_agreement && (
                         <p className="text-sm font-medium">
-                            <Link
+                            {canViewAgreement ? <Link
                                 to={`/vehicle-rental/customer/agreements?search=${encodeURIComponent(selected.converted_agreement.reference)}`}
                                 className="text-blue-600 hover:text-blue-800 hover:underline"
                             >
                                 Converted to Customer Agreement: {selected.converted_agreement.reference}
-                            </Link>
+                            </Link> : <>Converted to customer agreement {selected.converted_agreement.reference}</>}
                         </p>
+                    )}
+
+                    {selected.history && selected.history.length > 0 && (
+                        <details className="text-sm">
+                            <summary className="cursor-pointer font-medium">Status history</summary>
+                            <ul className="mt-2 space-y-2">
+                                {selected.history.map(entry => (
+                                    <li key={entry.id}>
+                                        <StatusBadge status={entry.to_status} /> {formatBusinessDateTime(entry.changed_at)} · {entry.changed_by}
+                                        {entry.reason && <p className="text-slate-600">{entry.reason}</p>}
+                                    </li>
+                                ))}
+                            </ul>
+                        </details>
                     )}
 
                     {canManage && (
@@ -289,13 +377,14 @@ export default function ReservationsPage() {
                             )}
                             {selected.status === ReservationStatus.Pending && (
                                 <>
+                                    <Button variant="secondary" onClick={() => { setEditing(selected); setSelected(null); }}>Edit Pending Reservation</Button>
                                     <Button variant="primary" onClick={() => handleTransition(selected, ReservationStatus.Confirmed)} loading={actionLoading}>Confirm Booking</Button>
                                     <Button variant="danger" onClick={() => handleTransition(selected, ReservationStatus.Cancelled)} loading={actionLoading}>Cancel</Button>
                                 </>
                             )}
                             {selected.status === ReservationStatus.Confirmed && (
                                 <>
-                                    <Button variant="primary" onClick={() => handleConvert(selected)} loading={actionLoading}>Convert to Agreement</Button>
+                                    {canConvert && <Button variant="primary" onClick={() => handleConvert(selected)} loading={actionLoading}>Convert to Agreement</Button>}
                                     <Button variant="danger" onClick={() => handleTransition(selected, ReservationStatus.Cancelled)} loading={actionLoading}>Cancel Booking</Button>
                                 </>
                             )}

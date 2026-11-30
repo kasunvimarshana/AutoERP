@@ -16,8 +16,11 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use Modules\Configuration\Contracts\ConfigurationResolverInterface;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\User\Constants\UserGuard;
+use Modules\Vehicle\Enums\VehicleStatus;
+use Modules\VehicleRental\Constants\RentalConfiguration;
 use Modules\VehicleRental\Enums\DriverMode;
 use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalReservationStatus;
@@ -136,6 +139,49 @@ final class RentalReservationTest extends TestCase
         });
     }
 
+    public function test_reservation_wall_time_and_date_filters_use_the_workspace_timezone(): void
+    {
+        [$context, $customer, $owner] = $this->loginFixture();
+        $this->mock(ConfigurationResolverInterface::class, function ($mock) use ($context): void {
+            $mock->shouldReceive('value')
+                ->with(RentalConfiguration::WORKSPACE_TIMEZONE, $context->tenantId, $context->organizationUnitId)
+                ->andReturn('Asia/Colombo');
+        });
+
+        $url = $this->rentalRoot.'/reservations';
+        $payload = [
+            'customer_id' => $customer['party_id'],
+            'currency_id' => $customer['currency_id'],
+            'requested_vehicle_id' => $owner['vehicle_id'],
+            'rental_mode' => DriverMode::SelfDrive->value,
+            'billing_cycle' => RentalBasis::Daily->value,
+            'requested_start_at' => '2026-11-26T00:30',
+            'requested_end_at' => '2026-11-26T03:45:00+05:30',
+        ];
+        $created = $this->postJson($url, $payload)->assertCreated()
+            ->assertJsonPath('data.requested_start_at', '2026-11-25T19:00:00+00:00');
+
+        $id = $created->json('data.id');
+        $this->putJson($url.'/'.$id, ['expected_version' => 1, 'remarks' => 'Only remarks changed'])->assertOk()
+            ->assertJsonPath('data.requested_start_at', '2026-11-25T19:00:00+00:00');
+
+        $this->getJson($url.'?date_from=2026-11-26&date_to=2026-11-26')->assertOk()
+            ->assertJsonPath('data.0.id', $id);
+        $this->getJson($url.'?date_to=2026-11-25')->assertOk()->assertJsonCount(0, 'data');
+
+        $this->putJson($url.'/'.$id, ['expected_version' => 2, 'requested_end_at' => '2026-11-25T18:30:00Z'])
+            ->assertUnprocessable()->assertJsonValidationErrors('requested_end_at');
+        $this->postJson($url, $payload + ['estimated_amount' => '100000000000000.00'])
+            ->assertUnprocessable()->assertJsonValidationErrors('estimated_amount');
+
+        DB::table('vehicles')->where('id', $owner['vehicle_id'])->update(['status' => VehicleStatus::UnderService->value]);
+        $this->patchJson($url.'/'.$id.'/transition', ['expected_version' => 2, 'status' => RentalReservationStatus::Confirmed->value])
+            ->assertUnprocessable();
+        $this->getJson($url.'/'.$id)->assertOk()
+            ->assertJsonPath('data.status', RentalReservationStatus::Draft->value)
+            ->assertJsonPath('data.row_version', 2);
+    }
+
     public function test_reservation_api_endpoints(): void
     {
         [$context, $customerData] = $this->loginFixture();
@@ -201,6 +247,30 @@ final class RentalReservationTest extends TestCase
         $this->getJson($this->rentalRoot.'/reservations/'.$reservationId)
             ->assertOk()
             ->assertJsonPath('data.status', 'converted');
+    }
+
+    public function test_reservation_accepts_an_explicit_offset_during_repeated_local_time(): void
+    {
+        [$context, $customer] = $this->loginFixture();
+        $this->mock(ConfigurationResolverInterface::class, function ($mock) use ($context): void {
+            $mock->shouldReceive('value')
+                ->with(RentalConfiguration::WORKSPACE_TIMEZONE, $context->tenantId, $context->organizationUnitId)
+                ->andReturn('America/New_York');
+        });
+        $url = $this->rentalRoot.'/reservations';
+        $payload = [
+            'customer_id' => $customer['party_id'],
+            'currency_id' => $customer['currency_id'],
+            'rental_mode' => DriverMode::SelfDrive->value,
+            'billing_cycle' => RentalBasis::Daily->value,
+            'requested_end_at' => '2026-11-01T01:30:00-05:00',
+        ];
+
+        $this->postJson($url, $payload + ['requested_start_at' => '2026-11-01T01:30'])
+            ->assertUnprocessable()->assertJsonValidationErrors('requested_start_at');
+        $this->postJson($url, $payload + ['requested_start_at' => '2026-11-01T01:30:00-04:00'])
+            ->assertCreated()->assertJsonPath('data.requested_start_at', '2026-11-01T05:30:00+00:00')
+            ->assertJsonPath('data.requested_end_at', '2026-11-01T06:30:00+00:00');
     }
 
     public function test_reservation_vehicle_availability_and_conflict_detection(): void

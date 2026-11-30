@@ -12,6 +12,19 @@ import { MemoryRouter } from 'react-router-dom';
 import VehicleAvailabilityPage from './VehicleAvailabilityPage';
 import * as vehicleUseApi from './vehicleUseApi';
 
+vi.mock('@/modules/auth/AuthProvider', () => ({
+    useAuth: () => ({
+        roles: [],
+        permissionsLoaded: true,
+        permissions: [
+            'vehicle-rental.reservations.view',
+            'vehicle-rental.reservations.manage',
+            'vehicle-rental.customer-agreements.view',
+            'vehicle-rental.vehicle-use.manage',
+        ],
+    }),
+}));
+
 vi.mock('./vehicleUseApi', async (importOriginal) => {
     const actual = await importOriginal<typeof vehicleUseApi>();
     return {
@@ -81,5 +94,15 @@ describe('VehicleAvailabilityPage', () => {
         await waitFor(() => {
             expect(screen.getByText('No vehicles are available for the selected time window.')).toBeInTheDocument();
         });
+    });
+
+    it('requires a fresh check after changing the booking period', async () => {
+        render(<VehicleAvailabilityPage />, { wrapper: MemoryRouter });
+        fireEvent.click(screen.getByRole('button', { name: 'Check Availability' }));
+        expect((await screen.findAllByRole('button', { name: 'Reserve' })).length).toBeGreaterThan(0);
+
+        fireEvent.change(screen.getByLabelText('Required start date & time'), { target: { value: '2026-12-15T08:00' } });
+        expect(screen.getByText('Run the availability check for the updated dates.')).toBeInTheDocument();
+        expect(screen.queryAllByRole('button', { name: 'Reserve' })).toHaveLength(0);
     });
 });

@@ -8,6 +8,7 @@
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
 import ReservationsPage from './ReservationsPage';
 import { ReservationStatus, type RentalReservation } from './reservationApi';
 import * as reservationApi from './reservationApi';
@@ -19,6 +20,7 @@ vi.mock('./reservationApi', async (importOriginal) => {
     return {
         ...actual,
         listReservations: vi.fn(),
+        getReservation: vi.fn(),
         transitionReservation: vi.fn(),
         convertReservation: vi.fn(),
     };
@@ -54,6 +56,7 @@ const mockReservation: RentalReservation = {
 beforeEach(() => {
     vi.clearAllMocks();
     session.permissions = ['vehicle-rental.reservations.view'];
+    vi.mocked(reservationApi.getReservation).mockResolvedValue(mockReservation);
     vi.mocked(reservationApi.listReservations).mockResolvedValue({
         data: [mockReservation],
         meta: { current_page: 1, last_page: 1, per_page: 15, total: 1, from: 1, to: 1 },
@@ -62,7 +65,7 @@ beforeEach(() => {
 
 describe('ReservationsPage', () => {
     it('renders reservation list in read-only mode for view-only users', async () => {
-        render(<ReservationsPage />);
+        render(<ReservationsPage />, { wrapper: MemoryRouter });
         expect(await screen.findByText('RES-202611-0001')).toBeInTheDocument();
         expect(screen.getByText('Apex Logistics')).toBeInTheDocument();
         expect(screen.getByText('WP-CAD-1234 (Toyota Prius)')).toBeInTheDocument();
@@ -77,7 +80,7 @@ describe('ReservationsPage', () => {
             row_version: 2,
         });
 
-        render(<ReservationsPage />);
+        render(<ReservationsPage />, { wrapper: MemoryRouter });
         expect(await screen.findByRole('button', { name: 'New Reservation' })).toBeInTheDocument();
 
         // Open details
@@ -93,7 +96,8 @@ describe('ReservationsPage', () => {
     });
 
     it('allows converting confirmed reservation to agreement', async () => {
-        session.permissions = ['vehicle-rental.reservations.view', 'vehicle-rental.reservations.manage'];
+        session.permissions = ['vehicle-rental.reservations.view', 'vehicle-rental.reservations.manage', 'vehicle-rental.customer-agreements.manage'];
+        vi.mocked(reservationApi.getReservation).mockResolvedValue({ ...mockReservation, status: ReservationStatus.Confirmed });
         vi.mocked(reservationApi.listReservations).mockResolvedValue({
             data: [{ ...mockReservation, status: ReservationStatus.Confirmed }],
             meta: { current_page: 1, last_page: 1, per_page: 15, total: 1, from: 1, to: 1 },
@@ -103,12 +107,15 @@ describe('ReservationsPage', () => {
             reference: 'AGR-CUST-101',
         });
 
-        render(<ReservationsPage />);
+        render(<ReservationsPage />, { wrapper: MemoryRouter });
         const detailsBtn = await screen.findByRole('button', { name: 'Details' });
         fireEvent.click(detailsBtn);
 
         const convertBtn = await screen.findByRole('button', { name: 'Convert to Agreement' });
         fireEvent.click(convertBtn);
+        expect(await screen.findByText(/Conversion releases the hold/)).toBeInTheDocument();
+        expect(reservationApi.convertReservation).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: 'Create draft agreement' }));
 
         await waitFor(() => {
             expect(reservationApi.convertReservation).toHaveBeenCalledWith(1, 1, {});

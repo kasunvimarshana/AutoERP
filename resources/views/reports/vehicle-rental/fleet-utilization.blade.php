@@ -298,6 +298,8 @@ Phone: +94713525253
         </tfoot>
     </table>
 
+    <p>Utilization is the share of report days with physical custody. Each workspace calendar day counts once per vehicle, from actual handover to return. Distance comes from finalized Running Charts that start in the report period.</p>
+
     <div class="footer-branding">
         <div>{{ $footer['software_provider'] }}</div>
         <div>Generated on {{ now()->format('d/m/Y H:i') }}</div>

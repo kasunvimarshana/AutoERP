@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Panel } from '@/shared/components/Panel';
@@ -18,9 +18,9 @@ import { businessDateInputValue } from '@/shared/utils/businessDate';
 import {
     exportRentalReport,
     fetchFleetUtilizationReport,
-    FleetUtilizationReportData,
     FleetUtilizationReportParams,
 } from '../rentalReportsApi';
+import { useRentalReport } from './useRentalReport';
 
 export default function FleetUtilizationReportPage() {
     const today = businessDateInputValue();
@@ -33,9 +33,8 @@ export default function FleetUtilizationReportPage() {
         custody_status: 'all',
     });
 
-    const [data, setData] = useState<FleetUtilizationReportData | null>(null);
-    const [loading, setLoading] = useState<boolean>(true);
-    const [error, setError] = useState<string | null>(null);
+    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(params, fetchFleetUtilizationReport);
+    const pendingFilters = hasPendingFilters(params);
     const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
 
     const handleExport = async (format: 'print' | 'pdf') => {
@@ -46,52 +45,18 @@ export default function FleetUtilizationReportPage() {
             preview.document.body.textContent = 'Preparing report…';
         }
         try {
-            await exportRentalReport('fleet-utilization', params as unknown as Record<string, unknown>, format, preview, `fleet-utilization-${params.start_date}-to-${params.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
+            await exportRentalReport('fleet-utilization', { ...appliedFilters }, format, preview, `fleet-utilization-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
         } catch (e) {
             preview?.close();
-            setError(e instanceof Error ? e.message : 'Export failed.');
+            setError(toApiError(e));
         } finally {
             setBusyExport(null);
         }
     };
 
-    const executeFetch = (fetchParams: FleetUtilizationReportParams) => {
-        setLoading(true);
-        setError(null);
-        fetchFleetUtilizationReport(fetchParams)
-            .then(res => setData(res))
-            .catch(err => {
-                const msg = err?.response?.data?.message || err?.message || 'Failed to load fleet utilization report.';
-                setError(msg);
-            })
-            .finally(() => setLoading(false));
-    };
-
-    useEffect(() => {
-        let active = true;
-        fetchFleetUtilizationReport(params)
-            .then(res => {
-                if (active) setData(res);
-            })
-            .catch(err => {
-                if (active) {
-                    const msg = err?.response?.data?.message || err?.message || 'Failed to load fleet utilization report.';
-                    setError(msg);
-                }
-            })
-            .finally(() => {
-                if (active) setLoading(false);
-            });
-
-        return () => {
-            active = false;
-        };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
-
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        executeFetch(params);
+        run(params);
     };
 
     return (
@@ -113,7 +78,7 @@ export default function FleetUtilizationReportPage() {
                                 <Button
                                     type="button"
                                     variant="secondary"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'print'}
                                     onClick={() => void handleExport('print')}
                                 >
@@ -121,7 +86,7 @@ export default function FleetUtilizationReportPage() {
                                 </Button>
                                 <Button
                                     type="button"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'pdf'}
                                     onClick={() => void handleExport('pdf')}
                                 >
@@ -186,7 +151,8 @@ export default function FleetUtilizationReportPage() {
                 </form>
             </Panel>
 
-            <ErrorAlert error={error ? toApiError(error) : null} inline />
+            <ErrorAlert error={error} inline />
+            {data && pendingFilters && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
 
             {data && (
                 <>
@@ -210,7 +176,7 @@ export default function FleetUtilizationReportPage() {
                         <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">Average Utilization</div>
                             <div className="mt-1 text-2xl font-bold text-blue-900">{data.summary.average_utilization_rate}%</div>
-                            <div className="mt-1 text-[11px] text-blue-600 font-medium">Formula: (Custody Days ÷ Fleet Days) × 100</div>
+                                <div className="mt-1 text-[11px] text-blue-600 font-medium">Mean of the vehicle utilization rates</div>
                         </div>
                         <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-4 shadow-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700">Total KM Driven</div>
@@ -226,6 +192,9 @@ export default function FleetUtilizationReportPage() {
 
                     {/* Report Table */}
                     <Panel title={`Fleet Custody & Utilization (${data.rows.length} Vehicles)`}>
+                        <p className="mb-3 text-sm text-slate-600">
+                            Utilization is the share of report days with physical custody. Each workspace calendar day counts once per vehicle, from actual handover to return. Distance comes from finalized Running Charts that start in the report period.
+                        </p>
                         <div className="overflow-x-auto">
                             <table className="w-full text-left text-xs">
                                 <thead>

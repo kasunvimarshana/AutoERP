@@ -12,9 +12,12 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Requests;
 
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\RentalReservationStatus;
 
 final class RentalReservationQueryRequest extends TenantScopedRequest
 {
@@ -37,13 +40,13 @@ final class RentalReservationQueryRequest extends TenantScopedRequest
     public function rules(): array
     {
         return [
-            'status' => ['nullable', 'string', 'max:50'],
+            'status' => ['nullable', Rule::enum(RentalReservationStatus::class)],
             'customer_id' => ['nullable', 'integer', 'min:1'],
             'requested_vehicle_id' => ['nullable', 'integer', 'min:1'],
             'requested_vehicle_category_id' => ['nullable', 'integer', 'min:1'],
             'search' => ['nullable', 'string', 'max:100'],
-            'date_from' => ['nullable', 'date'],
-            'date_to' => ['nullable', 'date'],
+            'date_from' => ['nullable', 'date_format:'.AgreementFields::DATE_FORMAT],
+            'date_to' => ['nullable', 'date_format:'.AgreementFields::DATE_FORMAT, ...($this->filled('date_from') ? ['after_or_equal:date_from'] : [])],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
             'page' => ['nullable', 'integer', 'min:1'],
         ];

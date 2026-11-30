@@ -38,6 +38,14 @@ final class VehicleUse extends TenantOwnedModel
         return $query->forTenant($tenant)->where('organization_unit_id', $organization);
     }
 
+    public function scopeOverlappingCustody(Builder $query, string $from, string $until): Builder
+    {
+        return $query
+            ->whereIn('status', [VehicleUseStatus::InCustody, VehicleUseStatus::Returned])
+            ->where('handed_over_at', '<', $until)
+            ->where(fn (Builder $period) => $period->whereNull('returned_at')->orWhere('returned_at', '>', $from));
+    }
+
     public function customerAgreement(): BelongsTo
     {
         return $this->belongsTo(CustomerAgreement::class);

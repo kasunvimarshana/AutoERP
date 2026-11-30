@@ -38,6 +38,7 @@ use Modules\ReferenceData\Models\CurrencyModel;
 use Modules\Supplier\Models\Supplier;
 use Modules\Tax\Models\TaxGroup;
 use Modules\Vehicle\Models\Vehicle;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
@@ -82,13 +83,20 @@ final class RentalExpenseService
             $tax = $this->math->normalize($taxInput);
             $gross = $this->math->add($net, $tax);
 
+            if (! preg_match(AgreementFields::DECIMAL_PATTERN, $gross)) {
+                throw ValidationException::withMessages(['tax_amount' => ['Net amount plus tax exceeds the supported expense total.']]);
+            }
+
+            $type = $data['expense_type'] instanceof RentalExpenseType
+                ? $data['expense_type']
+                : RentalExpenseType::from((string) $data['expense_type']);
             $currency = CurrencyModel::query()->findOrFail((int) $data['currency_id']);
 
             $fingerprint = hash('sha256', implode('|', [
                 $tenantId,
                 $organizationUnitId ?? '',
                 $data['vehicle_id'],
-                $data['expense_type'],
+                $type->value,
                 $data['expense_date'],
                 $data['reference_number'] ?? '',
                 $gross,
@@ -114,7 +122,7 @@ final class RentalExpenseService
                 'vehicle_label_snapshot' => $vehicle->registration_number ?? $vehicle->vehicle_number,
                 'supplier_id' => ! empty($data['supplier_id']) ? (int) $data['supplier_id'] : null,
                 'employee_id' => ! empty($data['employee_id']) ? (int) $data['employee_id'] : null,
-                'expense_type' => $data['expense_type'] instanceof RentalExpenseType ? $data['expense_type'] : RentalExpenseType::from((string) $data['expense_type']),
+                'expense_type' => $type,
                 'expense_date' => $data['expense_date'],
                 'currency_id' => $currency->id,
                 'currency_code_snapshot' => $currency->code,

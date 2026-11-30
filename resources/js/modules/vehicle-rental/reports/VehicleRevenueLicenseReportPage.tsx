@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Panel } from '@/shared/components/Panel';
@@ -17,9 +17,9 @@ import { toApiError } from '@/shared/api/apiError';
 import {
     exportRentalReport,
     fetchVehicleRevenueLicenseReport,
-    VehicleRevenueLicenseReportData,
     VehicleRevenueLicenseReportParams,
 } from '../rentalReportsApi';
+import { useRentalReport } from './useRentalReport';
 
 export default function VehicleRevenueLicenseReportPage() {
     const [params, setParams] = useState<VehicleRevenueLicenseReportParams>({
@@ -28,9 +28,8 @@ export default function VehicleRevenueLicenseReportPage() {
         status: 'all',
     });
 
-    const [data, setData] = useState<VehicleRevenueLicenseReportData | null>(null);
-    const [loading, setLoading] = useState<boolean>(true);
-    const [error, setError] = useState<string | null>(null);
+    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(params, fetchVehicleRevenueLicenseReport);
+    const pendingFilters = hasPendingFilters(params);
     const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
 
     const handleExport = async (format: 'print' | 'pdf') => {
@@ -41,52 +40,18 @@ export default function VehicleRevenueLicenseReportPage() {
             preview.document.body.textContent = 'Preparing report…';
         }
         try {
-            await exportRentalReport('revenue-licenses', params as unknown as Record<string, unknown>, format, preview, `revenue-licenses.${format === 'pdf' ? 'pdf' : 'html'}`);
+            await exportRentalReport('revenue-licenses', { ...appliedFilters }, format, preview, `revenue-licenses.${format === 'pdf' ? 'pdf' : 'html'}`);
         } catch (e) {
             preview?.close();
-            setError(e instanceof Error ? e.message : 'Export failed.');
+            setError(toApiError(e));
         } finally {
             setBusyExport(null);
         }
     };
 
-    const executeFetch = (fetchParams: VehicleRevenueLicenseReportParams) => {
-        setLoading(true);
-        setError(null);
-        fetchVehicleRevenueLicenseReport(fetchParams)
-            .then(res => setData(res))
-            .catch(err => {
-                const msg = err?.response?.data?.message || err?.message || 'Failed to load revenue licence report.';
-                setError(msg);
-            })
-            .finally(() => setLoading(false));
-    };
-
-    useEffect(() => {
-        let active = true;
-        fetchVehicleRevenueLicenseReport(params)
-            .then(res => {
-                if (active) setData(res);
-            })
-            .catch(err => {
-                if (active) {
-                    const msg = err?.response?.data?.message || err?.message || 'Failed to load revenue licence report.';
-                    setError(msg);
-                }
-            })
-            .finally(() => {
-                if (active) setLoading(false);
-            });
-
-        return () => {
-            active = false;
-        };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
-
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        executeFetch(params);
+        run(params);
     };
 
     return (
@@ -108,7 +73,7 @@ export default function VehicleRevenueLicenseReportPage() {
                                 <Button
                                     type="button"
                                     variant="secondary"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'print'}
                                     onClick={() => void handleExport('print')}
                                 >
@@ -116,7 +81,7 @@ export default function VehicleRevenueLicenseReportPage() {
                                 </Button>
                                 <Button
                                     type="button"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'pdf'}
                                     onClick={() => void handleExport('pdf')}
                                 >
@@ -168,7 +133,8 @@ export default function VehicleRevenueLicenseReportPage() {
                 </form>
             </Panel>
 
-            <ErrorAlert error={error ? toApiError(error) : null} inline />
+            <ErrorAlert error={error} inline />
+            {data && pendingFilters && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
 
             {data && (
                 <>

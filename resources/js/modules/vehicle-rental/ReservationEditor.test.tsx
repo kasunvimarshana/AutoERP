@@ -10,6 +10,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { requestLookup } from '@/shared/api/lookupRequest';
 import { lookupApi } from '@/shared/api/lookupApi';
+import { configureBusinessTimeZone } from '@/shared/utils/businessDate';
 import { ReservationEditor } from './ReservationEditor';
 import { createReservation, updateReservation, ReservationStatus, type RentalReservation } from './reservationApi';
 import * as reservationApi from './reservationApi';
@@ -51,6 +52,7 @@ const mockReservation: RentalReservation = {
 
 beforeEach(() => {
     vi.clearAllMocks();
+    configureBusinessTimeZone('Asia/Colombo');
     vi.mocked(lookupApi.customers).mockResolvedValue({
         data: [{ id: 10, name: 'Lanka Tours Ltd' }],
     });
@@ -96,8 +98,8 @@ describe('ReservationEditor', () => {
                 customer_id: 10,
                 requested_vehicle_id: 25,
                 currency_id: 1,
-                requested_start_at: '2026-11-10T10:00',
-                requested_end_at: '2026-11-15T18:00',
+                requested_start_at: '2026-11-10T10:00:00+05:30',
+                requested_end_at: '2026-11-15T18:00:00+05:30',
                 estimated_amount: '35000.00',
                 estimated_deposit_amount: '15000.00',
             }));
@@ -114,6 +116,7 @@ describe('ReservationEditor', () => {
 
         expect(screen.getByText('Edit Reservation RR-0005')).toBeInTheDocument();
         expect(screen.getByRole('combobox', { name: 'Customer' })).toHaveValue('Lanka Tours Ltd');
+        expect(screen.getByLabelText('Requested Start Date & Time')).toHaveValue('2026-11-10T15:30');
 
         fireEvent.change(screen.getByLabelText('Estimated Rent Amount'), { target: { value: '40000.00' } });
 
@@ -124,6 +127,8 @@ describe('ReservationEditor', () => {
             expect(updateReservation).toHaveBeenCalledWith(5, 1, expect.objectContaining({
                 customer_id: 10,
                 estimated_amount: '40000.00',
+                requested_start_at: mockReservation.requested_start_at,
+                requested_end_at: mockReservation.requested_end_at,
             }));
             expect(onSaved).toHaveBeenCalled();
         });

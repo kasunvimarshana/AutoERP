@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
@@ -20,9 +20,9 @@ import { businessDateInputValue } from '@/shared/utils/businessDate';
 import {
     exportRentalReport,
     fetchOwnerDisbursementReport,
-    OwnerDisbursementReportData,
     OwnerDisbursementReportParams,
 } from '../rentalReportsApi';
+import { useRentalReport } from './useRentalReport';
 import { OwnerSettlementModal } from '../OwnerSettlementModal';
 
 type OwnerReportTab = 'summary' | 'statement_detail_1' | 'statement_detail_2' | 'wht_ledger';
@@ -39,9 +39,8 @@ export default function OwnerDisbursementReportPage() {
     });
 
     const [activeTab, setActiveTab] = useState<OwnerReportTab>('summary');
-    const [data, setData] = useState<OwnerDisbursementReportData | null>(null);
-    const [loading, setLoading] = useState<boolean>(true);
-    const [error, setError] = useState<string | null>(null);
+    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(params, fetchOwnerDisbursementReport);
+    const pendingFilters = hasPendingFilters({ ...params, report_type: activeTab });
     const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
     const [showSettlementModal, setShowSettlementModal] = useState<boolean>(false);
 
@@ -55,61 +54,28 @@ export default function OwnerDisbursementReportPage() {
         try {
             await exportRentalReport(
                 'owner-disbursements',
-                currentExportParams as unknown as Record<string, unknown>,
+                { ...appliedFilters },
                 format,
                 preview,
-                `owner-disbursements-${currentExportParams.start_date}-to-${currentExportParams.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`
+                `owner-disbursements-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`
             );
         } catch (e) {
             preview?.close();
-            setError(e instanceof Error ? e.message : 'Export failed.');
+            setError(toApiError(e));
         } finally {
             setBusyExport(null);
         }
     };
 
-    const executeFetch = (fetchParams: OwnerDisbursementReportParams) => {
-        setLoading(true);
-        setError(null);
-        fetchOwnerDisbursementReport(fetchParams)
-            .then(res => setData(res))
-            .catch(err => {
-                const msg = err?.response?.data?.message || err?.message || 'Failed to load owner disbursements report.';
-                setError(msg);
-            })
-            .finally(() => setLoading(false));
-    };
-
-    useEffect(() => {
-        let active = true;
-        fetchOwnerDisbursementReport({ ...params, report_type: activeTab })
-            .then(res => {
-                if (active) setData(res);
-            })
-            .catch(err => {
-                if (active) {
-                    const msg = err?.response?.data?.message || err?.message || 'Failed to load owner disbursements report.';
-                    setError(msg);
-                }
-            })
-            .finally(() => {
-                if (active) setLoading(false);
-            });
-
-        return () => {
-            active = false;
-        };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [activeTab]);
+    function selectTab(tab: OwnerReportTab) {
+        if (tab === activeTab) return;
+        setActiveTab(tab);
+        run({ ...params, report_type: tab });
+    }
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        executeFetch({ ...params, report_type: activeTab });
-    };
-
-    const currentExportParams: OwnerDisbursementReportParams = {
-        ...params,
-        report_type: activeTab,
+        run({ ...params, report_type: activeTab });
     };
 
     const statement = data?.statement;
@@ -133,7 +99,7 @@ export default function OwnerDisbursementReportPage() {
                                 <Button
                                     type="button"
                                     variant="secondary"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'print'}
                                     onClick={() => void handleExport('print')}
                                 >
@@ -141,7 +107,7 @@ export default function OwnerDisbursementReportPage() {
                                 </Button>
                                 <Button
                                     type="button"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'pdf'}
                                     onClick={() => void handleExport('pdf')}
                                 >
@@ -196,6 +162,7 @@ export default function OwnerDisbursementReportPage() {
                         max="100"
                         label="Withholding Tax (WHT %)"
                         value={params.wht_rate ?? 10}
+                        hint="Rate used to estimate withholding in this report."
                         onChange={e => setParams(p => ({ ...p, wht_rate: Number(e.target.value) }))}
                     />
                     <div className="sm:col-span-2 lg:col-span-4 flex justify-end">
@@ -216,13 +183,14 @@ export default function OwnerDisbursementReportPage() {
                     { id: 'summary' as const, label: 'Owner Settlements Summary' },
                     { id: 'statement_detail_1' as const, label: 'Statement of Accounts (Detail I)' },
                     { id: 'statement_detail_2' as const, label: 'Statement of Accounts (Detail II)' },
-                    { id: 'wht_ledger' as const, label: 'Withholding Tax (WHT) Ledger (:3305-000 WHT)' },
+                    { id: 'wht_ledger' as const, label: 'Withholding Tax (WHT) Ledger' },
                 ]}
                 active={activeTab}
-                onChange={setActiveTab}
+                onChange={selectTab}
             />
 
-            <ErrorAlert error={error ? toApiError(error) : null} inline />
+            <ErrorAlert error={error} inline />
+            {data && pendingFilters && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
 
             {data && (
                 <>
@@ -260,7 +228,7 @@ export default function OwnerDisbursementReportPage() {
                                     </div>
                                 </div>
                                 <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-3.5 shadow-sm">
-                                    <div className="text-[10px] font-semibold uppercase tracking-wider text-rose-700">WHT ({params.wht_rate ?? 10}%)</div>
+                                    <div className="text-[10px] font-semibold uppercase tracking-wider text-rose-700">WHT ({data.filters.wht_rate}%)</div>
                                     <div className="mt-1 text-lg font-bold text-rose-900">
                                         {Number(data.summary.total_wht_amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                     </div>
@@ -286,7 +254,7 @@ export default function OwnerDisbursementReportPage() {
                                                 <th className="py-2.5 px-3 font-semibold text-right">Usage Share</th>
                                                 <th className="py-2.5 px-3 font-semibold text-right">Gross Pay</th>
                                                 <th className="py-2.5 px-3 font-semibold text-right">Deductions</th>
-                                                <th className="py-2.5 px-3 font-semibold text-right">WHT ({params.wht_rate ?? 10}%)</th>
+                                                <th className="py-2.5 px-3 font-semibold text-right">WHT ({data.filters.wht_rate}%)</th>
                                                 <th className="py-2.5 px-3 font-semibold text-right">Net Payable</th>
                                             </tr>
                                         </thead>
@@ -658,7 +626,7 @@ export default function OwnerDisbursementReportPage() {
                     defaultStartDate={params.start_date}
                     defaultEndDate={params.end_date}
                     onBillGenerated={() => {
-                        executeFetch({ ...params, report_type: activeTab });
+                        run({ ...params, report_type: activeTab });
                     }}
                 />
             )}

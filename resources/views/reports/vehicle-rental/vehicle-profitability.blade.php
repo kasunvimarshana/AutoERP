@@ -301,6 +301,8 @@ Phone: +94713525253
         </tfoot>
     </table>
 
+    <p>Gross margin is rental revenue less direct costs. Per-kilometre amounts divide revenue or costs by distance from finalized Running Charts. Agreement-level base rent can appear on more than one vehicle, and amounts use their source currencies.</p>
+
     <div class="footer-branding">
         <div>{{ $footer['software_provider'] }}</div>
         <div>Generated on {{ now()->format('d/m/Y H:i') }}</div>

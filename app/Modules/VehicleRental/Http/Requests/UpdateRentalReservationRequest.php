@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Http\Requests;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\DriverMode;
 use Modules\VehicleRental\Enums\RentalBasis;
@@ -49,8 +50,8 @@ final class UpdateRentalReservationRequest extends TenantScopedRequest
             'requested_start_at' => ['sometimes', 'required', 'date'],
             'requested_end_at' => ['sometimes', 'required', 'date'],
             'currency_id' => ['sometimes', 'required', 'integer'],
-            'estimated_amount' => ['nullable', 'numeric', 'min:0'],
-            'estimated_deposit_amount' => ['nullable', 'numeric', 'min:0'],
+            'estimated_amount' => ['nullable', 'regex:'.AgreementFields::DECIMAL_PATTERN],
+            'estimated_deposit_amount' => ['nullable', 'regex:'.AgreementFields::DECIMAL_PATTERN],
             'source' => ['nullable', 'string', 'max:50'],
             'remarks' => ['nullable', 'string', 'max:1000'],
         ];

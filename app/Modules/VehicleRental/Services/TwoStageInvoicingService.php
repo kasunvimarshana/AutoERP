@@ -301,7 +301,7 @@ final class TwoStageInvoicingService
             ->whereHas('vehicleUse', fn ($q) => $q->where($foreignKey, $agreementId))
             ->where('starts_at', '>=', $start)
             ->where('ends_at', '<=', $exclusiveEnd)
-            ->with(['vehicleUse.vehicle']);
+            ->with(['vehicleUse.vehicle.make', 'vehicleUse.vehicle.model']);
 
         if ($cycle->customer_agreement_id !== null) {
             $query->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
@@ -332,7 +332,7 @@ final class TwoStageInvoicingService
         return $charts->map(function (RunningChart $chart) use ($attachedInThisCycle, $finalizedInOtherCycles) {
             $vehicle = $chart->vehicleUse?->vehicle;
             $regNo = $vehicle?->registration_number ?? $vehicle?->vehicle_number ?? 'Unknown';
-            $label = $vehicle ? trim("{$regNo} · {$vehicle->make} {$vehicle->model}") : $regNo;
+            $label = $this->vehicleBillingLabel($regNo, $vehicle);
 
             return [
                 'id' => $chart->id,
@@ -354,6 +354,13 @@ final class TwoStageInvoicingService
                 'is_already_finalized' => isset($finalizedInOtherCycles[$chart->id]),
             ];
         })->all();
+    }
+
+    private function vehicleBillingLabel(string $registration, ?Vehicle $vehicle): string
+    {
+        $makeModel = trim(($vehicle?->make?->name ?? '').' '.($vehicle?->model?->name ?? ''));
+
+        return $makeModel === '' ? $registration : $registration.' · '.$makeModel;
     }
 
     public function attachRunningCharts(
@@ -836,7 +843,7 @@ final class TwoStageInvoicingService
             foreach ($chartsByVehicle as $vehicleId => $vCharts) {
                 $vehicle = $vCharts->first()->vehicle ?? Vehicle::query()->with(['make', 'model'])->forTenant($context->tenantId)->find($vehicleId);
                 $regNo = $vehicle?->registration_number ?? $vehicle?->vehicle_number ?? "Vehicle #{$vehicleId}";
-                $label = $vehicle ? trim("{$regNo} · {$vehicle->make} {$vehicle->model}") : $regNo;
+                $label = $this->vehicleBillingLabel($regNo, $vehicle);
                 $isReplacement = (bool) $vCharts->first()->is_replacement;
 
                 $vKm = '0.000000';
@@ -945,7 +952,7 @@ final class TwoStageInvoicingService
                 $vehicle = $firstUse->vehicle ?? Vehicle::query()->with(['make', 'model'])->forTenant($context->tenantId)->find($vehicleId);
                 $vehicleId = (int) $vehicleId;
                 $regNo = $vehicle?->registration_number ?? $vehicle?->vehicle_number ?? "Vehicle #{$vehicleId}";
-                $label = $vehicle ? trim("{$regNo} · {$vehicle->make} {$vehicle->model}") : $regNo;
+                $label = $this->vehicleBillingLabel($regNo, $vehicle);
                 $days = $custodyMap[$vehicleId] ?? 0;
                 if ($days === 0 && $usesByVehicle->count() > 1 && $totalCustodyDays > 0) {
                     continue;

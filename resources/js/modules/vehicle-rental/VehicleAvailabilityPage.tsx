@@ -8,6 +8,8 @@
 
 import { useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useAuth } from '@/modules/auth/AuthProvider';
+import { hasPermission } from '@/modules/auth/accessControl';
 import { Button } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { DataTable, type DataColumn } from '@/shared/components/DataTable';
@@ -16,12 +18,17 @@ import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Panel } from '@/shared/components/Panel';
 import { ApiError, toApiError } from '@/shared/api/apiError';
-import { businessDateInputValue } from '@/shared/utils/businessDate';
+import { businessDateInputValue, formatBusinessDateTime } from '@/shared/utils/businessDate';
+import { AgreementKind, agreementPermissions } from './agreements';
+import { RESERVATION_PERMISSION, RESERVATION_REGISTER_PATH } from './reservationApi';
 import { fetchAvailableVehicles, type AvailableVehicleOption } from './vehicleUseApi';
-import { operationalTimeZoneLabel, OPERATIONAL_TIME_STEP_SECONDS, timestampWithOffset } from './vehicleUse';
+import { operationalTimeZoneLabel, OPERATIONAL_TIME_STEP_SECONDS, timestampWithOffset, USE_PERMISSION } from './vehicleUse';
 
 export default function VehicleAvailabilityPage() {
     const navigate = useNavigate();
+    const auth = useAuth();
+    const canReserve = hasPermission(auth, RESERVATION_PERMISSION.view) && hasPermission(auth, RESERVATION_PERMISSION.manage);
+    const canDispatch = hasPermission(auth, agreementPermissions[AgreementKind.Customer].view) && hasPermission(auth, USE_PERMISSION.manage);
     const today = businessDateInputValue();
     const [startsAt, setStartsAt] = useState(`${today}T08:00`);
     const [endsAt, setEndsAt] = useState(`${today}T18:00`);
@@ -29,7 +36,8 @@ export default function VehicleAvailabilityPage() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<ApiError | null>(null);
     const [vehicles, setVehicles] = useState<AvailableVehicleOption[]>([]);
-    const [searched, setSearched] = useState(false);
+    const [checkedPeriod, setCheckedPeriod] = useState<{ startInput: string; endInput: string; start: string; end: string | null } | null>(null);
+    const hasCurrentResults = checkedPeriod?.startInput === startsAt && checkedPeriod.endInput === endsAt;
 
     async function handleCheck(event: FormEvent) {
         event.preventDefault();
@@ -46,12 +54,13 @@ export default function VehicleAvailabilityPage() {
         }
         setLoading(true);
         setError(null);
+        setCheckedPeriod(null);
         try {
             const startParam = timestampWithOffset(startsAt);
             const endParam = endsAt ? timestampWithOffset(endsAt) : null;
             const data = await fetchAvailableVehicles(startParam, endParam);
             setVehicles(data);
-            setSearched(true);
+            setCheckedPeriod({ startInput: startsAt, endInput: endsAt, start: startParam, end: endParam });
         } catch (err) {
             setError(toApiError(err));
             setVehicles([]);
@@ -60,17 +69,13 @@ export default function VehicleAvailabilityPage() {
         }
     }
 
-    const filteredVehicles = searchTerm.trim() === ''
+    const normalizedSearch = searchTerm.trim().toLowerCase();
+    const filteredVehicles = normalizedSearch === ''
         ? vehicles
-        : vehicles.filter(v => {
-            const term = searchTerm.toLowerCase();
-            return (v.display_label?.toLowerCase().includes(term) ||
-                v.vehicle_number?.toLowerCase().includes(term) ||
-                (v.registration_number && v.registration_number.toLowerCase().includes(term)) ||
-                (v.make && v.make.toLowerCase().includes(term)) ||
-                (v.model && v.model.toLowerCase().includes(term)) ||
-                (v.category && v.category.toLowerCase().includes(term)));
-        });
+        : vehicles.filter(vehicle =>
+            [vehicle.display_label, vehicle.vehicle_number, vehicle.registration_number, vehicle.make, vehicle.model, vehicle.category]
+                .some(value => value?.toLowerCase().includes(normalizedSearch)),
+        );
 
     const columns: DataColumn<AvailableVehicleOption>[] = [
         {
@@ -100,29 +105,34 @@ export default function VehicleAvailabilityPage() {
             header: 'Current Odometer',
             render: row => `${Number(row.odometer_reading || 0).toLocaleString()} km`,
         },
-        {
+        ...(canReserve || canDispatch ? [{
             key: 'actions',
             header: 'Actions',
             className: 'text-right',
-            render: row => (
+            render: (row: AvailableVehicleOption) => (
                 <div className="flex justify-end gap-2">
-                    <Button
+                    {canReserve && <Button
                         type="button"
                         variant="secondary"
-                        onClick={() => navigate(`/vehicle-rental/reservations?vehicle_id=${row.id}`)}
+                        onClick={() => {
+                            if (!checkedPeriod) return;
+                            const params = new URLSearchParams({ vehicle_id: String(row.id), starts_at: checkedPeriod.start });
+                            if (checkedPeriod.end) params.set('ends_at', checkedPeriod.end);
+                            navigate(`${RESERVATION_REGISTER_PATH}?${params}`);
+                        }}
                     >
                         Reserve
-                    </Button>
-                    <Button
+                    </Button>}
+                    {canDispatch && <Button
                         type="button"
                         variant="primary"
                         onClick={() => navigate(`/vehicle-rental/customer/agreements?vehicle_id=${row.id}`)}
                     >
                         Dispatch
-                    </Button>
+                    </Button>}
                 </div>
             ),
-        },
+        }] : []),
     ];
 
     return (
@@ -157,11 +167,11 @@ export default function VehicleAvailabilityPage() {
                         onChange={e => setSearchTerm(e.target.value)}
                     />
                     <p className="text-sm text-slate-600 md:col-span-3">
-                        Operational times use {operationalTimeZoneLabel()}. Checks for conflicts against both planned assignments and vehicles physically in customer custody.
+                        Times use {operationalTimeZoneLabel()}. Availability checks confirmed bookings, planned assignments, and physical custody.
                     </p>
                     <div className="flex gap-2 md:col-span-3">
                         <Button type="submit" loading={loading}>Check Availability</Button>
-                        {searched && (
+                        {checkedPeriod && (
                             <Button
                                 type="button"
                                 variant="secondary"
@@ -170,7 +180,7 @@ export default function VehicleAvailabilityPage() {
                                     setStartsAt(`${today}T08:00`);
                                     setEndsAt(`${today}T18:00`);
                                     setVehicles([]);
-                                    setSearched(false);
+                                    setCheckedPeriod(null);
                                     setError(null);
                                 }}
                             >
@@ -183,13 +193,16 @@ export default function VehicleAvailabilityPage() {
             <ErrorAlert error={error} inline />
             {loading ? (
                 <LoadingState label="Checking fleet availability…" />
-            ) : searched ? (
+            ) : hasCurrentResults ? (
                 <div className="space-y-3">
                     <div className="flex items-center justify-between">
                         <h3 className="text-base font-semibold text-slate-900">
                             Available Vehicles ({filteredVehicles.length})
                         </h3>
                     </div>
+                    <p className="text-sm text-slate-600">
+                        Checked from {formatBusinessDateTime(checkedPeriod.start)}{checkedPeriod.end ? ` to ${formatBusinessDateTime(checkedPeriod.end)}` : ' with no end time'}.
+                    </p>
                     <DataTable
                         columns={columns}
                         rows={filteredVehicles}
@@ -197,7 +210,7 @@ export default function VehicleAvailabilityPage() {
                         emptyMessage="No vehicles are available for the selected time window."
                     />
                 </div>
-            ) : null}
+            ) : checkedPeriod ? <p className="text-sm text-slate-600">Run the availability check for the updated dates.</p> : null}
         </div>
     );
 }

@@ -61,17 +61,20 @@ final class VehicleProfitabilityReportService
 
         $timezone = $this->calendar->timezone($context);
         $start = CarbonImmutable::parse($startDate, $timezone)->startOfDay();
-        $end = CarbonImmutable::parse($endDate, $timezone)->endOfDay();
+        $end = CarbonImmutable::parse($endDate, $timezone)->startOfDay();
 
         if ($end->lessThan($start)) {
             throw ValidationException::withMessages(['end_date' => ['End date must be on or after start date.']]);
         }
 
+        $startUtc = OperationalTime::database($start);
+        $endUtc = OperationalTime::database($end->addDay());
         $ownershipFilter = (string) ($params['ownership_type'] ?? 'all');
         $selectedVehicleId = ! empty($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
 
         $vehicles = Vehicle::query()
             ->forTenant($context->tenantId, $context->organizationUnitId)
+            ->with(['make:id,name', 'model:id,name'])
             ->when($selectedVehicleId !== null, fn (Builder $q) => $q->where('id', $selectedVehicleId))
             ->orderBy('vehicle_number')
             ->get();
@@ -86,16 +89,16 @@ final class VehicleProfitabilityReportService
 
         $vehicleUses = VehicleUse::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
-            ->where('starts_at', '<=', OperationalTime::database($end))
-            ->where(fn (Builder $q) => $q->whereNull('ends_at')->orWhere('ends_at', '>=', OperationalTime::database($start)))
+            ->whereIn('vehicle_id', $vehicles->modelKeys())
+            ->overlappingCustody($startUtc, $endUtc)
             ->get()
             ->groupBy('vehicle_id');
 
         $charts = RunningChart::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
-            ->where('starts_at', '>=', OperationalTime::database($start))
-            ->where('starts_at', '<=', OperationalTime::database($end))
-            ->whereIn('status', [RunningChartStatus::Draft->value, RunningChartStatus::Finalized->value])
+            ->where('starts_at', '>=', $startUtc)
+            ->where('starts_at', '<', $endUtc)
+            ->where('status', RunningChartStatus::Finalized)
             ->with('vehicleUse')
             ->get()
             ->groupBy(fn (RunningChart $c): int => (int) $c->vehicleUse?->vehicle_id);
@@ -104,7 +107,7 @@ final class VehicleProfitabilityReportService
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->where('expense_date', '>=', $startDate)
             ->where('expense_date', '<=', $endDate)
-            ->whereNotIn('status', [RentalExpenseStatus::Rejected->value, RentalExpenseStatus::Reversed->value])
+            ->whereIn('status', [RentalExpenseStatus::Approved, RentalExpenseStatus::Allocated])
             ->with('allocations')
             ->get()
             ->groupBy('vehicle_id');
@@ -137,9 +140,12 @@ final class VehicleProfitabilityReportService
                 ->where('period_until', '>=', $startDate)
                 ->sum('amount');
 
-            $vehicleCustomerUsage = empty($customerAgreementIds) ? '0.00' : (string) CustomerUsageCharge::query()
+            $vehicleCustomerUsage = (string) CustomerUsageCharge::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
-                ->whereIn('agreement_id', $customerAgreementIds)
+                ->whereIn('running_chart_id', RunningChart::query()
+                    ->forContext($context->tenantId, $context->organizationUnitId)
+                    ->whereRelation('vehicleUse', 'vehicle_id', $vehicle->id)
+                    ->select('id'))
                 ->whereNull('voided_at')
                 ->where('period_from', '<=', $endDate)
                 ->where('period_until', '>=', $startDate)
@@ -150,31 +156,25 @@ final class VehicleProfitabilityReportService
                 $cycles = BillingCycle::query()
                     ->forContext($context->tenantId, $context->organizationUnitId)
                     ->whereIn('customer_agreement_id', $customerAgreementIds)
-                    ->where('status', '!=', BillingCycleStatus::Cancelled)
+                    ->where('status', BillingCycleStatus::Finalized)
                     ->where('period_from', '<=', $endDate)
                     ->where('period_until', '>=', $startDate)
+                    ->with('charts:id,billing_cycle_id,vehicle_id')
                     ->get();
 
                 foreach ($cycles as $c) {
-                    $totalChartsInCycle = $c->charts()->count();
-                    $vehicleCharts = $c->charts()->where('vehicle_id', $vehicle->id)->count();
+                    $vehiclesInCycle = $c->charts->pluck('vehicle_id')->unique();
 
-                    $vehicleCustodyUse = $uses->first(function ($u) use ($c) {
-                        $start = $u->handover_at ?? $u->starts_at;
-                        $end = $u->returned_at ?? $u->ends_at;
-                        $uStart = $start ? CarbonImmutable::parse($start) : null;
-                        $uEnd = $end ? CarbonImmutable::parse($end) : null;
-
-                        return ($uStart === null || $uStart->lessThanOrEqualTo($c->period_until->endOfDay()))
-                            && ($uEnd === null || $uEnd->greaterThanOrEqualTo($c->period_from->startOfDay()));
-                    });
-
-                    $applies = $totalChartsInCycle > 0 ? ($vehicleCharts > 0) : ($vehicleCustodyUse !== null);
+                    $cycleStart = CarbonImmutable::parse($c->period_from->toDateString(), $timezone);
+                    $cycleEnd = CarbonImmutable::parse($c->period_until->toDateString(), $timezone)->addDay();
+                    $applies = $vehiclesInCycle->isNotEmpty()
+                        ? $vehiclesInCycle->contains($vehicle->id)
+                        : $uses->contains(fn (VehicleUse $use): bool => $use->customer_agreement_id === $c->customer_agreement_id
+                            && $use->handed_over_at !== null && $use->handed_over_at < $cycleEnd
+                            && ($use->returned_at === null || $use->returned_at > $cycleStart));
 
                     if ($applies) {
-                        $totalVehiclesInCycle = $totalChartsInCycle > 0
-                            ? max(1, $c->charts()->distinct('vehicle_id')->count('vehicle_id'))
-                            : 1;
+                        $totalVehiclesInCycle = max(1, $vehiclesInCycle->count());
 
                         $baseShare = $totalVehiclesInCycle > 1
                             ? $this->math->div((string) $c->base_rent_amount, (string) $totalVehiclesInCycle, 2)
@@ -184,11 +184,11 @@ final class VehicleProfitabilityReportService
                             $vehicleCustomerBase = $this->math->add($vehicleCustomerBase, $baseShare, 2);
                         }
 
-                        $cUsage = (float) $c->excess_km_amount + (float) $c->overtime_amount + (float) $c->night_out_amount + (float) $c->tolls_amount + (float) $c->additions_amount - (float) $c->deductions_amount;
-                        if ($cUsage > 0) {
+                        $cUsage = $this->cycleUsage($c);
+                        if ($this->math->isPositive($cUsage)) {
                             $usageShare = $totalVehiclesInCycle > 1
-                                ? $this->math->div((string) $cUsage, (string) $totalVehiclesInCycle, 2)
-                                : (string) $cUsage;
+                                ? $this->math->div($cUsage, $totalVehiclesInCycle, 2)
+                                : $cUsage;
                             $vehicleCustomerUsage = $this->math->add($vehicleCustomerUsage, $usageShare, 2);
                         }
                     }
@@ -200,7 +200,7 @@ final class VehicleProfitabilityReportService
             $ownerDeductions = '0.00';
             foreach ($vehicleExpenses as $exp) {
                 foreach ($exp->allocations as $alloc) {
-                    if ($alloc->status === RentalExpenseAllocationStatus::Confirmed) {
+                    if (in_array($alloc->status, [RentalExpenseAllocationStatus::Confirmed, RentalExpenseAllocationStatus::Invoiced], true)) {
                         if ($alloc->allocation_type === RentalExpenseAllocationType::CustomerRecovery) {
                             $customerRecoveries = $this->math->add($customerRecoveries, (string) $alloc->total_amount, 2);
                         } elseif ($alloc->allocation_type === RentalExpenseAllocationType::OwnerDeduction) {
@@ -237,7 +237,7 @@ final class VehicleProfitabilityReportService
                 $ownerCycles = BillingCycle::query()
                     ->forContext($context->tenantId, $context->organizationUnitId)
                     ->whereIn('owner_agreement_id', $ownerAgreementIds)
-                    ->where('status', '!=', BillingCycleStatus::Cancelled)
+                    ->where('status', BillingCycleStatus::Finalized)
                     ->where('period_from', '<=', $endDate)
                     ->where('period_until', '>=', $startDate)
                     ->get();
@@ -246,9 +246,9 @@ final class VehicleProfitabilityReportService
                     if ($oc->owner_base_charge_id === null) {
                         $ownerBase = $this->math->add($ownerBase, (string) $oc->base_rent_amount, 2);
                     }
-                    $ocUsage = (float) $oc->excess_km_amount + (float) $oc->overtime_amount + (float) $oc->night_out_amount + (float) $oc->tolls_amount + (float) $oc->additions_amount - (float) $oc->deductions_amount;
-                    if ($ocUsage > 0) {
-                        $ownerUsage = $this->math->add($ownerUsage, (string) $ocUsage, 2);
+                    $ocUsage = $this->cycleUsage($oc);
+                    if ($this->math->isPositive($ocUsage)) {
+                        $ownerUsage = $this->math->add($ownerUsage, $ocUsage, 2);
                     }
                 }
 
@@ -259,10 +259,10 @@ final class VehicleProfitabilityReportService
                     : '0.00';
             }
 
-            $fuelCost = (string) $vehicleExpenses->where('expense_type', RentalExpenseType::Fuel)->sum('gross_amount');
-            $maintenanceCost = (string) $vehicleExpenses->where('expense_type', RentalExpenseType::Maintenance)->sum('gross_amount');
-            $tollCost = (string) $vehicleExpenses->where('expense_type', RentalExpenseType::Toll)->sum('gross_amount');
-            $otherCost = (string) $vehicleExpenses->whereIn('expense_type', [RentalExpenseType::Fine, RentalExpenseType::Other])->sum('gross_amount');
+            $fuelCost = $this->math->sum($vehicleExpenses->where('expense_type', RentalExpenseType::Fuel)->pluck('gross_amount'));
+            $maintenanceCost = $this->math->sum($vehicleExpenses->where('expense_type', RentalExpenseType::Maintenance)->pluck('gross_amount'));
+            $tollCost = $this->math->sum($vehicleExpenses->where('expense_type', RentalExpenseType::Toll)->pluck('gross_amount'));
+            $otherCost = $this->math->sum($vehicleExpenses->whereIn('expense_type', [RentalExpenseType::Fine, RentalExpenseType::Other])->pluck('gross_amount'));
 
             $totalDirectCosts = $this->math->sum([$ownerLeaseCost, $fuelCost, $maintenanceCost, $tollCost, $otherCost], 2);
             $grossMargin = $this->math->sub($vehicleRevenue, $totalDirectCosts, 2);
@@ -295,7 +295,7 @@ final class VehicleProfitabilityReportService
             $rows[] = [
                 'vehicle_id' => $vehicle->id,
                 'registration_number' => $vehicle->registration_number ?? $vehicle->vehicle_number,
-                'vehicle_make_model' => trim(($vehicle->make ?? '').' '.($vehicle->model ?? '')) ?: 'N/A',
+                'vehicle_make_model' => trim(($vehicle->make?->name ?? '').' '.($vehicle->model?->name ?? '')) ?: 'N/A',
                 'ownership_type' => $isOwnerLeased ? 'Owner Leased' : 'Company Owned',
                 'customer_revenue' => number_format((float) $vehicleRevenue, 2, '.', ''),
                 'owner_lease_cost' => number_format((float) $ownerLeaseCost, 2, '.', ''),
@@ -351,5 +351,16 @@ final class VehicleProfitabilityReportService
                 'software_provider' => 'Software Provided by : AutoERP Computer Systems',
             ],
         ];
+    }
+
+    private function cycleUsage(BillingCycle $cycle): string
+    {
+        return $this->math->sub($this->math->sum([
+            $cycle->excess_km_amount,
+            $cycle->overtime_amount,
+            $cycle->night_out_amount,
+            $cycle->tolls_amount,
+            $cycle->additions_amount,
+        ]), $cycle->deductions_amount);
     }
 }

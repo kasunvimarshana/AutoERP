@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
@@ -19,9 +19,9 @@ import { businessDateInputValue } from '@/shared/utils/businessDate';
 import {
     exportRentalReport,
     fetchRentalIncidentReport,
-    RentalIncidentReportData,
     RentalIncidentReportParams,
 } from '../rentalReportsApi';
+import { useRentalReport } from './useRentalReport';
 
 export default function RentalIncidentReportPage() {
     const today = businessDateInputValue();
@@ -34,9 +34,8 @@ export default function RentalIncidentReportPage() {
         status: '',
     });
 
-    const [data, setData] = useState<RentalIncidentReportData | null>(null);
-    const [loading, setLoading] = useState<boolean>(true);
-    const [error, setError] = useState<string | null>(null);
+    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(params, fetchRentalIncidentReport);
+    const pendingFilters = hasPendingFilters(params);
     const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
 
     const handleExport = async (format: 'print' | 'pdf') => {
@@ -47,52 +46,18 @@ export default function RentalIncidentReportPage() {
             preview.document.body.textContent = 'Preparing report…';
         }
         try {
-            await exportRentalReport('incidents-summary', params as unknown as Record<string, unknown>, format, preview, `incidents-summary-${params.start_date}-to-${params.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
+            await exportRentalReport('incidents-summary', { ...appliedFilters }, format, preview, `incidents-summary-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
         } catch (e) {
             preview?.close();
-            setError(e instanceof Error ? e.message : 'Export failed.');
+            setError(toApiError(e));
         } finally {
             setBusyExport(null);
         }
     };
 
-    const executeFetch = (fetchParams: RentalIncidentReportParams) => {
-        setLoading(true);
-        setError(null);
-        fetchRentalIncidentReport(fetchParams)
-            .then(res => setData(res))
-            .catch(err => {
-                const msg = err?.response?.data?.message || err?.message || 'Failed to load rental incident report.';
-                setError(msg);
-            })
-            .finally(() => setLoading(false));
-    };
-
-    useEffect(() => {
-        let active = true;
-        fetchRentalIncidentReport(params)
-            .then(res => {
-                if (active) setData(res);
-            })
-            .catch(err => {
-                if (active) {
-                    const msg = err?.response?.data?.message || err?.message || 'Failed to load rental incident report.';
-                    setError(msg);
-                }
-            })
-            .finally(() => {
-                if (active) setLoading(false);
-            });
-
-        return () => {
-            active = false;
-        };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
-
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        executeFetch(params);
+        run(params);
     };
 
     return (
@@ -114,7 +79,7 @@ export default function RentalIncidentReportPage() {
                                 <Button
                                     type="button"
                                     variant="secondary"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'print'}
                                     onClick={() => void handleExport('print')}
                                 >
@@ -122,7 +87,7 @@ export default function RentalIncidentReportPage() {
                                 </Button>
                                 <Button
                                     type="button"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'pdf'}
                                     onClick={() => void handleExport('pdf')}
                                 >
@@ -189,7 +154,8 @@ export default function RentalIncidentReportPage() {
                 </form>
             </Panel>
 
-            <ErrorAlert error={error ? toApiError(error) : null} inline />
+            <ErrorAlert error={error} inline />
+            {data && pendingFilters && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
 
             {data && (
                 <>

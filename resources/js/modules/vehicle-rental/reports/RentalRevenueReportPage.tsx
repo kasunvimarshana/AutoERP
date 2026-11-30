@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
@@ -18,9 +18,9 @@ import { businessDateInputValue } from '@/shared/utils/businessDate';
 import {
     exportRentalReport,
     fetchRentalRevenueReport,
-    RentalRevenueReportData,
     RentalRevenueReportParams,
 } from '../rentalReportsApi';
+import { useRentalReport } from './useRentalReport';
 
 type RevenueTab = 'summary' | 'invoice_listing';
 
@@ -35,9 +35,8 @@ export default function RentalRevenueReportPage() {
     });
 
     const [activeTab, setActiveTab] = useState<RevenueTab>('summary');
-    const [data, setData] = useState<RentalRevenueReportData | null>(null);
-    const [loading, setLoading] = useState<boolean>(true);
-    const [error, setError] = useState<string | null>(null);
+    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(params, fetchRentalRevenueReport);
+    const pendingFilters = hasPendingFilters({ ...params, report_type: activeTab });
     const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
 
     const handleExport = async (format: 'print' | 'pdf') => {
@@ -50,61 +49,28 @@ export default function RentalRevenueReportPage() {
         try {
             await exportRentalReport(
                 'rental-revenue',
-                currentExportParams as unknown as Record<string, unknown>,
+                { ...appliedFilters },
                 format,
                 preview,
-                `rental-revenue-${currentExportParams.start_date}-to-${currentExportParams.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`
+                `rental-revenue-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`
             );
         } catch (e) {
             preview?.close();
-            setError(e instanceof Error ? e.message : 'Export failed.');
+            setError(toApiError(e));
         } finally {
             setBusyExport(null);
         }
     };
 
-    const executeFetch = (fetchParams: RentalRevenueReportParams) => {
-        setLoading(true);
-        setError(null);
-        fetchRentalRevenueReport(fetchParams)
-            .then(res => setData(res))
-            .catch(err => {
-                const msg = err?.response?.data?.message || err?.message || 'Failed to load rental revenue report.';
-                setError(msg);
-            })
-            .finally(() => setLoading(false));
-    };
-
-    useEffect(() => {
-        let active = true;
-        fetchRentalRevenueReport({ ...params, report_type: activeTab })
-            .then(res => {
-                if (active) setData(res);
-            })
-            .catch(err => {
-                if (active) {
-                    const msg = err?.response?.data?.message || err?.message || 'Failed to load rental revenue report.';
-                    setError(msg);
-                }
-            })
-            .finally(() => {
-                if (active) setLoading(false);
-            });
-
-        return () => {
-            active = false;
-        };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [activeTab]);
+    function selectTab(tab: RevenueTab) {
+        if (tab === activeTab) return;
+        setActiveTab(tab);
+        run({ ...params, report_type: tab });
+    }
 
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        executeFetch({ ...params, report_type: activeTab });
-    };
-
-    const currentExportParams: RentalRevenueReportParams = {
-        ...params,
-        report_type: activeTab,
+        run({ ...params, report_type: activeTab });
     };
 
     return (
@@ -126,7 +92,7 @@ export default function RentalRevenueReportPage() {
                                 <Button
                                     type="button"
                                     variant="secondary"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'print'}
                                     onClick={() => void handleExport('print')}
                                 >
@@ -134,7 +100,7 @@ export default function RentalRevenueReportPage() {
                                 </Button>
                                 <Button
                                     type="button"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'pdf'}
                                     onClick={() => void handleExport('pdf')}
                                 >
@@ -180,7 +146,7 @@ export default function RentalRevenueReportPage() {
             <div className="flex border-b border-slate-200">
                 <button
                     type="button"
-                    onClick={() => setActiveTab('summary')}
+                    onClick={() => selectTab('summary')}
                     className={`px-4 py-2 text-xs font-semibold border-b-2 transition-colors ${
                         activeTab === 'summary'
                             ? 'border-blue-600 text-blue-600'
@@ -191,7 +157,7 @@ export default function RentalRevenueReportPage() {
                 </button>
                 <button
                     type="button"
-                    onClick={() => setActiveTab('invoice_listing')}
+                    onClick={() => selectTab('invoice_listing')}
                     className={`px-4 py-2 text-xs font-semibold border-b-2 transition-colors ${
                         activeTab === 'invoice_listing'
                             ? 'border-blue-600 text-blue-600'
@@ -202,7 +168,8 @@ export default function RentalRevenueReportPage() {
                 </button>
             </div>
 
-            <ErrorAlert error={error ? toApiError(error) : null} inline />
+            <ErrorAlert error={error} inline />
+            {data && pendingFilters && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
 
             {data && (
                 <>

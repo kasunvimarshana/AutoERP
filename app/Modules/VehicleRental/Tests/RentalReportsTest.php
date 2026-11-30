@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Tests;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Modules\Invoice\Enums\InvoiceStatus;
@@ -21,6 +22,7 @@ use Modules\Vehicle\Enums\VehicleDocumentType;
 use Modules\Vehicle\Models\VehicleDocument;
 use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\RunningChartAction;
+use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Services\FleetUtilizationReportService;
 use Modules\VehicleRental\Services\LesseeOutstandingReportService;
 use Modules\VehicleRental\Services\OwnerDisbursementReportService;
@@ -29,6 +31,7 @@ use Modules\VehicleRental\Services\RentalRevenueReportService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\VehicleProfitabilityReportService;
 use Modules\VehicleRental\Services\VehicleRevenueLicenseReportService;
+use Modules\VehicleRental\Services\VehicleUseService;
 use Tests\TestCase;
 
 final class RentalReportsTest extends TestCase
@@ -49,15 +52,17 @@ final class RentalReportsTest extends TestCase
         $this->custodyFixture(function ($context, $use, $facts): void {
             $charts = app(RunningChartService::class);
             $chart = $charts->create($context, (int) $use->id, (int) $use->row_version, $facts);
-            $charts->change($context, (int) $chart->id, (int) $chart->row_version, RunningChartAction::Finalize);
-
             $service = app(FleetUtilizationReportService::class);
-            $result = $service->generate($context, [
+            $params = [
                 'start_date' => '2026-09-01',
                 'end_date' => '2026-09-30',
                 'ownership_type' => 'all',
                 'custody_status' => 'all',
-            ]);
+            ];
+            self::assertSame(0, $service->generate($context, $params)['summary']['total_distance_km']);
+            $charts->change($context, (int) $chart->id, (int) $chart->row_version, RunningChartAction::Finalize);
+            $result = $service->generate($context, $params);
+            self::assertSame(50, $result['summary']['total_distance_km']);
 
             self::assertArrayHasKey('header', $result);
             self::assertArrayHasKey('summary', $result);
@@ -115,6 +120,48 @@ final class RentalReportsTest extends TestCase
                 self::assertSame(1, $result['summary']['active_count']);
                 self::assertSame(0, $result['summary']['expiring_soon_count']);
             });
+        });
+    }
+
+    public function test_fleet_utilization_counts_actual_custody_once_per_civil_day(): void
+    {
+        $this->travelTo(CarbonImmutable::parse('2026-09-10T12:00:00Z'));
+        $this->mock(RentalAuthorization::class, function ($mock): void {
+            $mock->shouldReceive('assertReport', 'assert', 'assertUse', 'assertChart')->zeroOrMoreTimes();
+        });
+
+        $this->activeFixture(function ($context, $customer, $owner, $input): void {
+            $uses = app(VehicleUseService::class);
+            $report = app(FleetUtilizationReportService::class);
+            $first = $uses->plan($context, $customer->id, $customer->row_version, $input);
+            $first = $uses->transition($context, $first->id, $first->row_version, VehicleUseAction::Handover, [
+                'occurred_at' => '2026-09-08T08:00:00+05:30',
+                'reason' => 'Late pickup',
+            ]);
+            $params = ['start_date' => '2026-09-09', 'end_date' => '2026-09-09', 'vehicle_id' => $input['vehicle_id']];
+            $row = $report->generate($context, $params)['rows'][0];
+            self::assertSame(1, $row['days_in_custody']);
+            self::assertSame(100.0, $row['utilization_rate']);
+
+            $uses->transition($context, $first->id, $first->row_version, VehicleUseAction::ReturnVehicle, [
+                'occurred_at' => '2026-09-09T13:00:00+05:30',
+                'reason' => 'Returned after planned time',
+            ]);
+            $second = $uses->plan($context, $customer->id, $customer->row_version, array_replace($input, [
+                'starts_at' => '2026-09-09T14:00:00+05:30',
+                'ends_at' => '2026-09-09T17:00:00+05:30',
+            ]));
+            $second = $uses->transition($context, $second->id, $second->row_version, VehicleUseAction::Handover, [
+                'occurred_at' => '2026-09-09T14:00:00+05:30',
+                'reason' => 'Collected again',
+            ]);
+            $uses->transition($context, $second->id, $second->row_version, VehicleUseAction::ReturnVehicle, [
+                'occurred_at' => '2026-09-09T17:00:00+05:30',
+                'reason' => 'Returned at planned time',
+            ]);
+            $row = $report->generate($context, array_replace($params, ['start_date' => '2026-09-07']))['rows'][0];
+            self::assertSame(2, $row['days_in_custody']);
+            self::assertSame(66.7, $row['utilization_rate']);
         });
     }
 

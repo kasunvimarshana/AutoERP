@@ -206,7 +206,7 @@ describe('Rental Reports Suite UI/UX Standards', () => {
         // Verify accessible tabs are rendered
         const summaryTab = screen.getByRole('tab', { name: 'Owner Settlements Summary' });
         const detail1Tab = screen.getByRole('tab', { name: 'Statement of Accounts (Detail I)' });
-        const whtTab = screen.getByRole('tab', { name: 'Withholding Tax (WHT) Ledger (:3305-000 WHT)' });
+        const whtTab = screen.getByRole('tab', { name: 'Withholding Tax (WHT) Ledger' });
 
         expect(summaryTab).toHaveAttribute('aria-selected', 'true');
         expect(detail1Tab).toHaveAttribute('aria-selected', 'false');
@@ -215,14 +215,36 @@ describe('Rental Reports Suite UI/UX Standards', () => {
         fireEvent.click(detail1Tab);
         await waitFor(() => {
             expect(rentalReportsApi.fetchOwnerDisbursementReport).toHaveBeenCalledWith(
-                expect.objectContaining({ report_type: 'statement_detail_1' })
+                expect.objectContaining({ report_type: 'statement_detail_1' }),
+                expect.any(AbortSignal),
             );
         });
 
         fireEvent.click(whtTab);
         await waitFor(() => {
             expect(rentalReportsApi.fetchOwnerDisbursementReport).toHaveBeenCalledWith(
-                expect.objectContaining({ report_type: 'wht_ledger' })
+                expect.objectContaining({ report_type: 'wht_ledger' }),
+                expect.any(AbortSignal),
+            );
+        });
+    });
+
+    it('exports the generated filters only after applying an edited period', async () => {
+        render(<FleetUtilizationReportPage />, { wrapper: MemoryRouter });
+        const download = await screen.findByRole('button', { name: 'Download PDF' });
+        fireEvent.change(screen.getByLabelText('Start Date'), { target: { value: '2026-09-01' } });
+        expect(download).toBeDisabled();
+        expect(screen.getByText(/apply the edited filters/)).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Generate Report' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Download PDF' }));
+        await waitFor(() => {
+            expect(rentalReportsApi.exportRentalReport).toHaveBeenCalledWith(
+                'fleet-utilization',
+                expect.objectContaining({ start_date: '2026-09-01' }),
+                'pdf',
+                null,
+                expect.stringMatching(/^fleet-utilization-2026-09-01-to-/),
             );
         });
     });

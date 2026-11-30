@@ -291,6 +291,24 @@ final class RentalExpenseTest extends TestCase
         $this->assertSame('5000.000000', (string) $alloc['total_amount']);
     }
 
+    public function test_expense_rejects_amounts_outside_decimal_storage_precision(): void
+    {
+        [, $customer, $owner] = $this->loginFixture();
+        $url = $this->rentalRoot.'/expenses';
+        $payload = [
+            'vehicle_id' => $owner['vehicle_id'],
+            'expense_type' => 'fuel',
+            'expense_date' => '2026-11-20',
+            'currency_id' => $customer['currency_id'],
+        ];
+
+        $this->postJson($url, $payload + ['net_amount' => '1e2'])
+            ->assertUnprocessable()->assertJsonValidationErrors('net_amount');
+        $this->postJson($url, $payload + ['net_amount' => '99999999999999.00', 'tax_amount' => '1.00'])
+            ->assertUnprocessable()->assertJsonValidationErrors('tax_amount');
+        $this->getJson($url)->assertOk()->assertJsonCount(0, 'data');
+    }
+
     public function test_rental_expense_delete_is_strictly_prohibited(): void
     {
         [$context, , $ownerData] = $this->loginFixture();

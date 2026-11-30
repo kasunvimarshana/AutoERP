@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Panel } from '@/shared/components/Panel';
@@ -18,9 +18,9 @@ import { businessDateInputValue } from '@/shared/utils/businessDate';
 import {
     exportRentalReport,
     fetchVehicleProfitabilityReport,
-    VehicleProfitabilityReportData,
     VehicleProfitabilityReportParams,
 } from '../rentalReportsApi';
+import { useRentalReport } from './useRentalReport';
 
 export default function VehicleProfitabilityReportPage() {
     const today = businessDateInputValue();
@@ -32,9 +32,8 @@ export default function VehicleProfitabilityReportPage() {
         ownership_type: 'all',
     });
 
-    const [data, setData] = useState<VehicleProfitabilityReportData | null>(null);
-    const [loading, setLoading] = useState<boolean>(true);
-    const [error, setError] = useState<string | null>(null);
+    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(params, fetchVehicleProfitabilityReport);
+    const pendingFilters = hasPendingFilters(params);
     const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
 
     const handleExport = async (format: 'print' | 'pdf') => {
@@ -45,52 +44,18 @@ export default function VehicleProfitabilityReportPage() {
             preview.document.body.textContent = 'Preparing report…';
         }
         try {
-            await exportRentalReport('vehicle-profitability', params as unknown as Record<string, unknown>, format, preview, `vehicle-profitability-${params.start_date}-to-${params.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
+            await exportRentalReport('vehicle-profitability', { ...appliedFilters }, format, preview, `vehicle-profitability-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
         } catch (e) {
             preview?.close();
-            setError(e instanceof Error ? e.message : 'Export failed.');
+            setError(toApiError(e));
         } finally {
             setBusyExport(null);
         }
     };
 
-    const executeFetch = (fetchParams: VehicleProfitabilityReportParams) => {
-        setLoading(true);
-        setError(null);
-        fetchVehicleProfitabilityReport(fetchParams)
-            .then(res => setData(res))
-            .catch(err => {
-                const msg = err?.response?.data?.message || err?.message || 'Failed to load vehicle profitability report.';
-                setError(msg);
-            })
-            .finally(() => setLoading(false));
-    };
-
-    useEffect(() => {
-        let active = true;
-        fetchVehicleProfitabilityReport(params)
-            .then(res => {
-                if (active) setData(res);
-            })
-            .catch(err => {
-                if (active) {
-                    const msg = err?.response?.data?.message || err?.message || 'Failed to load vehicle profitability report.';
-                    setError(msg);
-                }
-            })
-            .finally(() => {
-                if (active) setLoading(false);
-            });
-
-        return () => {
-            active = false;
-        };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
-
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        executeFetch(params);
+        run(params);
     };
 
     return (
@@ -112,7 +77,7 @@ export default function VehicleProfitabilityReportPage() {
                                 <Button
                                     type="button"
                                     variant="secondary"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'print'}
                                     onClick={() => void handleExport('print')}
                                 >
@@ -120,7 +85,7 @@ export default function VehicleProfitabilityReportPage() {
                                 </Button>
                                 <Button
                                     type="button"
-                                    disabled={busyExport !== null}
+                                    disabled={busyExport !== null || pendingFilters}
                                     loading={busyExport === 'pdf'}
                                     onClick={() => void handleExport('pdf')}
                                 >
@@ -173,10 +138,14 @@ export default function VehicleProfitabilityReportPage() {
                 </form>
             </Panel>
 
-            <ErrorAlert error={error ? toApiError(error) : null} inline />
+            <ErrorAlert error={error} inline />
+            {data && pendingFilters && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
 
             {data && (
                 <>
+                    <p className="text-sm text-slate-600">
+                        Gross margin is rental revenue less direct costs. Per-kilometre amounts divide revenue or costs by distance from finalized Running Charts. Agreement-level base rent can appear on more than one vehicle, and amounts use their source currencies.
+                    </p>
                     {/* KPI Metrics */}
                     <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
                         <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">

@@ -43,8 +43,8 @@ final class RentalReservationController extends Controller
         $reservations = $this->service->paginate(
             $context->tenantId,
             $context->organizationUnitId,
-            $request->query(),
-            (int) $request->query('per_page', 15),
+            $request->validated(),
+            (int) ($request->validated('per_page') ?? 15),
         );
 
         return RentalReservationResource::collection($reservations);

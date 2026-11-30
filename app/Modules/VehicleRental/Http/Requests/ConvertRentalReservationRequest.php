@@ -28,10 +28,6 @@ final class ConvertRentalReservationRequest extends TenantScopedRequest
                 $merges[$field] = null;
             }
         }
-        if ($this->has('terms') && ! is_array($this->input('terms'))) {
-            $merges['terms'] = null;
-        }
-
         if ($merges !== []) {
             $this->merge($merges);
         }

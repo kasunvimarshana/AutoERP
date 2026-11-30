@@ -24,6 +24,8 @@ use Modules\ReferenceData\Models\CurrencyModel;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\Vehicle\Models\VehicleCategory;
+use Modules\Vehicle\Services\VehicleAvailabilityService;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\DriverMode;
@@ -58,6 +60,7 @@ final class RentalReservationService
 
     public function __construct(
         private readonly VehicleUseAvailabilityBlocker $availability,
+        private readonly VehicleAvailabilityService $fleetAvailability,
         private readonly AgreementService $agreements,
         private readonly GenerateSequenceNumberService $sequences,
         private readonly TimezoneResolverInterface $timezones,
@@ -66,12 +69,14 @@ final class RentalReservationService
     public function create(array $data, int $tenantId, ?int $organizationUnitId, ?int $userId): RentalReservation
     {
         return DB::transaction(function () use ($data, $tenantId, $organizationUnitId, $userId): RentalReservation {
-            $this->validateReferences($data, $tenantId, $organizationUnitId);
-            $start = CarbonImmutable::parse((string) $data['requested_start_at']);
-            $end = CarbonImmutable::parse((string) $data['requested_end_at']);
-            if (! $end->greaterThan($start)) {
-                throw new InvalidArgumentException('Reservation end must be after its start.');
-            }
+            $customer = Customer::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['customer_id']);
+            $organizationUnitId ??= $customer->organization_unit_id;
+            $currency = CurrencyModel::query()->where('is_active', true)->findOrFail((int) $data['currency_id']);
+            $this->validateVehicleSelection($data, $tenantId, $organizationUnitId);
+            $timezone = $this->timezones->resolve($tenantId, $organizationUnitId);
+            $start = $this->bookingTime($data['requested_start_at'], 'requested_start_at', $timezone);
+            $end = $this->bookingTime($data['requested_end_at'], 'requested_end_at', $timezone);
+            $this->assertPeriod($start, $end);
 
             if (! empty($data['requested_vehicle_id'])) {
                 $this->assertVehicleAvailable(
@@ -82,12 +87,9 @@ final class RentalReservationService
                 );
             }
 
-            $customer = Customer::query()->forTenant($tenantId)->findOrFail((int) $data['customer_id']);
-            $currency = CurrencyModel::query()->findOrFail((int) $data['currency_id']);
-
             $reservationNumber = ! empty($data['reservation_number'])
                 ? (string) $data['reservation_number']
-                : $this->nextReservationNumber($tenantId, $start->toDateString());
+                : $this->nextReservationNumber($tenantId, $start->setTimezone($timezone)->toDateString());
 
             $reservation = RentalReservation::query()->create([
                 'tenant_id' => $tenantId,
@@ -130,12 +132,15 @@ final class RentalReservationService
             }
 
             $merged = array_merge($reservation->toArray(), $data);
-            $this->validateReferences($merged, (int) $reservation->tenant_id, $reservation->organization_unit_id);
-            $start = CarbonImmutable::parse($data['requested_start_at'] ?? $reservation->requested_start_at);
-            $end = CarbonImmutable::parse($data['requested_end_at'] ?? $reservation->requested_end_at);
-            if (! $end->greaterThan($start)) {
-                throw new InvalidArgumentException('Reservation end must be after its start.');
-            }
+            $this->validateVehicleSelection($merged, (int) $reservation->tenant_id, $reservation->organization_unit_id);
+            $timezone = $this->timezones->resolve($reservation->tenant_id, $reservation->organization_unit_id);
+            $start = isset($data['requested_start_at'])
+                ? $this->bookingTime($data['requested_start_at'], 'requested_start_at', $timezone)
+                : CarbonImmutable::instance($reservation->requested_start_at);
+            $end = isset($data['requested_end_at'])
+                ? $this->bookingTime($data['requested_end_at'], 'requested_end_at', $timezone)
+                : CarbonImmutable::instance($reservation->requested_end_at);
+            $this->assertPeriod($start, $end);
 
             if (! empty($merged['requested_vehicle_id'])) {
                 $this->assertVehicleAvailable(
@@ -150,7 +155,7 @@ final class RentalReservationService
             $customerId = $data['customer_id'] ?? $reservation->customer_id;
             $customerNameSnapshot = $reservation->customer_name_snapshot;
             if (isset($data['customer_id']) && (int) $data['customer_id'] !== (int) $reservation->customer_id) {
-                $customer = Customer::query()->forTenant((int) $reservation->tenant_id)->findOrFail((int) $data['customer_id']);
+                $customer = Customer::query()->forTenant($reservation->tenant_id, $reservation->organization_unit_id)->findOrFail((int) $data['customer_id']);
                 $customerNameSnapshot = $customer->name;
             }
 
@@ -205,11 +210,15 @@ final class RentalReservationService
         ?string $reason = null,
     ): RentalReservation {
         return DB::transaction(function () use ($reservation, $to, $expectedVersion, $userId, $reason): RentalReservation {
-            if ($to === RentalReservationStatus::Confirmed && $reservation->requested_vehicle_id !== null) {
-                Vehicle::query()
-                    ->forTenant($reservation->tenant_id, $reservation->organization_unit_id)
-                    ->lockForUpdate()
-                    ->findOrFail($reservation->requested_vehicle_id);
+            if ($to === RentalReservationStatus::Confirmed && $reservation->status !== $to && $reservation->requested_vehicle_id !== null) {
+                $this->fleetAvailability->assertAvailable(
+                    $reservation->tenant_id,
+                    $reservation->organization_unit_id,
+                    $reservation->requested_vehicle_id,
+                    OperationalTime::database(CarbonImmutable::instance($reservation->requested_start_at)),
+                    OperationalTime::database(CarbonImmutable::instance($reservation->requested_end_at)),
+                    $this->availability,
+                );
             }
             $reservation = RentalReservation::query()->lockForUpdate()->findOrFail($reservation->getKey());
             $this->assertVersion($reservation, $expectedVersion);
@@ -223,13 +232,11 @@ final class RentalReservationService
             }
 
             if ($to === RentalReservationStatus::Confirmed && $reservation->requested_vehicle_id !== null) {
-                $start = CarbonImmutable::parse((string) $reservation->requested_start_at);
-                $end = CarbonImmutable::parse((string) $reservation->requested_end_at);
                 $this->assertVehicleAvailable(
                     (int) $reservation->tenant_id,
                     (int) $reservation->requested_vehicle_id,
-                    OperationalTime::database($start),
-                    OperationalTime::database($end),
+                    OperationalTime::database(CarbonImmutable::instance($reservation->requested_start_at)),
+                    OperationalTime::database(CarbonImmutable::instance($reservation->requested_end_at)),
                     excludeReservationId: (int) $reservation->getKey(),
                 );
             }
@@ -320,7 +327,7 @@ final class RentalReservationService
                 ->where('reservation_number', 'like', "%{$search}%")
                 ->orWhere('customer_name_snapshot', 'like', "%{$search}%")
                 ->orWhereHas('customer', fn (Builder $c) => $c->where('name', 'like', "%{$search}%"))
-                ->orWhereHas('requestedVehicle', fn (Builder $v) => $v->where('vehicle_number', 'like', "%{$search}%")->orWhere('registration_number', 'like', "%{$search}%")));
+                ->orWhereHas('requestedVehicle', fn (Builder $v) => $v->matchingSearch($search)));
         }
 
         foreach (['status', 'customer_id', 'requested_vehicle_id', 'requested_vehicle_category_id'] as $key) {
@@ -329,11 +336,14 @@ final class RentalReservationService
             }
         }
 
+        $timezone = $this->timezones->resolve($tenantId, $organizationUnitId);
         if (! empty($filters['date_from'])) {
-            $query->whereDate('requested_start_at', '>=', $filters['date_from']);
+            $start = CarbonImmutable::createFromFormat('!'.AgreementFields::DATE_FORMAT, $filters['date_from'], $timezone);
+            $query->where('requested_start_at', '>=', OperationalTime::database($start));
         }
         if (! empty($filters['date_to'])) {
-            $query->whereDate('requested_start_at', '<=', $filters['date_to']);
+            $end = CarbonImmutable::createFromFormat('!'.AgreementFields::DATE_FORMAT, $filters['date_to'], $timezone)->addDay();
+            $query->where('requested_start_at', '<', OperationalTime::database($end));
         }
 
         return $query->latest('requested_start_at')->latest('id')->paginate($perPage);
@@ -366,16 +376,47 @@ final class RentalReservationService
         }
     }
 
-    private function validateReferences(array $data, int $tenantId, ?int $organizationUnitId): void
+    private function validateVehicleSelection(array $data, int $tenantId, ?int $organizationUnitId): void
     {
-        Customer::query()->forTenant($tenantId)->findOrFail((int) $data['customer_id']);
-        CurrencyModel::query()->where('is_active', true)->findOrFail((int) $data['currency_id']);
-
         if (! empty($data['requested_vehicle_id'])) {
             Vehicle::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['requested_vehicle_id']);
         }
         if (! empty($data['requested_vehicle_category_id'])) {
             VehicleCategory::query()->forTenant($tenantId)->findOrFail((int) $data['requested_vehicle_category_id']);
+        }
+    }
+
+    private function bookingTime(string $value, string $field, string $timezone): CarbonImmutable
+    {
+        // Older clients send workspace wall time. Current clients send an explicit offset.
+        if (preg_match('/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?$/D', $value)) {
+            $wallTime = str_replace(' ', 'T', $value);
+            $format = strlen($wallTime) === 16 ? 'Y-m-d\TH:i' : 'Y-m-d\TH:i:s';
+            $instant = CarbonImmutable::createFromFormat('!'.$format, $wallTime, $timezone);
+            if ($instant !== null && $instant->format($format) === $wallTime) {
+                foreach ([$instant->subDay()->offset, $instant->addDay()->offset] as $otherOffset) {
+                    if ($otherOffset === $instant->offset) {
+                        continue;
+                    }
+                    $otherInstant = $instant->addRealSeconds($instant->offset - $otherOffset);
+                    if ($otherInstant->format($format) === $wallTime) {
+                        throw ValidationException::withMessages([$field => ['This local time occurs twice. Include the timezone offset to choose the intended time.']]);
+                    }
+                }
+
+                return $instant;
+            }
+
+            throw ValidationException::withMessages([$field => ['Enter a valid date and time in the workspace timezone.']]);
+        }
+
+        return OperationalTime::parse($value, $field);
+    }
+
+    private function assertPeriod(CarbonImmutable $start, CarbonImmutable $end): void
+    {
+        if ($end <= $start) {
+            throw ValidationException::withMessages(['requested_end_at' => ['Reservation end must be after its start.']]);
         }
     }
 
