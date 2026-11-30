@@ -294,6 +294,15 @@ final class FinanceSeeder extends Seeder
                     FinanceAccountRoleCode::WithholdingPayable->value => self::ACCOUNT_TAX_PAYABLE,
                 ],
             ],
+            FinancePostingProfileCode::CustomerRentalInvoice->value => [
+                'name' => 'Customer Rental Invoice',
+                'rules' => [
+                    FinanceAccountRoleCode::Receivable->value => self::ACCOUNT_RECEIVABLE,
+                    FinanceAccountRoleCode::RentalRevenue->value => self::ACCOUNT_SALES_REVENUE,
+                    FinanceAccountRoleCode::TaxPayable->value => self::ACCOUNT_TAX_PAYABLE,
+                    FinanceAccountRoleCode::WithholdingReceivable->value => self::ACCOUNT_TAX_RECEIVABLE,
+                ],
+            ],
             FinancePostingProfileCode::SupplierRentalInvoice->value => [
                 'name' => 'Supplier Rental Invoice',
                 'rules' => [
