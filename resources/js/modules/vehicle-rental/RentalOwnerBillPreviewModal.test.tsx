@@ -57,6 +57,7 @@ const mockBillPreview: rentalBillingApi.RentalOwnerBillPreview = {
             line_total: '50000.000000',
         },
     ],
+    review_lines: [],
     adjustments: [
         {
             name: 'Statutory Withholding Tax Deduction (10%)',
@@ -109,7 +110,7 @@ describe('RentalOwnerBillPreviewModal', () => {
             expect(rentalBillingApi.previewRentalOwnerBill).toHaveBeenCalledWith(
                 expect.objectContaining({
                     owner_agreement_id: 200,
-                    wht_rate: '10.0',
+                    wht_rate: '0',
                 })
             );
             expect(screen.getByText('PROFORMA-SETTLE-AGR-OWN-200')).toBeInTheDocument();
@@ -143,7 +144,7 @@ describe('RentalOwnerBillPreviewModal', () => {
 
         fireEvent.click(screen.getByRole('button', { name: 'Proceed to Generate Bill' }));
 
-        expect(onProceed).toHaveBeenCalledWith(200, expect.any(String), expect.any(String), '10.0');
+        expect(onProceed).toHaveBeenCalledWith(200, expect.any(String), expect.any(String), '0');
         expect(onClose).toHaveBeenCalled();
     });
 });

@@ -28,6 +28,10 @@ function billReview(unappliedDeductions = '0.000000'): RentalOwnerBillPreview {
         period: { from: '2026-09-01', until: '2026-09-30' },
         wht_rate: '0.000000',
         lines: [{ line_number: 1, description: 'Owner lease rent', quantity: '1', unit_price: '5000', discount_amount: '0', line_total: '5000' }],
+        review_lines: [{
+            key: 'b'.repeat(64), label: 'Owner lease rent', formula: null,
+            generated_amount: '5000', amount: '5000', reason: null, can_exclude: true, can_override: true, deduction: false,
+        }],
         adjustments: [],
         financial_breakdown: {
             gross_payable: '5000', base_payable: '5000', usage_payable: '0', adjustment_additions: '0', wht_amount: '0',
@@ -138,16 +142,10 @@ describe('OwnerSettlementModal', () => {
 
     it('reviews a replacement charge and keeps its reason when the withholding rate changes', async () => {
         const original = billReview();
-        original.lines[0] = {
-            ...original.lines[0],
-            can_override: true,
-            generated_amount: '5000.000000',
-            original_key: 'b'.repeat(64),
-        };
         const updated = {
             ...original,
             preview_token: 'c'.repeat(64),
-            lines: [{ ...original.lines[0], unit_price: '4500.000000', line_total: '4500.000000' }],
+            review_lines: [{ ...original.review_lines[0], amount: '4500.000000', reason: 'Agreed rent correction' }],
         };
         vi.mocked(previewRentalOwnerBill).mockResolvedValueOnce(original).mockResolvedValueOnce(updated);
         vi.mocked(agreementApi.generateOwnerSettlementBill).mockResolvedValue({ id: 90, invoice_number: 'BILL-2026-0090' });
@@ -164,7 +162,7 @@ describe('OwnerSettlementModal', () => {
         expect(agreementApi.generateOwnerSettlementBill).toHaveBeenCalledWith(expect.objectContaining({
             preview_token: 'c'.repeat(64),
             wht_rate: '5',
-            line_overrides: [{ line_number: 1, original_key: 'b'.repeat(64), amount: '4500', reason: 'Agreed rent correction' }],
+            line_choices: [{ key: 'b'.repeat(64), amount: '4500', reason: 'Agreed rent correction' }],
         }));
     });
 });

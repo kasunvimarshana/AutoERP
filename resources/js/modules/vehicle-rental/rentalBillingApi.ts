@@ -353,6 +353,25 @@ export interface RentalOwnerBillPreviewRequest {
     wht_rate?: string | number;
     include_maintenance_chargebacks?: boolean;
     line_overrides?: OwnerBillLineOverride[];
+    line_choices?: RentalLineChoice[];
+}
+
+export interface RentalLineChoice {
+    key: string;
+    amount: string | null;
+    reason: string;
+}
+
+export interface RentalReviewLine {
+    key: string;
+    label: string;
+    formula: string | null;
+    generated_amount: string;
+    amount: string | null;
+    reason: string | null;
+    can_exclude: boolean;
+    can_override: boolean;
+    deduction: boolean;
 }
 
 export interface OwnerBillLineOverride {
@@ -404,6 +423,7 @@ export interface RentalOwnerBillPreview {
         override_reason?: string;
         formula?: string | null;
     }>;
+    review_lines: RentalReviewLine[];
     adjustments: RentalOwnerBillAdjustment[];
     financial_breakdown: {
         gross_payable: string;

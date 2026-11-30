@@ -188,6 +188,81 @@ final class RentalBillingDocumentTest extends TestCase
         $this->assertSame('600.000000', $lines[1]['grand_total']);
     }
 
+    public function test_billing_review_routes_apply_only_selected_lines_and_hide_unused_sections(): void
+    {
+        [$context, $customerData, $ownerData] = $this->loginFixture(
+            [...array_keys(RentalAuthorization::descriptions()), InvoicePermission::VIEW],
+            [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE],
+        );
+        [$cycle, $owner] = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): array {
+            $agreements = app(AgreementService::class);
+            $customer = $agreements->create(AgreementKind::Customer, $context, array_replace($customerData, [
+                'starts_on' => '2026-09-01',
+                'terms' => ['base_rate' => '30000', 'driver_rate' => '900'],
+            ]));
+            $customer = $agreements->change(AgreementKind::Customer, $context, $customer->id, $customer->row_version, AgreementAction::Activate);
+            $owner = $agreements->create(AgreementKind::Owner, $context, array_replace($ownerData, [
+                'starts_on' => '2026-09-01',
+                'terms' => ['base_rate' => '20000', 'driver_rate' => '400'],
+            ]));
+            $owner = $agreements->change(AgreementKind::Owner, $context, $owner->id, $owner->row_version, AgreementAction::Activate);
+            $cycle = app(TwoStageInvoicingService::class)->createCycle(AgreementKind::Customer, $context, $customer->id, [
+                'period_from' => '2026-09-01',
+                'period_until' => '2026-09-30',
+                'issue_initial_invoice' => false,
+            ]);
+
+            return [$cycle, $owner];
+        });
+
+        $cycleUrl = $this->rentalRoot.'/billing-cycles/'.$cycle->id;
+        $customerReview = $this->getJson($cycleUrl.'/preview')->assertOk()->json('data');
+        $this->assertSame('30900.000000', $customerReview['net_subtotal']);
+        $customerChoice = ['key' => $customerReview['review_lines'][1]['key'], 'amount' => null, 'reason' => 'Driver not supplied'];
+        $emptyChoices = ['line_choices' => [
+            ['key' => $customerReview['review_lines'][0]['key'], 'amount' => null, 'reason' => 'Full rent waived'],
+            $customerChoice,
+        ]];
+        $emptyReview = $this->postJson($cycleUrl.'/preview', $emptyChoices)->assertOk()->json('data');
+        $this->postJson($cycleUrl.'/finalize', $emptyChoices + [
+            'expected_version' => $cycle->row_version, 'preview_token' => $emptyReview['preview_token'], 'finalization_mode' => 'consolidated',
+        ])->assertUnprocessable()->assertJsonValidationErrors('line_choices');
+        $changed = ['line_choices' => [$customerChoice]];
+        $this->postJson($cycleUrl.'/finalize', $changed + ['expected_version' => $cycle->row_version])
+            ->assertUnprocessable()->assertJsonValidationErrors('preview_token');
+        $this->postJson($cycleUrl.'/finalize', $changed + [
+            'expected_version' => $cycle->row_version, 'preview_token' => $customerReview['preview_token'],
+        ])->assertConflict();
+
+        $customerReview = $this->postJson($cycleUrl.'/preview', $changed)->assertOk()
+            ->assertJsonPath('data.net_subtotal', '30000.000000')->json('data');
+        $customerInvoiceId = $this->postJson($cycleUrl.'/finalize', $changed + [
+            'expected_version' => $cycle->row_version, 'preview_token' => $customerReview['preview_token'], 'invoice_date' => '2026-09-30',
+        ])->assertOk()->json('data.supplementary_invoice_id');
+
+        $ownerInput = ['owner_agreement_id' => $owner->id, 'start_date' => '2026-09-01', 'end_date' => '2026-09-30', 'wht_rate' => '5'];
+        $ownerPreviewUrl = $this->rentalRoot.'/billing/owner-bill-preview';
+        $this->postJson($ownerPreviewUrl, $ownerInput + $changed)->assertConflict();
+        $ownerReview = $this->postJson($ownerPreviewUrl, $ownerInput)->assertOk()->json('data');
+        $ownerChoice = ['key' => $ownerReview['review_lines'][1]['key'], 'amount' => '600', 'reason' => 'Approved lessor driver fee'];
+        $ownerChanges = ['line_choices' => [$ownerChoice]];
+        $ownerReview = $this->postJson($ownerPreviewUrl, $ownerInput + $ownerChanges)->assertOk()
+            ->assertJsonPath('data.financial_breakdown.wht_amount', '1030.000000')
+            ->assertJsonPath('data.financial_breakdown.net_payable', '19570.000000')
+            ->json('data');
+        $ownerInvoiceId = $this->postJson($this->rentalRoot.'/owner-settlement-bill', $ownerInput + $ownerChanges + [
+            'expected_version' => $owner->row_version, 'preview_token' => $ownerReview['preview_token'], 'invoice_date' => '2026-09-30',
+        ])->assertCreated()->json('data.id');
+
+        $customerPrint = $this->postJson("/api/v1/invoices/{$customerInvoiceId}/signed-print")->assertOk()->json('data.print_url');
+        $this->get($customerPrint)->assertOk()->assertSee(['Customer Rental Invoice', '30,000.00'])
+            ->assertDontSee(['Agreed Driver Rate', 'Discount</th>', 'Payment reference', 'Credits applied'], escape: false);
+        $ownerPrint = $this->postJson("/api/v1/invoices/{$ownerInvoiceId}/signed-print")->assertOk()->json('data.print_url');
+        $this->get($ownerPrint)->assertOk()
+            ->assertSee(['Vehicle Owner Bill', 'Lessor Driver Services', 'Calculated amount before override', '19,570.00'])
+            ->assertDontSee(['Agreed Driver Rate', 'Payment reference', 'Credits applied']);
+    }
+
     public function test_billing_list_and_summary_are_restricted_to_the_viewers_side(): void
     {
         [$context, $customer, $owner] = $this->loginFixture(

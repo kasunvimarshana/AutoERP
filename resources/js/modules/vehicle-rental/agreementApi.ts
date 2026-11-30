@@ -449,6 +449,7 @@ export interface EligibleRunningChart {
 export interface BillingCyclePreview {
     cycle_id: number;
     preview_token?: string;
+    review_lines?: import('./rentalBillingApi').RentalReviewLine[];
     cycle_number: string;
     status: string;
     period_from: string;
@@ -570,14 +571,20 @@ export const removeCycleItem = (cycleId: number, itemId: number, expectedVersion
         params: { expected_version: expectedVersion },
     });
 
-export const previewCycleFinal = (cycleId: number) =>
-    apiClient.get<ApiResource<BillingCyclePreview>>(`${AGREEMENT_API}/billing-cycles/${cycleId}/preview`).then(r => r.data.data);
+export const previewCycleFinal = (cycleId: number, choices: import('./rentalBillingApi').RentalLineChoice[] = []) => {
+    const url = `${AGREEMENT_API}/billing-cycles/${cycleId}/preview`;
+    const request = choices.length
+        ? apiClient.post<ApiResource<BillingCyclePreview>>(url, { line_choices: choices })
+        : apiClient.get<ApiResource<BillingCyclePreview>>(url);
+    return request.then(r => r.data.data);
+};
 
 export const finalizeBillingCycle = (cycleId: number, payload: {
     finalization_mode?: string;
     invoice_date?: string;
     due_date?: string | null;
     preview_token?: string;
+    line_choices?: import('./rentalBillingApi').RentalLineChoice[];
 }, expectedVersion: number) =>
     apiClient.post<ApiResource<BillingCycle>>(`${AGREEMENT_API}/billing-cycles/${cycleId}/finalize`, {
         ...payload,
@@ -636,6 +643,7 @@ export const generateOwnerSettlementBill = (payload: {
     due_date?: string | null;
     exchange_rate?: string;
     line_overrides?: import('./rentalBillingApi').OwnerBillLineOverride[];
+    line_choices?: import('./rentalBillingApi').RentalLineChoice[];
 }) =>
     apiClient.post<ApiResource<{ id: number; invoice_number: string }>>(`${AGREEMENT_API}/owner-settlement-bill`, payload).then(r => r.data.data);
 

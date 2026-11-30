@@ -16,9 +16,10 @@ import { LookupSelect } from '@/shared/components/LookupSelect';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import type { NamedResource } from '@/shared/types/common';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
-import { compareDecimalStrings, isPositiveDecimal } from '@/shared/utils/decimal';
+import { isPositiveDecimal } from '@/shared/utils/decimal';
 import { generateOwnerSettlementBill, searchOwnerAgreements } from './agreementApi';
-import { previewRentalOwnerBill, type OwnerBillLineOverride, type RentalOwnerBillPreview } from './rentalBillingApi';
+import { previewRentalOwnerBill, type RentalLineChoice, type RentalOwnerBillPreview } from './rentalBillingApi';
+import { RentalLineReview, rentalLineChanges } from './RentalLineReview';
 
 interface Props {
     open: boolean;
@@ -59,7 +60,7 @@ export function OwnerSettlementModal({
     const [error, setError] = useState<ApiError | null>(null);
     const [generatedBill, setGeneratedBill] = useState<{ id: number; invoice_number: string } | null>(null);
     const [review, setReview] = useState<RentalOwnerBillPreview | null>(null);
-    const [lineOverrides, setLineOverrides] = useState<Record<number, OwnerBillLineOverride>>({});
+    const [lineChoices, setLineChoices] = useState<Record<string, RentalLineChoice>>({});
     const [reviewIsCurrent, setReviewIsCurrent] = useState(false);
 
     const activeAgreementId = ownerAgreementId ?? selectedAgreement?.id;
@@ -69,7 +70,7 @@ export function OwnerSettlementModal({
     useEffect(() => {
         queueMicrotask(() => {
             setReview(null);
-            setLineOverrides({});
+            setLineChoices({});
             setReviewIsCurrent(false);
             setExchangeRate('1');
             if (!open) {
@@ -98,22 +99,7 @@ export function OwnerSettlementModal({
 
     function resetReview() {
         setReview(null);
-        setLineOverrides({});
-        setReviewIsCurrent(false);
-    }
-
-    function updateOverride(line: RentalOwnerBillPreview['lines'][number], field: 'amount' | 'reason', value: string) {
-        if (!line.original_key) return;
-        const original = {
-            line_number: line.line_number,
-            original_key: line.original_key,
-            amount: line.generated_amount ?? line.line_total,
-            reason: '',
-        };
-        setLineOverrides(current => ({
-            ...current,
-            [line.line_number]: { ...original, ...current[line.line_number], [field]: value },
-        }));
+        setLineChoices({});
         setReviewIsCurrent(false);
     }
 
@@ -130,16 +116,13 @@ export function OwnerSettlementModal({
         setSubmitting(true);
 
         try {
-            const overrides = Object.values(lineOverrides).filter(override => {
-                const line = review?.lines.find(item => item.line_number === override.line_number);
-                return line && compareDecimalStrings(override.amount, line.generated_amount ?? line.line_total) !== 0;
-            });
+            const choices = rentalLineChanges(review?.review_lines ?? [], lineChoices);
             const inputs = {
                 owner_agreement_id: activeAgreementId,
                 start_date: startDate,
                 end_date: endDate,
                 wht_rate: whtRate,
-                ...(overrides.length ? { line_overrides: overrides } : {}),
+                ...(choices.length ? { line_choices: choices } : {}),
             };
             if (!review || !reviewIsCurrent) {
                 setReview(await previewRentalOwnerBill(inputs));
@@ -290,48 +273,19 @@ export function OwnerSettlementModal({
 
                     {review && (
                         <section className="space-y-2 rounded-lg border border-slate-200 p-3" aria-label="Bill breakdown">
-                            <ul className="space-y-1 text-sm">
-                                {review.lines.map(line => (
-                                    <li key={line.line_number} className="space-y-2 border-b border-slate-100 pb-2">
-                                        <div className="flex justify-between gap-3">
-                                            <span>{line.description}</span>
-                                            <MoneyDisplay value={line.line_total} currency={review.currency_code} />
-                                        </div>
-                                        {line.formula && <p className="text-xs text-slate-600">{line.formula}</p>}
-                                        {line.can_override && (
-                                            <div className="grid gap-2 sm:grid-cols-2">
-                                                <Input
-                                                    label={'Amount for ' + line.description}
-                                                    type="number"
-                                                    min="0"
-                                                    step="0.000001"
-                                                    value={lineOverrides[line.line_number]?.amount ?? line.line_total}
-                                                    hint={'Calculated amount ' + line.generated_amount}
-                                                    onChange={event => updateOverride(line, 'amount', event.target.value)}
-                                                    required
-                                                    disabled={submitting}
-                                                />
-                                                {lineOverrides[line.line_number] && compareDecimalStrings(lineOverrides[line.line_number].amount, line.generated_amount ?? line.line_total) !== 0 && (
-                                                    <Input
-                                                        label={'Reason for changing ' + line.description}
-                                                        value={lineOverrides[line.line_number].reason}
-                                                        onChange={event => updateOverride(line, 'reason', event.target.value)}
-                                                        maxLength={255}
-                                                        required
-                                                        disabled={submitting}
-                                                    />
-                                                )}
-                                            </div>
-                                        )}
-                                    </li>
-                                ))}
-                                {review.adjustments.map((adjustment, index) => (
-                                    <li key={index} className="flex justify-between gap-3">
-                                        <span>{adjustment.name}</span>
-                                        <MoneyDisplay value={adjustment.effect === 'decrease' ? '-' + adjustment.amount : adjustment.amount} currency={review.currency_code} />
-                                    </li>
-                                ))}
-                            </ul>
+                            <RentalLineReview
+                                lines={review.review_lines ?? []}
+                                choices={lineChoices}
+                                onChange={choices => { setLineChoices(choices); setReviewIsCurrent(false); }}
+                                currency={review.currency_code}
+                                disabled={submitting}
+                            />
+                            {review.adjustments.filter(adjustment => adjustment.type === 'withholding').map(adjustment => (
+                                <div key={adjustment.name} className="flex justify-between gap-3 text-sm">
+                                    <span>{adjustment.name}</span>
+                                    <MoneyDisplay value={'-' + adjustment.amount} currency={review.currency_code} />
+                                </div>
+                            ))}
                             <div className="flex justify-between gap-3 border-t border-slate-200 pt-2 font-semibold">
                                 <span>{reviewIsCurrent ? 'Net payable' : 'Net payable from last review'}</span>
                                 <MoneyDisplay value={review.financial_breakdown.net_payable} currency={review.currency_code} />

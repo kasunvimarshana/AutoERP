@@ -111,8 +111,8 @@ describe('BillingCycleWizardModal', () => {
         });
     });
 
-    it('renders existing cycle management with tabs and allows switching tabs', async () => {
-        vi.mocked(agreementApi.previewCycleFinal).mockResolvedValue({
+    it('recalculates excluded charges before finalizing the reviewed cycle', async () => {
+        const review = {
             cycle_id: 25,
             cycle_number: 'BC-202609-0001',
             status: 'stage1_generated',
@@ -140,7 +140,19 @@ describe('BillingCycleWizardModal', () => {
             gross_delta_amount: '8500.000000',
             charts_count: 1,
             items_count: 0,
+            preview_token: 'a'.repeat(64),
+            review_lines: [{
+                key: 'b'.repeat(64), label: 'Excess mileage', formula: '100 km × 50/km',
+                generated_amount: '5000', amount: '5000', reason: null, can_exclude: true, can_override: true, deduction: false,
+            }],
+        };
+        vi.mocked(agreementApi.previewCycleFinal).mockResolvedValueOnce(review).mockResolvedValueOnce({
+            ...review,
+            preview_token: 'c'.repeat(64),
+            net_subtotal: '48500.000000',
+            review_lines: [{ ...review.review_lines[0], amount: null, reason: 'Allowance confirmed' }],
         });
+        vi.mocked(agreementApi.finalizeBillingCycle).mockResolvedValue({ ...mockExistingCycle, status: 'finalized' });
 
         render(
             <BillingCycleWizardModal
@@ -168,5 +180,15 @@ describe('BillingCycleWizardModal', () => {
             expect(screen.getByText(/Final Financial Breakdown Preview/i)).toBeInTheDocument();
             expect(screen.getByText(/Delta to Settle/i)).toBeInTheDocument();
         });
+        fireEvent.click(screen.getByRole('checkbox', { name: 'Include Excess mileage' }));
+        fireEvent.change(screen.getByLabelText('Reason for excluding Excess mileage'), { target: { value: 'Allowance confirmed' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Review selected items' }));
+        const choices = [{ key: 'b'.repeat(64), amount: null, reason: 'Allowance confirmed' }];
+        expect(agreementApi.previewCycleFinal).toHaveBeenLastCalledWith(25, choices);
+        expect(agreementApi.finalizeBillingCycle).not.toHaveBeenCalled();
+        fireEvent.click(await screen.findByRole('button', { name: /Finalize Cycle & Issue Document/ }));
+        expect(agreementApi.finalizeBillingCycle).toHaveBeenCalledWith(25, expect.objectContaining({
+            preview_token: 'c'.repeat(64), line_choices: choices,
+        }), 1);
     });
 });

@@ -81,6 +81,7 @@ final class RentalBillingDocumentRequest extends TenantScopedRequest
                 'wht_rate' => ['sometimes', 'nullable', 'decimal:0,6', 'min:0', 'max:100'],
                 'include_maintenance_chargebacks' => ['sometimes', 'boolean'],
                 ...OwnerSettlementBillRequest::lineOverrideRules(),
+                ...OwnerSettlementBillRequest::lineChoiceRules(),
             ];
         }
 

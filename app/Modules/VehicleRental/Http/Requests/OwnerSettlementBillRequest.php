@@ -22,15 +22,16 @@ final class OwnerSettlementBillRequest extends TenantScopedRequest
     {
         return [
             'owner_agreement_id' => ['required', 'integer', 'min:1'],
-            'expected_version' => ['required_with:line_overrides', 'integer', 'min:1'],
+            'expected_version' => ['required_with:line_overrides,line_choices', 'integer', 'min:1'],
             'start_date' => ['required', 'date_format:Y-m-d'],
             'end_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:start_date'],
             'invoice_date' => ['sometimes', 'date_format:Y-m-d'],
             'due_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:invoice_date'],
             'wht_rate' => ['sometimes', 'decimal:0,6', 'min:0', 'max:100'],
             'exchange_rate' => ['sometimes', 'decimal:0,6', 'gt:0'],
-            'preview_token' => ['required_with:line_overrides', 'string', 'regex:/\A[a-f0-9]{64}\z/'],
+            'preview_token' => ['required_with:line_overrides,line_choices', 'string', 'regex:/\A[a-f0-9]{64}\z/'],
             ...self::lineOverrideRules(),
+            ...self::lineChoiceRules(),
         ];
     }
 
@@ -43,6 +44,17 @@ final class OwnerSettlementBillRequest extends TenantScopedRequest
             'line_overrides.*.original_key' => ['required', 'string', 'regex:/\A[a-f0-9]{64}\z/'],
             'line_overrides.*.amount' => ['required', 'decimal:0,6', 'regex:/\A\d{1,14}(?:\.\d{1,6})?\z/'],
             'line_overrides.*.reason' => ['required', 'string', 'max:255'],
+        ];
+    }
+
+    public static function lineChoiceRules(): array
+    {
+        return [
+            'line_choices' => ['sometimes', 'array', 'list', 'max:100'],
+            'line_choices.*' => ['required', 'array:key,amount,reason'],
+            'line_choices.*.key' => ['required', 'string', 'distinct:strict', 'regex:/\A[a-f0-9]{64}\z/'],
+            'line_choices.*.amount' => ['present', 'nullable', 'string', 'regex:/\A\d{1,14}(?:\.\d{1,6})?\z/', 'numeric', 'gt:0'],
+            'line_choices.*.reason' => ['required', 'string', 'max:180'],
         ];
     }
 

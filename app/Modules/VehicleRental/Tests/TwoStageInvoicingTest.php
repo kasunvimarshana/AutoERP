@@ -50,6 +50,7 @@ use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\RentalExpense;
 use Modules\VehicleRental\Services\AgreementService;
+use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
@@ -1712,7 +1713,7 @@ final class TwoStageInvoicingTest extends TestCase
         });
     }
 
-    public function test_attach_running_charts_aggregates_tolls_from_rental_expense(): void
+    public function test_combined_chart_does_not_assign_unallocated_tolls_and_reviews_overtime_by_tier(): void
     {
         [$context, $customerData, $ownerData] = $this->fixture();
         $this->grant($context, array_keys(RentalAuthorization::descriptions()));
@@ -1720,7 +1721,7 @@ final class TwoStageInvoicingTest extends TestCase
         $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): void {
             $customerData['starts_on'] = '2026-09-01';
             $customerData['agreed_on'] = '2026-09-01';
-            $customerData['terms'] = ['base_rate' => '30000.000000'];
+            $customerData['terms'] = ['base_rate' => '30000', 'normal_ot_rate' => '200', 'double_ot_rate' => '400'];
             $agreements = app(AgreementService::class);
             $customerAg = $agreements->create(AgreementKind::Customer, $context, $customerData);
             $customerAg = $agreements->change(AgreementKind::Customer, $context, $customerAg->id, (int) $customerAg->row_version, AgreementAction::Activate);
@@ -1728,6 +1729,7 @@ final class TwoStageInvoicingTest extends TestCase
             $ownerAg = $agreements->create(AgreementKind::Owner, $context, array_merge($ownerData, [
                 'starts_on' => '2026-09-01',
                 'agreed_on' => '2026-09-01',
+                'terms' => ['base_rate' => '12000', 'double_ot_rate' => '60'],
             ]));
             $ownerAg = $agreements->change(AgreementKind::Owner, $context, $ownerAg->id, (int) $ownerAg->row_version, AgreementAction::Activate);
 
@@ -1753,6 +1755,8 @@ final class TwoStageInvoicingTest extends TestCase
                 'start_odometer' => '10000.000000',
                 'end_odometer' => '10100.000000',
                 'commercial_km' => '100.000000',
+                'normal_ot_minutes' => 30,
+                'double_ot_minutes' => 60,
             ]);
             $chart = $charts->change($context, $chart->id, (int) $chart->row_version, RunningChartAction::Finalize, reason: 'Completed');
 
@@ -1787,10 +1791,38 @@ final class TwoStageInvoicingTest extends TestCase
             $invoicing->attachRunningCharts($context, $cycle->id, [$chart->id], (int) $cycle->row_version);
             $cycle->refresh();
 
-            $this->assertEqualsWithDelta(450.0, (float) $cycle->tolls_amount, 0.01);
-            $chartAttachment = $cycle->charts->first();
-            $this->assertNotNull($chartAttachment);
-            $this->assertEqualsWithDelta(450.0, (float) $chartAttachment->tolls_amount, 0.01);
+            $this->assertSame('0.000000', $cycle->tolls_amount);
+            $this->assertSame('0.000000', $cycle->charts()->sole()->tolls_amount);
+
+            $preview = $invoicing->previewFinalStage($context, $cycle->id);
+            $this->assertSame(['Base rent', 'Driver Overtime · Normal', 'Driver Overtime · Double'], array_column($preview['review_lines'], 'label'));
+            $choices = [
+                ['key' => $preview['review_lines'][1]['key'], 'amount' => null, 'reason' => 'Customer waived normal overtime'],
+                ['key' => $preview['review_lines'][2]['key'], 'amount' => '380', 'reason' => 'Agreed flat double overtime'],
+            ];
+            $preview = $invoicing->previewFinalStage($context, $cycle->id, $choices);
+            $this->assertSame('30380.000000', $preview['net_subtotal']);
+            $this->assertSame('500.000000', $cycle->fresh()->overtime_amount);
+            $finalized = $invoicing->finalize($context, $cycle->id, [
+                'line_choices' => $choices,
+                'preview_token' => $preview['preview_token'],
+                'invoice_date' => '2026-09-30',
+            ], $cycle->row_version);
+            $invoice = $finalized->supplementaryInvoice;
+            $this->assertSame('30380.000000', $invoice->grand_total);
+            $this->assertSame('380.000000', $finalized->overtime_amount);
+            $this->assertStringContainsString('Customer waived normal overtime', $finalized->notes);
+            $this->assertCount(2, $invoice->lines);
+            $this->assertSame('400.000000', $invoice->lines[1]->metadata['rental_original_amount']);
+
+            $ownerPreview = app(OwnerSettlementBillingService::class)->previewOwnerSettlementBill($context, $ownerAg->id, [
+                'start_date' => '2026-09-01',
+                'end_date' => '2026-09-30',
+            ]);
+            $this->assertSame('0.000000', $ownerPreview['financial_breakdown']['tolls_amount']);
+            $this->assertSame('60.000000', $ownerPreview['financial_breakdown']['double_ot_amount']);
+            $this->assertSame('0.000000', $ownerPreview['financial_breakdown']['normal_ot_amount']);
+            $this->assertNotContains($choices[1]['key'], array_column($ownerPreview['review_lines'], 'key'));
         });
     }
 
@@ -2259,7 +2291,14 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertSame('1000.000000', $override->amount);
             $cycle->refresh();
             $itemIds = $cycle->items()->orderBy('id')->pluck('id')->all();
+            $deferred = $adjDeduction->replicate();
+            $deferred->reason = 'Review this rebate next period';
+            $deferred->save();
             $preview = $invoicing->previewFinalStage($context, $cycle->id);
+            $this->assertSame('30000.000000', $preview['net_subtotal']);
+            $deferredLine = collect($preview['review_lines'])->first(fn (array $line): bool => str_contains($line['label'], $deferred->reference));
+            $choices = [['key' => $deferredLine['key'], 'amount' => null, 'reason' => 'Pending supporting paperwork']];
+            $preview = $invoicing->previewFinalStage($context, $cycle->id, $choices);
             $this->assertSame('32000.000000', $preview['net_subtotal']);
             $this->assertSame($itemIds, $cycle->items()->orderBy('id')->pluck('id')->all());
 
@@ -2267,6 +2306,7 @@ final class TwoStageInvoicingTest extends TestCase
                 'finalization_mode' => 'supplementary_invoice',
                 'invoice_date' => '2026-09-30',
                 'preview_token' => $preview['preview_token'],
+                'line_choices' => $choices,
             ], (int) $cycle->row_version);
 
             $this->assertSame(BillingCycleStatus::Finalized, $finalized->status);
@@ -2280,6 +2320,8 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertSame($targetInvoiceId, $adjAddition->invoice_id);
             $this->assertSame(AgreementAdjustmentStatus::Applied, $adjDeduction->status);
             $this->assertSame($targetInvoiceId, $adjDeduction->invoice_id);
+            $this->assertSame(AgreementAdjustmentStatus::Authorized, $deferred->fresh()->status);
+            $this->assertNull($deferred->fresh()->invoice_id);
 
             $this->assertDatabaseHas('vehicle_rental_agreement_adjustments_history', [
                 'adjustment_id' => $adjAddition->id,

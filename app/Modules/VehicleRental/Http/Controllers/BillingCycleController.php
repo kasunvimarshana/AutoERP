@@ -182,7 +182,8 @@ final class BillingCycleController
     {
         $preview = $this->invoicingService->previewFinalStage(
             $request->context(),
-            $cycle
+            $cycle,
+            $request->validated('line_choices', []),
         );
 
         return response()->json(['data' => $preview]);

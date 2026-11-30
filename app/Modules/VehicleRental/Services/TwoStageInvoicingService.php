@@ -60,8 +60,6 @@ use Modules\VehicleRental\Enums\BillingCycleMode;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\BillingFinalizationMode;
 use Modules\VehicleRental\Enums\RentalBasis;
-use Modules\VehicleRental\Enums\RentalExpenseStatus;
-use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\UsageChargeSource;
@@ -77,7 +75,6 @@ use Modules\VehicleRental\Models\CustomerUsageCharge;
 use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
 use Modules\VehicleRental\Models\OwnerUsageCharge;
-use Modules\VehicleRental\Models\RentalExpense;
 use Modules\VehicleRental\Models\RunningChart;
 use Modules\VehicleRental\Models\VehicleRentalReassignment;
 use Modules\VehicleRental\Models\VehicleUse;
@@ -449,35 +446,11 @@ final class TwoStageInvoicingService
 
             // Defect 4: Toll expenses aggregation
             $chartIds = $charts->pluck('id')->all();
-            $useIds = $charts->pluck('vehicle_use_id')->filter()->unique()->all();
-            $tollExpenses = (empty($chartIds) && empty($useIds)) ? collect() : RentalExpense::query()
-                ->forTenant($context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
-                ->where(function (Builder $q) use ($chartIds, $useIds) {
-                    if (! empty($chartIds)) {
-                        $q->whereIn('running_chart_id', $chartIds);
-                    }
-                    if (! empty($useIds)) {
-                        $q->orWhere(function (Builder $sub) use ($useIds) {
-                            $sub->whereIn('vehicle_use_id', $useIds)->whereNull('running_chart_id');
-                        });
-                    }
-                })
-                ->where('expense_type', RentalExpenseType::Toll)
-                ->whereIn('status', [RentalExpenseStatus::Approved, RentalExpenseStatus::Allocated])
-                ->where('currency_id', $cycle->currency_id)
-                ->whereBetween('expense_date', [$cycle->period_from->toDateString(), $cycle->period_until->toDateString()])
-                ->get();
-
-            $tollExpensesByChart = $tollExpenses->whereNotNull('running_chart_id')->groupBy('running_chart_id');
-            $tollExpensesByUse = $tollExpenses->whereNull('running_chart_id')->groupBy('vehicle_use_id');
-
             $totalCommercialKm = '0.000000';
             $totalNormalOtMinutes = 0;
             $totalDoubleOtMinutes = 0;
             $totalTripleOtMinutes = 0;
             $totalNightOuts = 0;
-            $totalTolls = '0.000000';
 
             foreach ($charts as $chart) {
                 $commercialKm = (string) ($chart->commercial_km ?? '0.000000');
@@ -486,21 +459,6 @@ final class TwoStageInvoicingService
                 $tripleOt = (int) ($chart->triple_ot_minutes ?? 0);
                 $nightOuts = (int) ($chart->night_outs ?? 0);
                 $vehicleId = (int) ($chart->vehicleUse?->vehicle_id ?? 0);
-
-                $chartTolls = '0.000000';
-                if (isset($tollExpensesByChart[$chart->id])) {
-                    foreach ($tollExpensesByChart[$chart->id] as $tollExp) {
-                        $amt = (string) ($tollExp->gross_amount ?? $tollExp->net_amount ?? '0.000000');
-                        $chartTolls = $this->math->add($chartTolls, $amt, 6);
-                    }
-                }
-                if ($chart->vehicle_use_id && isset($tollExpensesByUse[$chart->vehicle_use_id])) {
-                    foreach ($tollExpensesByUse[$chart->vehicle_use_id] as $tollExp) {
-                        $amt = (string) ($tollExp->gross_amount ?? $tollExp->net_amount ?? '0.000000');
-                        $chartTolls = $this->math->add($chartTolls, $amt, 6);
-                    }
-                    unset($tollExpensesByUse[$chart->vehicle_use_id]);
-                }
 
                 $chartAttachment = new BillingCycleChart;
                 $chartAttachment->tenant_id = $context->tenantId;
@@ -515,7 +473,7 @@ final class TwoStageInvoicingService
                 $chartAttachment->double_ot_minutes = $doubleOt;
                 $chartAttachment->triple_ot_minutes = $tripleOt;
                 $chartAttachment->night_outs = $nightOuts;
-                $chartAttachment->tolls_amount = $chartTolls;
+                $chartAttachment->tolls_amount = '0.000000';
                 $chartAttachment->is_replacement = (bool) ($chart->vehicleUse?->replaces_use_id !== null);
                 $chartAttachment->save();
 
@@ -524,7 +482,6 @@ final class TwoStageInvoicingService
                 $totalDoubleOtMinutes += $doubleOt;
                 $totalTripleOtMinutes += $tripleOt;
                 $totalNightOuts += $nightOuts;
-                $totalTolls = $this->math->add($totalTolls, $chartTolls, 6);
             }
 
             // Rates from agreement terms (unconfigured terms resolve to no automatic charge: '0.000000')
@@ -646,7 +603,7 @@ final class TwoStageInvoicingService
             $cycle->excess_km_amount = $excessKmAmount;
             $cycle->overtime_amount = $overtimeAmount;
             $cycle->night_out_amount = $nightOutAmount;
-            $cycle->tolls_amount = $totalTolls;
+            $cycle->tolls_amount = '0.000000';
 
             $this->recalculateCycleTotals($cycle);
 
@@ -764,6 +721,10 @@ final class TwoStageInvoicingService
                 ->where('billing_cycle_id', $cycle->id)
                 ->findOrFail($itemId);
 
+            if (str_starts_with($item->description, 'Adjustment [ADJ-')) {
+                throw ValidationException::withMessages(['item' => ['Exclude this authorized adjustment in the billing review to leave it pending.']]);
+            }
+
             $item->delete();
 
             $this->recalculateCycleTotals($cycle);
@@ -772,7 +733,7 @@ final class TwoStageInvoicingService
         });
     }
 
-    public function previewFinalStage(AgreementContext $context, int $cycleId): array
+    public function previewFinalStage(AgreementContext $context, int $cycleId, array $choices = []): array
     {
         $cycle = BillingCycle::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
@@ -786,20 +747,18 @@ final class TwoStageInvoicingService
         $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
         $this->authorization->assertBilling($context, $kind);
 
+        $review = null;
         if ($cycle->status !== BillingCycleStatus::Finalized) {
-            $items = $cycle->items->reject(fn (BillingCycleItem $item): bool => str_starts_with($item->description, 'Adjustment [ADJ-'));
-            foreach ($this->openAgreementAdjustments($cycle)->get() as $adjustment) {
-                $items->push($this->adjustmentItem($cycle, $adjustment)
-                    ->setRelation('vehicle', null)
-                    ->setRelation('driver', null));
-            }
-            $cycle->setRelation('items', $items);
-            $this->recalculateCycleTotals($cycle, $items);
+            [$review] = $this->reviewCycle($cycle, $this->openAgreementAdjustments($cycle)->get(), $choices);
+        } elseif ($choices !== []) {
+            throw ValidationException::withMessages(['line_choices' => ['This billing cycle has already been finalized.']]);
         }
 
         $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
         $terms = $agreement?->terms ?? [];
-        $grossDelta = $this->math->sub((string) $cycle->net_subtotal, (string) $cycle->base_rent_amount, 6);
+        $grossDelta = $cycle->initial_invoice_id === null
+            ? (string) $cycle->net_subtotal
+            : $this->math->sub((string) $cycle->net_subtotal, (string) $cycle->base_rent_amount, 6);
         $cycleDays = max(1, $cycle->period_from->diffInDays($cycle->period_until) + 1);
 
         $normalOtRate = (string) ($terms['normal_ot_rate'] ?? '0.000000');
@@ -1243,7 +1202,8 @@ final class TwoStageInvoicingService
         return [
             'cycle_id' => $cycle->id,
             'cycle_number' => $cycle->cycle_number,
-            'preview_token' => $this->financialReviewToken($cycle, $cycle->items),
+            'preview_token' => $this->financialReviewToken($cycle, $cycle->items, $review),
+            'review_lines' => $review?->lines ?? [],
             'status' => $cycle->status->value,
             'period_from' => $cycle->period_from?->format('Y-m-d'),
             'period_until' => $cycle->period_until?->format('Y-m-d'),
@@ -1282,6 +1242,7 @@ final class TwoStageInvoicingService
         $cycle = BillingCycle::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->with(['charts.runningChart', 'charts.vehicle', 'items.vehicle', 'items.driver', 'initialInvoice.balance', 'customerAgreement.party', 'customerAgreement.vehicleUses.vehicle', 'ownerAgreement.party', 'ownerAgreement.vehicle'])
+            ->whereNotNull('customer_agreement_id')
             ->findOrFail($cycleId);
 
         $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
@@ -1485,9 +1446,21 @@ final class TwoStageInvoicingService
 
             $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
 
-            $openAdjustments = $this->syncAgreementAdjustmentsToCycle($cycle, lock: true);
-            if (isset($data['preview_token']) && ! hash_equals($this->financialReviewToken($cycle, $cycle->items()->get()), $data['preview_token'])) {
+            $cycle->loadMissing(['items.vehicle', 'items.driver', 'charts.vehicle']);
+            $adjustments = $this->openAgreementAdjustments($cycle)->lockForUpdate()->get();
+            [$review, $openAdjustments, $overtime] = $this->reviewCycle($cycle, $adjustments, $data['line_choices'] ?? []);
+            if (isset($data['preview_token']) && ! hash_equals($this->financialReviewToken($cycle, $cycle->items, $review), $data['preview_token'])) {
                 throw new ConflictHttpException('The billing calculation changed. Refresh the preview before finalizing.');
+            }
+            if ($this->math->isPositive((string) $cycle->tolls_amount)) {
+                throw ValidationException::withMessages(['line_choices' => ['Exclude the previously pooled tolls and record any authorized recovery against the appropriate agreement.']]);
+            }
+
+            $data['line_review'] = $review;
+            $data['reviewed_overtime'] = $overtime;
+            $notes = $review->auditNotes();
+            if ($notes !== '') {
+                $cycle->notes = trim(($cycle->notes ?? '')."\n".$notes);
             }
 
             if ($finalizationMode === BillingFinalizationMode::SupplementaryInvoice) {
@@ -1554,6 +1527,12 @@ final class TwoStageInvoicingService
                 }
             } else {
                 // Mode B: Consolidated revision
+                if ($this->math->isNegative((string) $cycle->net_subtotal)) {
+                    throw ValidationException::withMessages(['finalization_mode' => ['The selected deductions exceed the charges. Use supplementary finalization to issue a credit note.']]);
+                }
+                if ($this->math->isZero((string) $cycle->net_subtotal) && $this->math->isZero((string) $cycle->deductions_amount)) {
+                    throw ValidationException::withMessages(['line_choices' => ['Include at least one billable charge to issue a consolidated document.']]);
+                }
                 $finalInvoice = $this->issueConsolidatedInvoice($kind, $context, $agreement, $cycle, (string) $cycle->net_subtotal, $data);
                 $cycle->final_invoice_id = $finalInvoice->id;
                 $cycle->tax_amount = (string) $finalInvoice->tax_total;
@@ -1575,6 +1554,12 @@ final class TwoStageInvoicingService
                     $this->voidInitialInvoiceAndReallocate($context, $agreement, $cycle, $finalInvoice);
                 }
             }
+
+            if (($cycle->final_invoice_id ?? $cycle->supplementary_invoice_id) === null
+                && ($data['line_choices'] ?? []) !== [] && $cycle->initial_invoice_id === null) {
+                throw ValidationException::withMessages(['line_choices' => ['Include at least one billable amount to issue a document.']]);
+            }
+            $this->persistReviewedItems($cycle);
 
             // Link any pre-existing authorized agreement adjustments to the finalized billing invoice
             $targetInvoiceId = $cycle->final_invoice_id ?? $cycle->supplementary_invoice_id;
@@ -1782,6 +1767,118 @@ final class TwoStageInvoicingService
         ];
     }
 
+    private function reviewCycle(BillingCycle $cycle, Collection $adjustments, array $choices): array
+    {
+        $review = new RentalLineReview($this->math, 'billing-cycle:'.$cycle->tenant_id.':'.$cycle->id, $choices);
+        $terms = ($cycle->customerAgreement ?? $cycle->ownerAgreement)->terms ?? [];
+        $items = $cycle->items->reject(fn (BillingCycleItem $item): bool => str_starts_with($item->description, 'Adjustment [ADJ-'));
+        $km = $this->math->sum($cycle->charts->pluck('commercial_km')->map(fn ($amount): string => (string) ($amount ?? '0')));
+        $includedKm = $terms['included_km'] ?? $terms['free_km_allowance'] ?? '0';
+        $kmRate = $terms['excess_km_rate'] ?? '0';
+        $nights = $cycle->charts->sum('night_outs');
+        $nightRate = $terms['night_out_rate'] ?? '0';
+        $components = [
+            'base_rent_amount' => 'Based on the agreement rate and covered rental period.',
+            'excess_km_amount' => "max(0, {$km} km − {$includedKm} included km) × {$kmRate}/km",
+            'night_out_amount' => "{$nights} recorded nights × {$nightRate}/night",
+            'tolls_amount' => 'Previously pooled tolls. Exclude this line and record any authorized recovery separately.',
+        ];
+        foreach ($components as $field => $formula) {
+            $label = self::OVERRIDABLE_CHARGES[$field];
+            $protected = ($field === 'base_rent_amount' && ($cycle->initial_invoice_id !== null
+                || $cycle->customer_base_charge_id !== null || $cycle->owner_base_charge_id !== null))
+                || $this->hasLegacyOverride($items, $label);
+            $cycle->{$field} = $review->amount($field, $label, (string) $cycle->{$field}, $formula,
+                ! $protected, ! $protected && $field !== 'tolls_amount') ?? '0.000000';
+        }
+
+        $overtime = $this->cycleOvertimeCharges($cycle, $terms);
+        $protectedOvertime = $this->hasLegacyOverride($items, self::OVERRIDABLE_CHARGES['overtime_amount']);
+        foreach ($overtime as $key => &$charge) {
+            $charge['amount'] = $review->amount($key, $charge['label'], $charge['amount'], $charge['formula'],
+                ! $protectedOvertime, ! $protectedOvertime) ?? '0.000000';
+        }
+        unset($charge);
+        $cycle->overtime_amount = $this->math->sum(array_column($overtime, 'amount'));
+
+        $selected = new Collection;
+        foreach ($items as $item) {
+            $deduction = $item->item_type === BillingCycleItemType::Deduction;
+            $isLegacyOverride = str_starts_with($item->description, self::OVERRIDE_PREFIX);
+            $original = (string) $item->amount;
+            $amount = $review->amount('item:'.$item->id, $item->description, $original,
+                'Recorded quantity ? rate, or the assessed amount on the billing cycle.', canOverride: ! $isLegacyOverride, deduction: $deduction);
+            if ($amount === null) {
+                continue;
+            }
+            if ($this->math->compare($amount, $original) !== 0) {
+                $item->quantity = self::WHOLE_CHARGE;
+                $item->unit_rate = $amount;
+                $item->amount = $amount;
+            }
+            $selected->push($item);
+        }
+
+        $selectedAdjustments = new Collection;
+        foreach ($adjustments as $adjustment) {
+            $item = $this->adjustmentItem($cycle, $adjustment);
+            $amount = $review->amount('adjustment:'.$adjustment->id, $item->description, (string) $item->amount,
+                'Authorized agreement adjustment. Excluding it leaves it available for a later bill.',
+                canOverride: false, deduction: $item->item_type === BillingCycleItemType::Deduction);
+            if ($amount !== null && $this->math->isPositive($amount)) {
+                $selectedAdjustments->push($adjustment);
+                $selected->push($item->setRelation('vehicle', null)->setRelation('driver', null));
+            }
+        }
+
+        $review->assertCurrent();
+        $cycle->setRelation('items', $selected);
+        $this->recalculateCycleTotals($cycle, $selected);
+
+        return [$review, $selectedAdjustments, $overtime];
+    }
+
+    private function hasLegacyOverride(Collection $items, string $label): bool
+    {
+        return $items->contains(fn (BillingCycleItem $item): bool => str_starts_with($item->description, self::OVERRIDE_PREFIX.$label.']'));
+    }
+
+    private function persistReviewedItems(BillingCycle $cycle): void
+    {
+        $keptIds = $cycle->items->modelKeys();
+        foreach ($cycle->items()->whereNotIn('id', array_filter($keptIds))->get() as $item) {
+            $item->setRelation('billingCycle', $cycle)->delete();
+        }
+        foreach ($cycle->items as $item) {
+            if ($item->isDirty()) {
+                $item->setRelation('billingCycle', $cycle)->save();
+            }
+        }
+    }
+
+    private function cycleOvertimeCharges(BillingCycle $cycle, array $terms): array
+    {
+        $charges = [];
+        foreach (['normal' => 'Normal', 'double' => 'Double', 'triple' => 'Triple'] as $tier => $label) {
+            $minutes = (int) $cycle->charts->sum($tier.'_ot_minutes');
+            $rate = (string) ($terms[$tier.'_ot_rate'] ?? '0.000000');
+            $charges['overtime:'.$tier] = [
+                'label' => 'Driver Overtime · '.$label,
+                'amount' => OvertimeCalculator::price($this->math, $minutes, $rate),
+                'formula' => $minutes.' minutes × '.$rate.'/hour ÷ 60',
+            ];
+        }
+        if ($this->math->compare($this->math->sum(array_column($charges, 'amount')), (string) $cycle->overtime_amount) !== 0) {
+            return ['overtime:assessed' => [
+                'label' => 'Driver Overtime',
+                'amount' => (string) $cycle->overtime_amount,
+                'formula' => 'Overtime amount already assessed on this billing cycle.',
+            ]];
+        }
+
+        return $charges;
+    }
+
     private function openAgreementAdjustments(BillingCycle $cycle): Builder
     {
         return AgreementAdjustment::query()
@@ -1971,7 +2068,9 @@ final class TwoStageInvoicingService
             $cycle,
             $deltaAmount,
             $sourceType,
-            $sourceId
+            $sourceId,
+            $input['line_review'] ?? null,
+            $input['reviewed_overtime'] ?? null,
         );
 
         $source = new CreateInvoiceData(
@@ -2038,7 +2137,9 @@ final class TwoStageInvoicingService
             $cycle,
             $totalAmount,
             $sourceType,
-            $sourceId
+            $sourceId,
+            $input['line_review'] ?? null,
+            $input['reviewed_overtime'] ?? null,
         );
 
         $source = new CreateInvoiceData(
@@ -2509,7 +2610,9 @@ final class TwoStageInvoicingService
         BillingCycle $cycle,
         string $deltaAmount,
         string $sourceType,
-        int $sourceId
+        int $sourceId,
+        ?RentalLineReview $review = null,
+        ?array $overtime = null,
     ): array {
         $cycle->loadMissing(['charts.vehicle', 'items.vehicle', 'items.driver']);
         $terms = $agreement?->terms ?? [];
@@ -2531,6 +2634,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('base_rent_amount'),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2567,6 +2671,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('excess_km_amount'),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2585,132 +2690,37 @@ final class TwoStageInvoicingService
         }
 
         // 3. Overtime Charges (Normal, Double, Triple)
-        if ($this->math->compare((string) $cycle->overtime_amount, '0.000000') > 0) {
-            $normalOtRate = (string) ($terms['normal_ot_rate'] ?? '0.000000');
-            $doubleOtRate = (string) ($terms['double_ot_rate'] ?? '0.000000');
-            $tripleOtRate = (string) ($terms['triple_ot_rate'] ?? '0.000000');
-
-            $totNormalMin = (int) $cycle->charts->sum('normal_ot_minutes');
-            $totDoubleMin = (int) $cycle->charts->sum('double_ot_minutes');
-            $totTripleMin = (int) $cycle->charts->sum('triple_ot_minutes');
-
-            $normalHours = $this->math->div((string) $totNormalMin, '60', 6);
-            $doubleHours = $this->math->div((string) $totDoubleMin, '60', 6);
-            $tripleHours = $this->math->div((string) $totTripleMin, '60', 6);
-
-            $normalAmt = OvertimeCalculator::price($this->math, $totNormalMin, $normalOtRate);
-            $doubleAmt = OvertimeCalculator::price($this->math, $totDoubleMin, $doubleOtRate);
-            $tripleAmt = OvertimeCalculator::price($this->math, $totTripleMin, $tripleOtRate);
-            $itemizedOtSum = $this->math->add($this->math->add($normalAmt, $doubleAmt, 6), $tripleAmt, 6);
-
-            if ($this->math->compare($normalAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: "Driver Overtime · Normal (1.5x) · {$normalHours} hrs @ {$normalOtRate}/hr",
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $normalAmt,
-                    lineType: InvoiceLineType::Charge,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $normalAmt,
-                    sourceLineTotal: $normalAmt,
-                    invoicedLineTotal: $normalAmt,
-                );
-                $lineNumber++;
+        foreach ($overtime ?? $this->cycleOvertimeCharges($cycle, $terms) as $key => $charge) {
+            $amount = $charge['amount'];
+            if (! $this->math->isPositive($amount)) {
+                continue;
             }
 
-            if ($this->math->compare($doubleAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: "Driver Overtime · Double (2.0x) · {$doubleHours} hrs @ {$doubleOtRate}/hr",
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $doubleAmt,
-                    lineType: InvoiceLineType::Charge,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $doubleAmt,
-                    sourceLineTotal: $doubleAmt,
-                    invoicedLineTotal: $doubleAmt,
-                );
-                $lineNumber++;
-            }
-
-            if ($this->math->compare($tripleAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: "Driver Overtime · Triple (3.0x) · {$tripleHours} hrs @ {$tripleOtRate}/hr",
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $tripleAmt,
-                    lineType: InvoiceLineType::Charge,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $tripleAmt,
-                    sourceLineTotal: $tripleAmt,
-                    invoicedLineTotal: $tripleAmt,
-                );
-                $lineNumber++;
-            }
-
-            $otRemainder = $this->math->sub((string) $cycle->overtime_amount, $itemizedOtSum, 6);
-            if ($this->math->compare($otRemainder, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: 'Driver Overtime Service Charges',
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $otRemainder,
-                    lineType: InvoiceLineType::Charge,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $otRemainder,
-                    sourceLineTotal: $otRemainder,
-                    invoicedLineTotal: $otRemainder,
-                );
-                $lineNumber++;
-            }
+            $srcLineId = ($sourceId * 1000) + $lineNumber;
+            $lines[] = new InvoiceLineData(
+                lineNumber: $lineNumber,
+                description: $charge['label'],
+                quantity: self::WHOLE_CHARGE,
+                unitPrice: $amount,
+                lineType: InvoiceLineType::Charge,
+                sourceLineType: $sourceType,
+                sourceLineId: $srcLineId,
+                metadata: $review?->metadata($key, $charge['formula']) ?? ['rental_formula' => $charge['formula']],
+            );
+            $sourceLines[] = new InvoiceSourceLineData(
+                tenantId: $context->tenantId,
+                organizationUnitId: $context->organizationUnitId,
+                sourceType: $sourceType,
+                sourceId: $sourceId,
+                sourceLineType: $sourceType,
+                sourceLineId: $srcLineId,
+                sourceQuantity: self::WHOLE_CHARGE,
+                invoicedQuantity: self::WHOLE_CHARGE,
+                sourceUnitPrice: $amount,
+                sourceLineTotal: $amount,
+                invoicedLineTotal: $amount,
+            );
+            $lineNumber++;
         }
 
         // 4. Night-Out Allowance
@@ -2727,6 +2737,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('night_out_amount'),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2755,6 +2766,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('tolls_amount'),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2789,6 +2801,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('item:'.$item->id),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2875,7 +2888,9 @@ final class TwoStageInvoicingService
         BillingCycle $cycle,
         string $totalAmount,
         string $sourceType,
-        int $sourceId
+        int $sourceId,
+        ?RentalLineReview $review = null,
+        ?array $overtime = null,
     ): array {
         $cycle->loadMissing(['charts.vehicle', 'items.vehicle', 'items.driver']);
         $terms = $agreement?->terms ?? [];
@@ -2891,8 +2906,9 @@ final class TwoStageInvoicingService
             $sourceId
         );
 
-        $lines = $stage1['lines'];
-        $sourceLines = $stage1['sourceLines'];
+        $hasBase = $this->math->isPositive((string) $cycle->base_rent_amount);
+        $lines = $hasBase ? $stage1['lines'] : [];
+        $sourceLines = $hasBase ? $stage1['sourceLines'] : [];
         $lineNumber = count($lines) + 1;
 
         // 2. Excess Kilometers
@@ -2914,6 +2930,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('excess_km_amount'),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2932,132 +2949,37 @@ final class TwoStageInvoicingService
         }
 
         // 3. Overtime Charges (Normal, Double, Triple)
-        if ($this->math->compare((string) $cycle->overtime_amount, '0.000000') > 0) {
-            $normalOtRate = (string) ($terms['normal_ot_rate'] ?? '0.000000');
-            $doubleOtRate = (string) ($terms['double_ot_rate'] ?? '0.000000');
-            $tripleOtRate = (string) ($terms['triple_ot_rate'] ?? '0.000000');
-
-            $totNormalMin = (int) $cycle->charts->sum('normal_ot_minutes');
-            $totDoubleMin = (int) $cycle->charts->sum('double_ot_minutes');
-            $totTripleMin = (int) $cycle->charts->sum('triple_ot_minutes');
-
-            $normalHours = $this->math->div((string) $totNormalMin, '60', 6);
-            $doubleHours = $this->math->div((string) $totDoubleMin, '60', 6);
-            $tripleHours = $this->math->div((string) $totTripleMin, '60', 6);
-
-            $normalAmt = OvertimeCalculator::price($this->math, $totNormalMin, $normalOtRate);
-            $doubleAmt = OvertimeCalculator::price($this->math, $totDoubleMin, $doubleOtRate);
-            $tripleAmt = OvertimeCalculator::price($this->math, $totTripleMin, $tripleOtRate);
-            $itemizedOtSum = $this->math->add($this->math->add($normalAmt, $doubleAmt, 6), $tripleAmt, 6);
-
-            if ($this->math->compare($normalAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: "Driver Overtime · Normal (1.5x) · {$normalHours} hrs @ {$normalOtRate}/hr",
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $normalAmt,
-                    lineType: InvoiceLineType::Charge,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $normalAmt,
-                    sourceLineTotal: $normalAmt,
-                    invoicedLineTotal: $normalAmt,
-                );
-                $lineNumber++;
+        foreach ($overtime ?? $this->cycleOvertimeCharges($cycle, $terms) as $key => $charge) {
+            $amount = $charge['amount'];
+            if (! $this->math->isPositive($amount)) {
+                continue;
             }
 
-            if ($this->math->compare($doubleAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: "Driver Overtime · Double (2.0x) · {$doubleHours} hrs @ {$doubleOtRate}/hr",
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $doubleAmt,
-                    lineType: InvoiceLineType::Charge,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $doubleAmt,
-                    sourceLineTotal: $doubleAmt,
-                    invoicedLineTotal: $doubleAmt,
-                );
-                $lineNumber++;
-            }
-
-            if ($this->math->compare($tripleAmt, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: "Driver Overtime · Triple (3.0x) · {$tripleHours} hrs @ {$tripleOtRate}/hr",
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $tripleAmt,
-                    lineType: InvoiceLineType::Charge,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $tripleAmt,
-                    sourceLineTotal: $tripleAmt,
-                    invoicedLineTotal: $tripleAmt,
-                );
-                $lineNumber++;
-            }
-
-            $otRemainder = $this->math->sub((string) $cycle->overtime_amount, $itemizedOtSum, 6);
-            if ($this->math->compare($otRemainder, '0.000000') > 0) {
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: 'Driver Overtime Service Charges',
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $otRemainder,
-                    lineType: InvoiceLineType::Charge,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $otRemainder,
-                    sourceLineTotal: $otRemainder,
-                    invoicedLineTotal: $otRemainder,
-                );
-                $lineNumber++;
-            }
+            $srcLineId = ($sourceId * 1000) + $lineNumber;
+            $lines[] = new InvoiceLineData(
+                lineNumber: $lineNumber,
+                description: $charge['label'],
+                quantity: self::WHOLE_CHARGE,
+                unitPrice: $amount,
+                lineType: InvoiceLineType::Charge,
+                sourceLineType: $sourceType,
+                sourceLineId: $srcLineId,
+                metadata: $review?->metadata($key, $charge['formula']) ?? ['rental_formula' => $charge['formula']],
+            );
+            $sourceLines[] = new InvoiceSourceLineData(
+                tenantId: $context->tenantId,
+                organizationUnitId: $context->organizationUnitId,
+                sourceType: $sourceType,
+                sourceId: $sourceId,
+                sourceLineType: $sourceType,
+                sourceLineId: $srcLineId,
+                sourceQuantity: self::WHOLE_CHARGE,
+                invoicedQuantity: self::WHOLE_CHARGE,
+                sourceUnitPrice: $amount,
+                sourceLineTotal: $amount,
+                invoicedLineTotal: $amount,
+            );
+            $lineNumber++;
         }
 
         // 4. Night-Out Allowance
@@ -3074,6 +2996,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('night_out_amount'),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -3102,6 +3025,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('tolls_amount'),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -3136,6 +3060,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: $review?->metadata('item:'.$item->id),
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -3456,6 +3381,7 @@ final class TwoStageInvoicingService
             $cycle = BillingCycle::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->with(['customerAgreement.party', 'customerAgreement.vehicle', 'charts.runningChart', 'items'])
+                ->whereNotNull('customer_agreement_id')
                 ->findOrFail($cycleId);
 
             $finalStage = $this->previewFinalStage($context, $cycleId);
@@ -3767,31 +3693,6 @@ final class TwoStageInvoicingService
 
         // Tolls
         $chartIds = $charts->pluck('id')->all();
-        $useIds = $charts->pluck('vehicle_use_id')->filter()->unique()->all();
-        $totalTolls = '0.000000';
-        if (! empty($chartIds) || ! empty($useIds)) {
-            $tollExpenses = RentalExpense::query()
-                ->forTenant($context->tenantId)
-                ->where(function (Builder $q) use ($chartIds, $useIds) {
-                    if (! empty($chartIds)) {
-                        $q->whereIn('running_chart_id', $chartIds);
-                    }
-                    if (! empty($useIds)) {
-                        $q->orWhere(function (Builder $sub) use ($useIds) {
-                            $sub->whereIn('vehicle_use_id', $useIds)->whereNull('running_chart_id');
-                        });
-                    }
-                })
-                ->where('expense_type', RentalExpenseType::Toll)
-                ->whereNotIn('status', [RentalExpenseStatus::Rejected, RentalExpenseStatus::Reversed])
-                ->get();
-
-            foreach ($tollExpenses as $te) {
-                $amt = (string) ($te->gross_amount ?? $te->net_amount ?? '0.000000');
-                $totalTolls = $this->math->add($totalTolls, $amt, 6);
-            }
-        }
-
         // Excess KM
         $excessKm = '0.000000';
         if ($this->math->compare($totalCommercialKm, $freeKmAllowance) > 0) {
@@ -3884,6 +3785,7 @@ final class TwoStageInvoicingService
             ];
         }
 
+        $totalTolls = (string) ($input['tolls_amount'] ?? '0.000000');
         if ($this->math->compare($totalTolls, '0.000000') > 0) {
             $lineItems[] = [
                 'line_type' => 'usage',
@@ -4174,7 +4076,7 @@ final class TwoStageInvoicingService
         ];
     }
 
-    private function financialReviewToken(BillingCycle $cycle, Collection $items): string
+    private function financialReviewToken(BillingCycle $cycle, Collection $items, ?RentalLineReview $review = null): string
     {
         $details = $items->map(fn (BillingCycleItem $item): string => json_encode([
             $item->item_type->value,
@@ -4190,6 +4092,7 @@ final class TwoStageInvoicingService
             $cycle->row_version,
             $cycle->net_subtotal,
             $details,
+            $review?->lines,
         ], JSON_THROW_ON_ERROR));
     }
 

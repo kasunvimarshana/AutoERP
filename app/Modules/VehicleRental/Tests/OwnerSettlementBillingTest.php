@@ -199,27 +199,42 @@ final class OwnerSettlementBillingTest extends TestCase
             $alloc->sequence = 1;
             $alloc->allocation_type = RentalExpenseAllocationType::OwnerDeduction;
             $alloc->target_owner_agreement_id = $ownerAg->id;
-            $alloc->net_amount = '8000.000000';
-            $alloc->total_amount = '8000.000000';
+            $alloc->net_amount = '5000.000000';
+            $alloc->total_amount = '5000.000000';
             $alloc->status = RentalExpenseAllocationStatus::Confirmed;
             $alloc->save();
 
+            $deferred = $alloc->replicate();
+            $deferred->sequence = 2;
+            $deferred->net_amount = '3000.000000';
+            $deferred->total_amount = '3000.000000';
+            $deferred->save();
             $settlementService = app(OwnerSettlementBillingService::class);
-            $bill = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, [
+            $input = [
                 'start_date' => '2026-09-01',
                 'end_date' => '2026-09-30',
                 'wht_rate' => '10.000000',
                 'invoice_date' => '2026-09-30',
+            ];
+            $review = $settlementService->previewOwnerSettlementBill($context, $ownerAg->id, $input);
+            $this->assertSame('37000.000000', $review['financial_breakdown']['net_payable']);
+            $assessed = collect($review['review_lines'])->firstWhere('generated_amount', '50000.000000');
+            $this->assertFalse($assessed['can_exclude']);
+            $deferredLine = collect($review['review_lines'])->firstWhere('generated_amount', '3000.000000');
+            $input['line_choices'] = [['key' => $deferredLine['key'], 'amount' => null, 'reason' => 'Review remaining supplier recovery next month']];
+            $review = $settlementService->previewOwnerSettlementBill($context, $ownerAg->id, $input);
+            $this->assertSame('40000.000000', $review['financial_breakdown']['net_payable']);
+
+            $bill = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, $input + [
+                'expected_version' => $ownerAg->row_version,
+                'preview_token' => $review['preview_token'],
             ]);
-
-            // Gross is 50,000. WHT (10%) = 5,000. Maintenance = 8,000. Total deduction = 13,000.
-            // Net Payable = 37,000.
-            $this->assertEqualsWithDelta(37000.0, (float) $bill->grand_total, 0.01);
-            $this->assertEqualsWithDelta(13000.0, (float) $bill->discount_total, 0.01);
-
-            // Verify allocation was linked to the generated bill
-            $alloc->refresh();
-            $this->assertSame($bill->id, $alloc->invoice_id);
+            $this->assertSame('40000.000000', $bill->grand_total);
+            $this->assertSame('10000.000000', $bill->discount_total);
+            $this->assertSame($bill->id, $alloc->fresh()->invoice_id);
+            $this->assertNull($deferred->fresh()->invoice_id);
+            $this->assertSame(RentalExpenseAllocationStatus::Confirmed, $deferred->fresh()->status);
+            $this->assertSame('3000.000000', $bill->lines()->sole()->metadata['rental_review_decisions'][0]['original']);
         });
     }
 

@@ -18,6 +18,7 @@ import { LoadingState } from '@/shared/components/LoadingState';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { Tabs } from '@/shared/components/Tabs';
+import { isPositiveDecimal } from '@/shared/utils/decimal';
 import { businessDateInputValue, formatBusinessDate } from '@/shared/utils/businessDate';
 import { AgreementKind, type Agreement } from './agreements';
 import {
@@ -35,6 +36,8 @@ import {
     type BillingCyclePreview,
     type EligibleRunningChart,
 } from './agreementApi';
+import { RentalLineReview, rentalLineChanges } from './RentalLineReview';
+import type { RentalLineChoice } from './rentalBillingApi';
 
 interface Props {
     open: boolean;
@@ -100,9 +103,11 @@ export function BillingCycleWizardModal({
 
     // Finalize / Preview State
     const [preview, setPreview] = useState<BillingCyclePreview | null>(null);
+    const [lineChoices, setLineChoices] = useState<Record<string, RentalLineChoice>>({});
+    const [reviewIsCurrent, setReviewIsCurrent] = useState(false);
     const [previewLoading, setPreviewLoading] = useState(false);
     const [finalizeMode, setFinalizeMode] = useState<'supplementary' | 'consolidated'>(
-        () => (initialCycle?.finalization_mode as 'supplementary' | 'consolidated') || 'supplementary'
+        () => initialCycle?.finalization_mode.startsWith('consolidated') ? 'consolidated' : 'supplementary'
     );
     const [finalInvoiceDate, setFinalInvoiceDate] = useState(today);
     const [finalDueDate, setFinalDueDate] = useState('');
@@ -113,9 +118,12 @@ export function BillingCycleWizardModal({
         prevInitialCycleIdRef.current = initialCycle?.id;
         queueMicrotask(() => {
             setCurrentCycle(initialCycle ?? null);
+            setPreview(null);
+            setLineChoices({});
+            setReviewIsCurrent(false);
             if (initialCycle) {
                 setActiveTab('overview');
-                setFinalizeMode((initialCycle.finalization_mode as 'supplementary' | 'consolidated') || 'supplementary');
+                setFinalizeMode(initialCycle.finalization_mode.startsWith('consolidated') ? 'consolidated' : 'supplementary');
                 if (initialCycle.charts) {
                     setSelectedChartIds(new Set(initialCycle.charts.map(c => c.running_chart_id)));
                 }
@@ -230,6 +238,8 @@ export function BillingCycleWizardModal({
         const ids = Array.from(selectedChartIds);
 
         setPreview(null);
+        setLineChoices({});
+        setReviewIsCurrent(false);
         setSubmitting(true);
         setError(null);
         try {
@@ -298,15 +308,25 @@ export function BillingCycleWizardModal({
         }
     }
 
-    async function loadFinalPreview() {
+    async function loadFinalPreview(choices: RentalLineChoice[] = []) {
         if (!currentCycle) return;
         setPreviewLoading(true);
         setError(null);
         try {
-            const data = await previewCycleFinal(currentCycle.id);
+            const data = choices.length
+                ? await previewCycleFinal(currentCycle.id, choices)
+                : await previewCycleFinal(currentCycle.id);
             setPreview(data);
+            setReviewIsCurrent(true);
         } catch (err) {
-            setError(toApiError(err));
+            const failure = toApiError(err);
+            if (failure.status === 409) {
+                setPreview(null);
+                setLineChoices({});
+                setReviewIsCurrent(false);
+                await reloadCycle(currentCycle.id);
+            }
+            setError(failure);
         } finally {
             setPreviewLoading(false);
         }
@@ -314,7 +334,12 @@ export function BillingCycleWizardModal({
 
     async function handleFinalize(e: React.FormEvent) {
         e.preventDefault();
-        if (!currentCycle) return;
+        if (!currentCycle || !preview) return;
+        const choices = rentalLineChanges(preview.review_lines ?? [], lineChoices);
+        if (!reviewIsCurrent) {
+            await loadFinalPreview(choices);
+            return;
+        }
 
         setSubmitting(true);
         setError(null);
@@ -323,14 +348,22 @@ export function BillingCycleWizardModal({
                 finalization_mode: finalizeMode,
                 invoice_date: finalInvoiceDate,
                 due_date: finalDueDate || null,
-                preview_token: preview?.preview_token,
+                preview_token: preview.preview_token,
+                ...(choices.length ? { line_choices: choices } : {}),
             }, currentCycle.row_version);
 
             setCurrentCycle(updated);
             setFeedback(`Cycle finalized successfully in ${finalizeMode === 'supplementary' ? 'Supplementary' : 'Consolidated Revision'} mode.`);
             if (onCycleUpdated) onCycleUpdated(updated);
         } catch (err) {
-            setError(toApiError(err));
+            const failure = toApiError(err);
+            if (failure.status === 409) {
+                setPreview(null);
+                setLineChoices({});
+                setReviewIsCurrent(false);
+                await reloadCycle(currentCycle.id);
+            }
+            setError(failure);
         } finally {
             setSubmitting(false);
         }
@@ -463,8 +496,10 @@ export function BillingCycleWizardModal({
                                 if (tab === 'charts') {
                                     loadCandidates(currentCycle.id);
                                 }
-                                if (tab === 'finalize') {
-                                    loadFinalPreview();
+                                if (tab === 'finalize' && !preview && !isFinalized) {
+                                    setLineChoices({});
+                                    setReviewIsCurrent(false);
+                                    void loadFinalPreview();
                                 }
                             }}
                         />
@@ -914,13 +949,13 @@ export function BillingCycleWizardModal({
                                                         </td>
                                                         {!isFinalized && (
                                                             <td className="px-3 py-2 text-right">
-                                                                <Button
-                                                                    variant="ghost"
-                                                                    onClick={() => handleRemoveItem(item)}
-                                                                    disabled={submitting}
-                                                                >
-                                                                    Delete
-                                                                </Button>
+                                                                {item.description.startsWith('Adjustment [ADJ-') ? (
+                                                                    <span className="text-slate-500">Managed in review</span>
+                                                                ) : (
+                                                                    <Button variant="ghost" onClick={() => handleRemoveItem(item)} disabled={submitting}>
+                                                                        Delete
+                                                                    </Button>
+                                                                )}
                                                             </td>
                                                         )}
                                                     </tr>
@@ -969,146 +1004,54 @@ export function BillingCycleWizardModal({
                                 ) : (
                                     <>
                                         {previewLoading && <LoadingState label="Calculating final invoice amounts..." />}
+                                        {!preview && !previewLoading && (
+                                            <Button type="button" variant="secondary" onClick={() => void loadFinalPreview()}>Review billing lines</Button>
+                                        )}
                                         {preview && (
                                             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-4">
                                                 <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                                                     <h4 className="text-sm font-bold text-slate-900">Final Financial Breakdown Preview</h4>
-                                                    <div className="flex gap-2">
-                                                        <Button
-                                                            variant="secondary"
-                                                            onClick={() => window.open(getBillingCycleExportUrl(currentCycle.id, 'pdf'), '_blank')}
-                                                        >
-                                                            Preview PDF
-                                                        </Button>
-                                                    </div>
-                                                </div>
-
-                                                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                                                    <div>
-                                                        <span className="text-xs text-slate-500 font-semibold">Base Rent</span>
-                                                        <div className="font-semibold text-slate-800"><MoneyDisplay value={preview.base_rent_amount} currency={cur} /></div>
-                                                    </div>
-                                                    <div>
-                                                        <span className="text-xs text-slate-500 font-semibold">Excess KM & OT</span>
-                                                        <div className="font-semibold text-slate-800">
-                                                            <MoneyDisplay value={preview.excess_km_amount} currency={cur} />
-                                                        </div>
-                                                    </div>
-                                                    <div>
-                                                        <span className="text-xs text-slate-500 font-semibold">Additions</span>
-                                                        <div className="font-semibold text-emerald-700">+<MoneyDisplay value={preview.additions_amount} currency={cur} /></div>
-                                                    </div>
-                                                    <div>
-                                                        <span className="text-xs text-slate-500 font-semibold">Deductions</span>
-                                                        <div className="font-semibold text-rose-700">-<MoneyDisplay value={preview.deductions_amount} currency={cur} /></div>
-                                                    </div>
                                                 </div>
 
                                                 <div className="pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-3">
                                                     <div>
-                                                        <span className="text-xs text-slate-500 font-semibold">Consolidated Net Total</span>
-                                                        <div className="text-lg font-bold text-slate-900"><MoneyDisplay value={preview.total_billed_amount} currency={cur} /></div>
-                                                        <span className="block text-[11px] text-slate-500">Formula: Base Rent + Excess KM/OT + Additions − Deductions</span>
+                                                        <span className="text-xs text-slate-500 font-semibold">{reviewIsCurrent ? 'Reviewed subtotal before tax' : 'Subtotal from last review'}</span>
+                                                        <div className="text-lg font-bold text-slate-900"><MoneyDisplay value={preview.net_subtotal} currency={cur} /></div>
+                                                        <span className="block text-[11px] text-slate-500">Included charges less included deductions</span>
                                                     </div>
-                                                    <div>
-                                                        <span className="text-xs text-slate-500 font-semibold">Stage 1 Invoiced</span>
-                                                        <div className="text-lg font-semibold text-slate-600">
-                                                            <MoneyDisplay value={preview.initial_invoice?.grand_total ?? '0.000000'} currency={cur} />
-                                                        </div>
-                                                        <span className="block text-[11px] text-slate-500">Advance base rent invoice previously issued</span>
-                                                    </div>
-                                                    <div>
-                                                        <span className="text-xs text-slate-500 font-semibold">Delta to Settle</span>
-                                                        <div className="text-lg font-bold text-blue-700"><MoneyDisplay value={preview.gross_delta_amount} currency={cur} /></div>
-                                                        <span className="block text-[11px] text-blue-600 font-medium">Calculation: Consolidated Net Total − Stage 1 Invoiced</span>
-                                                    </div>
+                                                    {preview.initial_invoice && (
+                                                        <>
+                                                            <div>
+                                                                <span className="text-xs text-slate-500 font-semibold">Stage 1 Invoiced</span>
+                                                                <div className="text-lg font-semibold text-slate-600">
+                                                                    <MoneyDisplay value={preview.initial_invoice.grand_total} currency={cur} />
+                                                                </div>
+                                                                {isPositiveDecimal(preview.initial_invoice.paid_total) && (
+                                                                    <div className="text-xs text-slate-600">Paid <MoneyDisplay value={preview.initial_invoice.paid_total} currency={cur} /></div>
+                                                                )}
+                                                            </div>
+                                                            <div>
+                                                                <span className="text-xs text-slate-500 font-semibold">Delta to Settle</span>
+                                                                <div className="text-lg font-bold text-blue-700"><MoneyDisplay value={preview.gross_delta_amount} currency={cur} /></div>
+                                                                <span className="block text-[11px] text-blue-600">Reviewed subtotal less previously billed base rent, before tax</span>
+                                                            </div>
+                                                        </>
+                                                    )}
                                                 </div>
 
-                                                {/* Fleet Vehicle Attribution Breakdown */}
-                                                {preview.vehicle_attributions && preview.vehicle_attributions.length > 0 && (
-                                                    <div className="space-y-2 pt-2 border-t border-slate-200">
-                                                        <span className="text-xs font-bold text-slate-700 uppercase tracking-wider block">
-                                                            Fleet Vehicle Attributions ({preview.vehicle_attributions.length} Vehicles)
-                                                        </span>
-                                                        <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-                                                            <table className="w-full text-left text-xs">
-                                                                <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
-                                                                    <tr>
-                                                                        <th className="px-3 py-1.5">Vehicle</th>
-                                                                        <th className="px-3 py-1.5">Role</th>
-                                                                        <th className="px-3 py-1.5 text-center">Days</th>
-                                                                        <th className="px-3 py-1.5 text-right">KM</th>
-                                                                        <th className="px-3 py-1.5 text-right">Norm OT</th>
-                                                                        <th className="px-3 py-1.5 text-right">Attributed Total</th>
-                                                                    </tr>
-                                                                </thead>
-                                                                <tbody className="divide-y divide-slate-100">
-                                                                    {preview.vehicle_attributions.map(va => (
-                                                                        <tr key={va.vehicle_id}>
-                                                                            <td className="px-3 py-1.5 font-bold text-slate-900">{va.vehicle_label}</td>
-                                                                            <td className="px-3 py-1.5">
-                                                                                {va.is_replacement ? (
-                                                                                    <span className="text-amber-700 font-semibold">Replacement</span>
-                                                                                ) : (
-                                                                                    <span className="text-slate-600">Primary</span>
-                                                                                )}
-                                                                            </td>
-                                                                            <td className="px-3 py-1.5 text-center">{va.custody_days}</td>
-                                                                            <td className="px-3 py-1.5 text-right">{va.total_km}</td>
-                                                                            <td className="px-3 py-1.5 text-right">{va.normal_ot_hours} h</td>
-                                                                            <td className="px-3 py-1.5 text-right font-bold text-slate-900">
-                                                                                <MoneyDisplay value={va.subtotal} currency={cur} />
-                                                                            </td>
-                                                                        </tr>
-                                                                    ))}
-                                                                </tbody>
-                                                            </table>
-                                                        </div>
-                                                    </div>
-                                                )}
-
-                                                {/* Driver Attribution Breakdown */}
-                                                {preview.driver_attributions && preview.driver_attributions.length > 0 && (
-                                                    <div className="space-y-2 pt-2 border-t border-slate-200">
-                                                        <span className="text-xs font-bold text-slate-700 uppercase tracking-wider block">
-                                                            Driver Overtime Attributions ({preview.driver_attributions.length} Drivers)
-                                                        </span>
-                                                        <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-                                                            <table className="w-full text-left text-xs">
-                                                                <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
-                                                                    <tr>
-                                                                        <th className="px-3 py-1.5">Driver</th>
-                                                                        <th className="px-3 py-1.5 text-center">Trips</th>
-                                                                        <th className="px-3 py-1.5 text-right">Norm OT (h)</th>
-                                                                        <th className="px-3 py-1.5 text-right">Dbl OT (h)</th>
-                                                                        <th className="px-3 py-1.5 text-right">Trpl OT (h)</th>
-                                                                        <th className="px-3 py-1.5 text-right">Night Outs</th>
-                                                                        <th className="px-3 py-1.5 text-right">Driver Total</th>
-                                                                    </tr>
-                                                                </thead>
-                                                                <tbody className="divide-y divide-slate-100">
-                                                                    {preview.driver_attributions.map((da, idx) => (
-                                                                        <tr key={idx}>
-                                                                            <td className="px-3 py-1.5 font-bold text-slate-900">{da.driver_name}</td>
-                                                                            <td className="px-3 py-1.5 text-center">{da.charts_count}</td>
-                                                                            <td className="px-3 py-1.5 text-right">{da.normal_ot_hours}</td>
-                                                                            <td className="px-3 py-1.5 text-right">{da.double_ot_hours}</td>
-                                                                            <td className="px-3 py-1.5 text-right">{da.triple_ot_hours ?? '0.000'}</td>
-                                                                            <td className="px-3 py-1.5 text-right">{da.night_outs}</td>
-                                                                            <td className="px-3 py-1.5 text-right font-bold text-slate-900">
-                                                                                <MoneyDisplay value={da.total_earnings} currency={cur} />
-                                                                            </td>
-                                                                        </tr>
-                                                                    ))}
-                                                                </tbody>
-                                                            </table>
-                                                        </div>
-                                                    </div>
-                                                )}
                                             </div>
                                         )}
 
                                         <form onSubmit={handleFinalize} className="space-y-4">
+                                            {preview && (
+                                                <RentalLineReview
+                                                    lines={preview.review_lines ?? []}
+                                                    choices={lineChoices}
+                                                    onChange={choices => { setLineChoices(choices); setReviewIsCurrent(false); }}
+                                                    currency={cur}
+                                                    disabled={submitting || previewLoading}
+                                                />
+                                            )}
                                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                                                 <Select
                                                     label="Finalization Strategy"
@@ -1147,8 +1090,8 @@ export function BillingCycleWizardModal({
                                                 <Button type="button" variant="secondary" onClick={onClose} disabled={submitting}>
                                                     Cancel
                                                 </Button>
-                                                <Button type="submit" variant="primary" loading={submitting}>
-                                                    Finalize Cycle & Issue Invoices
+                                                <Button type="submit" variant="primary" loading={submitting || previewLoading} disabled={!preview}>
+                                                    {reviewIsCurrent ? 'Finalize Cycle & Issue Document' : 'Review selected items'}
                                                 </Button>
                                             </div>
                                         </form>
