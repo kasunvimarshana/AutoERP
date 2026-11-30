@@ -374,8 +374,7 @@ final class VehicleDriverReassignmentService
             $reassignment->user_id = $context->actorId;
             $reassignment->save();
 
-            $currentUse->row_version += 1;
-            $currentUse->save();
+            $this->vehicleUses->advanceRevision($currentUse, $context, VehicleUseAction::ReassignDriver, $reason);
 
             return $reassignment->load(['previousDriver', 'newDriver', 'vehicleUse']);
         });

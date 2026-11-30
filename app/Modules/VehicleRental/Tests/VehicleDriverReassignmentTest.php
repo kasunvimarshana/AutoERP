@@ -19,6 +19,7 @@ use Modules\Core\Tenancy\TenantFeature;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\ReassignmentType;
+use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Enums\VehicleUseStatus;
 use Modules\VehicleRental\Models\AgreementAdjustment;
@@ -369,6 +370,26 @@ final class VehicleDriverReassignmentTest extends TestCase
             $chart2->refresh();
             $this->assertSame($driver2Id, (int) $chart2->driver_employee_id);
             $this->assertSame('Replacement Driver', $chart2->driver_name_snapshot);
+
+            $previousVersion = $use->row_version;
+            $use->refresh();
+            $this->assertSame($previousVersion + 1, $use->row_version);
+
+            $newChart = $charts->create($context, $use->id, $use->row_version, [
+                'reference' => 'RC-USE-03',
+                'starts_at' => '2026-09-20T08:00:00+00:00',
+                'ends_at' => '2026-09-20T18:00:00+00:00',
+            ]);
+            $this->assertSame($use->row_version, $newChart->vehicle_use_version);
+            $this->assertSame($previousVersion, $chart2->vehicle_use_version);
+            $finalizedChart = $charts->change($context, $chart2->id, $chart2->row_version, RunningChartAction::Finalize);
+            $this->assertSame($use->row_version, $finalizedChart->vehicle_use_version);
+
+            $revision = $use->history()->where('row_version', $use->row_version)->firstOrFail();
+            $this->assertSame(VehicleUseAction::ReassignDriver->value, $revision->action);
+            $this->assertSame($context->actorId, (int) $revision->actor_id);
+            $this->assertSame($reassignment->reason, $revision->reason);
+            $this->assertSame($use->attributesToArray(), $revision->snapshot);
         });
     }
 

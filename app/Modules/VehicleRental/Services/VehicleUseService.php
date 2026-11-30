@@ -335,12 +335,18 @@ final class VehicleUseService
             } else {
                 throw ValidationException::withMessages(['status' => ['This action is invalid for the current vehicle-use state.']]);
             }
-            $record->row_version++;
-            $record->save();
-            $this->record($record, $context, $action, $data['reason']);
+            $this->advanceRevision($record, $context, $action, $data['reason']);
 
             return $record->load(OperationalFields::USE_RELATIONS);
         });
+    }
+
+    /** The caller must lock the vehicle use and check its version within the transaction. */
+    public function advanceRevision(VehicleUse $record, AgreementContext $context, VehicleUseAction $action, string $reason): void
+    {
+        $record->row_version++;
+        $record->save();
+        $this->record($record, $context, $action, $reason);
     }
 
     public function replace(AgreementContext $context, int $id, int $expectedVersion, array $input): VehicleUse

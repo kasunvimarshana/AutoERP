@@ -18,4 +18,5 @@ enum VehicleUseAction: string
     case Handover = 'handover';
     case ReturnVehicle = 'return';
     case Cancel = 'cancel';
+    case ReassignDriver = 'reassign_driver';
 }
