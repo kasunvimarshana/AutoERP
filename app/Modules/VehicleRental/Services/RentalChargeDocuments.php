@@ -12,7 +12,6 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
-use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
@@ -63,6 +62,8 @@ final class RentalChargeDocuments
         private readonly DecimalMath $math,
         private readonly RentalCalendar $calendar,
         private readonly OwnerSettlementBillingService $ownerSettlements,
+        private readonly RentalInvoiceQuery $rentalInvoices,
+        private readonly RentalAuthorization $authorization,
     ) {}
 
     public function issue(AgreementKind $kind, AgreementContext $context, Agreement $agreement, RentalCharge $charge, string $sourceType, string $description, array $data): Invoice
@@ -134,7 +135,7 @@ final class RentalChargeDocuments
         $direction = $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound;
         $partyType = $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value;
         $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
-        $sourceType = 'vehicle_rental_agreement_adjustment';
+        $sourceType = RentalInvoiceQuery::ADJUSTMENT;
 
         $targetInvoiceId = isset($data['target_invoice_id']) && is_numeric($data['target_invoice_id'])
             ? (int) $data['target_invoice_id']
@@ -142,27 +143,22 @@ final class RentalChargeDocuments
 
         $targetInvoice = null;
         if ($targetInvoiceId !== null) {
-            $targetInvoice = Invoice::query()
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
-                ->where('direction', $direction)
-                ->where('party_type', $partyType)
-                ->where('party_id', $partyId)
-                ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
+            if (! $isCredit) {
+                throw ValidationException::withMessages(['target_invoice_id' => ['Only a credit note can be applied to an existing document.']]);
+            }
+            $this->authorization->assertInvoicePosting($context);
+            $targetInvoice = $this->rentalInvoices->forAgreement($context, $agreement)
                 ->where('invoice_type', '!=', InvoiceType::Credit)
-                ->whereHas('sources', fn (Builder $source) => $source->where(function (Builder $matching) use ($agreement, $customer): void {
-                    $matching->where('source_document_number', $agreement->reference);
-                    if (! $customer) {
-                        $matching->orWhere(fn (Builder $owner) => $owner
-                            ->where('source_type', OwnerSettlementBillingService::SOURCE_TYPE)
-                            ->where('source_id', $agreement->id));
-                    }
-                }))
+                ->where('currency_id', $agreement->currency_id)
+                ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
+                ->where('balance_due', '>', 0)
                 ->lockForUpdate()
                 ->find($targetInvoiceId);
-
             if ($targetInvoice === null) {
-                throw ValidationException::withMessages(['target_invoice_id' => ['Select an open posted document for this agreement and party.']]);
+                throw ValidationException::withMessages(['target_invoice_id' => ['Select an open posted document in this agreement currency.']]);
+            }
+            if ($data['invoice_date'] < $targetInvoice->invoice_date->toDateString()) {
+                throw ValidationException::withMessages(['invoice_date' => ['The credit note date cannot precede the applied invoice date.']]);
             }
         }
 

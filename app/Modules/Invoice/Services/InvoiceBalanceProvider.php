@@ -18,7 +18,10 @@ use Modules\Invoice\Contracts\InvoiceBalanceProviderInterface;
 use Modules\Invoice\DTOs\BalanceResultData;
 use Modules\Invoice\DTOs\InvoiceBalanceResult;
 use Modules\Invoice\Enums\InvoiceBalanceStatus;
+use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoicePartyType;
 use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\ReferenceData\Models\CurrencyModel;
 use Modules\Tenant\Models\TenantModel;
@@ -297,11 +300,12 @@ final class InvoiceBalanceProvider implements InvoiceBalanceProviderInterface
         ?int $currencyId,
     ): array {
         $invoiceQuery = Invoice::query()
-            ->join('invoice_balances', 'invoice_balances.invoice_id', '=', 'invoices.id')
             ->where('invoices.tenant_id', $tenantId)
             ->where('invoices.party_type', $partyType)
             ->where('invoices.party_id', $partyId)
-            ->where('invoice_balances.remaining_amount', '>', '0')
+            ->where('invoices.direction', $partyType === InvoicePartyType::Customer->value ? InvoiceDirection::Outbound : InvoiceDirection::Inbound)
+            ->where('invoices.invoice_type', '!=', InvoiceType::Credit)
+            ->whereRelation('balance', 'remaining_amount', '>', '0')
             ->whereIn('invoices.status', [
                 InvoiceStatus::Posted->value,
                 InvoiceStatus::PartiallyPaid->value,
@@ -316,9 +320,8 @@ final class InvoiceBalanceProvider implements InvoiceBalanceProviderInterface
             ? $invoiceQuery->whereNull('invoices.currency_id')
             : $invoiceQuery->where('invoices.currency_id', $currencyId);
 
-        return $invoiceQuery
-            ->pluck('invoices.id')
-            ->map(fn (mixed $invoiceId): BalanceResultData => $this->getBalance((int) $invoiceId))
+        return $invoiceQuery->with('balance')->get()
+            ->map(fn (Invoice $invoice): BalanceResultData => $this->balanceData($invoice))
             ->all();
     }
 
@@ -336,7 +339,8 @@ final class InvoiceBalanceProvider implements InvoiceBalanceProviderInterface
             ->whereKey($invoiceId)
             ->where('tenant_id', $tenantId)
             ->where('party_type', $partyType)
-            ->where('party_id', $partyId);
+            ->where('party_id', $partyId)
+            ->where('direction', $partyType === InvoicePartyType::Customer->value ? InvoiceDirection::Outbound : InvoiceDirection::Inbound);
 
         $organizationUnitId === null
             ? $query->whereNull('organization_unit_id')
@@ -347,6 +351,9 @@ final class InvoiceBalanceProvider implements InvoiceBalanceProviderInterface
         }
 
         $invoice = $query->firstOrFail();
+        if ($invoice->invoice_type === InvoiceType::Credit) {
+            throw new InvalidArgumentException('Credit notes cannot receive payment allocations.');
+        }
         $this->statuses->assertCanSettle($invoice);
 
         return $this->balanceData($invoice);

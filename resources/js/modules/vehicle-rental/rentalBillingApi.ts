@@ -17,11 +17,11 @@ export interface RentalBillingDocument {
     invoice_type: string;
     direction: 'outbound' | 'inbound';
     status: string;
-    balance_status: 'unpaid' | 'partially_paid' | 'paid' | 'overdue' | 'cancelled';
+    balance_status: 'unpaid' | 'partially_paid' | 'paid' | 'overdue' | 'cancelled' | 'unposted' | 'credit_available' | 'credit_applied';
     invoice_date: string | null;
     due_date: string | null;
     currency: {
-        id: number;
+        id: number | null;
         code: string;
         symbol: string;
     };
@@ -147,29 +147,22 @@ export interface RentalBillingDetail extends RentalBillingDocument {
     can_cancel: boolean;
     can_edit: boolean;
     can_record_payment: boolean;
+    can_review_invoice?: boolean;
     can_print: boolean;
 }
 
+export type RentalBillingMoneyMetric = 'total_invoiced' | 'total_collected' | 'total_gross_billed'
+    | 'total_wht_withheld' | 'total_net_paid' | 'total_outstanding' | 'overdue_amount' | 'draft_amount';
+
+export type RentalBillingSummarySide = Partial<Record<RentalBillingMoneyMetric, string | null>> & {
+    overdue_count: number;
+    draft_count?: number;
+    by_currency?: Array<Partial<Record<RentalBillingMoneyMetric, string>> & { currency_code: string | null }>;
+};
+
 export interface RentalBillingSummary {
-    customer_ar: {
-        total_invoiced: string;
-        total_collected: string;
-        total_outstanding: string;
-        overdue_count: number;
-        overdue_amount: string;
-        draft_count?: number;
-        draft_amount?: string;
-    };
-    owner_ap: {
-        total_gross_billed: string;
-        total_wht_withheld: string;
-        total_net_paid: string;
-        total_outstanding: string;
-        overdue_count: number;
-        overdue_amount: string;
-        draft_count?: number;
-        draft_amount?: string;
-    };
+    customer_ar: RentalBillingSummarySide;
+    owner_ap: RentalBillingSummarySide;
 }
 
 export interface RentalBillingQueryParams {

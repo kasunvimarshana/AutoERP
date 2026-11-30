@@ -124,6 +124,7 @@ final class InvoiceCreationService
                     'source_id' => $taxDocument->sourceId,
                     'source_number' => $taxDocument->sourceNumber,
                     'source_date' => $taxDocument->sourceDate,
+                    'reduces_tax' => $taxDocument->reducesTax,
                     'line_ids' => $invoice->lines->mapWithKeys(
                         static fn ($line): array => [(int) $line->line_number => (int) $line->getKey()],
                     )->all(),

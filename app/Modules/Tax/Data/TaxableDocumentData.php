@@ -30,5 +30,6 @@ final readonly class TaxableDocumentData
         public ?string $partyType,
         public ?int $partyId,
         public array $lines,
+        public bool $reducesTax = false,
     ) {}
 }

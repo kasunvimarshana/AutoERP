@@ -99,7 +99,7 @@ describe('SupplierBillsPage', () => {
 
         await waitFor(() => {
             expect(screen.getByText('Vehicle Owner & Supplier Bills (AP)')).toBeInTheDocument();
-            expect(screen.getByText('Accounts Payable')).toBeInTheDocument();
+            expect(screen.getByText('Review owner bills, recorded withholding, and disbursements.')).toBeInTheDocument();
             expect(screen.getByText('BILL-DRAFT-002')).toBeInTheDocument();
             expect(screen.getByText('Nimal Jayawardena')).toBeInTheDocument();
             expect(screen.getByText('WP-CAR-9999')).toBeInTheDocument();

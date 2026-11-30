@@ -71,6 +71,7 @@ final class TaxDocumentIntegrationService
             'source_id' => $document->sourceId,
             'source_number' => $document->sourceNumber,
             'source_date' => $document->sourceDate,
+            'reduces_tax' => $document->reducesTax,
             'line_ids' => $lineIds,
         ]);
     }

@@ -15,6 +15,7 @@ namespace Modules\Invoice\Services\Tax;
 use BackedEnum;
 use Modules\Invoice\Constants\InvoiceFinanceSource;
 use Modules\Invoice\Constants\InvoiceTaxMetadata;
+use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Tax\Data\TaxableDocumentData;
 use Modules\Tax\Data\TaxableDocumentLineData;
@@ -58,6 +59,7 @@ final class InvoiceTaxDocumentMapper
             partyType: $partyType,
             partyId: $invoice->party_id === null ? null : (int) $invoice->party_id,
             lines: $lines,
+            reducesTax: $invoice->invoice_type === InvoiceType::Credit,
         );
     }
 }

@@ -20,7 +20,11 @@ import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { formatBusinessDate, businessDateInputValue } from '@/shared/utils/businessDate';
 import { useApi } from '@/shared/hooks/useApi';
-import { listUsablePaymentMethods } from '@/modules/payment/paymentApi';
+import { compareDecimalStrings, isPositiveDecimal } from '@/shared/utils/decimal';
+import { formatMoney } from '@/shared/utils/formatMoney';
+import { listUsableRefundPaymentMethods } from '@/modules/payment/paymentApi';
+import { lineIsValid, linePayload, paymentMethodKind } from '@/modules/payment/paymentLineInput';
+import { PaymentMethodFields } from '@/modules/payment/components/PaymentMethodFields';
 import {
     AgreementKind,
     AgreementStatus,
@@ -96,15 +100,20 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const [refundMethodId, setRefundMethodId] = useState('');
     const [refundDate, setRefundDate] = useState(businessDateInputValue);
     const [refundReference, setRefundReference] = useState('');
+    const [refundRate, setRefundRate] = useState('');
+    const [refundMetadata, setRefundMetadata] = useState<Record<string, string>>({});
     const [refundReason, setRefundReason] = useState('');
     const [refundSubmitting, setRefundSubmitting] = useState(false);
 
+    const refundDirection = kind === AgreementKind.Customer ? 'outbound' : 'inbound';
     const methodsApi = useApi(
-        signal => listUsablePaymentMethods({ per_page: 100 }, signal),
-        [],
+        signal => listUsableRefundPaymentMethods({ per_page: 100, direction: refundDirection }, signal),
+        [refundDirection],
         showRefundModal,
     );
     const paymentMethods = useMemo(() => methodsApi.data?.data ?? [], [methodsApi.data?.data]);
+    const refundMethod = paymentMethods.find(method => String(method.id) === refundMethodId);
+    const refundLine = { key: 1, paymentMethodId: refundMethodId, amount: refundAmount, reference: refundReference, metadata: refundMetadata };
 
     useEffect(() => {
         if (showRefundModal && !refundMethodId && paymentMethods.length > 0) {
@@ -186,7 +195,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
 
     async function handleAllocateDeposit(e: React.FormEvent) {
         e.preventDefault();
-        if (!selectedDepositPaymentId || !selectedTargetInvoiceId || !depositAllocateAmount) return;
+        const deposit = summary?.deposit?.payments?.find(payment => payment.id === selectedDepositPaymentId);
+        if (!deposit || !selectedTargetInvoiceId || !depositAllocateAmount) return;
 
         setDepositSubmitting(true);
         setError(null);
@@ -194,7 +204,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
 
         try {
             await allocateDeposit(agreement.id, {
-                payment_id: selectedDepositPaymentId,
+                payment_id: deposit.id,
+                expected_version: deposit.row_version,
                 invoice_id: selectedTargetInvoiceId,
                 amount: depositAllocateAmount,
             });
@@ -216,31 +227,35 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
         e.preventDefault();
         if (!refundTarget || !refundAmount || !refundReason.trim() || refundSubmitting) return;
 
-        const parsedAmount = Number(refundAmount);
-        const maxUnapplied = Number(refundTarget.unapplied_amount);
-        if (isNaN(parsedAmount) || parsedAmount <= 0) {
+        if (!isPositiveDecimal(refundAmount)) {
             setError(toApiError(new Error('Refund amount must be greater than zero.')));
             return;
         }
-        if (parsedAmount > maxUnapplied) {
-            setError(toApiError(new Error(`Refund amount cannot exceed available unapplied amount of ${maxUnapplied.toFixed(2)}.`)));
+        if (compareDecimalStrings(refundAmount, refundTarget.unapplied_amount) > 0) {
+            setError(toApiError(new Error(`Refund amount cannot exceed ${formatMoney(refundTarget.unapplied_amount, refundTarget.currency_code ?? agreement.currency.code)}.`)));
             return;
         }
 
-        const methodId = Number(refundMethodId || paymentMethods[0]?.id);
-        if (!methodId) {
-            setError(toApiError(new Error('A valid disbursement payment method must be selected.')));
+        if (!refundMethod || !lineIsValid(refundLine, refundMethod, '', refundDirection) || !isPositiveDecimal(refundRate)) {
+            setError(toApiError(new Error('Enter the refund exchange rate and complete the required payment method details.')));
             return;
         }
 
+        const methodPayload = linePayload(refundLine, refundMethod, refundDirection);
         setRefundSubmitting(true);
+        setError(null);
         try {
             await refundAgreementPayment(kind, agreement.id, refundTarget.id, {
                 amount: refundAmount,
-                payment_method_id: methodId,
+                payment_method_id: refundMethod.id,
                 refund_date: refundDate,
+                exchange_rate: refundRate,
                 reason: refundReason.trim(),
-                reference_number: refundReference.trim() || undefined,
+                reference_number: methodPayload.reference_number,
+                external_bank_name: methodPayload.external_bank_name,
+                external_bank_branch: methodPayload.external_bank_branch,
+                instrument_number: methodPayload.instrument_number,
+                instrument_date: methodPayload.instrument_date,
                 expected_version: refundTarget.row_version,
             });
             setFeedback(`Refund for ${refundTarget.payment_number} processed successfully.`);
@@ -263,6 +278,13 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
 
     const cur = summary?.agreement.currency.code ?? agreement.currency.code;
     const isCustomer = kind === AgreementKind.Customer;
+    const permissions = summary?.payment_capabilities;
+    const canRecordPayment = permissions?.record && permissions.allocate;
+    const openDocuments = (summary?.documents ?? []).filter(document => document.invoice_type !== 'credit'
+        && ['posted', 'partially_paid'].includes(document.status) && isPositiveDecimal(document.balance_due)
+        && (document.currency_id === undefined || document.currency_id === agreement.currency.id));
+    const openDeposits = (summary?.deposit?.payments ?? []).filter(payment => isPositiveDecimal(payment.unapplied_amount)
+        && (payment.posting_status === 'posted' || permissions?.post_deposit));
 
     return (
         <div className="space-y-6" aria-label="Agreement financial summary">
@@ -360,19 +382,16 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                     <div className="flex items-center justify-between">
                         <h3 className="text-base font-semibold text-slate-900">Linked Financial Documents</h3>
                         <div className="flex items-center gap-2">
-                            {isCustomer && canManageAdjustments && agreement.status === AgreementStatus.Active && summary?.deposit && Number(summary.deposit.net_receipts) > 0 && (
+                            {isCustomer && permissions?.allocate && openDeposits.length > 0 && openDocuments.length > 0 && (
                                 <Button
                                     variant="secondary"
                                     onClick={() => {
-                                        const unappliedPayments = (summary?.deposit?.payments || []).filter(p => Number(p.unapplied_amount) > 0);
-                                        const outstandingInvs = (summary?.documents || []).filter(d => d.invoice_type !== 'credit' && Number(d.balance_due) > 0);
-                                        if (unappliedPayments.length > 0) {
-                                            setSelectedDepositPaymentId(unappliedPayments[0].id);
-                                        }
-                                        if (outstandingInvs.length > 0) {
-                                            setSelectedTargetInvoiceId(outstandingInvs[0].id);
-                                            setDepositAllocateAmount(outstandingInvs[0].balance_due);
-                                        }
+                                        const [deposit] = openDeposits;
+                                        const [invoice] = openDocuments;
+                                        setSelectedDepositPaymentId(deposit.id);
+                                        setSelectedTargetInvoiceId(invoice.id);
+                                        setDepositAllocateAmount(compareDecimalStrings(deposit.unapplied_amount, invoice.balance_due) < 0
+                                            ? deposit.unapplied_amount : invoice.balance_due);
                                         setShowDepositAllocateDialog(true);
                                     }}
                                 >
@@ -387,7 +406,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     Generate Owner Settlement Bill
                                 </Button>
                             )}
-                            {canManageAdjustments && agreement.status === AgreementStatus.Active && (
+                            {canRecordPayment && agreement.status === AgreementStatus.Active && (
                                 <Button
                                     variant="primary"
                                     onClick={() => {
@@ -433,9 +452,9 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     onChange={e => setSelectedDepositPaymentId(e.target.value ? Number(e.target.value) : null)}
                                     options={[
                                         { value: '', label: 'Select Deposit Payment...' },
-                                        ...((summary?.deposit?.payments || []).filter(p => Number(p.unapplied_amount) > 0).map(p => ({
+                                        ...(openDeposits.map(p => ({
                                             value: String(p.id),
-                                            label: `${p.payment_number} · Available: ${cur} ${Number(p.unapplied_amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
+                                            label: `${p.payment_number} · Available ${formatMoney(p.unapplied_amount, cur)}`,
                                         }))),
                                     ]}
                                     required
@@ -456,7 +475,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     }}
                                     options={[
                                         { value: '', label: 'Select Outstanding Invoice...' },
-                                        ...((summary?.documents || []).filter(d => d.invoice_type !== 'credit' && Number(d.balance_due) > 0).map(inv => ({
+                                        ...(openDocuments.map(inv => ({
                                             value: String(inv.id),
                                             label: `${inv.invoice_number} (${formatBusinessDate(inv.invoice_date)}) · Balance: ${cur} ${Number(inv.balance_due).toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
                                         }))),
@@ -626,16 +645,16 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                         <td className="px-4 py-3 text-slate-600">{doc.due_date ? formatBusinessDate(doc.due_date) : '—'}</td>
                                         <td className="px-4 py-3"><StatusBadge status={doc.status} /></td>
                                         <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                            <MoneyDisplay value={doc.grand_total} currency={cur} />
+                                            <MoneyDisplay value={doc.grand_total} currency={doc.currency_code ?? cur} />
                                         </td>
                                         <td className="px-4 py-3 text-right text-emerald-700">
-                                            <MoneyDisplay value={doc.paid_total} currency={cur} />
+                                            <MoneyDisplay value={doc.paid_total} currency={doc.currency_code ?? cur} />
                                         </td>
                                         <td className="px-4 py-3 text-right font-semibold text-rose-700">
-                                            <MoneyDisplay value={doc.balance_due} currency={cur} />
+                                            <MoneyDisplay value={doc.balance_due} currency={doc.currency_code ?? cur} />
                                         </td>
                                         <td className="px-4 py-3 text-right">
-                                            {doc.invoice_type !== 'credit' && Number(doc.balance_due) > 0 && canManageAdjustments && agreement.status === AgreementStatus.Active && (
+                                            {canRecordPayment && openDocuments.some(document => document.id === doc.id) && (
                                                 <Button
                                                     variant="secondary"
                                                     onClick={() => {
@@ -663,7 +682,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                     </div>
 
                     {/* Recorded Payments & Receipts Section */}
-                    <div className="space-y-3">
+                    {permissions?.view && <div className="space-y-3">
                         <div className="flex items-center justify-between">
                             <div>
                                 <h3 className="text-base font-semibold text-slate-900">
@@ -673,7 +692,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     Audit trail of customer payment receipts, advances, owner disbursements, and receipt vouchers linked to this agreement.
                                 </p>
                             </div>
-                            {canManageAdjustments && agreement.status === AgreementStatus.Active && (
+                            {canRecordPayment && agreement.status === AgreementStatus.Active && (
                                 <Button
                                     variant="secondary"
                                     onClick={() => {
@@ -754,9 +773,9 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                             </td>
                                             <td className="px-4 py-3 text-right">
                                                 <div className="flex justify-end gap-1.5">
-                                                    {Number(p.unapplied_amount) > 0 && canManageAdjustments && (
+                                                    {isPositiveDecimal(p.unapplied_amount) && p.posting_status === 'posted' && p.payment_type !== 'refund' && (
                                                         <>
-                                                            {agreement.status === AgreementStatus.Active && (
+                                                            {permissions.allocate && (
                                                                 <Button
                                                                     variant="secondary"
                                                                     onClick={() => {
@@ -768,7 +787,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                                     Allocate
                                                                 </Button>
                                                             )}
-                                                            {p.posting_status === 'posted' && p.payment_type !== 'refund' && (
+                                                            {permissions.refund && (
                                                                 <Button
                                                                     variant="secondary"
                                                                     onClick={() => {
@@ -776,6 +795,10 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                                         setRefundAmount(p.unapplied_amount);
                                                                         setRefundReason('');
                                                                         setRefundReference('');
+                                                                        setRefundRate(p.exchange_rate ?? '1.000000');
+                                                                        setRefundDate(businessDateInputValue());
+                                                                        setRefundMetadata({});
+                                                                        setError(null);
                                                                         setRefundMethodId(paymentMethods[0]?.id ? String(paymentMethods[0].id) : '');
                                                                         setShowRefundModal(true);
                                                                     }}
@@ -793,7 +816,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                     >
                                                         Receipt
                                                     </Button>
-                                                    {p.posting_status === 'posted' && p.document_status !== 'voided' && canManageAdjustments && (
+                                                    {p.posting_status === 'posted' && permissions.reverse && (
                                                         <Button
                                                             variant="ghost"
                                                             onClick={() => setReversalTarget(p)}
@@ -816,7 +839,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 </tbody>
                             </table>
                         </div>
-                    </div>
+                    </div>}
 
                     {/* Expense Allocations Section */}
                     {summary.allocations.length > 0 && (
@@ -1101,6 +1124,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                     closeDisabled={refundSubmitting}
                 >
                     <form onSubmit={handleExecuteRefund} className="space-y-4 p-1">
+                        <ErrorAlert error={error ?? methodsApi.error} inline />
                         <p className="text-sm text-slate-600">
                             Issue a refund from the unapplied credit balance of this payment. An authentic refund transaction and general ledger entry will be posted.
                         </p>
@@ -1113,8 +1137,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                         <Input
                             label="Refund Amount"
                             type="number"
-                            step="0.01"
-                            min="0.01"
+                            step="0.000001"
+                            min="0.000001"
                             max={refundTarget.unapplied_amount}
                             value={refundAmount}
                             onChange={e => setRefundAmount(e.target.value)}
@@ -1131,7 +1155,10 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             <Select
                                 label="Disbursement Method"
                                 value={refundMethodId || String(paymentMethods[0]?.id ?? '')}
-                                onChange={e => setRefundMethodId(e.target.value)}
+                                onChange={e => {
+                                    setRefundMethodId(e.target.value);
+                                    setRefundMetadata({});
+                                }}
                                 options={paymentMethods.map(m => ({ value: String(m.id), label: `${m.name} (${m.method_type})` }))}
                             />
                         )}
@@ -1145,16 +1172,28 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                         <Input
                             label="Refund Date"
                             type="date"
+                            min={refundTarget.payment_date}
                             value={refundDate}
                             onChange={e => setRefundDate(e.target.value)}
                             required
                         />
+
+                        <Input label="Refund exchange rate to base currency" type="number" step="0.000001" min="0.000001"
+                            value={refundRate} onChange={event => setRefundRate(event.target.value)} required
+                        />
+                        <p className="text-xs text-slate-600">Starts with the original payment rate. Enter the rate applicable on the refund date.</p>
 
                         <Input
                             label="Reference / Check # (optional)"
                             value={refundReference}
                             onChange={e => setRefundReference(e.target.value)}
                             placeholder="e.g. Bank Transfer Ref, Check number"
+                        />
+                        <PaymentMethodFields
+                            kind={paymentMethodKind(refundMethod)}
+                            metadata={refundMetadata}
+                            disabled={refundSubmitting}
+                            onChange={(field, value) => setRefundMetadata(current => ({ ...current, [field]: value }))}
                         />
 
                         <Textarea

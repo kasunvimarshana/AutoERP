@@ -15,6 +15,7 @@ import { Input } from '@/shared/components/Input';
 import { Select } from '@/shared/components/Select';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
+import { RentalBillingSummaryMoney } from './RentalBillingSummaryMoney';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { Pagination } from '@/shared/components/Pagination';
@@ -223,7 +224,7 @@ export default function SupplierBillsPage() {
                 title="Vehicle Owner & Supplier Bills (AP)"
                 description={
                     <>
-                        <span>Accounts Payable</span> — Manage lessor settlements, 10% statutory WHT deductions (:3305-000), maintenance chargebacks, and disbursements.
+                        Review owner bills, recorded withholding, and disbursements.
                     </>
                 }
                 actions={
@@ -255,7 +256,7 @@ export default function SupplierBillsPage() {
                 <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Total Billed (Gross AP)</span>
                     <div className="mt-2 text-2xl font-extrabold text-slate-900">
-                        {loadingSummary ? '...' : <MoneyDisplay value={summary?.owner_ap.total_gross_billed || '0.00'} />}
+                        {loadingSummary ? '...' : <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="total_gross_billed" />}
                     </div>
                     <span className="text-xs text-slate-400 mt-1 block">Total gross earnings before deductions</span>
                 </div>
@@ -263,7 +264,7 @@ export default function SupplierBillsPage() {
                 <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-4 shadow-sm">
                     <span className="text-xs font-semibold uppercase tracking-wider text-amber-800">Unsettled Payable</span>
                     <div className="mt-2 text-2xl font-extrabold text-amber-700">
-                        {loadingSummary ? '...' : <MoneyDisplay value={summary?.owner_ap.total_outstanding || '0.00'} />}
+                        {loadingSummary ? '...' : <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="total_outstanding" />}
                     </div>
                     <span className="text-xs text-amber-600 mt-1 block">
                         Net balance pending disbursement
@@ -273,7 +274,7 @@ export default function SupplierBillsPage() {
                 <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Paid / Settled</span>
                     <div className="mt-2 text-2xl font-extrabold text-emerald-600">
-                        {loadingSummary ? '...' : <MoneyDisplay value={summary?.owner_ap.total_net_paid || '0.00'} />}
+                        {loadingSummary ? '...' : <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="total_net_paid" />}
                     </div>
                     <span className="text-xs text-slate-400 mt-1 block">Realized lessor disbursements</span>
                 </div>
@@ -281,7 +282,7 @@ export default function SupplierBillsPage() {
                 <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
                     <span className="text-xs font-semibold uppercase tracking-wider text-blue-700">Pending Draft Bills</span>
                     <div className="mt-2 text-2xl font-extrabold text-blue-800">
-                        {loadingSummary ? '...' : <MoneyDisplay value={summary?.owner_ap.draft_amount || '0.00'} />}
+                        {loadingSummary ? '...' : <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="draft_amount" />}
                     </div>
                     <span className="text-xs text-blue-600 mt-1 block">
                         {summary?.owner_ap.draft_count ?? 0} draft(s) awaiting approval
@@ -428,7 +429,7 @@ export default function SupplierBillsPage() {
                                 <th scope="col" className="px-4 py-3">Owner / Lessor</th>
                                 <th scope="col" className="px-4 py-3">Vehicle & Agreement</th>
                                 <th scope="col" className="px-4 py-3 text-right">Gross Lease</th>
-                                <th scope="col" className="px-4 py-3 text-right">10% WHT</th>
+                                <th scope="col" className="px-4 py-3 text-right">Withholding</th>
                                 <th scope="col" className="px-4 py-3 text-right">Deductions</th>
                                 <th scope="col" className="px-4 py-3 text-right">Net Payable</th>
                                 <th scope="col" className="px-4 py-3 text-right">Balance Due</th>

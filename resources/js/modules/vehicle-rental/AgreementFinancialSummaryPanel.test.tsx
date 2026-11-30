@@ -27,7 +27,7 @@ import {
 } from './agreements';
 
 vi.mock('@/modules/payment/paymentApi', () => ({
-    listUsablePaymentMethods: vi.fn().mockResolvedValue({
+    listUsableRefundPaymentMethods: vi.fn().mockResolvedValue({
         data: [{ id: 1, name: 'Bank Transfer', method_type: 'bank_transfer' }],
     }),
 }));
@@ -59,6 +59,7 @@ const mockAgreement: Agreement = {
 };
 
 const mockSummaryData: AgreementFinancialSummary = {
+    payment_capabilities: { record: true, allocate: true, post_deposit: true, refund: true, reverse: true, view: true },
     agreement: {
         id: 12,
         reference: 'AG-CUST-100',
@@ -284,6 +285,9 @@ it('opens refund modal for payment with unapplied credit and submits refund with
     // Change amount to 1500 and enter reason
     fireEvent.change(amountInput, { target: { value: '1500.00' } });
     fireEvent.change(screen.getByLabelText(/Reason for Refund/), { target: { value: 'Partial advance refund' } });
+    const method = await screen.findByLabelText('Disbursement Method');
+    fireEvent.change(method, { target: { value: '1' } });
+    fireEvent.change(screen.getByLabelText(/Reference \/ Check #/), { target: { value: 'REFUND-101' } });
 
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Refund' }));
 
@@ -296,6 +300,8 @@ it('opens refund modal for payment with unapplied credit and submits refund with
                 amount: '1500.00',
                 reason: 'Partial advance refund',
                 expected_version: 2,
+                reference_number: 'REFUND-101',
+                exchange_rate: '1.000000',
             }),
         );
     });

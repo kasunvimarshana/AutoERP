@@ -12,11 +12,13 @@ declare(strict_types=1);
 
 namespace Modules\Payment\Validators;
 
+use Illuminate\Container\Attributes\Tag;
 use InvalidArgumentException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Customer\Models\Customer;
 use Modules\Invoice\DTOs\BalanceResultData;
 use Modules\Payment\Constants\PaymentPostingMetadata;
+use Modules\Payment\Contracts\PaymentAllocationPolicyInterface;
 use Modules\Payment\DTOs\CreatePaymentData;
 use Modules\Payment\DTOs\PaymentAllocationData;
 use Modules\Payment\DTOs\PaymentLineData;
@@ -40,6 +42,8 @@ final class PaymentValidationService
         private readonly DecimalMath $math,
         private readonly PaymentMethodService $paymentMethods,
         private readonly PaymentRefundPolicyService $refundPolicy,
+        #[Tag(PaymentAllocationPolicyInterface::TAG)]
+        private readonly iterable $allocationPolicies = [],
     ) {}
 
     public function validateForCreation(CreatePaymentData $data): void
@@ -106,6 +110,9 @@ final class PaymentValidationService
         }
 
         $this->assertPositive($allocation->allocatedAmount, 'Payment allocation amount');
+        foreach ($this->allocationPolicies as $policy) {
+            $policy->assertCanAllocate($payment, $invoiceBalance->sourceId);
+        }
     }
 
     public function validatePaymentMethod(

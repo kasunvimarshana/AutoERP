@@ -31,6 +31,7 @@ abstract class Agreement extends TenantOwnedModel
         return array_merge(parent::casts(), [
             'tenant_id' => 'integer',
             'organization_unit_id' => 'integer',
+            'currency_id' => 'integer',
             'row_version' => 'integer',
             'supersedes_agreement_id' => 'integer',
             'terms' => 'array',

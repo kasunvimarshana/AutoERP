@@ -29,7 +29,7 @@ final class RentalPaymentRequest extends TenantScopedRequest
     public function rules(): array
     {
         return [
-            'expected_version' => ['sometimes', 'nullable', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'payment_date' => ['required', 'date_format:'.AgreementFields::DATE_FORMAT],
             'exchange_rate' => ['sometimes', 'nullable', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
             'reference_number' => ['nullable', 'string', 'max:'.self::PAYMENT_REFERENCE_LENGTH],
@@ -37,7 +37,7 @@ final class RentalPaymentRequest extends TenantScopedRequest
             PaymentIdempotency::REQUEST_ATTRIBUTE => ['nullable', 'string', 'max:'.PaymentIdempotency::MAX_KEY_LENGTH],
             'idempotency_key' => ['nullable', 'string', 'max:255'],
             'allocations' => ['nullable', 'array'],
-            'allocations.*.invoice_id' => ['required_with:allocations', 'integer', 'min:1'],
+            'allocations.*.invoice_id' => ['required_with:allocations', 'integer', 'min:1', 'distinct'],
             'allocations.*.amount' => ['required_with:allocations', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
             'currency_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
             'agreement_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
@@ -97,11 +97,6 @@ final class RentalPaymentRequest extends TenantScopedRequest
 
     public function allocationsInput(): array
     {
-        $allocations = $this->input('allocations');
-        if (! is_array($allocations)) {
-            return [];
-        }
-
-        return array_values(array_filter($allocations, static fn ($a) => is_array($a) && isset($a['invoice_id'], $a['amount'])));
+        return array_values($this->validated('allocations') ?? []);
     }
 }

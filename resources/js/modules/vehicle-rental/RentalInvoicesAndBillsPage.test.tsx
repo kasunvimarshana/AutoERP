@@ -248,7 +248,7 @@ describe('RentalInvoicesAndBillsPage', () => {
             expect(screen.getByText('BILL-2026-0002')).toBeInTheDocument();
             expect(screen.getByText('Kamal Silva (Owner)')).toBeInTheDocument();
             expect(screen.getByText('Gross Rent Billed (AP)')).toBeInTheDocument();
-            expect(screen.getByText('10% WHT Withheld')).toBeInTheDocument();
+            expect(screen.getByText('Withholding Tax')).toBeInTheDocument();
         });
     });
 

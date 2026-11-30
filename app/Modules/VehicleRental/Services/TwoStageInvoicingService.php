@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
@@ -36,12 +37,14 @@ use Modules\Invoice\Services\InvoiceBalanceUpdater;
 use Modules\Invoice\Services\InvoiceCreationService;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Invoice\Services\TaxedSourceInvoiceFactory;
+use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\DTOs\PaymentAllocationData;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\Payment\Services\PaymentAllocationReversalService;
 use Modules\Payment\Services\PaymentAllocationService;
+use Modules\User\Services\UserAccessResolver;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Constants\OperationalFields;
@@ -108,6 +111,7 @@ final class TwoStageInvoicingService
         private readonly RentalCalendar $calendar,
         private readonly OwnerSettlementBillingService $ownerSettlements,
         private readonly RentalChargeDocuments $chargeDocuments,
+        private readonly UserAccessResolver $access,
     ) {}
 
     public function createCycle(
@@ -1484,7 +1488,7 @@ final class TwoStageInvoicingService
                         $absAmount = substr($amountToBill, 1);
                         $creditNote = $this->issueCreditNoteInvoice($kind, $context, $agreement, $cycle, $absAmount, $data);
                         $cycle->supplementary_invoice_id = $creditNote->id;
-                        $cycle->tax_amount = (string) $creditNote->tax_total;
+                        $cycle->tax_amount = $this->math->sub('0', (string) $creditNote->tax_total);
                         $cycle->total_billed_amount = '0.000000';
                     }
                 } else {
@@ -1514,11 +1518,8 @@ final class TwoStageInvoicingService
                         $cycle->tax_amount = $this->math->sub((string) ($cycle->initialInvoice?->tax_total ?? '0'), (string) $creditNote->tax_total);
                         $cycle->total_billed_amount = $netBilled;
 
-                        // Allocate credit note against initial invoice if initial invoice is posted and has open balance
-                        if ($cycle->initialInvoice && in_array($cycle->initialInvoice->status, [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid], true)) {
-                            if ($creditNote->status !== InvoiceStatus::Posted) {
-                                throw ValidationException::withMessages(['cycle' => ['Post the credit note through a configured Rental posting profile before applying it to a posted invoice.']]);
-                            }
+                        if ($cycle->initialInvoice && in_array($cycle->initialInvoice->status->value, $this->invoiceStatusService->settlementStatuses(), true)) {
+                            $creditNote = $this->postBillingInvoice($context, $creditNote, 'Supplementary rental credit');
                             $cycle->initialInvoice->refresh();
                             $initRemaining = (string) ($cycle->initialInvoice->balance?->remaining_amount ?? $cycle->initialInvoice->balance_due ?? '0.000000');
                             if ($this->math->compare($initRemaining, '0.000000') > 0) {
@@ -1544,18 +1545,6 @@ final class TwoStageInvoicingService
                 $cycle->final_invoice_id = $finalInvoice->id;
                 $cycle->tax_amount = (string) $finalInvoice->tax_total;
                 $cycle->total_billed_amount = (string) $finalInvoice->grand_total;
-
-                // Ensure new consolidated invoice is approved and posted even when Stage 1 had no payments
-                if ($finalInvoice->status === InvoiceStatus::Draft) {
-                    $finalInvoice = $this->invoiceStatusService->transition($finalInvoice, InvoiceStatus::Approved, $context->actorId, 'Consolidated invoice auto-approved');
-                }
-                if ($finalInvoice->status === InvoiceStatus::Approved) {
-                    try {
-                        $finalInvoice = $this->invoiceStatusService->transition($finalInvoice, InvoiceStatus::Posted, $context->actorId, 'Consolidated invoice auto-posted');
-                    } catch (\Throwable) {
-                        // Keep Approved if posting profile is not configured in this scope
-                    }
-                }
 
                 if ($cycle->initial_invoice_id !== null) {
                     $this->voidInitialInvoiceAndReallocate($context, $agreement, $cycle, $finalInvoice);
@@ -1683,9 +1672,16 @@ final class TwoStageInvoicingService
         $party = $cycle->customerAgreement?->customer ?? $cycle->ownerAgreement?->supplier;
         $currencyCode = $cycle->customerAgreement?->currency?->code ?? $cycle->ownerAgreement?->currency?->code ?? 'USD';
 
-        $driverAmount = (string) $cycle->items
+        $driverAmount = $this->math->sum($cycle->items
             ->filter(fn ($it) => in_array($it->category, [BillingCycleItemCategory::DriverSalary, BillingCycleItemCategory::DriverAllowance], true))
-            ->sum('amount');
+            ->pluck('amount'));
+        $documents = collect($cycle->finalInvoice !== null
+            ? [$cycle->finalInvoice]
+            : array_filter([$cycle->initialInvoice, $cycle->supplementaryInvoice]))
+            ->unique('id')
+            ->filter(fn (Invoice $invoice): bool => $invoice->invoice_type !== InvoiceType::Credit);
+        $posted = $documents->filter(fn (Invoice $invoice): bool => in_array($invoice->status->value, $this->invoiceStatusService->settlementStatuses(), true));
+        $unposted = $documents->filter(fn (Invoice $invoice): bool => in_array($invoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true));
         $rawAdditions = (string) ($cycle->additions_amount ?? '0.000000');
         $netAdditions = $this->math->compare($rawAdditions, $driverAmount) >= 0
             ? $this->math->sub($rawAdditions, $driverAmount, 6)
@@ -1696,7 +1692,7 @@ final class TwoStageInvoicingService
                 'company_name' => 'AutoERP Vehicle Rental Operations',
                 'report_title' => 'Vehicle Rental Billing Statement & Invoicing Reconciliation',
                 'cycle_number' => $cycle->cycle_number,
-                'as_of_date' => now()->toDateString(),
+                'as_of_date' => $this->calendar->today($context)->toDateString(),
                 'status' => strtoupper($cycle->status->value),
                 'mode' => $cycle->billing_mode->value,
                 'finalization_mode' => $cycle->finalization_mode->value,
@@ -1728,8 +1724,9 @@ final class TwoStageInvoicingService
                 'net_subtotal' => $cycle->net_subtotal,
                 'tax_amount' => $cycle->tax_amount,
                 'total_billed_amount' => $cycle->total_billed_amount,
-                'total_paid_amount' => $cycle->total_paid_amount,
-                'balance_due' => $this->math->sub((string) $cycle->total_billed_amount, (string) $cycle->total_paid_amount, 6),
+                'total_paid_amount' => $this->math->sum($posted->pluck('paid_total')),
+                'unposted_amount' => $this->math->sum($unposted->pluck('balance_due')),
+                'balance_due' => $this->math->sum($posted->pluck('balance_due')),
             ],
             'invoices' => [
                 'initial' => $cycle->initialInvoice ? [
@@ -1971,9 +1968,9 @@ final class TwoStageInvoicingService
     }
 
     /** @return array{0: string, 1: ?string} */
-    private function resolveInvoiceAndDueDate(array $input): array
+    private function resolveInvoiceAndDueDate(AgreementContext $context, array $input): array
     {
-        $invoiceDate = (string) ($input['invoice_date'] ?? now()->toDateString());
+        $invoiceDate = (string) ($input['invoice_date'] ?? $this->calendar->today($context)->toDateString());
         $dueDate = ! empty($input['due_date']) ? (string) $input['due_date'] : null;
         if ($dueDate !== null && $dueDate < $invoiceDate) {
             throw ValidationException::withMessages([
@@ -1997,7 +1994,7 @@ final class TwoStageInvoicingService
         $direction = $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound;
         $partyType = $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value;
         $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
-        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($input);
+        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
 
         $sourceType = 'vehicle_rental_billing_cycle';
         $sourceId = (int) $cycle->id;
@@ -2064,7 +2061,7 @@ final class TwoStageInvoicingService
         $direction = $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound;
         $partyType = $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value;
         $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
-        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($input);
+        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
 
         $sourceType = 'vehicle_rental_billing_cycle_supplementary';
         $sourceId = (int) $cycle->id;
@@ -2133,7 +2130,7 @@ final class TwoStageInvoicingService
         $direction = $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound;
         $partyType = $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value;
         $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
-        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($input);
+        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
 
         $sourceType = 'vehicle_rental_billing_cycle_consolidated';
         $sourceId = (int) $cycle->id;
@@ -2198,26 +2195,34 @@ final class TwoStageInvoicingService
     ): void {
         $initialInvoice = Invoice::query()
             ->forTenant($context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
             ->with('balance')
+            ->lockForUpdate()
             ->findOrFail($cycle->initial_invoice_id);
+        $correctionDate = $finalInvoice->invoice_date->toDateString();
+        if ($correctionDate < $initialInvoice->invoice_date->toDateString()) {
+            throw ValidationException::withMessages(['invoice_date' => ['The revision date cannot precede the provisional invoice date.']]);
+        }
 
         $initialAllocations = PaymentAllocation::query()
+            ->forTenant($context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
             ->where('invoice_id', $initialInvoice->id)
-            ->where('status', AllocationStatus::Active->value)
-            ->with('payment')
+            ->where('status', AllocationStatus::Active)
+            ->orderBy('payment_id')
+            ->orderBy('id')
             ->get();
-
-        $finalInvoice->refresh();
-        if ($initialAllocations->isNotEmpty()) {
-            if ($finalInvoice->status === InvoiceStatus::Draft) {
-                $finalInvoice = $this->invoiceStatusService->transition($finalInvoice, InvoiceStatus::Approved, $context->actorId, 'Auto-approved for payment reallocation');
+        $unposted = in_array($initialInvoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
+        if (! $unposted) {
+            if (! in_array($initialInvoice->status->value, $this->invoiceStatusService->settlementStatuses(), true)
+                || ! $this->math->isZero((string) $initialInvoice->credit_total)
+                || $this->math->compare($this->math->sum($initialAllocations->pluck('allocated_amount')), (string) $initialInvoice->paid_total) !== 0) {
+                throw ValidationException::withMessages(['cycle' => ['The provisional invoice has credits or settlements outside this revision. Reconcile them before consolidating.']]);
             }
-            if ($finalInvoice->status === InvoiceStatus::Approved) {
-                try {
-                    $finalInvoice = $this->invoiceStatusService->transition($finalInvoice, InvoiceStatus::Posted, $context->actorId, 'Auto-posted for payment reallocation');
-                } catch (\Throwable) {
-                }
+            if ($initialAllocations->isNotEmpty() && ! $this->access->can($context->actorId, $context->tenantId, PaymentPermission::PAYMENTS_ALLOCATE)) {
+                throw new AuthorizationException('Transferring payments to a consolidated invoice requires payment allocation permission.');
             }
+            $finalInvoice = $this->postBillingInvoice($context, $finalInvoice, 'Consolidated rental invoice');
         }
 
         $finalInvoice->refresh();
@@ -2226,121 +2231,91 @@ final class TwoStageInvoicingService
         $transferredPaymentTotal = '0.000000';
 
         foreach ($initialAllocations as $alloc) {
-            $payment = Payment::query()->where('tenant_id', $context->tenantId)->lockForUpdate()->find($alloc->payment_id);
-            if ($payment) {
-                $reversalDate = $finalInvoice->invoice_date?->toDateString() ?? now()->toDateString();
-                if ($alloc->allocation_date && $reversalDate < $alloc->allocation_date->toDateString()) {
-                    $reversalDate = $alloc->allocation_date->toDateString();
-                }
+            $payment = Payment::query()->forTenant($context->tenantId)
+                ->where('organization_unit_id', $context->organizationUnitId)->lockForUpdate()->findOrFail($alloc->payment_id);
+            $reversalDate = $correctionDate;
+            if ($alloc->allocation_date && $reversalDate < $alloc->allocation_date->toDateString()) {
+                $reversalDate = $alloc->allocation_date->toDateString();
+            }
 
-                // 1. Reverse the allocation from initial invoice back to payment
-                $payment = $this->allocationReversalService->reverse(
+            // 1. Reverse the allocation from initial invoice back to payment
+            $payment = $this->allocationReversalService->reverse(
+                $payment,
+                $alloc->id,
+                (int) $payment->row_version,
+                (int) $alloc->row_version,
+                $reversalDate,
+                'Payment transferred from provisional invoice '.$initialInvoice->invoice_number.' to consolidated revision '.$finalInvoice->invoice_number,
+                $context->actorId,
+            );
+
+            $reallocationDate = $reversalDate;
+            if ($payment->payment_date && $reallocationDate < $payment->payment_date->toDateString()) {
+                $reallocationDate = $payment->payment_date->toDateString();
+            }
+
+            // 2. Bound allocation by available balance on final invoice
+            if ($this->math->compare($remainingToAllocate, '0.000000') > 0) {
+                $amountToApply = $this->math->compare((string) $alloc->allocated_amount, $remainingToAllocate) > 0
+                    ? $remainingToAllocate
+                    : (string) $alloc->allocated_amount;
+
+                $this->allocationService->allocate(
                     $payment,
-                    $alloc->id,
+                    [
+                        new PaymentAllocationData(
+                            invoiceId: $finalInvoice->id,
+                            allocatedAmount: $amountToApply,
+                            allocationDate: $reallocationDate,
+                            metadata: [
+                                'transferred_from_invoice_id' => $initialInvoice->id,
+                                'cycle_number' => $cycle->cycle_number,
+                            ],
+                        ),
+                    ],
                     (int) $payment->row_version,
-                    (int) $alloc->row_version,
-                    $reversalDate,
-                    'Payment transferred from provisional invoice '.$initialInvoice->invoice_number.' to consolidated revision '.$finalInvoice->invoice_number,
                     $context->actorId,
                 );
 
-                $reallocationDate = $finalInvoice->invoice_date?->toDateString() ?? now()->toDateString();
-                if ($payment->payment_date && $reallocationDate < $payment->payment_date->toDateString()) {
-                    $reallocationDate = $payment->payment_date->toDateString();
-                }
-
-                // 2. Bound allocation by available balance on final invoice
-                if ($this->math->compare($remainingToAllocate, '0.000000') > 0) {
-                    $amountToApply = $this->math->compare((string) $alloc->allocated_amount, $remainingToAllocate) > 0
-                        ? $remainingToAllocate
-                        : (string) $alloc->allocated_amount;
-
-                    $this->allocationService->allocate(
-                        $payment,
-                        [
-                            new PaymentAllocationData(
-                                invoiceId: $finalInvoice->id,
-                                allocatedAmount: $amountToApply,
-                                allocationDate: $reallocationDate,
-                                metadata: [
-                                    'transferred_from_invoice_id' => $initialInvoice->id,
-                                    'cycle_number' => $cycle->cycle_number,
-                                ],
-                            ),
-                        ],
-                        (int) $payment->row_version,
-                        $context->actorId,
-                    );
-
-                    $transferredPaymentTotal = $this->math->add($transferredPaymentTotal, $amountToApply, 6);
-                    $remainingToAllocate = $this->math->sub($remainingToAllocate, $amountToApply, 6);
-                }
+                $transferredPaymentTotal = $this->math->add($transferredPaymentTotal, $amountToApply, 6);
+                $remainingToAllocate = $this->math->sub($remainingToAllocate, $amountToApply, 6);
             }
         }
 
         $cycle->total_paid_amount = $transferredPaymentTotal;
 
-        // 3. Record Credit Note adjustment offsetting initial invoice
-        $adjustment = new AgreementAdjustment;
-        $adjustment->tenant_id = $context->tenantId;
-        $adjustment->organization_unit_id = $context->organizationUnitId;
-        if ($cycle->customer_agreement_id !== null) {
-            $adjustment->customer_agreement_id = $cycle->customer_agreement_id;
-        } else {
-            $adjustment->owner_agreement_id = $cycle->owner_agreement_id;
+        if ($unposted) {
+            $this->invoiceStatusService->transition(
+                $initialInvoice,
+                InvoiceStatus::Void,
+                $context->actorId,
+                'Provisional invoice superseded by consolidated revision invoice '.$finalInvoice->invoice_number,
+            );
+
+            return;
         }
-        $adjustment->invoice_id = $initialInvoice->id;
-        $adjustment->adjustment_type = AgreementAdjustmentType::CreditNote;
-        $adjustment->category = AgreementAdjustmentCategory::CommercialRebate;
-        $adjustment->status = AgreementAdjustmentStatus::Applied;
-        $adjustment->amount = (string) $initialInvoice->grand_total;
-        $adjustment->original_amount = (string) $initialInvoice->grand_total;
-        $adjustment->tax_amount = '0.000000';
-        $adjustment->reason = 'Credit Note applied to void Stage 1 provisional invoice '.$initialInvoice->invoice_number.' for consolidated revision: '.$cycle->cycle_number;
-        $adjustment->actor_id = $context->actorId;
-        $adjustment->authorized_by_user_id = $context->actorId;
-        $adjustment->authorized_at = now();
-        $adjustment->row_version = AgreementFields::INITIAL_VERSION;
-        $adjustment->save();
 
-        $history = new AgreementAdjustmentHistory;
-        $history->tenant_id = $context->tenantId;
-        $history->adjustment_id = $adjustment->id;
-        $history->from_status = AgreementAdjustmentStatus::Draft;
-        $history->to_status = AgreementAdjustmentStatus::Applied;
-        $history->reason = 'Credit Note applied for revision of Stage 1 invoice '.$initialInvoice->invoice_number;
-        $history->user_id = $context->actorId;
-        $history->save();
-
-        if (in_array($initialInvoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true)) {
-            try {
-                $this->invoiceStatusService->transition(
-                    $initialInvoice,
-                    InvoiceStatus::Void,
-                    $context->actorId,
-                    'Provisional invoice superseded by consolidated revision invoice '.$finalInvoice->invoice_number
-                );
-            } catch (\Throwable) {
+        $initialInvoice->refresh();
+        $remaining = (string) $initialInvoice->balance_due;
+        if ($this->math->isPositive($remaining)) {
+            $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
+            $creditBase = $this->math->add($this->math->sub((string) $initialInvoice->subtotal, (string) $initialInvoice->discount_total), (string) $initialInvoice->charge_total);
+            $creditNote = $this->issueCreditNoteInvoice(
+                $kind,
+                $context,
+                $agreement,
+                $cycle,
+                $creditBase,
+                ['invoice_date' => $correctionDate],
+                'Credit note for provisional invoice '.$initialInvoice->invoice_number.' superseded by '.$finalInvoice->invoice_number,
+            );
+            if ($this->math->compare((string) $creditNote->grand_total, $remaining) !== 0
+                || $this->math->compare((string) $creditNote->tax_total, (string) $initialInvoice->tax_total) !== 0
+                || $this->math->compare((string) $creditNote->exchange_rate, (string) $initialInvoice->exchange_rate) !== 0) {
+                throw ValidationException::withMessages(['cycle' => ['The credit differs from the provisional invoice tax, exchange rate, or remaining balance. Use the governed invoice correction workflow.']]);
             }
-        } else {
-            // Stage 1 invoice was approved/posted.
-            // Create and post an authentic Credit Note Invoice and call
-            // InvoiceBalanceUpdater::allocateCredit() to legally extinguish the balance in AR.
-            $initialInvoice->refresh();
-            $remaining = (string) ($initialInvoice->balance?->remaining_amount ?? $initialInvoice->balance_due ?? '0.000000');
-            if ($this->math->compare($remaining, '0.000000') > 0) {
-                $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
-                $creditNote = $this->issueCreditNoteInvoice(
-                    $kind,
-                    $context,
-                    $agreement,
-                    $cycle,
-                    $remaining,
-                    [],
-                    'Credit Note to extinguish provisional invoice '.$initialInvoice->invoice_number.' superseded by consolidated revision invoice '.$finalInvoice->invoice_number
-                );
-                $this->balanceUpdater->allocateCredit($initialInvoice, 'invoice', $creditNote->id, $remaining);
-            }
+            $creditNote = $this->postBillingInvoice($context, $creditNote, 'Consolidated rental credit');
+            $this->balanceUpdater->allocateCredit($initialInvoice, 'invoice', $creditNote->id, $remaining);
         }
     }
 
@@ -2357,7 +2332,7 @@ final class TwoStageInvoicingService
         $direction = $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound;
         $partyType = $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value;
         $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
-        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($input);
+        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
 
         $sourceType = 'vehicle_rental_billing_cycle_credit_note';
         $sourceId = (int) $cycle->id;
@@ -2412,17 +2387,15 @@ final class TwoStageInvoicingService
             )
         );
 
-        if ($creditNote->status === InvoiceStatus::Draft) {
-            $creditNote = $this->invoiceStatusService->transition($creditNote, InvoiceStatus::Approved, $context->actorId, 'Credit note auto-approved');
-        }
-        if ($creditNote->status === InvoiceStatus::Approved) {
-            try {
-                $creditNote = $this->invoiceStatusService->transition($creditNote, InvoiceStatus::Posted, $context->actorId, 'Credit note auto-posted');
-            } catch (\Throwable) {
-            }
-        }
-
         return $creditNote;
+    }
+
+    private function postBillingInvoice(AgreementContext $context, Invoice $invoice, string $reason): Invoice
+    {
+        $this->authorization->assertInvoicePosting($context);
+        $invoice = $this->invoiceStatusService->transition($invoice, InvoiceStatus::Approved, $context->actorId, $reason);
+
+        return $this->invoiceStatusService->transition($invoice, InvoiceStatus::Posted, $context->actorId, $reason);
     }
 
     /**

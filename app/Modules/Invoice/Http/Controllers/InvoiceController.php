@@ -73,6 +73,7 @@ final class InvoiceController
         }
         if ($request->boolean('settlement_eligible')) {
             $query
+                ->where('invoice_type', '!=', InvoiceType::Credit)
                 ->whereIn('status', $statuses->settlementStatuses())
                 ->whereHas(
                     'balance',

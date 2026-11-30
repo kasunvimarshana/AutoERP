@@ -7,6 +7,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { Modal } from '@/shared/components/Modal';
 import { Button } from '@/shared/components/Button';
 import { Input } from '@/shared/components/Input';
@@ -645,6 +646,11 @@ export function RentalBillingDocumentDetailModal({
                         </div>
 
                         <div className="flex items-center gap-2">
+                            {detail.can_review_invoice && (
+                                <Link className="text-sm font-semibold text-blue-700 underline" to={`/invoices/${detail.id}`}>
+                                    {['draft', 'approved'].includes(detail.status) ? 'Review in Invoice Register' : 'Open in Invoice Register'}
+                                </Link>
+                            )}
                             {detail.can_record_payment && (
                                 <Button
                                     type="button"
@@ -691,6 +697,7 @@ export function RentalBillingDocumentDetailModal({
                         grand_total: detail.grand_total,
                         paid_total: detail.paid_total,
                         balance_due: detail.balance_due,
+                        currency_id: detail.currency.id,
                     },
                 ]}
                 onPaymentSuccess={() => {

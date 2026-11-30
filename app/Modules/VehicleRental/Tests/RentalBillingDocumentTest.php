@@ -18,6 +18,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Finance\Enums\FinanceAccountRoleCode;
 use Modules\Finance\Enums\FinancePostingProfileCode;
+use Modules\Finance\Models\FinanceJournalEntry;
 use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceAdjustmentData;
@@ -68,6 +69,7 @@ use Modules\VehicleRental\Services\RentalPaymentService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
 use Modules\VehicleRental\Services\VehicleUseService;
+use Tests\Support\CurrencyFixture;
 use Tests\Support\FinancePostingFixture;
 use Tests\TestCase;
 
@@ -82,6 +84,8 @@ final class RentalBillingDocumentTest extends TestCase
             ...array_keys(RentalAuthorization::descriptions()),
             ...array_keys(PaymentPermission::descriptions()),
             InvoicePermission::VIEW,
+            InvoicePermission::APPROVE,
+            InvoicePermission::POST,
         ], [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE, TenantFeature::PAYMENT]);
 
         [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit] = $this->withTenantExecutionContext(
@@ -164,6 +168,14 @@ final class RentalBillingDocumentTest extends TestCase
                     AgreementKind::Customer, $context, $customer, 'credit_note', '100', 'Additional service credit',
                     $creditInput + ['target_invoice_id' => $customerInvoice->id],
                 ));
+                $creditJournal = FinanceJournalEntry::query()->where('journal_number', $credit->postingPlan->finance_posting_reference)
+                    ->where('organization_unit_id', $context->organizationUnitId)->with('lines')->sole();
+                $chargeJournal = FinanceJournalEntry::query()->where('journal_number', $customerInvoice->fresh('postingPlan')->postingPlan->finance_posting_reference)
+                    ->where('organization_unit_id', $context->organizationUnitId)->with('lines')->sole();
+                $creditSides = $creditJournal->lines->keyBy('account_id');
+                $chargeDebit = $chargeJournal->lines->firstWhere('debit', '30400.000000');
+                $this->assertSame('100.000000', $creditSides[$chargeDebit->account_id]->credit);
+                $this->assertSame('0.000000', $creditSides[$chargeDebit->account_id]->debit);
 
                 return [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit];
             },
@@ -281,6 +293,7 @@ final class RentalBillingDocumentTest extends TestCase
                 'party_type' => $party,
                 'party_id' => $agreement['party_id'],
                 'invoice_date' => '2026-09-01',
+                'currency_id' => $agreement['currency_id'],
                 'subtotal' => '5000',
                 'grand_total' => '5000',
                 'status' => InvoiceStatus::Posted->value,
@@ -299,6 +312,30 @@ final class RentalBillingDocumentTest extends TestCase
         $this->getJson($root.'/summary')->assertOk()
             ->assertJsonPath('data.customer_ar.total_invoiced', '5000.000000')
             ->assertJsonPath('data.owner_ap.total_gross_billed', '0.000000');
+
+        $foreignCurrency = CurrencyFixture::create(['name' => 'Second billing currency']);
+        $foreignInvoice = DB::table('invoices')->insertGetId($scope + [
+            'invoice_number' => 'FOREIGN-CUSTOMER-RENT',
+            'invoice_type' => InvoiceType::Sales->value,
+            'direction' => InvoiceDirection::Outbound->value,
+            'party_type' => InvoicePartyType::Customer->value,
+            'party_id' => $customer['party_id'],
+            'currency_id' => $foreignCurrency,
+            'invoice_date' => '2026-09-01',
+            'subtotal' => '9000',
+            'grand_total' => '9000',
+            'status' => InvoiceStatus::Posted->value,
+        ]);
+        DB::table('invoice_sources')->insert($scope + [
+            'invoice_id' => $foreignInvoice,
+            'source_type' => BaseChargeSource::Customer->value,
+            'source_id' => $foreignInvoice,
+        ]);
+        $this->getJson($root.'/summary')->assertOk()
+            ->assertJsonPath('data.customer_ar.total_invoiced', null)
+            ->assertJsonCount(2, 'data.customer_ar.by_currency')
+            ->assertJsonFragment(['total_invoiced' => '5000.000000'])
+            ->assertJsonFragment(['total_invoiced' => '9000.000000']);
     }
 
     public function test_rental_billing_documents_list_and_filter_by_direction(): void
@@ -568,14 +605,14 @@ final class RentalBillingDocumentTest extends TestCase
         $response->assertOk();
 
         $data = $response->json('data');
-        $this->assertSame('50000.000000', $data['customer_ar']['total_invoiced']);
-        $this->assertSame('50000.000000', $data['customer_ar']['total_outstanding']);
-        $this->assertSame(1, $data['customer_ar']['overdue_count']);
-        $this->assertSame('50000.000000', $data['customer_ar']['overdue_amount']);
+        $this->assertSame('0.000000', $data['customer_ar']['total_invoiced']);
+        $this->assertSame('0.000000', $data['customer_ar']['total_outstanding']);
+        $this->assertSame(0, $data['customer_ar']['overdue_count']);
+        $this->assertSame('50000.000000', $data['customer_ar']['draft_amount']);
 
-        $this->assertSame('40000.000000', $data['owner_ap']['total_gross_billed']);
-        $this->assertSame('4000.000000', $data['owner_ap']['total_wht_withheld']);
-        $this->assertSame('36000.000000', $data['owner_ap']['total_outstanding']);
+        $this->assertSame('0.000000', $data['owner_ap']['total_gross_billed']);
+        $this->assertSame('0.000000', $data['owner_ap']['total_wht_withheld']);
+        $this->assertSame('36000.000000', $data['owner_ap']['draft_amount']);
     }
 
     public function test_document_detail_endpoint_and_draft_update(): void
@@ -1517,9 +1554,19 @@ final class RentalBillingDocumentTest extends TestCase
             'customer_agreement_id' => $custAgId,
             'period_from' => '2026-09-01',
             'period_until' => '2026-09-30',
+            'base_rent_amount' => '62000',
         ]);
-        $resDirect->assertOk();
+        $resDirect->assertOk()
+            ->assertJsonPath('data.billing_cycle', null)
+            ->assertJsonPath('data.financial_breakdown.base_rent_amount', '62000');
         $this->assertNotEmpty($resDirect->json('data.lines'));
+
+        $this->postJson('/api/v1/vehicle-rental/billing/quotation-preview', [
+            'customer_agreement_id' => $custAgId,
+            'period_from' => '2026-09-01',
+            'period_until' => '2026-09-02',
+            'custody_days' => 3,
+        ])->assertUnprocessable()->assertJsonValidationErrors('custody_days');
         $this->assertSame($initialInvoiceCount, Invoice::query()->where('tenant_id', $context->tenantId)->count());
     }
 

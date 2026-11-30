@@ -17,6 +17,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Finance\Enums\FinanceAccountRoleCode;
 use Modules\Finance\Enums\FinancePostingProfileCode;
+use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceLineData;
 use Modules\Invoice\DTOs\InvoiceSourceData;
@@ -267,7 +268,7 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
     public function test_financial_adjustment_with_target_invoice_extinguishes_target_invoice_balance(): void
     {
         [$context, $customerData] = $this->fixture();
-        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+        $this->grant($context, [...array_keys(RentalAuthorization::descriptions()), InvoicePermission::APPROVE, InvoicePermission::POST]);
 
         $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData): void {
             FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
@@ -304,7 +305,7 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
                         quantity: '1.000000',
                         unitPrice: '10000.000000',
                         lineType: InvoiceLineType::Charge,
-                        sourceLineType: 'test',
+                        sourceLineType: 'vehicle_rental_legacy_charge',
                         sourceLineId: 1,
                     ),
                 ],
@@ -312,7 +313,7 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
                     new InvoiceSourceData(
                         tenantId: $context->tenantId,
                         organizationUnitId: $context->organizationUnitId,
-                        sourceType: 'test',
+                        sourceType: 'vehicle_rental_legacy_charge',
                         sourceId: 1,
                         sourceDocumentNumber: $customerAg->reference,
                         sourceDocumentDate: '2026-09-01',
@@ -324,9 +325,9 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
                     new InvoiceSourceLineData(
                         tenantId: $context->tenantId,
                         organizationUnitId: $context->organizationUnitId,
-                        sourceType: 'test',
+                        sourceType: 'vehicle_rental_legacy_charge',
                         sourceId: 1,
-                        sourceLineType: 'test',
+                        sourceLineType: 'vehicle_rental_legacy_charge',
                         sourceLineId: 1,
                         sourceQuantity: '1.000000',
                         invoicedQuantity: '1.000000',
@@ -379,6 +380,10 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
             array_keys(RentalAuthorization::descriptions()),
             [
                 PaymentPermission::PAYMENTS_CREATE,
+                PaymentPermission::PAYMENTS_ALLOCATE,
+                PaymentPermission::PAYMENTS_SUBMIT,
+                PaymentPermission::PAYMENTS_APPROVE,
+                PaymentPermission::PAYMENTS_POST,
                 PaymentPermission::PAYMENTS_VIEW,
                 PaymentPermission::PAYMENTS_BACKDATE_CASH,
             ]
@@ -446,7 +451,7 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
                         quantity: '1.000000',
                         unitPrice: '15000.000000',
                         lineType: InvoiceLineType::Charge,
-                        sourceLineType: 'test',
+                        sourceLineType: 'vehicle_rental_legacy_charge',
                         sourceLineId: 2,
                     ),
                 ],
@@ -454,7 +459,7 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
                     new InvoiceSourceData(
                         tenantId: $context->tenantId,
                         organizationUnitId: $context->organizationUnitId,
-                        sourceType: 'test',
+                        sourceType: 'vehicle_rental_legacy_charge',
                         sourceId: 2,
                         sourceDocumentNumber: $customerAg->reference,
                         sourceDocumentDate: '2026-09-01',
@@ -466,9 +471,9 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
                     new InvoiceSourceLineData(
                         tenantId: $context->tenantId,
                         organizationUnitId: $context->organizationUnitId,
-                        sourceType: 'test',
+                        sourceType: 'vehicle_rental_legacy_charge',
                         sourceId: 2,
-                        sourceLineType: 'test',
+                        sourceLineType: 'vehicle_rental_legacy_charge',
                         sourceLineId: 2,
                         sourceQuantity: '1.000000',
                         invoicedQuantity: '1.000000',
@@ -494,7 +499,8 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
                 $payment->id,
                 $inv->id,
                 '10000.000000',
-                '2026-09-02'
+                '2026-09-02',
+                (int) $payment->row_version,
             );
 
             $this->assertEqualsWithDelta(10000.0, (float) $allocatedPayment->allocated_amount, 0.01);
@@ -509,7 +515,8 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
                 $payment->id,
                 $inv->id,
                 '15000.000000',
-                '2026-09-02'
+                '2026-09-02',
+                (int) $allocatedPayment->row_version,
             );
         });
     }

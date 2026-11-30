@@ -73,6 +73,10 @@ final class PaymentReversalService
             if ($paymentDate !== null && $data->reversalDate < $paymentDate) {
                 throw new InvalidArgumentException('Payment reversal date cannot be before the payment date.');
             }
+            if ($payment->allocations()->where('status', AllocationStatus::Active)
+                ->whereDate('allocation_date', '>', $data->reversalDate)->exists()) {
+                throw new InvalidArgumentException('Payment reversal date cannot be before an active allocation date.');
+            }
 
             $financeReversal = $this->financeReversals->reversePayment(
                 (int) $payment->tenant_id,

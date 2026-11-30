@@ -15,6 +15,7 @@ import { Input } from '@/shared/components/Input';
 import { Select } from '@/shared/components/Select';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
+import { RentalBillingSummaryMoney } from './RentalBillingSummaryMoney';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { Pagination } from '@/shared/components/Pagination';
@@ -252,7 +253,7 @@ export default function CustomerInvoicesPage() {
                 <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Total Invoiced (AR)</span>
                     <div className="mt-2 text-2xl font-extrabold text-slate-900">
-                        {loadingSummary ? '...' : <MoneyDisplay value={summary?.customer_ar.total_invoiced || '0.00'} />}
+                        {loadingSummary ? '...' : <RentalBillingSummaryMoney summary={summary?.customer_ar} metric="total_invoiced" />}
                     </div>
                     <span className="text-xs text-slate-400 mt-1 block">All active billed charges</span>
                 </div>
@@ -260,7 +261,7 @@ export default function CustomerInvoicesPage() {
                 <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Unpaid Balance</span>
                     <div className="mt-2 text-2xl font-extrabold text-amber-600">
-                        {loadingSummary ? '...' : <MoneyDisplay value={summary?.customer_ar.total_outstanding || '0.00'} />}
+                        {loadingSummary ? '...' : <RentalBillingSummaryMoney summary={summary?.customer_ar} metric="total_outstanding" />}
                     </div>
                     <span className="text-xs text-slate-400 mt-1 block">Receivable balance remaining</span>
                 </div>
@@ -268,7 +269,7 @@ export default function CustomerInvoicesPage() {
                 <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-4 shadow-sm">
                     <span className="text-xs font-semibold uppercase tracking-wider text-rose-700">Overdue</span>
                     <div className="mt-2 text-2xl font-extrabold text-rose-700">
-                        {loadingSummary ? '...' : <MoneyDisplay value={summary?.customer_ar.overdue_amount || '0.00'} />}
+                        {loadingSummary ? '...' : <RentalBillingSummaryMoney summary={summary?.customer_ar} metric="overdue_amount" />}
                     </div>
                     <span className="text-xs text-rose-600 mt-1 block">
                         {summary?.customer_ar.overdue_count || 0} invoice(s) past due date
@@ -278,7 +279,7 @@ export default function CustomerInvoicesPage() {
                 <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
                     <span className="text-xs font-semibold uppercase tracking-wider text-blue-700">Draft Invoices</span>
                     <div className="mt-2 text-2xl font-extrabold text-blue-800">
-                        {loadingSummary ? '...' : <MoneyDisplay value={summary?.customer_ar.draft_amount || '0.00'} />}
+                        {loadingSummary ? '...' : <RentalBillingSummaryMoney summary={summary?.customer_ar} metric="draft_amount" />}
                     </div>
                     <span className="text-xs text-blue-600 mt-1 block">
                         {summary?.customer_ar.draft_count ?? 0} draft(s) pending review

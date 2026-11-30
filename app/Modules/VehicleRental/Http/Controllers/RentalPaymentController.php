@@ -68,12 +68,12 @@ final class RentalPaymentController
         $validated = $request->validate([
             'expected_version' => ['required', 'integer', 'min:1'],
             'allocations' => ['required', 'array', 'min:1'],
-            'allocations.*.invoice_id' => ['required', 'integer', 'min:1'],
+            'allocations.*.invoice_id' => ['required', 'integer', 'min:1', 'distinct'],
             'allocations.*.amount' => ['required', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
             'allocation_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],
         ]);
 
-        $allocationDate = (string) ($validated['allocation_date'] ?? now()->toDateString());
+        $allocationDate = $validated['allocation_date'] ?? null;
 
         $updatedPayment = $service->allocateUnappliedFunds(
             $request->context(),
@@ -97,7 +97,7 @@ final class RentalPaymentController
             'reversal_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],
         ]);
 
-        $reversalDate = (string) ($validated['reversal_date'] ?? now()->toDateString());
+        $reversalDate = $validated['reversal_date'] ?? null;
 
         $reversedPayment = $service->reversePayment(
             $request->context(),
@@ -124,7 +124,7 @@ final class RentalPaymentController
     public function storePartyPayment(RentalPaymentRequest $request, string $kind, int $partyId, RentalPaymentService $service): JsonResponse
     {
         $agreementKind = AgreementKind::from($kind);
-        $expectedVersion = (int) $request->validated('expected_version', 1);
+        $expectedVersion = (int) $request->validated('expected_version');
         $input = $request->validated();
         $lines = $request->paymentLineData();
         $allocations = $request->allocationsInput();
@@ -148,12 +148,12 @@ final class RentalPaymentController
         $validated = $request->validate([
             'expected_version' => ['required', 'integer', 'min:1'],
             'allocations' => ['required', 'array', 'min:1'],
-            'allocations.*.invoice_id' => ['required', 'integer', 'min:1'],
+            'allocations.*.invoice_id' => ['required', 'integer', 'min:1', 'distinct'],
             'allocations.*.amount' => ['required', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
             'allocation_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],
         ]);
 
-        $allocationDate = (string) ($validated['allocation_date'] ?? now()->toDateString());
+        $allocationDate = $validated['allocation_date'] ?? null;
 
         $updatedPayment = $service->allocatePartyUnappliedFunds(
             $request->context(),

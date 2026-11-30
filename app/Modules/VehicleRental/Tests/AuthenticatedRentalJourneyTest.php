@@ -284,14 +284,40 @@ final class AuthenticatedRentalJourneyTest extends TestCase
             $statuses->transitionIfVersion($row, InvoiceStatus::Posted, $row->row_version, $context->actorId);
         });
 
-        $payment = $this->postJson($paymentPath.'/allocations', [
+        $otherAgreement = $this->activate('customer', array_replace($input, ['reference' => 'OTHER-FX-RENTAL']));
+        $otherInvoice = $this->postJson(self::ROOT.'/customer/agreements/'.$otherAgreement['id'].'/base-charges', [
+            'policy' => BaseRentPolicy::ActualCalendarDays->value,
+            'expected_version' => $otherAgreement['row_version'],
+            'from' => '2026-09-07',
+            'until' => '2026-10-06',
+            'invoice_date' => '2026-09-09',
+            'exchange_rate' => '1.5',
+        ])->assertCreated()->json('data');
+        $this->withTenantExecutionContext($context->tenantId, function () use ($otherInvoice, $context): void {
+            $statuses = app(InvoiceStatusService::class);
+            $row = $statuses->transition(Invoice::query()->findOrFail($otherInvoice['id']), InvoiceStatus::Approved, $context->actorId);
+            $statuses->transition($row, InvoiceStatus::Posted, $context->actorId);
+        });
+        $this->postJson($paymentPath.'/allocations', [
             'expected_version' => $payment['row_version'],
             'allocations' => [[
-                'invoice_id' => $invoice['id'],
+                'invoice_id' => $otherInvoice['id'],
                 'allocated_amount' => '300',
                 'allocation_date' => '2026-09-09',
                 'allocation_method' => 'specific_invoice',
             ]],
+        ])->assertUnprocessable()->assertJsonFragment(['message' => 'Security deposits can only be allocated to invoices of their rental agreement.']);
+        $depositAllocation = [
+            'payment_id' => $payment['id'],
+            'invoice_id' => $invoice['id'],
+            'amount' => '300',
+            'allocation_date' => '2026-09-09',
+        ];
+        $this->postJson($depositUrl.'/allocate', $depositAllocation + [
+            'expected_version' => $payment['row_version'] - 1,
+        ])->assertConflict();
+        $payment = $this->postJson($depositUrl.'/allocate', $depositAllocation + [
+            'expected_version' => $payment['row_version'],
         ])->assertOk()->assertJsonPath('data.allocated_amount', '300.000000')->json('data');
 
         $allocation = $this->getJson($paymentPath.'/allocations')

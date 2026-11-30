@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Tests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Modules\Core\Tenancy\TenantFeature;
+use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\DTOs\PaymentLineData;
 use Modules\Payment\Enums\PaymentDirection;
@@ -41,6 +42,8 @@ final class RentalPaymentTest extends TestCase
     use RefreshDatabase;
 
     private const PAYMENT_PERMISSIONS = [
+        InvoicePermission::APPROVE,
+        InvoicePermission::POST,
         PaymentPermission::PAYMENTS_VIEW,
         PaymentPermission::PAYMENTS_CREATE,
         PaymentPermission::PAYMENTS_ALLOCATE,
@@ -118,19 +121,34 @@ final class RentalPaymentTest extends TestCase
                 ],
             ];
 
+            $input = [
+                'payment_date' => '2026-09-10',
+                'exchange_rate' => '1.000000',
+                'reference_number' => 'REC-001',
+                'notes' => 'Customer payment for agreement',
+                'idempotency_key' => 'full-rental-receipt',
+            ];
             $payment = $paymentService->recordCustomerReceipt(
                 $context,
                 $agreement->id,
                 $agreement->row_version,
-                [
-                    'payment_date' => '2026-09-10',
-                    'exchange_rate' => '1.000000',
-                    'reference_number' => 'REC-001',
-                    'notes' => 'Customer payment for agreement',
-                ],
+                $input,
                 $lines,
                 $allocations
             );
+            $replayed = $paymentService->recordCustomerReceipt($context, $agreement->id, $agreement->row_version, $input, $lines, $allocations);
+            $this->assertSame($payment->id, $replayed->id);
+            $this->assertSame($payment->row_version, $replayed->row_version);
+            $this->assertCount(1, $replayed->allocations);
+            $this->assertSame(1, Payment::query()->where('reference_number', 'REC-001')->count());
+            try {
+                $paymentService->recordCustomerReceipt($context, $agreement->id, $agreement->row_version, $input, $lines, [
+                    ['invoice_id' => $invoice->id, 'amount' => '10000'],
+                ]);
+                self::fail('A changed allocation was accepted with the same request key.');
+            } catch (\InvalidArgumentException $exception) {
+                $this->assertStringContainsString('different request payload', $exception->getMessage());
+            }
 
             // Assertions on payment
             $this->assertSame(PaymentType::CustomerReceipt, $payment->payment_type);
@@ -299,7 +317,7 @@ final class RentalPaymentTest extends TestCase
                 AgreementKind::Owner,
                 $context,
                 $ownerAg,
-                'credit_note',
+                'debit_note',
                 '45000.000000',
                 'Owner monthly vehicle hire bill',
                 ['invoice_date' => '2026-09-30', 'exchange_rate' => '1.000000', 'expected_version' => $ownerAg->row_version]

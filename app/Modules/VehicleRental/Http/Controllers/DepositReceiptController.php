@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Modules\Payment\Constants\PaymentIdempotency;
 use Modules\Payment\Http\Resources\PaymentResource;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Http\Requests\AgreementRequest;
 use Modules\VehicleRental\Http\Requests\DepositReceiptRequest;
 use Modules\VehicleRental\Services\DepositReceipts;
@@ -42,8 +43,9 @@ final class DepositReceiptController
         $validated = $request->validate([
             'payment_id' => ['required', 'integer', 'min:1'],
             'invoice_id' => ['required', 'integer', 'min:1'],
-            'amount' => ['required', 'numeric', 'gt:0'],
-            'allocation_date' => ['sometimes', 'date'],
+            'expected_version' => ['required', 'integer', 'min:1'],
+            'amount' => ['required', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
+            'allocation_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],
         ]);
 
         $payment = $service->allocateDeposit(
@@ -52,7 +54,8 @@ final class DepositReceiptController
             (int) $validated['payment_id'],
             (int) $validated['invoice_id'],
             (string) $validated['amount'],
-            (string) ($validated['allocation_date'] ?? now()->toDateString())
+            $validated['allocation_date'] ?? null,
+            (int) $validated['expected_version'],
         );
 
         return (new PaymentResource($payment))->response();

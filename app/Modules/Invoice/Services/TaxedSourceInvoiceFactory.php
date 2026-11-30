@@ -20,9 +20,12 @@ use Modules\Invoice\Constants\InvoiceTaxMetadata;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceAdjustmentData;
 use Modules\Invoice\DTOs\InvoiceLineData;
+use Modules\Invoice\DTOs\InvoicePostingLineData;
+use Modules\Invoice\DTOs\InvoicePostingPlanData;
 use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
 use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceType;
 use Modules\Tax\DTOs\TaxAmountData;
 use Modules\Tax\DTOs\TaxCalculationData;
 use Modules\Tax\DTOs\TaxCalculationLineData;
@@ -74,6 +77,15 @@ final class TaxedSourceInvoiceFactory
         $plan = $source->direction === InvoiceDirection::Outbound
             ? $this->plans->outbound($profile, $source->invoiceDate, $role, $base, $ordinaryTax, $tax->withholdingAmount)
             : $this->plans->inbound($profile, $source->invoiceDate, $role, $base, $ordinaryTax, $tax->withholdingAmount);
+        if ($source->invoiceType === InvoiceType::Credit) {
+            $plan = new InvoicePostingPlanData($plan->profile, $plan->postingDate, array_map(
+                static fn (InvoicePostingLineData $line) => new InvoicePostingLineData(...array_replace(
+                    get_object_vars($line),
+                    ['debit' => $line->credit, 'credit' => $line->debit],
+                )),
+                $plan->lines,
+            ), $plan->description);
+        }
 
         return new CreateInvoiceData(...array_replace(get_object_vars($source), ['lines' => $lines, 'adjustments' => $adjustments, 'taxCalculation' => $tax, 'postingPlan' => $plan]));
     }

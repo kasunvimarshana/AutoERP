@@ -17,6 +17,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 
 final class RentalBillingDocumentRequest extends TenantScopedRequest
@@ -43,10 +44,11 @@ final class RentalBillingDocumentRequest extends TenantScopedRequest
                 'billing_cycle_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
                 'agreement_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
                 'customer_agreement_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
-                'period_from' => ['sometimes', 'nullable', 'date'],
-                'period_until' => ['sometimes', 'nullable', 'date'],
+                'period_from' => ['sometimes', 'nullable', 'date_format:'.AgreementFields::DATE_FORMAT],
+                'period_until' => ['sometimes', 'nullable', 'date_format:'.AgreementFields::DATE_FORMAT, 'after_or_equal:period_from'],
                 'custody_days' => ['sometimes', 'nullable', 'integer', 'min:0'],
                 'base_rent_amount' => ['sometimes', 'nullable', 'numeric', 'min:0'],
+                'driver_rate' => ['sometimes', 'nullable', 'regex:'.AgreementFields::DECIMAL_PATTERN],
                 'excess_km' => ['sometimes', 'nullable', 'numeric', 'min:0'],
                 'excess_km_rate' => ['sometimes', 'nullable', 'numeric', 'min:0'],
                 'normal_ot_hours' => ['sometimes', 'nullable', 'numeric', 'min:0'],

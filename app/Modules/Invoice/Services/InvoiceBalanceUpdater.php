@@ -44,6 +44,9 @@ final class InvoiceBalanceUpdater
                 $amount,
                 $allowOverpayment,
             ): void {
+                if ($lockedInvoice->invoice_type === InvoiceType::Credit) {
+                    throw new InvalidArgumentException('Credit notes cannot receive payment allocations.');
+                }
                 if (! $allowOverpayment
                     && $this->math->compare($amount, (string) $balance->remaining_amount) > 0
                 ) {
@@ -107,30 +110,36 @@ final class InvoiceBalanceUpdater
                 if (in_array($creditSourceType, ['credit_note', 'invoice'], true) || $creditSourceType === '') {
                     $creditNote = Invoice::query()
                         ->where('tenant_id', $lockedInvoice->tenant_id)
+                        ->where('organization_unit_id', $lockedInvoice->organization_unit_id)
+                        ->where('direction', $lockedInvoice->direction)
+                        ->where('party_type', $lockedInvoice->party_type)
+                        ->where('party_id', $lockedInvoice->party_id)
+                        ->where('currency_id', $lockedInvoice->currency_id)
+                        ->where('invoice_type', InvoiceType::Credit)
                         ->lockForUpdate()
                         ->find($creditSourceId);
 
-                    if ($creditNote !== null && (
-                        $creditNote->invoice_type === InvoiceType::Credit
-                        || $creditNote->invoice_type === InvoiceType::Credit->value
-                    )) {
-                        $creditBalance = $creditNote->balance()->lockForUpdate()->first();
-                        if ($creditBalance === null) {
-                            throw new InvalidArgumentException('Credit note does not have an active balance.');
-                        }
-
-                        if ($this->math->compare($amount, (string) $creditBalance->remaining_amount) > 0) {
-                            throw new InvalidArgumentException(
-                                'Credit allocation cannot exceed credit note remaining balance.',
-                            );
-                        }
-
-                        $creditBalance->credit_allocated_amount = $this->math->add(
-                            (string) $creditBalance->credit_allocated_amount,
-                            $amount,
-                        );
-                        $this->syncBalance($creditNote, $creditBalance);
+                    if ($creditNote === null || $lockedInvoice->invoice_type === InvoiceType::Credit) {
+                        throw new InvalidArgumentException('Select a credit note in the same organization, direction, party and currency as the charge document.');
                     }
+                    $this->statuses->assertCanSettle($creditNote);
+
+                    $creditBalance = $creditNote->balance()->lockForUpdate()->first();
+                    if ($creditBalance === null) {
+                        throw new InvalidArgumentException('Credit note does not have an active balance.');
+                    }
+
+                    if ($this->math->compare($amount, (string) $creditBalance->remaining_amount) > 0) {
+                        throw new InvalidArgumentException(
+                            'Credit allocation cannot exceed credit note remaining balance.',
+                        );
+                    }
+
+                    $creditBalance->credit_allocated_amount = $this->math->add(
+                        (string) $creditBalance->credit_allocated_amount,
+                        $amount,
+                    );
+                    $this->syncBalance($creditNote, $creditBalance);
                 }
 
                 $this->recordCreditAllocation(

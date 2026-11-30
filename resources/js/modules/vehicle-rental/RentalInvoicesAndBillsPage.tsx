@@ -16,6 +16,7 @@ import { Input } from '@/shared/components/Input';
 import { Select } from '@/shared/components/Select';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
+import { RentalBillingSummaryMoney } from './RentalBillingSummaryMoney';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { Pagination } from '@/shared/components/Pagination';
@@ -289,7 +290,7 @@ export default function RentalInvoicesAndBillsPage() {
                             Total Invoiced (AR)
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-slate-900">
-                            {summary ? <MoneyDisplay value={summary.customer_ar.total_invoiced} /> : '-'}
+                            {summary ? <RentalBillingSummaryMoney summary={summary?.customer_ar} metric="total_invoiced" /> : '-'}
                         </div>
                         <div className="mt-1 text-xs text-slate-400">Total gross charges billed</div>
                     </div>
@@ -299,7 +300,7 @@ export default function RentalInvoicesAndBillsPage() {
                             Total Collected
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-emerald-600">
-                            {summary ? <MoneyDisplay value={summary.customer_ar.total_collected} /> : '-'}
+                            {summary ? <RentalBillingSummaryMoney summary={summary?.customer_ar} metric="total_collected" /> : '-'}
                         </div>
                         <div className="mt-1 text-xs text-slate-400">Paid customer receipts</div>
                     </div>
@@ -309,7 +310,7 @@ export default function RentalInvoicesAndBillsPage() {
                             Outstanding Receivables
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-blue-600">
-                            {summary ? <MoneyDisplay value={summary.customer_ar.total_outstanding} /> : '-'}
+                            {summary ? <RentalBillingSummaryMoney summary={summary?.customer_ar} metric="total_outstanding" /> : '-'}
                         </div>
                         <div className="mt-1 text-xs text-slate-400">Current open receivables</div>
                     </div>
@@ -319,7 +320,7 @@ export default function RentalInvoicesAndBillsPage() {
                             Overdue Receivables
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-rose-600">
-                            {summary ? <MoneyDisplay value={summary.customer_ar.overdue_amount} /> : '-'}
+                            {summary ? <RentalBillingSummaryMoney summary={summary?.customer_ar} metric="overdue_amount" /> : '-'}
                         </div>
                         <div className="mt-1 text-xs text-rose-800">
                             {summary ? `${summary.customer_ar.overdue_count} invoices overdue` : '-'}
@@ -335,17 +336,17 @@ export default function RentalInvoicesAndBillsPage() {
                             Gross Rent Billed (AP)
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-slate-900">
-                            {summary ? <MoneyDisplay value={summary.owner_ap.total_gross_billed} /> : '-'}
+                            {summary ? <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="total_gross_billed" /> : '-'}
                         </div>
                         <div className="mt-1 text-xs text-slate-400">Gross lessor lease hire</div>
                     </div>
 
                     <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/50 shadow-2xs">
                         <div className="text-xs font-semibold uppercase tracking-wider text-amber-800">
-                            10% WHT Withheld
+                            Withholding Tax
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-amber-700">
-                            {summary ? <MoneyDisplay value={summary.owner_ap.total_wht_withheld} /> : '-'}
+                            {summary ? <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="total_wht_withheld" /> : '-'}
                         </div>
                         <div className="mt-1 text-xs text-amber-800">Statutory tax retained</div>
                     </div>
@@ -355,7 +356,7 @@ export default function RentalInvoicesAndBillsPage() {
                             Net Paid to Owners
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-emerald-600">
-                            {summary ? <MoneyDisplay value={summary.owner_ap.total_net_paid} /> : '-'}
+                            {summary ? <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="total_net_paid" /> : '-'}
                         </div>
                         <div className="mt-1 text-xs text-slate-400">Total owner disbursements</div>
                     </div>
@@ -365,7 +366,7 @@ export default function RentalInvoicesAndBillsPage() {
                             Outstanding Payables
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-blue-600">
-                            {summary ? <MoneyDisplay value={summary.owner_ap.total_outstanding} /> : '-'}
+                            {summary ? <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="total_outstanding" /> : '-'}
                         </div>
                         <div className="mt-1 text-xs text-slate-400">Net payable balance due</div>
                     </div>
@@ -444,7 +445,7 @@ export default function RentalInvoicesAndBillsPage() {
                                 <th className="py-3 px-4">Agreement Ref</th>
                                 <th className="py-3 px-4">Vehicle</th>
                                 {tab === 'ap' && <th className="py-3 px-4 text-right">Gross Rent</th>}
-                                {tab === 'ap' && <th className="py-3 px-4 text-right">WHT (10%)</th>}
+                                {tab === 'ap' && <th className="py-3 px-4 text-right">Withholding</th>}
                                 <th className="py-3 px-4 text-right">{tab === 'ar' ? 'Grand Total' : 'Net Payable'}</th>
                                 <th className="py-3 px-4 text-right">Paid</th>
                                 <th className="py-3 px-4 text-right">Balance Due</th>

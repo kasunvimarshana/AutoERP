@@ -12,24 +12,23 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
-use Illuminate\Auth\Access\AuthorizationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
-use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceSourceService;
+use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Payment\Enums\PaymentType;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Services\PaymentSourceService;
+use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\UsageChargeSource;
-use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\CustomerBaseCharge;
 use Modules\VehicleRental\Models\CustomerUsageCharge;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
@@ -46,6 +45,8 @@ final class AgreementFinancialSummaryService
         private readonly InvoiceSourceService $invoiceSources,
         private readonly PaymentSourceService $paymentSources,
         private readonly RentalPaymentService $rentalPaymentService,
+        private readonly RentalInvoiceQuery $rentalInvoices,
+        private readonly UserAccessResolver $access,
     ) {}
 
     public function generate(AgreementKind $kind, AgreementContext $context, int $agreementId): array
@@ -54,6 +55,11 @@ final class AgreementFinancialSummaryService
         $agreement = $this->agreements->find($kind, $context, $agreementId);
 
         $isCustomer = $kind === AgreementKind::Customer;
+        $permits = fn (string $permission): bool => $this->access->can($context->actorId, $context->tenantId, $permission);
+        $canViewPayments = $permits(PaymentPermission::PAYMENTS_VIEW);
+        $canPostPayments = $permits(PaymentPermission::PAYMENTS_SUBMIT)
+            && $permits(PaymentPermission::PAYMENTS_APPROVE) && $permits(PaymentPermission::PAYMENTS_POST);
+        $canSelectMethod = $permits(PaymentPermission::METHODS_VIEW);
 
         // 1. Base Charges
         $baseClass = $isCustomer ? CustomerBaseCharge::class : OwnerBaseCharge::class;
@@ -95,35 +101,7 @@ final class AgreementFinancialSummaryService
         $totalAllocations = $this->math->sum($allocations->where('status', RentalExpenseAllocationStatus::Confirmed)->pluck('total_amount')->all());
 
         // 4. Linked Financial Invoices, Credit Notes, and Debit Notes
-        $partyType = $isCustomer ? 'customer' : 'supplier';
-        $partyId = $isCustomer ? $agreement->customer_id : $agreement->supplier_id;
-
-        $cycleInvoiceIds = BillingCycle::query()
-            ->where('tenant_id', $context->tenantId)
-            ->where($isCustomer ? 'customer_agreement_id' : 'owner_agreement_id', $agreement->id)
-            ->where(function ($q) {
-                $q->whereNotNull('initial_invoice_id')
-                    ->orWhereNotNull('supplementary_invoice_id')
-                    ->orWhereNotNull('final_invoice_id');
-            })
-            ->get(['initial_invoice_id', 'supplementary_invoice_id', 'final_invoice_id'])
-            ->flatMap(fn ($c) => array_filter([$c->initial_invoice_id, $c->supplementary_invoice_id, $c->final_invoice_id]))
-            ->unique()
-            ->values()
-            ->all();
-
-        $invoices = Invoice::query()
-            ->where('tenant_id', $context->tenantId)
-            ->where('organization_unit_id', $context->organizationUnitId)
-            ->where('party_type', $partyType)
-            ->where('party_id', $partyId)
-            ->where(function ($q) use ($agreement, $cycleInvoiceIds) {
-                $q->whereHas('sources', fn ($sq) => $sq
-                    ->where('source_document_number', $agreement->reference)
-                    ->orWhere('source_document_number', 'like', $agreement->reference.'-%')
-                    ->orWhere(fn ($ssq) => $ssq->where('source_type', 'vehicle_rental_owner_settlement')->where('source_id', $agreement->id))
-                )->orWhereIn('id', $cycleInvoiceIds);
-            })
+        $invoices = $this->rentalInvoices->forAgreement($context, $agreement)
             ->with(['balance', 'sources', 'lines'])
             ->orderByDesc('invoice_date')
             ->orderByDesc('id')
@@ -148,7 +126,7 @@ final class AgreementFinancialSummaryService
             $invStatus = $inv->status instanceof InvoiceStatus ? $inv->status : InvoiceStatus::tryFrom((string) $inv->status);
             $isActive = ! in_array($invStatus, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true);
 
-            if ($isActive) {
+            if ($isActive && $inv->currency_id === $agreement->currency_id) {
                 if ($type === InvoiceType::Credit->value) {
                     $totalCreditNotes = $this->math->add($totalCreditNotes, $grand);
                     $totalUnallocatedCredit = $this->math->add($totalUnallocatedCredit, $rem);
@@ -181,13 +159,15 @@ final class AgreementFinancialSummaryService
                 'paid_total' => $paid,
                 'credit_total' => $credit,
                 'balance_due' => $rem,
+                'currency_id' => $inv->currency_id,
+                'currency_code' => $inv->currency_code_snapshot,
                 'notes' => $inv->notes,
             ];
         }
 
         // 5. Deposit Summary (for customer agreements)
         $depositSummary = null;
-        if ($isCustomer) {
+        if ($isCustomer && $canViewPayments) {
             $paymentDocs = $this->paymentSources->documents($context->tenantId, $context->organizationUnitId, PaymentSourceType::RentalAgreementDeposit, $agreement->id);
             $netDeposit = $this->paymentSources->netReceipts($paymentDocs);
             $requiredDeposit = $agreement->terms['deposit_requirement'] ?? null;
@@ -198,6 +178,8 @@ final class AgreementFinancialSummaryService
                 'receipts_count' => $paymentDocs->count(),
                 'payments' => $paymentDocs->map(fn ($p) => [
                     'id' => $p->id,
+                    'row_version' => (int) $p->row_version,
+                    'posting_status' => $p->posting_status->value,
                     'payment_number' => $p->payment_number,
                     'unapplied_amount' => (string) ($p->unapplied_amount ?? $p->unappliedBalance?->unapplied_amount ?? '0.000000'),
                     'total_amount' => (string) $p->total_amount,
@@ -206,20 +188,20 @@ final class AgreementFinancialSummaryService
         }
 
         // 6. Payments & Disbursements
-        $payments = [];
-        try {
-            $payments = $this->rentalPaymentService->listAgreementPayments($context, $agreement->id, $kind);
-        } catch (AuthorizationException) {
-            // Graceful fallback if user lacks payment view permission
-        }
+        $payments = $canViewPayments ? $this->rentalPaymentService->listAgreementPayments($context, $agreement->id, $kind) : [];
 
         $totalUnappliedAdvance = '0.000000';
         foreach ($payments as $p) {
             $pPostingStatus = (string) ($p['posting_status'] ?? '');
-            $pDocStatus = (string) ($p['document_status'] ?? '');
             $pType = (string) ($p['payment_type'] ?? '');
             if ($pType !== PaymentType::Refund->value
-                && ($pPostingStatus === 'posted' || in_array($pDocStatus, ['approved', 'posted'], true))
+                && $pPostingStatus === PaymentPostingStatus::Posted->value
+                && ($p['currency_id'] ?? null) === $agreement->currency_id
+                && in_array($p['source_type'], $isCustomer ? [
+                    PaymentSourceType::RentalCustomerPayment->value,
+                    PaymentSourceType::RentalAgreementAdvance->value,
+                    PaymentSourceType::RentalAgreementDeposit->value,
+                ] : [PaymentSourceType::RentalOwnerPayment->value], true)
                 && ! empty($p['unapplied_amount'])
                 && (int) ($p['source_id'] ?? 0) === $agreement->id
             ) {
@@ -227,13 +209,18 @@ final class AgreementFinancialSummaryService
             }
         }
 
-        $partyUnappliedAdvance = $this->math->normalize((string) Payment::query()
+        $partyUnappliedAdvance = $canViewPayments ? $this->math->sum(Payment::query()
             ->where('tenant_id', $context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
             ->where('party_type', $isCustomer ? 'customer' : 'supplier')
             ->where('party_id', $agreement->party->getKey())
-            ->where('posting_status', PaymentPostingStatus::Posted->value)
+            ->where('currency_id', $agreement->currency_id)
+            ->where('direction', $isCustomer ? 'inbound' : 'outbound')
+            ->where('payment_type', '!=', PaymentType::Refund)
+            ->where(fn ($query) => $query->whereNull('source_type')->orWhere('source_type', '!=', PaymentSourceType::RentalAgreementDeposit))
+            ->where('posting_status', PaymentPostingStatus::Posted)
             ->where('unapplied_amount', '>', 0)
-            ->sum('unapplied_amount'));
+            ->pluck('unapplied_amount')->all()) : null;
 
         $netAccountBalance = $this->math->sub(
             $this->math->sub($totalRemainingBalance, $totalUnallocatedCredit),
@@ -241,6 +228,14 @@ final class AgreementFinancialSummaryService
         );
 
         return [
+            'payment_capabilities' => [
+                'record' => $canPostPayments && $canSelectMethod && $permits(PaymentPermission::PAYMENTS_CREATE),
+                'allocate' => $permits(PaymentPermission::PAYMENTS_ALLOCATE),
+                'post_deposit' => $canPostPayments,
+                'refund' => $canPostPayments && $canSelectMethod && $permits(PaymentPermission::PAYMENTS_REFUND),
+                'reverse' => $permits(PaymentPermission::PAYMENTS_REVERSE),
+                'view' => $canViewPayments,
+            ],
             'agreement' => [
                 'id' => $agreement->id,
                 'reference' => $agreement->reference,

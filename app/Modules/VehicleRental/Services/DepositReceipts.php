@@ -16,10 +16,8 @@ use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
-use Modules\Invoice\Enums\InvoicePartyType;
 use Modules\Invoice\Enums\InvoiceStatus;
-use Modules\Invoice\Models\Invoice;
-use Modules\Invoice\Services\InvoiceStatusService;
+use Modules\Invoice\Enums\InvoiceType;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\DTOs\CreatePaymentData;
 use Modules\Payment\DTOs\PaymentAllocationData;
@@ -52,8 +50,9 @@ final class DepositReceipts
         private readonly PaymentAllocationService $allocationService,
         private readonly PaymentDocumentLifecycleService $documentLifecycleService,
         private readonly PaymentPostingService $postingService,
-        private readonly InvoiceStatusService $invoiceStatusService,
         private readonly DecimalMath $math,
+        private readonly RentalInvoiceQuery $rentalInvoices,
+        private readonly RentalCalendar $calendar,
     ) {}
 
     public function summary(AgreementContext $context, int $agreementId): array
@@ -109,11 +108,12 @@ final class DepositReceipts
         int $paymentId,
         int $invoiceId,
         string $amount,
-        string $allocationDate
+        ?string $allocationDate,
+        int $expectedVersion,
     ): Payment {
-        $this->authorize($context, PaymentPermission::PAYMENTS_CREATE);
+        $this->authorize($context, PaymentPermission::PAYMENTS_ALLOCATE);
 
-        return DB::transaction(function () use ($context, $agreementId, $paymentId, $invoiceId, $amount, $allocationDate): Payment {
+        return DB::transaction(function () use ($context, $agreementId, $paymentId, $invoiceId, $amount, $allocationDate, $expectedVersion): Payment {
             $agreement = CustomerAgreement::query()->forContext($context->tenantId, $context->organizationUnitId)->findOrFail($agreementId);
 
             $payment = Payment::query()
@@ -124,38 +124,34 @@ final class DepositReceipts
                 ->lockForUpdate()
                 ->findOrFail($paymentId);
 
-            $invoice = Invoice::query()
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
+            if ((int) $payment->row_version !== $expectedVersion) {
+                throw new ConflictHttpException('The deposit changed. Reload it before applying the receipt.');
+            }
+            $invoice = $this->rentalInvoices->forAgreement($context, $agreement)
+                ->where('invoice_type', '!=', InvoiceType::Credit)
+                ->where('currency_id', $payment->currency_id)
+                ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
+                ->with('balance')
                 ->lockForUpdate()
-                ->findOrFail($invoiceId);
-
-            if ($invoice->party_type !== InvoicePartyType::Customer->value || (int) $invoice->party_id !== (int) $agreement->customer_id) {
-                throw ValidationException::withMessages(['invoice_id' => ['The selected invoice does not belong to the agreement customer.']]);
+                ->find($invoiceId);
+            if ($invoice === null) {
+                throw ValidationException::withMessages(['invoice_id' => ['Select an open posted invoice for this agreement in the deposit currency.']]);
             }
 
             if ($payment->document_status !== PaymentDocumentStatus::Approved || $payment->posting_status !== PaymentPostingStatus::Posted) {
                 if ($payment->document_status === PaymentDocumentStatus::Draft) {
+                    $this->authorize($context, PaymentPermission::PAYMENTS_SUBMIT);
                     $payment = $this->documentLifecycleService->submit($payment, (int) $payment->row_version, $context->actorId);
                 }
                 if ($payment->document_status === PaymentDocumentStatus::Submitted) {
+                    $this->authorize($context, PaymentPermission::PAYMENTS_APPROVE);
                     $payment = $this->documentLifecycleService->approve($payment, (int) $payment->row_version, $context->actorId);
                 }
                 if ($payment->posting_status !== PaymentPostingStatus::Posted) {
+                    $this->authorize($context, PaymentPermission::PAYMENTS_POST);
                     $payment = $this->postingService->post($payment, (int) $payment->row_version, $context->actorId);
                 }
                 $payment = $payment->refresh()->load('unappliedBalance');
-            }
-
-            if ($invoice->status === InvoiceStatus::Approved) {
-                try {
-                    $invoice = $this->invoiceStatusService->transition($invoice, InvoiceStatus::Posted, $context->actorId, 'Auto-posted for security deposit allocation');
-                } catch (\Throwable) {
-                }
-            }
-
-            if ($invoice->status === InvoiceStatus::Draft) {
-                throw ValidationException::withMessages(['invoice_id' => ['The selected invoice must be approved and posted before payments can be allocated.']]);
             }
 
             $unappliedPayment = (string) ($payment->unapplied_amount ?? $payment->unappliedBalance?->unapplied_amount ?? '0.000000');
@@ -174,7 +170,7 @@ final class DepositReceipts
                     new PaymentAllocationData(
                         invoiceId: $invoice->id,
                         allocatedAmount: $amount,
-                        allocationDate: $allocationDate,
+                        allocationDate: $allocationDate ?? $this->calendar->today($context)->toDateString(),
                         metadata: [
                             'source' => 'security_deposit_allocation',
                             'agreement_reference' => $agreement->reference,

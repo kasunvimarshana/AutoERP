@@ -569,7 +569,7 @@ export default function OwnerDisbursementReportPage() {
 
                     {/* View 4: WHT Ledger Statement (pmglled.frx) */}
                     {activeTab === 'wht_ledger' && (
-                        <Panel title="Ledger Account: Account Code :3305-000 WHT">
+                        <Panel title="Withholding ledger">
                             <div className="overflow-x-auto">
                                 <table className="w-full text-left text-xs">
                                     <thead>

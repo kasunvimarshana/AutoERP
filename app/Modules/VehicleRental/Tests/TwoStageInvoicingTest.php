@@ -15,9 +15,12 @@ namespace Modules\VehicleRental\Tests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceStatusService;
+use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\DTOs\CreatePaymentData;
 use Modules\Payment\DTOs\PaymentAllocationData;
 use Modules\Payment\DTOs\PaymentLineData;
@@ -355,11 +358,8 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertNotNull($finalized->initial_invoice_id);
             $this->assertNotNull($finalized->final_invoice_id);
 
-            // Verify a Credit Note adjustment was generated for initial invoice
-            $adj = AgreementAdjustment::query()->where('customer_agreement_id', $customerAg->id)->first();
-            $this->assertNotNull($adj);
-            $this->assertSame('credit_note', $adj->adjustment_type->value);
-            $this->assertEqualsWithDelta(30000.0, (float) $adj->amount, 0.01);
+            $this->assertSame(InvoiceStatus::Void, $finalized->initialInvoice->status);
+            $this->assertFalse(AgreementAdjustment::query()->where('customer_agreement_id', $customerAg->id)->exists());
 
             // Consolidated invoice bills total of 35,000
             $consolInvoice = Invoice::query()->find($finalized->final_invoice_id);
@@ -598,7 +598,7 @@ final class TwoStageInvoicingTest extends TestCase
     public function test_two_stage_invoicing_mode_b_reallocates_existing_payments(): void
     {
         [$context, $customerData, $ownerData] = $this->fixture();
-        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+        $this->grant($context, [...array_keys(RentalAuthorization::descriptions()), InvoicePermission::APPROVE, InvoicePermission::POST, PaymentPermission::PAYMENTS_ALLOCATE]);
 
         $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData): void {
             $customerData['starts_on'] = '2026-09-01';
@@ -718,16 +718,20 @@ final class TwoStageInvoicingTest extends TestCase
             $finalized->refresh();
             $this->assertEqualsWithDelta(20000.0, (float) $finalized->total_paid_amount, 0.01);
 
-            // Verify Credit Note was generated for the 50,000 initial invoice
-            $adj = AgreementAdjustment::query()->where('customer_agreement_id', $customerAg->id)->first();
-            $this->assertNotNull($adj);
-            $this->assertSame('credit_note', $adj->adjustment_type->value);
-            $this->assertEqualsWithDelta(50000.0, (float) $adj->amount, 0.01);
+            $credit = Invoice::query()->where('invoice_type', InvoiceType::Credit)->sole();
+            $this->assertSame('50000.000000', $credit->grand_total);
+            $this->assertSame('2026-09-30', $credit->invoice_date->toDateString());
+            $this->assertSame('0.000000', $credit->balance_due);
+            $this->assertSame('0.000000', $initialInvoice->fresh()->balance_due);
+            $this->assertFalse(AgreementAdjustment::query()->where('customer_agreement_id', $customerAg->id)->exists());
 
             // Consolidated invoice is 60,000 (50k base + 10k fuel)
             $consol = Invoice::query()->find($finalized->final_invoice_id);
             $this->assertNotNull($consol);
             $this->assertEqualsWithDelta(60000.0, (float) $consol->grand_total, 0.01);
+            $statement = $invoicing->getCycleStatementData($context, $cycle->id);
+            $this->assertSame('20000.000000', $statement['financials']['total_paid_amount']);
+            $this->assertSame('40000.000000', $statement['financials']['balance_due']);
         });
     }
 
@@ -1407,7 +1411,7 @@ final class TwoStageInvoicingTest extends TestCase
     public function test_two_stage_invoicing_mode_b_reallocates_multi_payments_bounded_with_surplus_retention(): void
     {
         [$context, $customerData, $ownerData] = $this->fixture();
-        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+        $this->grant($context, [...array_keys(RentalAuthorization::descriptions()), InvoicePermission::APPROVE, InvoicePermission::POST, PaymentPermission::PAYMENTS_ALLOCATE]);
 
         $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): void {
             $customerData['starts_on'] = '2026-09-01';

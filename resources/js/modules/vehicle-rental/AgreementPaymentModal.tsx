@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { Modal } from '@/shared/components/Modal';
 import { Button } from '@/shared/components/Button';
 import { Input } from '@/shared/components/Input';
@@ -17,7 +17,7 @@ import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { businessDateInputValue, formatBusinessDate } from '@/shared/utils/businessDate';
-import { compareDecimalStrings, isPositiveDecimal, sumDecimals } from '@/shared/utils/decimal';
+import { compareDecimalStrings, isPositiveDecimal, subtractDecimal, sumDecimals } from '@/shared/utils/decimal';
 import { useApi } from '@/shared/hooks/useApi';
 import { listUsablePaymentMethods } from '@/modules/payment/paymentApi';
 import { PaymentLineTable, type PaymentLineDraft } from '@/modules/payment/components/PaymentLineTable';
@@ -46,6 +46,7 @@ interface OpenInvoiceDoc {
     grand_total: string;
     paid_total: string;
     balance_due: string;
+    currency_id?: number | null;
     agreement_reference?: string | null;
     vehicle_registration?: string | null;
 }
@@ -63,6 +64,8 @@ interface Props {
 
 const FIRST_LINE = 1;
 const METHOD_PAGE_SIZE = 100;
+const NO_INVOICES: OpenInvoiceDoc[] = [];
+const POSTED_DOCUMENT_STATUSES = ['posted', 'partially_paid'];
 
 const emptyLine = (key: number): PaymentLineDraft => ({
     key,
@@ -77,7 +80,7 @@ export function AgreementPaymentModal({
     onClose,
     kind,
     agreement,
-    openInvoices = [],
+    openInvoices = NO_INVOICES,
     initialInvoiceId,
     initialPayment,
     onPaymentSuccess,
@@ -85,7 +88,9 @@ export function AgreementPaymentModal({
     const isCustomer = kind === AgreementKind.Customer;
     const direction = isCustomer ? 'inbound' : 'outbound';
     const isAllocateMode = Boolean(initialPayment);
-    const cur = agreement.currency?.code ?? 'USD';
+    const cur = initialPayment ? (initialPayment.currency_code ?? '') : agreement.currency?.code;
+    const currencyId = initialPayment?.currency_id === undefined ? agreement.currency?.id : initialPayment.currency_id;
+    const canCrossAgreements = initialPayment?.source_type !== 'vehicle_rental_customer_agreement_deposit';
 
     const [paymentDate, setPaymentDate] = useState(businessDateInputValue);
     const [exchangeRate, setExchangeRate] = useState('1.000000');
@@ -93,6 +98,7 @@ export function AgreementPaymentModal({
     const [notes, setNotes] = useState('');
     const [lines, setLines] = useState<PaymentLineDraft[]>([emptyLine(FIRST_LINE)]);
     const nextLineKey = useRef(FIRST_LINE + 1);
+    const requestKeys = useRef(new Map<string, string>());
 
     // Allocations map: invoiceId -> amount string
     const [allocations, setAllocations] = useState<Record<number, string>>({});
@@ -113,10 +119,10 @@ export function AgreementPaymentModal({
     const partyDocsApi = useApi(
         signal => getPartyOpenRentalDocuments(kind, agreement.party.id, signal),
         [kind, agreement.party.id],
-        open && showCrossAgreement
+        open && showCrossAgreement && canCrossAgreements
     );
 
-    const crossInvoices: OpenInvoiceDoc[] = (partyDocsApi.data?.documents ?? []).map((doc: PartyOpenDocument) => ({
+    const crossInvoices = useMemo<OpenInvoiceDoc[]>(() => (partyDocsApi.data?.documents ?? []).map((doc: PartyOpenDocument) => ({
         id: doc.id,
         invoice_number: doc.invoice_number,
         invoice_date: doc.invoice_date ?? '',
@@ -127,73 +133,69 @@ export function AgreementPaymentModal({
         grand_total: doc.total_amount,
         paid_total: '0.00',
         balance_due: doc.remaining_amount,
+        currency_id: doc.currency_id,
         agreement_reference: doc.agreement_reference,
         vehicle_registration: doc.vehicle_registration,
-    }));
+    })), [partyDocsApi.data?.documents]);
 
     const sourceInvoices = showCrossAgreement ? crossInvoices : openInvoices;
 
     // Filter candidate invoices with positive balance
     const eligibleInvoices = useMemo(
         () => sourceInvoices.filter(
-            d => d.invoice_type !== 'credit' && Number(d.balance_due) > 0 && d.status !== 'draft' && d.status !== 'voided'
+            d => d.invoice_type !== 'credit' && isPositiveDecimal(d.balance_due)
+                && POSTED_DOCUMENT_STATUSES.includes(d.status)
+                && (d.currency_id === undefined || d.currency_id === currencyId)
         ),
-        [sourceInvoices]
+        [sourceInvoices, currencyId]
     );
 
-    // Initialize allocations on modal open or when initialInvoiceId is passed
+    const resetForm = useEffectEvent(() => {
+        const target = openInvoices.find(inv => inv.id === initialInvoiceId
+            && POSTED_DOCUMENT_STATUSES.includes(inv.status) && inv.invoice_type !== 'credit'
+            && (inv.currency_id === undefined || inv.currency_id === currencyId));
+        setSuccessPaymentId(null);
+        setError(null);
+        setShowCrossAgreement(false);
+        setPaymentDate(businessDateInputValue());
+        setExchangeRate('1.000000');
+        setReferenceNumber('');
+        setNotes('');
+        setAllocations(target ? { [target.id]: target.balance_due } : {});
+        setLines([{ ...emptyLine(FIRST_LINE), amount: target?.balance_due ?? '' }]);
+    });
     useEffect(() => {
+        if (!open) return;
+        let current = true;
         queueMicrotask(() => {
-            if (!open) {
-                setSuccessPaymentId(null);
-                setError(null);
-                setAllocations({});
-                return;
-            }
-
-            if (initialInvoiceId) {
-                const target = eligibleInvoices.find(inv => inv.id === initialInvoiceId);
-                if (target) {
-                    setAllocations({ [target.id]: target.balance_due });
-                    // Also default line amount if empty
-                    setLines([{
-                        key: FIRST_LINE,
-                        paymentMethodId: '',
-                        amount: target.balance_due,
-                        reference: '',
-                        metadata: {},
-                    }]);
-                }
-            } else if (isAllocateMode && initialPayment) {
-                // Allocate mode defaults
-                setAllocations({});
-            } else {
-                setAllocations({});
-                setLines([emptyLine(FIRST_LINE)]);
-            }
+            if (current) resetForm();
         });
-    }, [open, initialInvoiceId, isAllocateMode, initialPayment, eligibleInvoices]);
+        return () => { current = false; };
+    }, [open, agreement.id, initialInvoiceId, initialPayment?.id]);
 
     // Payment totals calculation
     const totalLinesAmount = isAllocateMode
         ? (initialPayment?.unapplied_amount ?? '0.000000')
         : sumDecimals(lines.map(l => l.amount || '0'));
 
-    const totalAllocatedAmount = sumDecimals(
-        Object.values(allocations).filter(v => isPositiveDecimal(v))
-    );
+    const selectedAllocations = eligibleInvoices
+        .filter(inv => isPositiveDecimal(allocations[inv.id] ?? ''))
+        .map(inv => ({ invoice_id: inv.id, amount: allocations[inv.id], invoice: inv }));
+    const totalAllocatedAmount = sumDecimals(selectedAllocations.map(item => item.amount));
+    const allocationsAreValid = selectedAllocations.every(({ amount, invoice }) =>
+        compareDecimalStrings(amount, invoice.balance_due) <= 0 && paymentDate >= invoice.invoice_date);
 
     const isLinesValid = isAllocateMode || (
         lines.length > 0 &&
-        lines.every(line => lineIsValid(line, paymentMethods.find(m => String(m.id) === line.paymentMethodId), '', direction))
+        lines.every(line => lineIsValid(line, paymentMethods.find(m => String(m.id) === line.paymentMethodId), referenceNumber, direction))
     );
 
-    const canSubmit = isAllocateMode
+    const canSubmit = allocationsAreValid && (!showCrossAgreement || Boolean(partyDocsApi.data)) && (isAllocateMode
         ? isPositiveDecimal(totalAllocatedAmount) && compareDecimalStrings(totalAllocatedAmount, totalLinesAmount) <= 0
         : isPositiveDecimal(totalLinesAmount) &&
           isPositiveDecimal(exchangeRate) &&
           compareDecimalStrings(totalAllocatedAmount, totalLinesAmount) <= 0 &&
-          isLinesValid;
+          isLinesValid && (agreement.status === 'active' || selectedAllocations.length > 0));
 
     function handleAllocationChange(invoiceId: number, val: string) {
         setAllocations(prev => ({
@@ -267,12 +269,7 @@ export function AgreementPaymentModal({
         setError(null);
 
         try {
-            const allocationItems = Object.entries(allocations)
-                .filter(([_, amt]) => isPositiveDecimal(amt))
-                .map(([invId, amt]) => ({
-                    invoice_id: Number(invId),
-                    amount: amt,
-                }));
+            const allocationItems = selectedAllocations.map(({ invoice_id, amount }) => ({ invoice_id, amount }));
 
             if (isAllocateMode && initialPayment) {
                 if (showCrossAgreement) {
@@ -307,10 +304,15 @@ export function AgreementPaymentModal({
                     lines: lineData,
                     allocations: allocationItems.length > 0 ? allocationItems : undefined,
                 };
+                const signature = JSON.stringify([showCrossAgreement, kind, agreement.id, payload]);
+                const key = requestKeys.current.get(signature) ?? globalThis.crypto.randomUUID();
+                requestKeys.current.set(signature, key);
+                payload.idempotency_key = key;
 
                 const res = showCrossAgreement
                     ? await recordPartyRentalPayment(kind, agreement.party.id, payload)
                     : await recordAgreementPayment(kind, agreement.id, payload);
+                requestKeys.current.delete(signature);
                 setSuccessPaymentId(res.id);
                 onPaymentSuccess();
             }
@@ -403,22 +405,21 @@ export function AgreementPaymentModal({
                                         {isCustomer ? 'Apply to Open Customer Invoices' : 'Apply to Open Owner Bills'}
                                     </h4>
                                     <p className="text-xs text-slate-500">
-                                        Select outstanding invoices to settle, or leave unallocated to hold as an Advance Credit.
+                                        Posted documents in the payment currency are available here. Any excess payment remains unapplied.
                                     </p>
                                 </div>
                                 <div className="flex flex-wrap items-center gap-3">
-                                    <label className="inline-flex items-center gap-2 cursor-pointer rounded-lg bg-blue-50/70 border border-blue-200 px-3 py-1.5 text-xs font-semibold text-blue-900 hover:bg-blue-100/60 transition">
+                                    {canCrossAgreements && <label className="inline-flex items-center gap-2 cursor-pointer rounded-lg bg-blue-50/70 border border-blue-200 px-3 py-1.5 text-xs font-semibold text-blue-900 hover:bg-blue-100/60 transition">
                                         <input
                                             type="checkbox"
                                             checked={showCrossAgreement}
                                             onChange={e => {
                                                 setShowCrossAgreement(e.target.checked);
-                                                setAllocations({});
                                             }}
                                             className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                                         />
-                                        <span>Show all open documents across all agreements</span>
-                                    </label>
+                                        <span>Include other agreements</span>
+                                    </label>}
                                     {eligibleInvoices.length > 0 && (
                                         <div className="flex gap-2">
                                             <Button type="button" variant="ghost" onClick={handleClearAllocations}>
@@ -432,6 +433,8 @@ export function AgreementPaymentModal({
                                 </div>
                             </div>
 
+                            {showCrossAgreement && <ErrorAlert error={partyDocsApi.error} inline />}
+                            {!allocationsAreValid && <p role="alert" className="text-xs text-rose-700">Each allocation must fit the open balance, and the transaction date must be on or after the document date.</p>}
                             {partyDocsApi.loading && showCrossAgreement ? (
                                 <LoadingState />
                             ) : eligibleInvoices.length > 0 ? (
@@ -476,6 +479,7 @@ export function AgreementPaymentModal({
                                                     </td>
                                                     <td className="px-3 py-2 text-right">
                                                         <Input
+                                                            aria-label={`Allocation for ${inv.invoice_number}`}
                                                             type="number"
                                                             step="0.000001"
                                                             min="0"
@@ -586,7 +590,7 @@ export function AgreementPaymentModal({
                                     <span>Advance / Unapplied Surplus Credit:</span>
                                     <span>
                                         <MoneyDisplay
-                                            value={String(Number(totalLinesAmount) - Number(totalAllocatedAmount))}
+                                            value={subtractDecimal(totalLinesAmount, totalAllocatedAmount)}
                                             currency={cur}
                                         />
                                     </span>

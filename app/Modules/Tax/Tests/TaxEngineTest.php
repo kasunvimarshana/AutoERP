@@ -560,6 +560,29 @@ final class TaxEngineTest extends TestCase
         });
     }
 
+    public function test_credit_note_reduces_posted_tax_and_its_reversal_restores_it(): void
+    {
+        $tenantId = $this->createTenant();
+        $customer = $this->createCustomer($tenantId, 'CUST-CREDIT-TAX');
+        $tax = $this->createTax($tenantId, 'CREDIT-VAT', 'VAT', 'exclusive', '10.000000');
+        $group = $this->createGroup($tenantId, 'CREDIT-VAT-GROUP', $tax);
+        $item = $this->createItem($tenantId, 'CREDIT-ITEM', defaultTaxGroupId: (int) $group->getKey());
+        $credit = $this->createInvoice($tenantId, 'credit', 'outbound', 'customer', $customer, $item, '100.000000');
+
+        $this->withTenantExecutionContext($tenantId, function () use ($credit): void {
+            $mapper = app(InvoiceTaxDocumentMapper::class);
+            $integration = app(TaxDocumentIntegrationService::class);
+            $document = $mapper->map($credit);
+            $integration->post($document);
+            $row = TaxTransaction::query()->where('source_id', $credit->id)->sole();
+            $this->assertSame('-100.000000', $row->taxable_amount);
+            $this->assertSame('-10.000000', $row->tax_amount);
+
+            $integration->reverse($mapper->map($credit, '2026-06-12'), 'invoice_reversal', 'reversal');
+            $this->assertSame('10.000000', TaxTransaction::query()->where('source_type', 'invoice_reversal')->sole()->tax_amount);
+        });
+    }
+
     public function test_posted_purchase_snapshot_is_immutable_after_rate_change(): void
     {
         $tenantId = $this->createTenant();

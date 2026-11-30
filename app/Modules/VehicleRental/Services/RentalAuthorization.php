@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Illuminate\Auth\Access\AuthorizationException;
+use Modules\Invoice\Constants\InvoicePermission;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
@@ -115,6 +116,15 @@ class RentalAuthorization
         $permission = $kind === AgreementKind::Customer ? self::CUSTOMER_BILL : self::OWNER_BILL;
         if (! $this->access->can($context->actorId, $context->tenantId, $permission)) {
             throw new AuthorizationException('This Rental action requires permission: '.$permission);
+        }
+    }
+
+    public function assertInvoicePosting(AgreementContext $context): void
+    {
+        foreach ([InvoicePermission::APPROVE, InvoicePermission::POST] as $permission) {
+            if (! $this->access->can($context->actorId, $context->tenantId, $permission)) {
+                throw new AuthorizationException('Posting this rental document requires permission: '.$permission);
+            }
         }
     }
 

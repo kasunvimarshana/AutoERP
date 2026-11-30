@@ -191,6 +191,8 @@ final class TaxSnapshotService
         ?int $organizationUnitId,
         array $line,
     ): TaxDocumentSnapshot {
+        $sign = ($source['reduces_tax'] ?? false) ? '-1' : '1';
+
         return TaxDocumentSnapshot::query()->create([
             'tenant_id' => $tenantId,
             'organization_unit_id' => $organizationUnitId,
@@ -208,9 +210,9 @@ final class TaxSnapshotService
             'calculation_method' => $tax->calculationMethod,
             'rate' => $this->math->normalize($tax->rate),
             'sequence' => $tax->sequence,
-            'taxable_amount' => $tax->taxableAmount,
-            'tax_amount' => $tax->taxAmount,
-            'total_amount' => $tax->totalAfterTax,
+            'taxable_amount' => $this->math->mul($tax->taxableAmount, $sign),
+            'tax_amount' => $this->math->mul($tax->taxAmount, $sign),
+            'total_amount' => $this->math->mul($tax->totalAfterTax, $sign),
             'is_withholding' => $tax->isWithholding,
             'recoverable' => $tax->recoverable,
             'payable' => $tax->payable,

@@ -51,6 +51,14 @@ export const agreementHistory = (kind: AgreementKind, id: number, page: number, 
     apiClient.get<ApiCollection<AgreementHistory>>(`${url(kind)}/${id}/history`, { params: { page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
 
 export interface AgreementFinancialSummary {
+    payment_capabilities?: {
+        record: boolean;
+        allocate: boolean;
+        post_deposit: boolean;
+        refund: boolean;
+        reverse: boolean;
+        view: boolean;
+    };
     agreement: {
         id: number;
         reference: string;
@@ -124,6 +132,8 @@ export interface AgreementFinancialSummary {
         credit_total: string;
         balance_due: string;
         notes?: string | null;
+        currency_id?: number | null;
+        currency_code?: string | null;
     }>;
     deposit?: {
         requirement: string | null;
@@ -132,6 +142,8 @@ export interface AgreementFinancialSummary {
         receipts_count: number;
         payments?: Array<{
             id: number;
+            row_version: number;
+            posting_status: string;
             payment_number: string;
             unapplied_amount: string;
             total_amount: string;
@@ -165,6 +177,10 @@ export interface AgreementPayment {
     document_status: string;
     posting_status: string;
     total_amount: string;
+    currency_id?: number | null;
+    currency_code?: string | null;
+    source_type?: string | null;
+    exchange_rate?: string;
     allocated_amount: string;
     unapplied_amount: string;
     reference_number?: string | null;
@@ -177,6 +193,7 @@ export interface AgreementPayment {
 
 export interface RecordRentalPaymentPayload {
     expected_version: number;
+    idempotency_key?: string;
     payment_date: string;
     exchange_rate?: string;
     currency_id?: number | null;
@@ -240,7 +257,8 @@ export interface PartyOpenDocument {
     status: string;
     invoice_date?: string | null;
     due_date?: string | null;
-    currency_code: string;
+    currency_id?: number | null;
+    currency_code: string | null;
     total_amount: string;
     remaining_amount: string;
     balance_due: string;
@@ -266,10 +284,15 @@ export interface PartyOpenDocumentsResponse {
         ends_on?: string | null;
     }>;
     summary: {
-        total_open_balance: string;
+        total_open_balance: string | null;
         total_documents_count: number;
         active_agreements_count: number;
-        party_unapplied_advance: string;
+        party_unapplied_advance: string | null;
+        by_currency?: Array<{
+            currency_id: number | null;
+            total_open_balance: string;
+            party_unapplied_advance: string;
+        }>;
     };
     documents: PartyOpenDocument[];
 }

@@ -611,8 +611,14 @@ Phone: +94713525253
                         <td>Total Settled Payments:</td>
                         <td class="text-right font-bold" style="color: #166534;">{{ $agreement['currency'] }} {{ number_format((float) $financials['total_paid_amount'], 2) }}</td>
                     </tr>
+                    @if (bccomp($financials['unposted_amount'] ?? '0', '0', 6) > 0)
+                    <tr>
+                        <td>Unposted Balance:</td>
+                        <td class="text-right">{{ $agreement['currency'] }} {{ $financials['unposted_amount'] }}</td>
+                    </tr>
+                    @endif
                     <tr class="balance-row">
-                        <td>Remaining Balance Due:</td>
+                        <td>{{ $financials['balance_label'] ?? 'Posted balance due' }}</td>
                         <td class="text-right">{{ $agreement['currency'] }} {{ number_format((float) $financials['balance_due'], 2) }}</td>
                     </tr>
                 </table>

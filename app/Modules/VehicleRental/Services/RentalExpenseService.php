@@ -309,7 +309,7 @@ final class RentalExpenseService
 
             $isDebitNote = ! empty($input['is_debit_note']);
             $invoiceType = $isDebitNote ? InvoiceType::Debit : InvoiceType::Sales;
-            $sourceType = 'vehicle_rental_customer_recovery';
+            $sourceType = RentalInvoiceQuery::CUSTOMER_RECOVERY;
             $description = 'Customer recovery · '.$expense->expense_type->label().' · '.$expense->expense_number.' ('.$agreement->reference.')';
 
             $invoiceDate = (string) ($input['invoice_date'] ?? now()->toDateString());

@@ -22,12 +22,15 @@ use Modules\Finance\DTOs\PostingContext;
 use Modules\Finance\DTOs\PostingLine;
 use Modules\Finance\DTOs\PostingResultData;
 use Modules\Finance\DTOs\PostingSourceData;
+use Modules\Finance\Enums\FinanceAccountRoleCode;
 use Modules\Finance\Enums\FinancePostingProfileCode;
 use Modules\Finance\Enums\JournalStatus;
 use Modules\Invoice\Constants\InvoiceFinanceSource;
 use Modules\Invoice\DTOs\InvoicePostingLineData;
 use Modules\Invoice\DTOs\InvoicePostingPlanData;
+use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoicePostingPlanStatus;
+use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Models\InvoicePostingPlan;
 
@@ -90,6 +93,9 @@ final class InvoicePostingPlanService
             $status = $this->status($plan);
             if ($status === InvoicePostingPlanStatus::Reversed) {
                 throw new InvalidArgumentException('Reversed invoice posting plans cannot be posted again.');
+            }
+            if ($status === InvoicePostingPlanStatus::Prepared) {
+                $this->assertRentalCreditPosting($invoice, $plan);
             }
 
             $result = $plan->lines === []
@@ -219,6 +225,25 @@ final class InvoicePostingPlanService
             description: $plan->description ?: 'Invoice posting '.$invoice->invoice_number,
             postingProfileCode: $profile->value,
         );
+    }
+
+    private function assertRentalCreditPosting(Invoice $invoice, InvoicePostingPlan $plan): void
+    {
+        if ($invoice->invoice_type !== InvoiceType::Credit || ! in_array($plan->posting_profile_code, [
+            FinancePostingProfileCode::CustomerRentalInvoice,
+            FinancePostingProfileCode::SupplierRentalInvoice,
+        ], true)) {
+            return;
+        }
+
+        $sale = $invoice->direction === InvoiceDirection::Outbound;
+        $role = $sale ? FinanceAccountRoleCode::Receivable : FinanceAccountRoleCode::Payable;
+        $chargeSide = $sale ? 'debit' : 'credit';
+        foreach ($plan->lines as $line) {
+            if ($line['role'] === $role->value && $this->math->isPositive($line[$chargeSide])) {
+                throw new InvalidArgumentException('This rental credit note has a legacy charge posting plan. Cancel it and issue a corrected draft.');
+            }
+        }
     }
 
     private function assertPlan(Invoice $invoice, InvoicePostingPlanData $data): void

@@ -16,6 +16,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Tenancy\TenantFeature;
+use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\DTOs\PaymentLineData;
 use Modules\Payment\Enums\PaymentDocumentStatus;
@@ -41,6 +42,8 @@ final class RentalMultiAgreementPaymentTest extends TestCase
     use RefreshDatabase;
 
     private const PAYMENT_PERMISSIONS = [
+        InvoicePermission::APPROVE,
+        InvoicePermission::POST,
         PaymentPermission::PAYMENTS_VIEW,
         PaymentPermission::PAYMENTS_CREATE,
         PaymentPermission::PAYMENTS_ALLOCATE,
@@ -126,6 +129,17 @@ final class RentalMultiAgreementPaymentTest extends TestCase
             $this->assertCount(2, $openDocs['agreements']);
             $this->assertCount(2, $openDocs['documents']);
             $this->assertSame('25000.000000', $openDocs['summary']['total_open_balance']);
+
+            try {
+                $paymentService->recordCustomerReceipt($context, $agr1->id, $agr1->row_version,
+                    ['payment_date' => '2026-09-05'],
+                    [new PaymentLineData(amount: '15000', paymentMethodId: $method->id)],
+                    [['invoice_id' => $inv2->id, 'amount' => '15000']]);
+                self::fail('An agreement receipt allocated to a different agreement for the same customer.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('allocations', $exception->errors());
+            }
+            $this->assertSame('15000.000000', $inv2->fresh()->balance_due);
 
             // 2. Tender a single payment of 30,000 allocating 10,000 to Inv 1, 15,000 to Inv 2, leaving 5,000 unapplied advance
             $payment = $paymentService->recordMultiAgreementPayment(
@@ -248,7 +262,7 @@ final class RentalMultiAgreementPaymentTest extends TestCase
                 AgreementKind::Owner,
                 $context,
                 $agr1,
-                'credit_note',
+                'debit_note',
                 '40000.000000',
                 'Lease payable Agr 1',
                 ['invoice_date' => '2026-09-01', 'exchange_rate' => '1.000000', 'expected_version' => $agr1->row_version]
@@ -259,7 +273,7 @@ final class RentalMultiAgreementPaymentTest extends TestCase
                 AgreementKind::Owner,
                 $context,
                 $agr2,
-                'credit_note',
+                'debit_note',
                 '35000.000000',
                 'Lease payable Agr 2',
                 ['invoice_date' => '2026-09-02', 'exchange_rate' => '1.000000', 'expected_version' => $agr2->row_version]

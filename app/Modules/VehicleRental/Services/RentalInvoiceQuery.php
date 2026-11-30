@@ -1,0 +1,129 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * AutoERP Enterprise System
+ *
+ * @author Kasun Vimarshana <kasunvmail@gmail.com>
+ *
+ * Phone: +94713525253
+ */
+
+namespace Modules\VehicleRental\Services;
+
+use Illuminate\Database\Eloquent\Builder;
+use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoicePartyType;
+use Modules\Invoice\Models\Invoice;
+use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\BaseChargeSource;
+use Modules\VehicleRental\Enums\UsageChargeSource;
+use Modules\VehicleRental\Models\Agreement;
+use Modules\VehicleRental\Models\AgreementAdjustment;
+use Modules\VehicleRental\Models\BillingCycle;
+use Modules\VehicleRental\Models\CustomerAgreement;
+use Modules\VehicleRental\Models\CustomerBaseCharge;
+use Modules\VehicleRental\Models\CustomerUsageCharge;
+use Modules\VehicleRental\Models\OwnerBaseCharge;
+use Modules\VehicleRental\Models\OwnerUsageCharge;
+use Modules\VehicleRental\Models\RentalExpenseAllocation;
+
+final class RentalInvoiceQuery
+{
+    public const ADJUSTMENT = 'vehicle_rental_agreement_adjustment';
+
+    public const CUSTOMER_RECOVERY = 'vehicle_rental_customer_recovery';
+
+    private const CYCLE_SOURCES = [
+        'vehicle_rental_billing_cycle',
+        'vehicle_rental_billing_cycle_supplementary',
+        'vehicle_rental_billing_cycle_consolidated',
+        'vehicle_rental_billing_cycle_credit_note',
+    ];
+
+    /** @return Builder<Invoice> */
+    public function forContext(AgreementContext $context): Builder
+    {
+        return $this->scoped($context)->where(fn (Builder $invoice) => $invoice
+            ->whereHas('sources', fn (Builder $source) => $source
+                ->where('source_type', 'like', 'vehicle_rental_%')
+                ->orWhere('source_type', 'like', 'rental_%'))
+            ->orWhereExists($this->linkedCycles($this->cycles($context))));
+    }
+
+    /** @return Builder<Invoice> */
+    public function forAgreement(AgreementContext $context, Agreement $agreement): Builder
+    {
+        $customer = $agreement instanceof CustomerAgreement;
+        $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
+        $agreementKey = $customer ? 'customer_agreement_id' : 'owner_agreement_id';
+        $cycles = $this->cycles($context)->where($agreementKey, $agreement->id);
+        $records = [
+            ($customer ? BaseChargeSource::Customer : BaseChargeSource::Owner)->value => $this->scoped($context, $customer ? CustomerBaseCharge::class : OwnerBaseCharge::class)->where('agreement_id', $agreement->id),
+            ($customer ? UsageChargeSource::Customer : UsageChargeSource::Owner)->value => $this->scoped($context, $customer ? CustomerUsageCharge::class : OwnerUsageCharge::class)->where('agreement_id', $agreement->id),
+            self::ADJUSTMENT => $this->scoped($context, AgreementAdjustment::class)->where($agreementKey, $agreement->id),
+        ];
+        if ($customer) {
+            $records[self::CUSTOMER_RECOVERY] = $this->scoped($context, RentalExpenseAllocation::class)
+                ->where('target_customer_agreement_id', $agreement->id);
+        }
+
+        return $this->scoped($context)
+            ->where('invoices.direction', $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound)
+            ->where('invoices.party_type', $customer ? InvoicePartyType::Customer : InvoicePartyType::Supplier)
+            ->where('invoices.party_id', $partyId)
+            ->where(function (Builder $invoice) use ($agreement, $customer, $cycles, $records): void {
+                $invoice->whereExists($this->linkedCycles(clone $cycles))
+                    ->orWhereHas('sources', function (Builder $sources) use ($agreement, $customer, $cycles, $records): void {
+                        $sources->where(fn (Builder $q) => $q->whereIn('source_type', self::CYCLE_SOURCES)
+                            ->whereIn('source_id', $cycles->select('id')));
+                        foreach ($records as $sourceType => $record) {
+                            $sources->orWhere(fn (Builder $q) => $q->where('source_type', $sourceType)
+                                ->whereIn('source_id', $record->select('id')));
+                        }
+                        if (! $customer) {
+                            $sources->orWhere(fn (Builder $q) => $q->where('source_type', OwnerSettlementBillingService::SOURCE_TYPE)
+                                ->where('source_id', $agreement->id));
+                        }
+
+                        // Historical Rental sources can have only the exact agreement reference.
+                        $sources->orWhere(fn (Builder $q) => $q
+                            ->where('source_document_number', $agreement->reference)
+                            ->where(fn (Builder $type) => $type->where('source_type', 'like', 'vehicle_rental_%')
+                                ->orWhere('source_type', 'like', 'rental_%'))
+                            ->whereNotIn('source_type', [
+                                ...self::CYCLE_SOURCES,
+                                ...array_keys($records),
+                                BaseChargeSource::Customer->value,
+                                BaseChargeSource::Owner->value,
+                                UsageChargeSource::Customer->value,
+                                UsageChargeSource::Owner->value,
+                                OwnerSettlementBillingService::SOURCE_TYPE,
+                                self::CUSTOMER_RECOVERY,
+                            ]));
+                    });
+            });
+    }
+
+    private function scoped(AgreementContext $context, string $model = Invoice::class): Builder
+    {
+        $query = $model::query();
+
+        return $query->where($query->qualifyColumn('tenant_id'), $context->tenantId)
+            ->where($query->qualifyColumn('organization_unit_id'), $context->organizationUnitId);
+    }
+
+    private function cycles(AgreementContext $context): Builder
+    {
+        return BillingCycle::query()->forContext($context->tenantId, $context->organizationUnitId);
+    }
+
+    private function linkedCycles(Builder $cycles): Builder
+    {
+        return $cycles->select('id')->where(fn (Builder $cycle) => $cycle
+            ->whereColumn('initial_invoice_id', 'invoices.id')
+            ->orWhereColumn('supplementary_invoice_id', 'invoices.id')
+            ->orWhereColumn('final_invoice_id', 'invoices.id'));
+    }
+}
