@@ -45,6 +45,7 @@ use Modules\Core\Http\Middleware\RequireCurrentTenantAccessMiddleware;
 use Modules\Core\Http\Middleware\ResolveCurrentTenantMiddleware;
 use Modules\Core\Http\Responses\ApiErrorResponseFactory;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 use Symfony\Component\Routing\Exception\RouteNotFoundException;
 
 return Application::configure(basePath: dirname(__DIR__))
@@ -128,8 +129,9 @@ return Application::configure(basePath: dirname(__DIR__))
                 : null;
         });
 
-        $exceptions->render(function (ModelNotFoundException $exception, Request $request) use ($errorResponse) {
-            return $request->is('api/*') || $request->expectsJson()
+        $exceptions->render(function (NotFoundHttpException $exception, Request $request) use ($errorResponse) {
+            return $exception->getPrevious() instanceof ModelNotFoundException
+                && ($request->is('api/*') || $request->expectsJson())
                 ? $errorResponse(404, 'Resource not found.')
                 : null;
         });

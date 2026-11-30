@@ -329,6 +329,7 @@ final class InvoiceBalanceProvider implements InvoiceBalanceProviderInterface
         string $partyType,
         int $partyId,
         ?int $currencyId = null,
+        bool $inferCurrency = false,
     ): BalanceResultData {
         $query = Invoice::query()
             ->with('balance')
@@ -341,9 +342,9 @@ final class InvoiceBalanceProvider implements InvoiceBalanceProviderInterface
             ? $query->whereNull('organization_unit_id')
             : $query->where('organization_unit_id', $organizationUnitId);
 
-        $currencyId === null
-            ? $query->whereNull('currency_id')
-            : $query->where('currency_id', $currencyId);
+        if ($currencyId !== null || ! $inferCurrency) {
+            $query->where('currency_id', $currencyId);
+        }
 
         $invoice = $query->firstOrFail();
         $this->statuses->assertCanSettle($invoice);

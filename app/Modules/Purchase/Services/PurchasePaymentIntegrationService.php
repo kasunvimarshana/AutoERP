@@ -268,6 +268,7 @@ final class PurchasePaymentIntegrationService
                 partyType: $supplierType,
                 partyId: $supplierId,
                 currencyId: $currencyId,
+                inferCurrency: $resolved === [],
             );
             if ($balance->tenantId !== $tenantId || $balance->organizationUnitId !== $organizationUnitId) {
                 throw new InvalidArgumentException('Selected supplier invoice is outside the payment scope.');

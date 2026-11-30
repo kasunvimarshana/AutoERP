@@ -105,6 +105,7 @@ final class VehicleServicePaymentIntegrationService
             partyType: 'customer',
             partyId: $billToCustomerId,
             currencyId: $data->currencyId,
+            inferCurrency: true,
         );
         if ($balance->tenantId !== (int) $job->tenant_id
             || $balance->organizationUnitId !== $job->organization_unit_id

@@ -2176,11 +2176,12 @@ final class VehicleServiceEngineTest extends TestCase
     public function test_payment_creation_allocates_invoice_and_updates_job_status(): void
     {
         $context = $this->context();
+        $currencyId = $this->setTenantBaseCurrency($context['tenant_id']);
         $job = $this->createJob($context);
         $this->line($job, VehicleServiceLineSourceType::ServiceItem, $context['service'], '1.000000', '250.000000');
         $this->changeStatus($job, VehicleServiceJobStatus::InProgress);
         $this->changeStatus($this->refreshJob($job), VehicleServiceJobStatus::Completed);
-        $invoice = $this->createServiceInvoice($this->refreshJob($job), '2026-06-07');
+        $invoice = $this->createServiceInvoice($this->refreshJob($job), '2026-06-07', currencyId: $currencyId);
         $this->assertSame(InvoiceStatus::Posted, $invoice->status);
 
         $method = $this->paymentMethod($context);
@@ -2209,6 +2210,7 @@ final class VehicleServiceEngineTest extends TestCase
         $this->assertSame(PaymentDocumentStatus::Approved, $first->document_status);
         $this->assertSame(PaymentPostingStatus::Posted, $first->posting_status);
         $this->assertSame(PaymentAllocationState::FullyAllocated, $first->allocation_status);
+        $this->assertSame($currencyId, $first->currency_id);
         $balanceDue = $this->withTenantExecutionContext(
             (int) $context['tenant_id'],
             fn (): string => (string) Invoice::query()->findOrFail($invoice->getKey())->balance_due,
@@ -2959,11 +2961,11 @@ final class VehicleServiceEngineTest extends TestCase
         );
     }
 
-    private function createServiceInvoice(VehicleServiceJob $job, string $invoiceDate, array $lineQuantities = [])
+    private function createServiceInvoice(VehicleServiceJob $job, string $invoiceDate, array $lineQuantities = [], ?int $currencyId = null)
     {
         return $this->withTenantExecutionContext(
             (int) $job->tenant_id,
-            fn () => app(VehicleServiceInvoiceIntegrationService::class)->create($job, $invoiceDate, $lineQuantities),
+            fn () => app(VehicleServiceInvoiceIntegrationService::class)->create($job, $invoiceDate, $lineQuantities, currencyId: $currencyId),
         );
     }
 

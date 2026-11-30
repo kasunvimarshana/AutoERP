@@ -473,6 +473,7 @@ final class PurchaseEngineTest extends TestCase
     public function test_supplier_payment_creation_persists_payment_and_allocation(): void
     {
         [$tenantId, $warehouseId, $item, $supplierId, $uomId] = $this->purchaseContext();
+        $currencyId = CurrencyFixture::create();
         $this->fakeFinancePosting();
         $order = $this->createAdjustedOrder($tenantId, $warehouseId, $item);
         [$grn] = $this->receiveOrderInTwoParts($order, $warehouseId, $item);
@@ -484,6 +485,7 @@ final class PurchaseEngineTest extends TestCase
                 invoiceDate: '2026-06-08',
                 supplierType: 'supplier',
                 supplierId: $supplierId,
+                currencyId: $currencyId,
                 sources: [
                     new PurchaseInvoiceSourceData(
                         'goods_receipt_note',
@@ -520,6 +522,7 @@ final class PurchaseEngineTest extends TestCase
             fn (): int => Payment::query()->count(),
         );
         $this->assertSame(1, $paymentCount);
+        $this->assertSame($currencyId, $payment->currency_id);
         $invoiceBalanceDue = $this->withTenantExecutionContext(
             $tenantId,
             fn (): string => (string) $invoice->refresh()->balance_due,
@@ -533,6 +536,7 @@ final class PurchaseEngineTest extends TestCase
     public function test_supplier_payment_preview_is_non_persistent_and_preserves_invoice_balance(): void
     {
         [$tenantId, $warehouseId, $item, $supplierId, $uomId] = $this->purchaseContext();
+        $currencyId = CurrencyFixture::create();
         $order = $this->createAdjustedOrder($tenantId, $warehouseId, $item);
         [$grn] = $this->receiveOrderInTwoParts($order, $warehouseId, $item);
         $lineId = (int) $grn->lines->first()->getKey();
@@ -541,6 +545,7 @@ final class PurchaseEngineTest extends TestCase
             invoiceDate: '2026-06-08',
             supplierType: 'supplier',
             supplierId: $supplierId,
+            currencyId: $currencyId,
             sources: [new PurchaseInvoiceSourceData('goods_receipt_note', (int) $grn->getKey(), [$lineId => '20.000000'])],
         ));
         $invoice = $this->postInvoice($invoice);
@@ -562,6 +567,7 @@ final class PurchaseEngineTest extends TestCase
             );
 
             $this->assertSame((string) $invoice->grand_total, $preview->allocationTotal);
+            $this->assertSame($currencyId, $preview->currencyId);
             $this->assertSame('0.000000', $preview->unappliedAmount);
         }
 

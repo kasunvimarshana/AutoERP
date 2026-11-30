@@ -839,8 +839,11 @@ final class RentalBillingDocumentTest extends TestCase
         $this->assertCount(0, $listRes->json('data'));
 
         // Tenant B detail on Tenant A invoice -> 404
-        $detailRes = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$invoiceIdA}");
-        $detailRes->assertNotFound();
+        $this->getJson("/api/v1/vehicle-rental/billing/documents/{$invoiceIdA}")
+            ->assertNotFound()
+            ->assertJsonPath('error.code', 'RESOURCE_NOT_FOUND')
+            ->assertJsonPath('error.message', 'Resource not found.')
+            ->assertJsonPath('message', 'Resource not found.');
 
         // Tenant B update on Tenant A invoice -> 404
         $updateRes = $this->putJson("/api/v1/vehicle-rental/billing/documents/{$invoiceIdA}", [

@@ -77,6 +77,7 @@ interface InvoiceBalanceProviderInterface
         ?int $currencyId,
     ): array;
 
+    /** Set $inferCurrency when a new payment can inherit the invoice currency. */
     public function validatePayableState(
         int $invoiceId,
         int $tenantId,
@@ -84,5 +85,6 @@ interface InvoiceBalanceProviderInterface
         string $partyType,
         int $partyId,
         ?int $currencyId = null,
+        bool $inferCurrency = false,
     ): BalanceResultData;
 }
