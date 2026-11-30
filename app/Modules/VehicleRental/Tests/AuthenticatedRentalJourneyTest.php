@@ -520,14 +520,24 @@ final class AuthenticatedRentalJourneyTest extends TestCase
         $path = self::ROOT.'/vehicle-uses/'.$use['id'];
         $use = $this->postJson($path.'/handover', ['expected_version' => $use['row_version'], 'occurred_at' => $start, 'reason' => 'Collected'])->assertOk()->json('data');
         $replacementVehicle = DB::table('vehicles')->insertGetId(['tenant_id' => $context->tenantId, 'vehicle_number' => 'AUTH-COMPANY', 'registration_number' => 'AUTH-COMPANY', 'status' => 'active']);
-        $exchange = ['expected_version' => $use['row_version'], 'vehicle_id' => $replacementVehicle, 'owner_agreement_id' => null, 'starts_at' => '2026-09-07T12:00:00+05:30', 'ends_at' => $end, 'reason' => 'Actual vehicle exchange'];
-        $this->postJson($path.'/replace', $exchange)->assertUnprocessable();
+        $exchange = ['expected_version' => $use['row_version'], 'vehicle_id' => $replacementVehicle, 'owner_agreement_id' => null, 'starts_at' => '2026-09-07T12:00:00+05:30', 'ends_at' => $end, 'notes' => 'Company replacement', 'reason' => 'Actual vehicle exchange'];
+        $this->postJson($path.'/replace-vehicle', $exchange)->assertUnprocessable();
         $this->assertDatabaseHas('vehicle_rental_uses', ['id' => $use['id'], 'row_version' => $use['row_version'], 'status' => 'in_custody']);
         $this->getJson($path.'/history')->assertOk()->assertJsonCount(2, 'data');
         // Canonical company ownership is a Vehicle-owned fixture, never inferred from a missing owner agreement.
         DB::table('vehicle_ownerships')->insert(['tenant_id' => $context->tenantId, 'vehicle_id' => $replacementVehicle, 'owner_type' => VehicleOwnerType::Company->value, 'owner_key' => 'company', 'owner_code_snapshot' => 'COMPANY', 'owner_name_snapshot' => 'Company', 'ownership_type' => VehicleOwnershipType::CompanyOwned->value, 'started_at' => '2026-09-01 00:00:00']);
-        $next = $this->postJson($path.'/replace', $exchange)->assertOk()->assertJsonPath('data.status', 'in_custody')->assertJsonPath('data.owner_agreement', null)->assertJsonPath('data.replaces_use.id', $use['id'])->assertJsonPath('data.replaces_use.vehicle_label', $use['vehicle']['label'])->json('data');
-        $this->assertDatabaseHas('vehicle_rental_uses', ['id' => $use['id'], 'status' => 'returned', 'vehicle_id' => $ownerInput['vehicle_id']]);
+        $nextId = $this->postJson($path.'/replace-vehicle', $exchange)->assertCreated()
+            ->assertJsonPath('data.financial_status', 'none')
+            ->json('data.vehicle_use_id');
+        $next = $this->getJson(self::ROOT.'/vehicle-uses/'.$nextId)->assertOk()
+            ->assertJsonPath('data.status', 'in_custody')
+            ->assertJsonPath('data.owner_agreement', null)
+            ->assertJsonPath('data.replaces_use.id', $use['id'])
+            ->assertJsonPath('data.replaces_use.vehicle_label', $use['vehicle']['label'])
+            ->assertJsonPath('data.notes', 'Company replacement')
+            ->assertJsonPath('data.handover_odometer', null)
+            ->json('data');
+        $this->assertDatabaseHas('vehicle_rental_uses', ['id' => $use['id'], 'status' => 'returned', 'vehicle_id' => $ownerInput['vehicle_id'], 'return_odometer' => null]);
         $this->postJson($path.'/replace', $exchange)->assertConflict();
         $this->postJson(self::ROOT.'/vehicle-uses/'.$next['id'].'/return', ['expected_version' => $next['row_version'], 'occurred_at' => $end, 'reason' => 'Replacement returned'])->assertOk();
         $this->assertDatabaseCount('vehicle_rental_uses', 2);

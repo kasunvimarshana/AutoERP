@@ -221,6 +221,30 @@ final class RunningChartReportTest extends TestCase
             ->assertSee('Lessee')
             ->assertSee('Owner / Authorized Signature')
             ->assertSee('1900.00');
+
+        $directOwnerParams = array_replace($ownerParams, [
+            'agreement_id' => $o['id'],
+            'agreement_kind' => 'owner',
+            'vehicle_use_id' => $use['id'],
+        ]);
+        $this->getJson(self::ROOT.'/reports/running-chart-sheet?'.http_build_query($directOwnerParams))
+            ->assertOk()
+            ->assertJsonPath('header.agreement_kind', 'owner')
+            ->assertJsonPath('header.agreement_number', $o['reference'])
+            ->assertJsonPath('summary.total_pass', '1900.00');
+
+        $otherCustomer = $this->postJson(self::ROOT.'/customer/agreements', array_replace($customerInput, [
+            'reference' => 'REPORT-OTHER-CUSTOMER',
+        ]))->assertCreated()->json('data');
+        $mismatchedUse = array_replace($directOwnerParams, [
+            'agreement_id' => $otherCustomer['id'],
+            'agreement_kind' => 'customer',
+        ]);
+        $this->getJson(self::ROOT.'/reports/running-chart-sheet?'.http_build_query($mismatchedUse))
+            ->assertUnprocessable()
+            ->assertJsonPath('error.details.fields.vehicle_use_id.0', 'Select a vehicle use belonging to this agreement.');
+        $this->getJson(self::ROOT.'/reports/running-chart-sheet/export/html?'.http_build_query($mismatchedUse))
+            ->assertUnprocessable();
     }
 
     public function test_running_chart_report_with_replacement_vehicle_and_owner_sheet(): void

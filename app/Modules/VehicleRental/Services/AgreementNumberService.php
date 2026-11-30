@@ -12,10 +12,11 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
-use Illuminate\Support\Facades\DB;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
+use Modules\VehicleRental\Models\CustomerAgreement;
+use Modules\VehicleRental\Models\OwnerAgreement;
 use RuntimeException;
 
 final class AgreementNumberService
@@ -38,9 +39,7 @@ final class AgreementNumberService
 
     public function next(AgreementKind $kind, AgreementContext $context, ?string $agreedOn = null): string
     {
-        $table = $kind === AgreementKind::Customer
-            ? 'vehicle_rental_customer_agreements'
-            : 'vehicle_rental_owner_agreements';
+        $model = $kind === AgreementKind::Customer ? CustomerAgreement::class : OwnerAgreement::class;
         $docType = $kind === AgreementKind::Customer
             ? self::CUSTOMER_DOCUMENT_TYPE
             : self::OWNER_DOCUMENT_TYPE;
@@ -65,8 +64,8 @@ final class AgreementNumberService
 
             $candidate = (string) $result->valueOrFail()['generated_number'];
 
-            $exists = DB::table($table)
-                ->where('tenant_id', $context->tenantId)
+            $exists = $model::query()
+                ->forTenant($context->tenantId)
                 ->where('reference', $candidate)
                 ->exists();
 

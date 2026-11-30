@@ -17,6 +17,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleItemType;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
@@ -31,6 +32,8 @@ final class BillingCycleRequest extends TenantScopedRequest
         $manualItem = $item && ! $this->filled('adjustment_target');
 
         return [
+            'kind' => ['sometimes', Rule::enum(AgreementKind::class)],
+            'agreement_id' => ['sometimes', 'integer', 'min:1'],
             'expected_version' => $requiresVersion
                 ? ['required', 'integer', 'min:1']
                 : ['sometimes', 'required', 'integer', 'min:1'],
@@ -56,7 +59,7 @@ final class BillingCycleRequest extends TenantScopedRequest
             'issue_initial_invoice' => ['sometimes', 'boolean'],
             'invoice_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],
             'due_date' => ['nullable', 'date_format:'.AgreementFields::DATE_FORMAT, 'after_or_equal:invoice_date'],
-            'exchange_rate' => ['sometimes', 'numeric', 'gt:0'],
+            'exchange_rate' => ['sometimes', 'decimal:0,6', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
         ];
     }
 

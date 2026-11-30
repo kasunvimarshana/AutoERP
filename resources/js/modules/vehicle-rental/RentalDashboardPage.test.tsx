@@ -12,6 +12,10 @@ import { MemoryRouter } from 'react-router-dom';
 import RentalDashboardPage from './RentalDashboardPage';
 import { type RentalDashboardSummary } from './rentalDashboardApi';
 import * as rentalDashboardApi from './rentalDashboardApi';
+import { RENTAL_REPORTS_PERMISSION } from './rentalReportsApi';
+
+const auth = vi.hoisted(() => ({ roles: ['super admin'], permissions: [] as string[], permissionsLoaded: true }));
+vi.mock('@/modules/auth/AuthProvider', () => ({ useAuth: () => auth }));
 
 vi.mock('./rentalDashboardApi', async (importOriginal) => {
     const actual = await importOriginal<typeof rentalDashboardApi>();
@@ -51,6 +55,8 @@ const mockSummary: RentalDashboardSummary = {
 
 beforeEach(() => {
     vi.clearAllMocks();
+    auth.roles = ['super admin'];
+    auth.permissions = [];
     vi.mocked(rentalDashboardApi.fetchRentalDashboard).mockResolvedValue(mockSummary);
 });
 
@@ -93,5 +99,17 @@ describe('RentalDashboardPage', () => {
         await waitFor(() => {
             expect(rentalDashboardApi.fetchRentalDashboard).toHaveBeenCalledTimes(2);
         });
+    });
+
+    it('shows only shortcuts the dashboard operator can open', async () => {
+        auth.roles = [];
+        auth.permissions = [rentalDashboardApi.DASHBOARD_PERMISSION, RENTAL_REPORTS_PERMISSION];
+
+        render(<MemoryRouter><RentalDashboardPage /></MemoryRouter>);
+
+        expect(await screen.findByRole('link', { name: 'Reports & Intelligence' })).toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: 'Print Running Chart' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: 'Vehicle Finance' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: 'View All' })).not.toBeInTheDocument();
     });
 });

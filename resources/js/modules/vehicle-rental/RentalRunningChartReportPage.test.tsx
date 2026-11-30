@@ -12,7 +12,7 @@ import { MemoryRouter } from 'react-router-dom';
 import RentalRunningChartReportPage from './RentalRunningChartReportPage';
 import * as runningChartApi from './runningChartApi';
 import * as agreementApi from './agreementApi';
-import type { Agreement } from './agreements';
+import { AgreementKind, type Agreement } from './agreements';
 
 vi.mock('./runningChartApi', async (importOriginal) => {
     const actual = await importOriginal<typeof runningChartApi>();
@@ -149,6 +149,7 @@ describe('RentalRunningChartReportPage', () => {
         await waitFor(() => {
             expect(runningChartApi.fetchRunningChartReport).toHaveBeenCalledWith({
                 agreement_id: 1,
+                agreement_kind: 'customer',
                 start_date: expect.any(String),
                 end_date: expect.any(String),
                 sheet_mode: 'lessee',
@@ -163,6 +164,7 @@ describe('RentalRunningChartReportPage', () => {
             header: {
                 ...mockReportData.header,
                 is_owner_sheet: true,
+                agreement_kind: AgreementKind.Owner,
                 report_title: "RUNNING CHART FOR VEHICLE OWNER - Monthly Basis Vehicles - With Lessee's Detail",
                 owner_name: 'Manohara Kudahetty',
                 lessor_id: 'SUP-001 - Manohara Kudahetty',
@@ -183,7 +185,7 @@ describe('RentalRunningChartReportPage', () => {
         vi.mocked(runningChartApi.fetchRunningChartReport).mockResolvedValueOnce(mockOwnerReport);
 
         render(
-            <MemoryRouter initialEntries={['/vehicle-rental/running-chart/report?agreement_id=1&sheet_mode=owner']}>
+            <MemoryRouter initialEntries={['/vehicle-rental/running-chart/report?agreement_id=1&agreement_kind=owner&sheet_mode=owner']}>
                 <RentalRunningChartReportPage />
             </MemoryRouter>
         );
@@ -191,6 +193,7 @@ describe('RentalRunningChartReportPage', () => {
         await waitFor(() => {
             expect(runningChartApi.fetchRunningChartReport).toHaveBeenCalledWith({
                 agreement_id: 1,
+                agreement_kind: 'owner',
                 start_date: expect.any(String),
                 end_date: expect.any(String),
                 sheet_mode: 'owner',

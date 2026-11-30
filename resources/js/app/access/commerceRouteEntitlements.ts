@@ -13,6 +13,7 @@ import { RESERVATION_PERMISSION, RESERVATION_REGISTER_PATH } from '@/modules/veh
 import { FINANCE_PERMISSION, FINANCE_REGISTER_PATH } from '@/modules/vehicle-rental/vehicleFinanceApi';
 import { EXPENSE_PERMISSION, EXPENSE_REGISTER_PATH } from '@/modules/vehicle-rental/rentalExpenseApi';
 import { DASHBOARD_PATH as RENTAL_DASHBOARD_PATH, DASHBOARD_PERMISSION as RENTAL_DASHBOARD_PERMISSION } from '@/modules/vehicle-rental/rentalDashboardApi';
+import { RENTAL_REPORTS_PATH, RENTAL_REPORTS_PERMISSION } from '@/modules/vehicle-rental/rentalReportsApi';
 import { agreementPermissions, AgreementKind, agreementPath } from '@/modules/vehicle-rental/agreements';
 import { TENANT_MODULE_CODE } from './tenantModules';
 import { purchasePermissions } from '@/modules/purchase/purchasePermissions';
@@ -35,14 +36,8 @@ export const commerceRouteEntitlements: readonly EntitlementRule[] = [
     operational('/vehicle-rental/billing', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [agreementPermissions.customer.view, agreementPermissions.owner.view]),
     operational('/vehicle-rental/vehicles/available', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [USE_PERMISSION.view]),
     operational('/vehicle-rental/running-chart/report', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [CHART_PERMISSION.view]),
-    operational('/vehicle-rental/reports', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_DASHBOARD_PERMISSION]),
-    operational('/vehicle-rental/reports/fleet-utilization', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_DASHBOARD_PERMISSION]),
-    operational('/vehicle-rental/reports/revenue-licenses', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_DASHBOARD_PERMISSION]),
-    operational('/vehicle-rental/reports/rental-revenue', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_DASHBOARD_PERMISSION]),
-    operational('/vehicle-rental/reports/lessee-outstanding', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_DASHBOARD_PERMISSION]),
-    operational('/vehicle-rental/reports/owner-disbursements', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_DASHBOARD_PERMISSION]),
-    operational('/vehicle-rental/reports/vehicle-profitability', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_DASHBOARD_PERMISSION]),
-    operational('/vehicle-rental/reports/incidents-summary', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_DASHBOARD_PERMISSION]),
+    operational(RENTAL_REPORTS_PATH, [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_REPORTS_PERMISSION]),
+    operational(`${RENTAL_REPORTS_PATH}/:report`, [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_REPORTS_PERMISSION]),
     operational('/purchase/fast-purchase', ['purchase'], [
         purchasePermissions.fastPurchasesView,
         purchasePermissions.fastPurchasesExecute,

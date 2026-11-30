@@ -23,13 +23,24 @@ final class VehicleDriverReassignmentController
 
     public function index(VehicleDriverReassignmentRequest $request): JsonResponse
     {
-        $agreementId = $request->query('customer_agreement_id') !== null
-            ? (int) $request->query('customer_agreement_id')
-            : null;
+        $agreementId = $request->validated('customer_agreement_id');
+        $reassignments = $this->service->listReassignments(
+            $request->context(),
+            $agreementId === null ? null : (int) $agreementId,
+            $request->perPage(),
+        );
 
-        $reassignments = $this->service->listReassignments($request->context(), $agreementId);
-
-        return response()->json(['data' => $reassignments]);
+        return response()->json([
+            'data' => $reassignments->items(),
+            'meta' => [
+                'current_page' => $reassignments->currentPage(),
+                'last_page' => $reassignments->lastPage(),
+                'per_page' => $reassignments->perPage(),
+                'total' => $reassignments->total(),
+                'from' => $reassignments->firstItem(),
+                'to' => $reassignments->lastItem(),
+            ],
+        ]);
     }
 
     public function reassignDriver(VehicleDriverReassignmentRequest $request, int $chart): JsonResponse
@@ -73,7 +84,7 @@ final class VehicleDriverReassignmentController
         $reassignment = $this->service->replaceVehicle(
             $request->context(),
             $use,
-            $request->all(),
+            $request->validated(),
             $request->expectedVersion()
         );
 

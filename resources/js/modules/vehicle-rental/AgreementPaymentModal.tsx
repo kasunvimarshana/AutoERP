@@ -277,11 +277,13 @@ export function AgreementPaymentModal({
             if (isAllocateMode && initialPayment) {
                 if (showCrossAgreement) {
                     await allocatePartyRentalPayment(kind, agreement.party.id, initialPayment.id, {
+                        expected_version: initialPayment.row_version,
                         allocations: allocationItems,
                         allocation_date: paymentDate,
                     });
                 } else {
                     await allocateAgreementPayment(kind, agreement.id, initialPayment.id, {
+                        expected_version: initialPayment.row_version,
                         allocations: allocationItems,
                         allocation_date: paymentDate,
                     });

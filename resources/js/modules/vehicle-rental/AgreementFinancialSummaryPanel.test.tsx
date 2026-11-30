@@ -37,7 +37,7 @@ vi.mock('./agreementApi', () => ({
     createAgreementFinancialAdjustment: vi.fn(),
     refundAgreementPayment: vi.fn().mockResolvedValue({ id: 999 }),
     listBillingCycles: vi.fn().mockResolvedValue({ data: [] }),
-    listReassignments: vi.fn().mockResolvedValue([]),
+    listReassignments: vi.fn().mockResolvedValue({ data: [] }),
     getPaymentReceiptPrintUrl: vi.fn(id => `/receipt/${id}`),
 }));
 

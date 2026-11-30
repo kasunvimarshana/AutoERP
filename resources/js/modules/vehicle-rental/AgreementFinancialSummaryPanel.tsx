@@ -1042,6 +1042,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             setReversalSubmitting(true);
                             try {
                                 await reverseAgreementPayment(kind, agreement.id, reversalTarget.id, {
+                                    expected_version: reversalTarget.row_version,
                                     reason: reversalReason.trim(),
                                 });
                                 setFeedback(`Payment ${reversalTarget.payment_number} reversed successfully.`);

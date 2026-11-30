@@ -603,8 +603,24 @@ final class RentalPaymentTest extends TestCase
             $paymentId = $payment->id;
         });
 
+        $paymentVersion = $this->withTenantExecutionContext($context->tenantId, fn () => Payment::query()->findOrFail($paymentId)->row_version);
+        $otherAgreement = $this->postJson("{$this->rentalRoot}/customer/agreements", array_replace($customerData, [
+            'reference' => 'REFUND-OTHER-AGREEMENT',
+        ]))->assertCreated()->json('data.id');
+        $this->postJson("{$this->rentalRoot}/customer/agreements/{$otherAgreement}/payments/{$paymentId}/refund", [
+            'expected_version' => $paymentVersion,
+            'amount' => '4000.000000',
+            'payment_method_id' => $methodId,
+        ])->assertUnprocessable()
+            ->assertJsonPath('error.details.fields.payment_id.0', 'Select a payment associated with this rental agreement.');
+        $this->postJson("{$this->rentalRoot}/customer/agreements/{$agreementId}/payments/{$paymentId}/reverse", [
+            'expected_version' => $paymentVersion + 1,
+            'reason' => 'Stale reversal attempt',
+        ])->assertConflict();
+
         // 1. Over-refund validation (attempting to refund 15000 when unapplied is 10000)
         $failRes = $this->postJson("{$this->rentalRoot}/customer/agreements/{$agreementId}/payments/{$paymentId}/refund", [
+            'expected_version' => $paymentVersion,
             'amount' => '15000.000000',
             'payment_method_id' => $methodId,
             'refund_date' => '2026-09-02',
@@ -614,6 +630,7 @@ final class RentalPaymentTest extends TestCase
 
         // 2. Valid refund of 4000
         $successRes = $this->postJson("{$this->rentalRoot}/customer/agreements/{$agreementId}/payments/{$paymentId}/refund", [
+            'expected_version' => $paymentVersion,
             'amount' => '4000.000000',
             'payment_method_id' => $methodId,
             'refund_date' => '2026-09-02',
@@ -685,6 +702,7 @@ final class RentalPaymentTest extends TestCase
 
         // User without payments.refund permission MUST be rejected with 403 Forbidden
         $res = $this->postJson("{$this->rentalRoot}/customer/agreements/{$agreementId}/payments/{$paymentId}/refund", [
+            'expected_version' => 1,
             'amount' => '2000.000000',
             'payment_method_id' => $methodId,
             'refund_date' => '2026-09-02',

@@ -10,7 +10,7 @@ import type { ChartRegisterFilters, ChartRegisterRow } from './runningCharts';
 import { apiClient } from '@/shared/api/apiClient';
 import { exportReportBlob } from '@/shared/utils/reportExport';
 import type { ApiCollection, ApiResource } from '@/shared/types/api';
-import { PAGE_SIZE } from './agreements';
+import { PAGE_SIZE, type AgreementKind } from './agreements';
 import { USE_API } from './vehicleUse';
 import { CHART_API, type ChartFacts, type ChartHistory, type RunningChart, type RunningChartAction } from './runningCharts';
 export const listCharts = (use: number, page: number, signal?: AbortSignal) => apiClient.get<ApiCollection<RunningChart>>(`${USE_API}/${use}/running-charts`, { params: { page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
@@ -42,6 +42,7 @@ export const listChartRegister = (filters: ChartRegisterFilters, page: number, s
 
 export interface RunningChartReportParams {
     agreement_id: number;
+    agreement_kind?: AgreementKind | null;
     start_date: string;
     end_date: string;
     vehicle_use_id?: number | null;
@@ -61,6 +62,8 @@ export interface RunningChartReportData {
         report_date: string;
         agreement_number: string;
         agreement_id: number;
+        agreement_kind?: AgreementKind | null;
+        vehicle_use_id?: number | null;
         agreement_vehicle_number: string;
         is_owner_sheet?: boolean;
         lessor_id?: string;
@@ -110,6 +113,7 @@ export const fetchRunningChartReport = (params: RunningChartReportParams, signal
 export const getRunningChartReportExportUrl = (params: RunningChartReportParams, format: 'pdf' | 'print' | 'html') => {
     const query = new URLSearchParams({
         agreement_id: String(params.agreement_id),
+        ...(params.agreement_kind ? { agreement_kind: params.agreement_kind } : {}),
         start_date: params.start_date,
         end_date: params.end_date,
         ...(params.vehicle_use_id ? { vehicle_use_id: String(params.vehicle_use_id) } : {}),
@@ -126,13 +130,7 @@ export const exportRunningChartReport = (
     const filename = `running-chart-${params.agreement_id}-${params.start_date}-to-${params.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`;
     return exportReportBlob({
         url: `/api/v1/vehicle-rental/reports/running-chart-sheet/export/${format}`,
-        params: {
-            agreement_id: params.agreement_id,
-            start_date: params.start_date,
-            end_date: params.end_date,
-            ...(params.vehicle_use_id ? { vehicle_use_id: params.vehicle_use_id } : {}),
-            ...(params.sheet_mode ? { sheet_mode: params.sheet_mode } : {}),
-        },
+        params: { ...params },
         format,
         previewWindow,
         filename,

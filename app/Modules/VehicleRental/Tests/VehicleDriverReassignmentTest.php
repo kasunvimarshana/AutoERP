@@ -16,6 +16,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Tenancy\TenantFeature;
+use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\ReassignmentType;
@@ -30,6 +31,7 @@ use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\VehicleDriverReassignmentService;
 use Modules\VehicleRental\Services\VehicleUseService;
+use Tests\Support\OrganizationUnitFixture;
 use Tests\TestCase;
 
 final class VehicleDriverReassignmentTest extends TestCase
@@ -251,12 +253,17 @@ final class VehicleDriverReassignmentTest extends TestCase
                 'new_vehicle_id' => $vehicle2Id,
                 'new_owner_agreement_id' => $ownerAg2->id,
                 'new_handover_odometer' => '1000.000000',
+                'ends_at' => '2026-09-28T18:00:00+00:00',
+                'notes' => 'Replacement supplied through September 28',
                 'reason' => 'Engine breakdown on highway',
             ], (int) $use->row_version);
 
             $this->assertSame(ReassignmentType::VehicleReplacement, $reassignment->reassignment_type);
             $this->assertSame($ownerData['vehicle_id'], (int) $reassignment->previous_vehicle_id);
             $this->assertSame($vehicle2Id, (int) $reassignment->new_vehicle_id);
+            $this->assertSame('2026-09-28T18:00:00+00:00', $reassignment->vehicleUse->ends_at_input);
+            $this->assertSame('Replacement supplied through September 28', $reassignment->vehicleUse->notes);
+            $this->assertSame($use->id, $reassignment->vehicleUse->replaces_use_id);
 
             // Previous use is now Returned
             $use->refresh();
@@ -441,11 +448,28 @@ final class VehicleDriverReassignmentTest extends TestCase
             $reassignment->reason = 'Operational vehicle swap';
             $reassignment->occurred_at = now();
             $reassignment->save();
+
+            $secondOrg = OrganizationUnitFixture::create(['tenant_id' => $context->tenantId, 'code' => 'RENTAL-SECOND', 'name' => 'Rentals second branch']);
+            $otherContext = new AgreementContext($context->tenantId, $secondOrg, $context->actorId);
+            $otherAgreement = $agreements->create(AgreementKind::Customer, $otherContext, array_replace($customerData, [
+                'reference' => 'REASSIGN-OTHER-BRANCH',
+            ]));
+            $otherReassignment = $reassignment->replicate();
+            $otherReassignment->customer_agreement_id = $otherAgreement->id;
+            $otherReassignment->vehicle_use_id = null;
+            $otherReassignment->reason = 'Other organization swap';
+            $otherReassignment->save();
         });
 
         // Query reassignments via GET without reason input - must return 200 OK
-        $resp = $this->getJson('/api/v1/vehicle-rental/reassignments')->assertOk();
-        $this->assertNotEmpty($resp->json('data'));
+        $this->getJson('/api/v1/vehicle-rental/reassignments?per_page=1')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.reason', 'Operational vehicle swap')
+            ->assertJsonPath('meta.total', 1);
+        $this->getJson('/api/v1/vehicle-rental/reassignments?per_page=1&page=2')
+            ->assertOk()
+            ->assertJsonCount(0, 'data');
     }
 
     public function test_vehicle_replacement_records_adjustment_history_for_unearned_owner_rent(): void

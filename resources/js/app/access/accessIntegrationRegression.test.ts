@@ -7,6 +7,7 @@
  */
 
 import { USE_PERMISSION, USE_REGISTER_PATH } from '@/modules/vehicle-rental/vehicleUse';
+import { RENTAL_REPORTS_PATH, RENTAL_REPORTS_PERMISSION } from '@/modules/vehicle-rental/rentalReportsApi';
 import { TENANT_MODULE_CODE } from './tenantModules';
 import { describe, expect, it } from 'vitest';
 import { inventoryPermissions } from '@/modules/inventory/inventoryPermissions';
@@ -36,6 +37,11 @@ function visibleItemLabels(permissions: string[], enabledModules: string[]): str
 }
 
 describe('tenant access integration regressions', () => {
+    it('uses the reporting entitlement for Vehicle Rental report deep links', () => {
+        expect(resolveTenantRouteEntitlement(RENTAL_REPORTS_PATH)?.permissions).toEqual([RENTAL_REPORTS_PERMISSION]);
+        expect(resolveTenantRouteEntitlement(`${RENTAL_REPORTS_PATH}/rental-revenue`)?.permissions).toEqual([RENTAL_REPORTS_PERMISSION]);
+    });
+
     it('exposes Vehicle Use independently while retaining feature and route permission gates', () => {
         const labels = visibleItemLabels([USE_PERMISSION.view], [TENANT_MODULE_CODE.VEHICLE_RENTAL]);
         expect(labels).toContain('Vehicle Rental');

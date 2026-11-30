@@ -13,7 +13,7 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
-use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
@@ -32,7 +32,6 @@ use Modules\VehicleRental\Enums\ReassignmentType;
 use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\VehicleUseAction;
-use Modules\VehicleRental\Enums\VehicleUseStatus;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
 use Modules\VehicleRental\Models\BillingCycle;
@@ -51,6 +50,7 @@ final class VehicleDriverReassignmentService
         private readonly VehicleUseService $vehicleUses,
         private readonly BaseRentPreview $baseRentPreview,
         private readonly EmployeeQueryService $employees,
+        private readonly RentalCalendar $calendar,
     ) {}
 
     public function reassignRunningChartDriver(
@@ -142,61 +142,21 @@ final class VehicleDriverReassignmentService
         return DB::transaction(function () use ($context, $currentUseId, $input, $expectedVersion): VehicleRentalReassignment {
             $currentUse = VehicleUse::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
-                ->lockForUpdate()
                 ->findOrFail($currentUseId);
 
-            if ((int) $currentUse->row_version !== $expectedVersion) {
-                throw new ConflictHttpException("Vehicle use version mismatch: expected {$expectedVersion}, currently {$currentUse->row_version}.");
-            }
-
-            $cutoverAt = (string) ($input['cutover_at'] ?? $input['starts_at'] ?? now()->toDateTimeString());
-            $returnOdometer = (string) ($input['return_odometer'] ?? $currentUse->handover_odometer ?? '0');
-            $reason = (string) ($input['reason'] ?? 'Vehicle breakdown or operational swap');
-            $newVehicleId = (int) (($input['new_vehicle_id'] ?? null) ?? ($input['vehicle_id'] ?? 0));
-            $rawOwnerId = ($input['new_owner_agreement_id'] ?? null) ?? ($input['owner_agreement_id'] ?? null);
-            $newOwnerAgreementId = ! empty($rawOwnerId) ? (int) $rawOwnerId : null;
-            $newHandoverOdometer = (string) (($input['new_handover_odometer'] ?? null) ?? ($input['handover_odometer'] ?? null) ?? '0');
-
-            // 1. Transition previous use to Returned
-            if ($currentUse->status === VehicleUseStatus::InCustody) {
-                $this->vehicleUses->transition($context, $currentUse->id, (int) $currentUse->row_version, VehicleUseAction::ReturnVehicle, [
-                    'occurred_at' => $cutoverAt,
-                    'odometer' => $returnOdometer,
-                    'reason' => $reason,
-                ]);
-                $currentUse->refresh();
-            }
-
-            // 2. Plan replacement vehicle use
-            if ($currentUse->customer_agreement_id !== null) {
-                $customerAgreement = $currentUse->customerAgreement()->lockForUpdate()->first();
-                $customerVersion = (int) ($customerAgreement?->row_version ?? AgreementFields::INITIAL_VERSION);
-
-                $replacementUse = $this->vehicleUses->plan($context, (int) $currentUse->customer_agreement_id, $customerVersion, [
-                    'vehicle_id' => $newVehicleId,
-                    'owner_agreement_id' => $newOwnerAgreementId,
-                    'starts_at' => $cutoverAt,
-                    'ends_at' => $currentUse->ends_at_input,
-                    'notes' => 'Replacement for Use #'.$currentUse->id.' · '.$reason,
-                ], $currentUse->id);
-            } else {
-                $replacementUse = $this->vehicleUses->planInternal($context, [
-                    'vehicle_id' => $newVehicleId,
-                    'owner_agreement_id' => $newOwnerAgreementId,
-                    'starts_at' => $cutoverAt,
-                    'ends_at' => $currentUse->ends_at_input,
-                    'notes' => 'Replacement for Use #'.$currentUse->id.' · '.$reason,
-                ], $currentUse->id);
-            }
-
-            // 3. Automatically Handover the replacement vehicle use
-            $this->vehicleUses->transition($context, $replacementUse->id, (int) $replacementUse->row_version, VehicleUseAction::Handover, [
-                'occurred_at' => $cutoverAt,
-                'odometer' => $newHandoverOdometer,
-                'reason' => 'Replacement handover · '.$reason,
+            $cutoverAt = $input['cutover_at'] ?? $input['starts_at'] ?? null;
+            $reason = $input['reason'] ?? null;
+            $replacementUse = $this->vehicleUses->replace($context, $currentUseId, $expectedVersion, [
+                'vehicle_id' => $input['new_vehicle_id'] ?? $input['vehicle_id'] ?? null,
+                'owner_agreement_id' => $input['new_owner_agreement_id'] ?? $input['owner_agreement_id'] ?? null,
+                'starts_at' => $cutoverAt,
+                'ends_at' => array_key_exists('ends_at', $input) ? $input['ends_at'] : $currentUse->ends_at_input,
+                'notes' => $input['notes'] ?? null,
+                'return_odometer' => $input['return_odometer'] ?? null,
+                'handover_odometer' => $input['new_handover_odometer'] ?? $input['handover_odometer'] ?? null,
+                'reason' => $reason,
             ]);
 
-            // 4. Financial Rebalancing if owner agreement was involved
             $financialDelta = '0.000000';
             $financialStatus = ReassignmentFinancialStatus::None;
 
@@ -205,10 +165,9 @@ final class VehicleDriverReassignmentService
                     ->forContext($context->tenantId, $context->organizationUnitId)
                     ->find($currentUse->owner_agreement_id);
 
-                if ($ownerAgreement !== null) {
+                if ($ownerAgreement !== null && $this->math->isPositive($ownerAgreement->terms['base_rate'] ?? '0')) {
                     // Calculate pro-rata adjustment for unearned owner base rent
-                    $cutoverDate = CarbonImmutable::parse($cutoverAt)->toDateString();
-                    $startsOn = $ownerAgreement->starts_on?->toDateString() ?? $cutoverDate;
+                    $cutoverDate = $this->calendar->civilDate($context, $replacementUse->handed_over_at);
 
                     if ($ownerAgreement->ends_on !== null && CarbonImmutable::parse($cutoverDate)->lessThan($ownerAgreement->ends_on)) {
                         // Bound unearned rent calculation to the active billing cycle or use period, not multi-year contract end
@@ -278,20 +237,19 @@ final class VehicleDriverReassignmentService
                 }
             }
 
-            // 5. Record Reassignment audit trail
             $reassignment = new VehicleRentalReassignment;
             $reassignment->tenant_id = $context->tenantId;
             $reassignment->reassignment_type = ReassignmentType::VehicleReplacement;
             $reassignment->customer_agreement_id = $currentUse->customer_agreement_id;
             $reassignment->vehicle_use_id = $replacementUse->id;
             $reassignment->previous_vehicle_id = $currentUse->vehicle_id;
-            $reassignment->new_vehicle_id = $newVehicleId;
+            $reassignment->new_vehicle_id = $replacementUse->vehicle_id;
             $reassignment->previous_owner_agreement_id = $currentUse->owner_agreement_id;
-            $reassignment->new_owner_agreement_id = $newOwnerAgreementId;
+            $reassignment->new_owner_agreement_id = $replacementUse->owner_agreement_id;
             $reassignment->financial_status = $financialStatus;
             $reassignment->financial_delta_amount = $financialDelta;
             $reassignment->reason = trim($reason);
-            $reassignment->occurred_at = CarbonImmutable::parse($cutoverAt);
+            $reassignment->occurred_at = $replacementUse->handed_over_at;
             $reassignment->user_id = $context->actorId;
             $reassignment->save();
 
@@ -379,15 +337,24 @@ final class VehicleDriverReassignmentService
         });
     }
 
-    public function listReassignments(AgreementContext $context, ?int $customerAgreementId = null): Collection
+    public function listReassignments(AgreementContext $context, ?int $customerAgreementId, int $perPage): LengthAwarePaginator
     {
         $this->authorization->assertUse($context, false);
 
         return VehicleRentalReassignment::query()
-            ->forContext($context->tenantId)
+            ->forContext($context->tenantId, $context->organizationUnitId)
             ->when($customerAgreementId !== null, fn ($q) => $q->where('customer_agreement_id', $customerAgreementId))
-            ->with(['previousVehicle', 'newVehicle', 'previousDriver', 'newDriver', 'previousOwnerAgreement', 'newOwnerAgreement', 'user'])
+            ->with([
+                'previousVehicle:id,registration_number,vehicle_number',
+                'newVehicle:id,registration_number,vehicle_number',
+                'previousDriver:id,display_name,employee_number',
+                'newDriver:id,display_name,employee_number',
+                'previousOwnerAgreement:id,reference,currency_code_snapshot',
+                'newOwnerAgreement:id,reference',
+                'user:id,first_name,last_name',
+            ])
             ->orderByDesc('occurred_at')
-            ->get();
+            ->orderByDesc('id')
+            ->paginate($perPage);
     }
 }

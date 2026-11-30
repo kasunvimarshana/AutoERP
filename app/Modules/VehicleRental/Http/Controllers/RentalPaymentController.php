@@ -66,6 +66,7 @@ final class RentalPaymentController
     {
         $agreementKind = AgreementKind::from($kind);
         $validated = $request->validate([
+            'expected_version' => ['required', 'integer', 'min:1'],
             'allocations' => ['required', 'array', 'min:1'],
             'allocations.*.invoice_id' => ['required', 'integer', 'min:1'],
             'allocations.*.amount' => ['required', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
@@ -80,7 +81,8 @@ final class RentalPaymentController
             $agreement,
             $payment,
             $validated['allocations'],
-            $allocationDate
+            $allocationDate,
+            (int) $validated['expected_version'],
         );
 
         return (new PaymentResource($updatedPayment))->response();
@@ -90,6 +92,7 @@ final class RentalPaymentController
     {
         $agreementKind = AgreementKind::from($kind);
         $validated = $request->validate([
+            'expected_version' => ['required', 'integer', 'min:1'],
             'reason' => ['required', 'string', 'max:500'],
             'reversal_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],
         ]);
@@ -102,7 +105,8 @@ final class RentalPaymentController
             $agreement,
             $payment,
             $validated['reason'],
-            $reversalDate
+            $reversalDate,
+            (int) $validated['expected_version'],
         );
 
         return (new PaymentResource($reversedPayment))->response();
@@ -142,6 +146,7 @@ final class RentalPaymentController
     {
         $agreementKind = AgreementKind::from($kind);
         $validated = $request->validate([
+            'expected_version' => ['required', 'integer', 'min:1'],
             'allocations' => ['required', 'array', 'min:1'],
             'allocations.*.invoice_id' => ['required', 'integer', 'min:1'],
             'allocations.*.amount' => ['required', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
@@ -156,7 +161,8 @@ final class RentalPaymentController
             $partyId,
             $payment,
             $validated['allocations'],
-            $allocationDate
+            $allocationDate,
+            (int) $validated['expected_version'],
         );
 
         return (new PaymentResource($updatedPayment))->response();
@@ -175,7 +181,7 @@ final class RentalPaymentController
             'instrument_number' => ['nullable', 'string', 'max:100'],
             'instrument_date' => ['nullable', 'date_format:'.AgreementFields::DATE_FORMAT],
             'reason' => ['nullable', 'string', 'max:500'],
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
         ]);
 
         $agreementKind = AgreementKind::from($kind);

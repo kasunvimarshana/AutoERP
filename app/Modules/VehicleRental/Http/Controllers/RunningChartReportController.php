@@ -28,7 +28,7 @@ final class RunningChartReportController
     {
         $data = $this->reports->generate(
             $request->context(),
-            $request->only(['agreement_id', 'start_date', 'end_date', 'vehicle_use_id', 'sheet_mode']),
+            $request->validated(),
         );
 
         return response()->json($data);
@@ -38,7 +38,7 @@ final class RunningChartReportController
     {
         $data = $this->reports->generate(
             $request->context(),
-            $request->only(['agreement_id', 'start_date', 'end_date', 'vehicle_use_id', 'sheet_mode']),
+            $request->validated(),
         );
 
         if ($format === 'pdf') {

@@ -169,7 +169,7 @@ export interface AgreementPayment {
     unapplied_amount: string;
     reference_number?: string | null;
     notes?: string | null;
-    row_version?: number;
+    row_version: number;
     original_payment_id?: number | null;
     methods: AgreementPaymentMethod[];
     allocations: AgreementPaymentAllocation[];
@@ -204,6 +204,7 @@ export interface RecordRentalPaymentPayload {
 }
 
 export interface AllocateRentalPaymentPayload {
+    expected_version: number;
     allocations: Array<{
         invoice_id: number;
         amount: string;
@@ -212,6 +213,7 @@ export interface AllocateRentalPaymentPayload {
 }
 
 export interface ReverseRentalPaymentPayload {
+    expected_version: number;
     reason: string;
     reversal_date?: string;
 }
@@ -227,7 +229,7 @@ export interface RefundRentalPaymentPayload {
     instrument_number?: string | null;
     instrument_date?: string | null;
     reason?: string | null;
-    expected_version?: number;
+    expected_version: number;
 }
 
 export interface PartyOpenDocument {
@@ -513,7 +515,8 @@ export interface ReassignmentRecord {
     financial_delta_amount: string;
     reason: string;
     occurred_at: string;
-    user?: { id: number; name: string } | null;
+    previous_owner_agreement?: { currency_code_snapshot: string } | null;
+    user?: { first_name: string; last_name: string } | null;
 }
 
 export const listBillingCycles = (agreementId?: number, kind?: string, page = 1) =>
@@ -627,10 +630,11 @@ export const replaceVehicleUse = (useId: number, payload: {
         expected_version: expectedVersion,
     }).then(r => r.data.data);
 
-export const listReassignments = (customerAgreementId?: number) =>
-    apiClient.get<{ data: ReassignmentRecord[] }>(`${AGREEMENT_API}/reassignments`, {
-        params: { customer_agreement_id: customerAgreementId },
-    }).then(r => r.data.data);
+export const listReassignments = (customerAgreementId: number, page: number, signal?: AbortSignal) =>
+    apiClient.get<ApiCollection<ReassignmentRecord>>(`${AGREEMENT_API}/reassignments`, {
+        params: { customer_agreement_id: customerAgreementId, page, per_page: PAGE_SIZE },
+        signal,
+    }).then(r => r.data);
 
 export const generateOwnerSettlementBill = (payload: {
     owner_agreement_id: number;

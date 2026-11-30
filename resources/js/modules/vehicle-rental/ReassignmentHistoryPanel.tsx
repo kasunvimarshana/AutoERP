@@ -6,58 +6,34 @@
  * Phone: +94713525253
  */
 
-import { useEffect, useState } from 'react';
-import { toApiError, type ApiError } from '@/shared/api/apiError';
+import { useState } from 'react';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
+import { Pagination } from '@/shared/components/Pagination';
+import { useApi } from '@/shared/hooks/useApi';
 import { formatBusinessDateTime } from '@/shared/utils/businessDate';
-import { listReassignments, type ReassignmentRecord } from './agreementApi';
+import { listReassignments } from './agreementApi';
 
 interface Props {
-    customerAgreementId?: number;
-    currencyCode?: string;
+    customerAgreementId: number;
+    currencyCode: string;
 }
 
-export function ReassignmentHistoryPanel({ customerAgreementId, currencyCode = 'USD' }: Props) {
-    const [rows, setRows] = useState<ReassignmentRecord[]>([]);
-    const [loading, setLoading] = useState(true);
-    const [error, setError] = useState<ApiError | null>(null);
+export function ReassignmentHistoryPanel({ customerAgreementId, currencyCode }: Props) {
+    const [page, setPage] = useState(1);
+    const history = useApi(signal => listReassignments(customerAgreementId, page, signal), [customerAgreementId, page]);
 
-    useEffect(() => {
-        const controller = new AbortController();
-        queueMicrotask(() => {
-            if (!controller.signal.aborted) setLoading(true);
-        });
-        listReassignments(customerAgreementId)
-            .then(data => {
-                if (!controller.signal.aborted) {
-                    setRows(data);
-                    setError(null);
-                }
-            })
-            .catch(err => {
-                if (!controller.signal.aborted) {
-                    setError(toApiError(err));
-                }
-            })
-            .finally(() => {
-                if (!controller.signal.aborted) {
-                    setLoading(false);
-                }
-            });
-
-        return () => controller.abort();
-    }, [customerAgreementId]);
-
-    if (loading) {
+    if (history.loading) {
         return <LoadingState label="Loading vehicle and driver reassignment history..." />;
     }
+    if (history.error) {
+        return <ErrorAlert error={history.error} inline />;
+    }
+    const rows = history.data?.data ?? [];
 
     return (
         <div className="space-y-4">
-            <ErrorAlert error={error} inline />
-
             <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
                 <table className="w-full text-left text-xs">
                     <thead>
@@ -91,7 +67,7 @@ export function ReassignmentHistoryPanel({ customerAgreementId, currencyCode = '
                                         {isVehicle ? (
                                             <div>
                                                 <span className="font-semibold text-slate-900">
-                                                    New: {record.new_vehicle?.registration_number ?? record.new_vehicle?.vehicle_number ?? `Vehicle #${record.new_vehicle_id}`}
+                                                    New: {record.new_vehicle?.registration_number ?? record.new_vehicle?.vehicle_number ?? 'Vehicle unavailable'}
                                                 </span>
                                                 {record.previous_vehicle && (
                                                     <div className="text-[11px] text-slate-500">
@@ -102,7 +78,7 @@ export function ReassignmentHistoryPanel({ customerAgreementId, currencyCode = '
                                         ) : (
                                             <div>
                                                 <span className="font-semibold text-slate-900">
-                                                    New: {record.new_driver?.display_name ?? `Driver #${record.new_driver_employee_id}`}
+                                                    New: {record.new_driver?.display_name ?? 'Driver unavailable'}
                                                 </span>
                                                 {record.previous_driver && (
                                                     <div className="text-[11px] text-slate-500">
@@ -116,7 +92,7 @@ export function ReassignmentHistoryPanel({ customerAgreementId, currencyCode = '
                                         {hasDelta ? (
                                             <div>
                                                 <span className="font-bold text-slate-900">
-                                                    <MoneyDisplay value={record.financial_delta_amount} currency={currencyCode} />
+                                                    <MoneyDisplay value={record.financial_delta_amount} currency={record.previous_owner_agreement?.currency_code_snapshot ?? currencyCode} />
                                                 </span>
                                                 <span className="ml-1.5 inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-medium bg-amber-100 text-amber-800 capitalize">
                                                     {record.financial_status}
@@ -130,7 +106,7 @@ export function ReassignmentHistoryPanel({ customerAgreementId, currencyCode = '
                                         {record.reason}
                                     </td>
                                     <td className="px-4 py-3 text-slate-500">
-                                        {record.user?.name ?? 'System'}
+                                        {record.user ? `${record.user.first_name} ${record.user.last_name}`.trim() : 'System'}
                                     </td>
                                 </tr>
                             );
@@ -145,6 +121,7 @@ export function ReassignmentHistoryPanel({ customerAgreementId, currencyCode = '
                     </tbody>
                 </table>
             </div>
+            <Pagination meta={history.data?.meta} onPageChange={setPage} />
         </div>
     );
 }

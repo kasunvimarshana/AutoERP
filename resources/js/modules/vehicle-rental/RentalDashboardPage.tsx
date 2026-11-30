@@ -8,6 +8,8 @@
 
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { hasPermission } from '@/modules/auth/accessControl';
+import { useAuth } from '@/modules/auth/AuthProvider';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
@@ -17,15 +19,36 @@ import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { formatBusinessDateTime } from '@/shared/utils/businessDate';
 import { QuantityDisplay } from '@/shared/components/QuantityDisplay';
 import { fetchRentalDashboard, type RentalDashboardSummary } from './rentalDashboardApi';
-import { RESERVATION_REGISTER_PATH } from './reservationApi';
-import { FINANCE_REGISTER_PATH } from './vehicleFinanceApi';
-import { EXPENSE_REGISTER_PATH } from './rentalExpenseApi';
-import { USE_REGISTER_PATH } from './vehicleUse';
-import { CHART_REGISTER_PATH } from './runningCharts';
-import { INCIDENT_REGISTER_PATH } from './incidentEvidence';
-import { AgreementKind, agreementPath } from './agreements';
+import { RESERVATION_PERMISSION, RESERVATION_REGISTER_PATH } from './reservationApi';
+import { FINANCE_PERMISSION, FINANCE_REGISTER_PATH } from './vehicleFinanceApi';
+import { EXPENSE_PERMISSION, EXPENSE_REGISTER_PATH } from './rentalExpenseApi';
+import { USE_PERMISSION, USE_REGISTER_PATH } from './vehicleUse';
+import { CHART_PERMISSION, CHART_REGISTER_PATH } from './runningCharts';
+import { INCIDENT_PERMISSION, INCIDENT_REGISTER_PATH } from './incidentEvidence';
+import { AgreementKind, agreementPath, agreementPermissions } from './agreements';
+import { RENTAL_REPORTS_PATH, RENTAL_REPORTS_PERMISSION } from './rentalReportsApi';
+
+const customerAgreements = agreementPath(AgreementKind.Customer);
+const ownerAgreements = agreementPath(AgreementKind.Owner);
+
+const shortcuts = [
+    { to: '/vehicle-rental/vehicles/available', label: 'Check Availability', permissions: [USE_PERMISSION.view] },
+    { to: RESERVATION_REGISTER_PATH, label: 'Advance Reservations', permissions: [RESERVATION_PERMISSION.view] },
+    { to: customerAgreements, label: 'Customer Agreements', permissions: [agreementPermissions.customer.view] },
+    { to: ownerAgreements, label: 'Owner Agreements', permissions: [agreementPermissions.owner.view] },
+    { to: USE_REGISTER_PATH, label: 'Vehicle Use & Custody', permissions: [USE_PERMISSION.view] },
+    { to: CHART_REGISTER_PATH, label: 'Running Charts', permissions: [CHART_PERMISSION.view] },
+    { to: '/vehicle-rental/running-chart/report', label: 'Print Running Chart', permissions: [RENTAL_REPORTS_PERMISSION, CHART_PERMISSION.view] },
+    { to: EXPENSE_REGISTER_PATH, label: 'Fleet Expenses', permissions: [EXPENSE_PERMISSION.view] },
+    { to: FINANCE_REGISTER_PATH, label: 'Vehicle Finance', permissions: [FINANCE_PERMISSION.view] },
+    { to: INCIDENT_REGISTER_PATH, label: 'Damage Incidents', permissions: [INCIDENT_PERMISSION.view] },
+    { to: RENTAL_REPORTS_PATH, label: 'Reports & Intelligence', permissions: [RENTAL_REPORTS_PERMISSION] },
+];
 
 export default function RentalDashboardPage() {
+    const auth = useAuth();
+    const canView = (permission: string) => hasPermission(auth, permission);
+    const visibleShortcuts = shortcuts.filter(shortcut => shortcut.permissions.every(canView));
     const [data, setData] = useState<RentalDashboardSummary | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<ApiError | null>(null);
@@ -81,7 +104,7 @@ export default function RentalDashboardPage() {
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Customer Rentals</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-slate-900">{m.active_customer_agreements}</span>
-                                <Link to={agreementPath(AgreementKind.Customer)} className="text-xs font-medium text-blue-600 hover:underline">View</Link>
+                                {canView(agreementPermissions.customer.view) && <Link to={customerAgreements} className="text-xs font-medium text-blue-600 hover:underline">View</Link>}
                             </div>
                         </div>
 
@@ -89,7 +112,7 @@ export default function RentalDashboardPage() {
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Owner Supply Agreements</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-slate-900">{m.active_owner_agreements}</span>
-                                <Link to={agreementPath(AgreementKind.Owner)} className="text-xs font-medium text-blue-600 hover:underline">View</Link>
+                                {canView(agreementPermissions.owner.view) && <Link to={ownerAgreements} className="text-xs font-medium text-blue-600 hover:underline">View</Link>}
                             </div>
                         </div>
 
@@ -97,7 +120,7 @@ export default function RentalDashboardPage() {
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Vehicles In Custody</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-emerald-600">{m.vehicles_in_custody}</span>
-                                <Link to={USE_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Register</Link>
+                                {canView(USE_PERMISSION.view) && <Link to={USE_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Register</Link>}
                             </div>
                         </div>
 
@@ -105,7 +128,7 @@ export default function RentalDashboardPage() {
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Planned Deployments</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-amber-600">{m.planned_vehicle_uses}</span>
-                                <Link to={USE_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">View</Link>
+                                {canView(USE_PERMISSION.view) && <Link to={USE_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">View</Link>}
                             </div>
                         </div>
 
@@ -113,7 +136,7 @@ export default function RentalDashboardPage() {
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Pending Reservations</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-blue-600">{m.pending_reservations}</span>
-                                <Link to={RESERVATION_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Bookings</Link>
+                                {canView(RESERVATION_PERMISSION.view) && <Link to={RESERVATION_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Bookings</Link>}
                             </div>
                         </div>
 
@@ -121,7 +144,7 @@ export default function RentalDashboardPage() {
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Due Finance Installments</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-rose-600">{m.due_finance_installments}</span>
-                                <Link to={FINANCE_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Finance</Link>
+                                {canView(FINANCE_PERMISSION.view) && <Link to={FINANCE_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Finance</Link>}
                             </div>
                         </div>
 
@@ -129,7 +152,7 @@ export default function RentalDashboardPage() {
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Pending Expenses</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-amber-600">{m.pending_expenses}</span>
-                                <Link to={EXPENSE_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Expenses</Link>
+                                {canView(EXPENSE_PERMISSION.view) && <Link to={EXPENSE_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Expenses</Link>}
                             </div>
                         </div>
 
@@ -137,7 +160,7 @@ export default function RentalDashboardPage() {
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Incidents</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-rose-600">{m.active_vehicle_incidents}</span>
-                                <Link to={INCIDENT_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Incidents</Link>
+                                {canView(INCIDENT_PERMISSION.view) && <Link to={INCIDENT_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">Incidents</Link>}
                             </div>
                         </div>
 
@@ -151,29 +174,21 @@ export default function RentalDashboardPage() {
                     </div>
 
                     {/* Operational Navigation Shortcuts */}
-                    <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+                    {visibleShortcuts.length > 0 && <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
                         <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-500">Operations & Workflow Hub</h3>
                         <div className="mt-3 flex flex-wrap gap-2">
-                            <LinkButton to="/vehicle-rental/vehicles/available" variant="secondary">Check Availability</LinkButton>
-                            <LinkButton to={RESERVATION_REGISTER_PATH} variant="secondary">Advance Reservations</LinkButton>
-                            <LinkButton to={agreementPath(AgreementKind.Customer)} variant="secondary">Customer Agreements</LinkButton>
-                            <LinkButton to={agreementPath(AgreementKind.Owner)} variant="secondary">Owner Agreements</LinkButton>
-                            <LinkButton to={USE_REGISTER_PATH} variant="secondary">Vehicle Use & Custody</LinkButton>
-                            <LinkButton to={CHART_REGISTER_PATH} variant="secondary">Running Charts</LinkButton>
-                            <LinkButton to="/vehicle-rental/running-chart/report" variant="secondary">Print Running Chart</LinkButton>
-                            <LinkButton to={EXPENSE_REGISTER_PATH} variant="secondary">Fleet Expenses</LinkButton>
-                            <LinkButton to={FINANCE_REGISTER_PATH} variant="secondary">Vehicle Finance</LinkButton>
-                            <LinkButton to={INCIDENT_REGISTER_PATH} variant="secondary">Damage Incidents</LinkButton>
-                            <LinkButton to="/vehicle-rental/reports" variant="secondary">Reports & Intelligence</LinkButton>
+                            {visibleShortcuts.map(shortcut => (
+                                <LinkButton key={shortcut.to} to={shortcut.to} variant="secondary">{shortcut.label}</LinkButton>
+                            ))}
                         </div>
-                    </div>
+                    </div>}
 
                     {/* Recent Operational Running Charts */}
                     {data.recent_running_charts && data.recent_running_charts.length > 0 && (
                         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
                             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
                                 <h3 className="font-semibold text-slate-900">Recent Running Charts</h3>
-                                <Link to={CHART_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">View All</Link>
+                                {canView(CHART_PERMISSION.view) && <Link to={CHART_REGISTER_PATH} className="text-xs font-medium text-blue-600 hover:underline">View All</Link>}
                             </div>
                             <div className="mt-3 overflow-x-auto">
                                 <table className="w-full text-left text-xs">

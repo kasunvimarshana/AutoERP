@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Requests;
 
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Data\AgreementContext;
@@ -22,25 +23,28 @@ final class VehicleDriverReassignmentRequest extends TenantScopedRequest
     {
         if ($this->isMethod('GET')) {
             return [
-                'customer_agreement_id' => ['nullable', 'integer'],
+                'customer_agreement_id' => ['nullable', 'integer', 'min:1'],
             ];
         }
 
+        $replacement = $this->routeIs('vehicle-rental.replace-vehicle');
+
         return [
-            'expected_version' => ['sometimes', 'required', 'integer', 'min:1'],
-            'driver_employee_id' => ['sometimes', 'required', 'integer', 'min:1'],
-            'new_vehicle_id' => ['sometimes', 'required_without:vehicle_id', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
+            'driver_employee_id' => [Rule::requiredIf(! $replacement), 'integer', 'min:1'],
+            'new_vehicle_id' => [Rule::requiredIf($replacement && ! $this->filled('vehicle_id')), 'integer', 'min:1'],
             'vehicle_id' => ['sometimes', 'required_without:new_vehicle_id', 'integer', 'min:1'],
             'new_owner_agreement_id' => ['nullable', 'integer'],
             'owner_agreement_id' => ['nullable', 'integer'],
             'new_handover_odometer' => ['nullable', 'numeric'],
             'handover_odometer' => ['nullable', 'numeric'],
             'return_odometer' => ['nullable', 'numeric'],
-            'cutover_at' => ['sometimes', 'required_without:starts_at', 'date'],
+            'cutover_at' => [Rule::requiredIf($replacement && ! $this->filled('starts_at')), 'date'],
             'starts_at' => ['sometimes', 'required_without:cutover_at', 'date'],
+            'ends_at' => ['sometimes', 'nullable', 'date'],
+            'notes' => ['sometimes', 'nullable', 'string', 'max:1000'],
             'effective_at' => ['sometimes', 'nullable', 'date'],
             'reason' => ['required', 'string', 'max:1000'],
-            'customer_agreement_id' => ['nullable', 'integer'],
         ];
     }
 

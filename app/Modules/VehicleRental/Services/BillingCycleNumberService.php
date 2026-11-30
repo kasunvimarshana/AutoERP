@@ -12,9 +12,9 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
-use Illuminate\Support\Facades\DB;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Models\BillingCycle;
 use RuntimeException;
 
 final class BillingCycleNumberService
@@ -50,8 +50,8 @@ final class BillingCycleNumberService
 
             $candidate = (string) $result->valueOrFail()['generated_number'];
 
-            $exists = DB::table('vehicle_rental_billing_cycles')
-                ->where('tenant_id', $context->tenantId)
+            $exists = BillingCycle::query()
+                ->forTenant($context->tenantId)
                 ->where('cycle_number', $candidate)
                 ->exists();
 

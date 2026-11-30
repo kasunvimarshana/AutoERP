@@ -12,10 +12,12 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Requests;
 
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\AgreementKind;
 
 final class RunningChartReportRequest extends TenantScopedRequest
 {
@@ -39,6 +41,7 @@ final class RunningChartReportRequest extends TenantScopedRequest
     {
         return [
             'agreement_id' => ['nullable', 'integer', 'min:0'],
+            'agreement_kind' => ['nullable', Rule::enum(AgreementKind::class)],
             'start_date' => ['required', 'date_format:'.AgreementFields::DATE_FORMAT],
             'end_date' => ['required', 'date_format:'.AgreementFields::DATE_FORMAT, 'after_or_equal:start_date'],
             'vehicle_use_id' => ['nullable', 'integer', 'min:1'],

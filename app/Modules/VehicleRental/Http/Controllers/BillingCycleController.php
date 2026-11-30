@@ -50,8 +50,8 @@ final class BillingCycleController
     public function index(BillingCycleRequest $request): JsonResponse
     {
         $context = $request->context();
-        $agreementId = $request->query('agreement_id');
-        $kind = $request->query('kind');
+        $agreementId = $request->validated('agreement_id');
+        $kind = $request->validated('kind');
 
         $query = BillingCycle::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
@@ -111,7 +111,7 @@ final class BillingCycleController
             AgreementKind::from($kind),
             $request->context(),
             $agreement,
-            $request->all()
+            $request->validated()
         );
 
         return response()->json(['data' => $cycle], Response::HTTP_CREATED);

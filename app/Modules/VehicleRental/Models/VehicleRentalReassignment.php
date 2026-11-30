@@ -37,9 +37,15 @@ final class VehicleRentalReassignment extends TenantOwnedModel
         ]);
     }
 
-    public function scopeForContext(Builder $query, int $tenant): Builder
+    public function scopeForContext(Builder $query, int $tenant, int $organization): Builder
     {
-        return $query->forTenant($tenant);
+        return $query->forTenant($tenant)->where(function (Builder $scoped) use ($organization): void {
+            $scoped->whereRelation('vehicleUse', 'organization_unit_id', $organization)
+                ->orWhere(fn (Builder $chart) => $chart->whereNull('vehicle_use_id')
+                    ->whereRelation('runningChart', 'organization_unit_id', $organization))
+                ->orWhere(fn (Builder $agreement) => $agreement->whereNull('vehicle_use_id')->whereNull('running_chart_id')
+                    ->whereRelation('customerAgreement', 'organization_unit_id', $organization));
+        });
     }
 
     public function customerAgreement(): BelongsTo

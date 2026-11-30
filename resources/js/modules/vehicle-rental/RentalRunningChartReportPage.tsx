@@ -32,13 +32,15 @@ export default function RentalRunningChartReportPage() {
     const [searchParams, setSearchParams] = useSearchParams();
     const today = businessDateInputValue();
     const firstDayOfMonth = today.slice(0, 8) + '01';
+    const kindParam = searchParams.get('agreement_kind');
+    const linkedKind = kindParam === AgreementKind.Customer || kindParam === AgreementKind.Owner ? kindParam : undefined;
 
     const [agreement, setAgreement] = useState<NamedResource | null>(null);
     const [startDate, setStartDate] = useState<string>(searchParams.get('start_date') || firstDayOfMonth);
     const [endDate, setEndDate] = useState<string>(searchParams.get('end_date') || today);
     const [sheetMode, setSheetMode] = useState<'lessee' | 'owner'>(searchParams.get('sheet_mode') === 'owner' ? 'owner' : 'lessee');
     const [agreementKind, setAgreementKind] = useState<AgreementKind>(() => {
-        return searchParams.get('sheet_mode') === 'owner' ? AgreementKind.Owner : AgreementKind.Customer;
+        return linkedKind ?? (searchParams.get('sheet_mode') === 'owner' ? AgreementKind.Owner : AgreementKind.Customer);
     });
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<ApiError | null>(null);
@@ -57,9 +59,10 @@ export default function RentalRunningChartReportPage() {
         try {
             await exportRunningChartReport({
                 agreement_id: report.header.agreement_id,
+                agreement_kind: report.header.agreement_kind,
                 start_date: report.header.start_date,
                 end_date: report.header.end_date,
-                vehicle_use_id: (report.header as { vehicle_use_id?: number }).vehicle_use_id,
+                vehicle_use_id: report.header.vehicle_use_id,
                 sheet_mode: report.header.is_owner_sheet ? 'owner' : 'lessee',
             }, format, preview);
         } catch (err) {
@@ -76,41 +79,33 @@ export default function RentalRunningChartReportPage() {
             const parsed = parseInt(agId, 10);
             if (!isNaN(parsed) && parsed > 0) {
                 const isOwner = searchParams.get('sheet_mode') === 'owner';
-                const initialKind = isOwner ? AgreementKind.Owner : AgreementKind.Customer;
-                void getAgreement(initialKind, parsed)
+                const initialKind = linkedKind ?? AgreementKind.Customer;
+                const getLinkedAgreement = getAgreement(initialKind, parsed);
+                void (linkedKind || !isOwner ? getLinkedAgreement : getLinkedAgreement.catch(() => getAgreement(AgreementKind.Owner, parsed)))
                     .then(ag => {
-                        setAgreementKind(initialKind);
+                        setAgreementKind(ag.kind ?? initialKind);
                         setAgreement({
                             id: ag.id,
                             name: `${ag.reference} — ${ag.party.name}`,
                         });
                     })
                     .catch(() => {
-                        const fallbackKind = isOwner ? AgreementKind.Customer : AgreementKind.Owner;
-                        return getAgreement(fallbackKind, parsed).then(ag => {
-                            setAgreementKind(fallbackKind);
-                            setAgreement({
-                                id: ag.id,
-                                name: `${ag.reference} — ${ag.party.name}`,
-                            });
-                        });
-                    })
-                    .catch(() => {
                         // ignore prefetch error
                     });
-                void loadReport(parsed, startDate, endDate, sheetMode);
+                void loadReport(parsed, startDate, endDate, sheetMode, linkedKind);
             }
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    async function loadReport(id: number, start: string, end: string, mode: 'lessee' | 'owner' = sheetMode) {
+    async function loadReport(id: number, start: string, end: string, mode: 'lessee' | 'owner', kind?: AgreementKind) {
         if (!id || !start || !end) return;
         setLoading(true);
         setError(null);
         try {
             const data = await fetchRunningChartReport({
                 agreement_id: id,
+                ...(kind ? { agreement_kind: kind } : {}),
                 start_date: start,
                 end_date: end,
                 sheet_mode: mode,
@@ -118,6 +113,7 @@ export default function RentalRunningChartReportPage() {
             setReport(data);
             setSearchParams({
                 agreement_id: String(id),
+                ...(data.header.agreement_kind ? { agreement_kind: data.header.agreement_kind } : {}),
                 start_date: start,
                 end_date: end,
                 sheet_mode: mode,
@@ -145,7 +141,7 @@ export default function RentalRunningChartReportPage() {
             ));
             return;
         }
-        void loadReport(agreement.id, startDate, endDate, sheetMode);
+        void loadReport(agreement.id, startDate, endDate, sheetMode, agreementKind);
     }
 
     return (

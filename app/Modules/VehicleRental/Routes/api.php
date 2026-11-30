@@ -284,7 +284,8 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
         Route::get('/', [VehicleDriverReassignmentController::class, 'index']);
     });
     Route::post('running-charts/{chart}/reassign-driver', [VehicleDriverReassignmentController::class, 'reassignDriver'])->whereNumber('chart');
-    Route::post('vehicle-uses/{use}/replace-vehicle', [VehicleDriverReassignmentController::class, 'replaceVehicle'])->whereNumber('use');
+    Route::post('vehicle-uses/{use}/replace-vehicle', [VehicleDriverReassignmentController::class, 'replaceVehicle'])
+        ->whereNumber('use')->name('vehicle-rental.replace-vehicle');
     Route::post('vehicle-uses/{use}/reassign-driver', [VehicleDriverReassignmentController::class, 'reassignUseDriver'])->whereNumber('use');
 
     Route::post('owner-settlement-bill', [OwnerSettlementBillController::class, 'store'])

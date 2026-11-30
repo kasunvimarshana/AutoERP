@@ -13,12 +13,11 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
-use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
-use Modules\VehicleRental\Enums\AgreementStatus;
+use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\DriverMode;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
@@ -40,7 +39,7 @@ final class RunningChartReportService
     ) {}
 
     /**
-     * @param  array{agreement_id: int, start_date: string, end_date: string, vehicle_use_id?: ?int, sheet_mode?: ?string}  $params
+     * @param  array{agreement_id?: ?int, agreement_kind?: ?string, start_date: string, end_date: string, vehicle_use_id?: ?int, sheet_mode?: ?string}  $params
      * @return array<string, mixed>
      */
     public function generate(AgreementContext $context, array $params): array
@@ -66,6 +65,7 @@ final class RunningChartReportService
         }
 
         $agreementId = (int) ($params['agreement_id'] ?? 0);
+        $agreementKind = $params['agreement_kind'] ?? null;
         $selectedUseId = ! empty($params['vehicle_use_id']) ? (int) $params['vehicle_use_id'] : null;
         $sheetMode = (string) ($params['sheet_mode'] ?? 'lessee');
 
@@ -76,7 +76,7 @@ final class RunningChartReportService
         $primaryUse = null;
         $useIds = [];
 
-        if ($agreementId > 0) {
+        if ($agreementId > 0 && $agreementKind !== AgreementKind::Owner->value) {
             $customerAgreement = CustomerAgreement::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->with([
@@ -84,25 +84,21 @@ final class RunningChartReportService
                     'tenant',
                     'vehicleUses.vehicle',
                     'vehicleUses.ownerAgreement.party',
+                    'vehicleUses.ownerAgreement.tenant',
                     'vehicleUses.replacesUse.vehicle',
                 ])
                 ->find($agreementId);
 
-            if ($customerAgreement === null) {
-                $ownerAgreement = OwnerAgreement::query()
-                    ->forContext($context->tenantId, $context->organizationUnitId)
-                    ->with([
-                        'party',
-                        'tenant',
-                        'vehicle',
-                    ])
-                    ->find($agreementId);
-
-                if ($ownerAgreement === null && $selectedUseId === null) {
-                    throw ValidationException::withMessages(['agreement_id' => ['Specified rental agreement was not found.']]);
-                }
-                $sheetMode = 'owner';
-            }
+        }
+        if ($agreementId > 0 && $customerAgreement === null && $agreementKind !== AgreementKind::Customer->value) {
+            $ownerAgreement = OwnerAgreement::query()
+                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->with(['party', 'tenant', 'vehicle'])
+                ->find($agreementId);
+            $sheetMode = 'owner';
+        }
+        if ($agreementId > 0 && $customerAgreement === null && $ownerAgreement === null) {
+            throw ValidationException::withMessages(['agreement_id' => ['Specified rental agreement was not found.']]);
         }
 
         if ($customerAgreement === null && $ownerAgreement === null) {
@@ -111,7 +107,7 @@ final class RunningChartReportService
             }
             $primaryUse = VehicleUse::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
-                ->with(['customerAgreement.customer', 'ownerAgreement.party', 'vehicle'])
+                ->with(['customerAgreement.customer', 'customerAgreement.tenant', 'ownerAgreement.party', 'ownerAgreement.tenant', 'vehicle'])
                 ->findOrFail($selectedUseId);
 
             $useIds = [$primaryUse->id];
@@ -121,6 +117,9 @@ final class RunningChartReportService
                 $sheetMode = 'owner';
             }
         } elseif ($customerAgreement !== null) {
+            if ($selectedUseId !== null && ! $customerAgreement->vehicleUses->contains('id', $selectedUseId)) {
+                throw ValidationException::withMessages(['vehicle_use_id' => ['Select a vehicle use belonging to this agreement.']]);
+            }
             $useIds = $selectedUseId !== null
                 ? [$selectedUseId]
                 : $customerAgreement->vehicleUses->pluck('id')->all();
@@ -131,29 +130,19 @@ final class RunningChartReportService
 
             if ($sheetMode === 'owner') {
                 $ownerAgreement = $primaryUse?->ownerAgreement;
-                if ($ownerAgreement === null && $primaryUse?->vehicle_id !== null) {
-                    $ownerAgreement = OwnerAgreement::query()
-                        ->forContext($context->tenantId, $context->organizationUnitId)
-                        ->with(['party', 'tenant', 'vehicle'])
-                        ->where('vehicle_id', $primaryUse->vehicle_id)
-                        ->where('status', AgreementStatus::Active)
-                        ->first();
-                }
             }
         } else {
-            // Generated directly from an Owner Agreement
-            $ownerUses = VehicleUse::query()
+            $ownerUses = $ownerAgreement->vehicleUses()
                 ->forContext($context->tenantId, $context->organizationUnitId)
-                ->where(fn (Builder $q) => $q->where('owner_agreement_id', $ownerAgreement->id)->orWhere('vehicle_id', $ownerAgreement->vehicle_id))
-                ->with(['customerAgreement.customer', 'vehicle', 'ownerAgreement.party'])
+                ->when($selectedUseId !== null, fn ($query) => $query->whereKey($selectedUseId))
+                ->with('vehicle')
+                ->orderBy('starts_at')->orderBy('id')
                 ->get();
-
-            $useIds = $selectedUseId !== null
-                ? [$selectedUseId]
-                : $ownerUses->pluck('id')->all();
-
-            $primaryUse = ($selectedUseId !== null ? $ownerUses->firstWhere('id', $selectedUseId) : null)
-                ?? $ownerUses->first();
+            if ($selectedUseId !== null && $ownerUses->isEmpty()) {
+                throw ValidationException::withMessages(['vehicle_use_id' => ['Select a vehicle use belonging to this agreement.']]);
+            }
+            $useIds = $ownerUses->pluck('id')->all();
+            $primaryUse = $ownerUses->first();
         }
 
         $isOwnerSheet = $sheetMode === 'owner';
@@ -194,7 +183,7 @@ final class RunningChartReportService
         $endUtc = $end->setTimezone(OperationalFields::UTC);
 
         $chartQuery = RunningChart::query()
-            ->forTenant($context->tenantId)
+            ->forContext($context->tenantId, $context->organizationUnitId)
             ->whereIn('vehicle_use_id', $useIds)
             ->where('starts_at', '>=', $startUtc->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
             ->where('starts_at', '<=', $endUtc->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
@@ -216,7 +205,7 @@ final class RunningChartReportService
         // Toll / Pass outlays
         $chartIds = $charts->pluck('id')->all();
         $tollExpensesByChart = empty($chartIds) ? collect() : RentalExpense::query()
-            ->forTenant($context->tenantId)
+            ->forContext($context->tenantId, $context->organizationUnitId)
             ->whereIn('running_chart_id', $chartIds)
             ->where('expense_type', RentalExpenseType::Toll)
             ->whereNotIn('status', [RentalExpenseStatus::Rejected, RentalExpenseStatus::Reversed])
@@ -224,7 +213,7 @@ final class RunningChartReportService
             ->groupBy('running_chart_id');
 
         $tollExpensesByDate = empty($useIds) ? collect() : RentalExpense::query()
-            ->forTenant($context->tenantId)
+            ->forContext($context->tenantId, $context->organizationUnitId)
             ->whereIn('vehicle_use_id', $useIds)
             ->whereNull('running_chart_id')
             ->where('expense_type', RentalExpenseType::Toll)
@@ -245,11 +234,17 @@ final class RunningChartReportService
         $totalTripleOtMinutes = 0;
         $totalNightOut = 0;
         $totalGarageKm = 0.0;
-        $totalPass = 0.0;
+        $totalPass = '0';
 
         while ($current->lessThanOrEqualTo($endDay)) {
             $dateStr = $current->toDateString();
             $dayCharts = $chartsByDate->get($dateStr);
+            $dayToll = $this->math->sum($tollExpensesByDate->get($dateStr, collect())->pluck('gross_amount'));
+            foreach ($dayCharts ?? [] as $dayChart) {
+                $dayToll = $this->math->add($dayToll, $this->math->sum($tollExpensesByChart->get($dayChart->id, collect())->pluck('gross_amount')));
+            }
+            $totalPass = $this->math->add($totalPass, $dayToll);
+            $displayToll = $this->math->isPositive($dayToll) ? $this->math->round($dayToll, 2) : '';
 
             if ($dayCharts !== null && $dayCharts->isNotEmpty()) {
                 $firstChart = $dayCharts->first();
@@ -292,20 +287,6 @@ final class RunningChartReportService
                 $totalTripleOtMinutes += $tripleMin;
                 $totalNightOut += $dayNight;
                 $totalGarageKm += $dayGarage;
-
-                // Daily Toll / Pass outlay
-                $dayToll = 0.0;
-                foreach ($dayCharts as $c) {
-                    $chartExpenses = $tollExpensesByChart->get($c->id);
-                    if ($chartExpenses !== null) {
-                        $dayToll += (float) $chartExpenses->sum('gross_amount');
-                    }
-                }
-                $dateExpenses = $tollExpensesByDate->get($dateStr);
-                if ($dateExpenses !== null) {
-                    $dayToll += (float) $dateExpenses->sum('gross_amount');
-                }
-                $totalPass += $dayToll;
 
                 $dayTotalOtHours = ($normMin + $doubleMin + $tripleMin) / 60.0;
                 $otType = $current->isSunday() ? 'D' : ($doubleMin > 0 ? 'D' : ($normMin > 0 ? 'N' : ''));
@@ -352,7 +333,7 @@ final class RunningChartReportService
                     'ot_hours' => $dayTotalOtHours > 0 ? number_format($dayTotalOtHours, 2, '.', '') : '',
                     'ot_type' => $otType,
                     'night_out' => $dayNight > 0 ? (string) $dayNight : '',
-                    'pass' => $dayToll > 0 ? number_format($dayToll, 2, '.', '') : '',
+                    'pass' => $displayToll,
                     'garage_km' => $dayGarage > 0 ? number_format($dayGarage, 1, '.', '') : '',
                     'remarks' => $remarks,
                     'driver_name' => $driverName,
@@ -375,7 +356,7 @@ final class RunningChartReportService
                     'ot_hours' => '',
                     'ot_type' => $current->isSunday() ? 'D' : '',
                     'night_out' => '',
-                    'pass' => '',
+                    'pass' => $displayToll,
                     'garage_km' => '',
                     'remarks' => '',
                     'driver_name' => '',
@@ -387,7 +368,7 @@ final class RunningChartReportService
             $current = $current->addDay();
         }
 
-        $activeAgreement = $customerAgreement ?? $ownerAgreement;
+        $activeAgreement = $isOwnerSheet ? $ownerAgreement : $customerAgreement;
         $termsIncludedKm = $activeAgreement?->terms['included_km'] ?? null;
         $includedKm = $termsIncludedKm !== null ? (float) $termsIncludedKm : 0.0;
         $finalCumulative = (int) round($cumulativeMileage);
@@ -420,9 +401,10 @@ final class RunningChartReportService
                 'start_date' => $startDate,
                 'end_date' => $endDate,
                 'page' => 1,
-                'report_date' => now()->format('d/m/Y'),
+                'report_date' => $this->calendar->now($context)->format('d/m/Y'),
                 'agreement_number' => $agreementNumber,
                 'agreement_id' => $agreementId,
+                'agreement_kind' => $agreementId === 0 ? null : ($customerAgreement !== null ? AgreementKind::Customer->value : AgreementKind::Owner->value),
                 'vehicle_use_id' => $selectedUseId,
                 'agreement_vehicle_number' => $agreementVehicleNo,
             ],
@@ -436,7 +418,7 @@ final class RunningChartReportService
                 'total_ot_hours' => number_format($totalOtHours, 2, '.', ''),
                 'total_night_out' => $totalNightOut,
                 'total_garage_km' => (int) round($totalGarageKm),
-                'total_pass' => number_format($totalPass, 2, '.', ''),
+                'total_pass' => $this->math->round($totalPass, 2),
                 'included_km' => (int) round($includedKm),
                 'excess_km' => $excessKm,
             ],
