@@ -33,7 +33,7 @@ final class RentalReservationTransitionRequest extends TenantScopedRequest
     {
         return [
             'expected_version' => ['required', 'integer', 'min:1'],
-            'status' => ['required', Rule::enum(RentalReservationStatus::class)],
+            'status' => ['required', Rule::enum(RentalReservationStatus::class)->except(RentalReservationStatus::Converted)],
             'reason' => ['nullable', 'string', 'max:500'],
         ];
     }

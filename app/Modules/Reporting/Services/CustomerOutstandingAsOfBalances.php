@@ -12,16 +12,18 @@ declare(strict_types=1);
 
 namespace Modules\Reporting\Services;
 
+use Closure;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Payment\Contracts\HistoricalReceivableBalancesInterface;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Reporting\Http\Requests\CustomerOutstandingReportRequest;
 
-final class CustomerOutstandingAsOfBalances
+final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalancesInterface
 {
     private const PAYMENT_SOURCE_MODULE = 'payment';
 
@@ -96,7 +98,12 @@ final class CustomerOutstandingAsOfBalances
             return;
         }
 
-        $tenantId = $request->tenantId();
+        $this->assertCoverage($request->tenantId(), $asOfDate, fn (Builder $query) => $locations->apply($query, $request, 'invoices.organization_unit_id'));
+    }
+
+    /** @param Closure(Builder): mixed $scopeInvoices */
+    public function assertCoverage(int $tenantId, string $asOfDate, Closure $scopeInvoices): void
+    {
 
         $missingPaymentReversal = DB::table('payment_allocations as allocations')
             ->join('invoices', function (JoinClause $join): void {
@@ -109,7 +116,7 @@ final class CustomerOutstandingAsOfBalances
             ->where('allocations.status', AllocationStatus::Reversed->value)
             ->where('allocations.allocation_date', '<=', $asOfDate)
             ->whereNull('reversal_dates.reversal_date');
-        $locations->apply($missingPaymentReversal, $request, 'invoices.organization_unit_id');
+        $scopeInvoices($missingPaymentReversal);
         $missingPaymentReversal = $missingPaymentReversal->exists();
 
         $unknownCredit = DB::table('invoice_credit_allocations as credits')
@@ -129,7 +136,7 @@ final class CustomerOutstandingAsOfBalances
                 $query->where('credits.credit_source_type', '!=', self::SALE_RETURN_SOURCE)
                     ->orWhereNull('returns.id');
             });
-        $locations->apply($unknownCredit, $request, 'invoices.organization_unit_id');
+        $scopeInvoices($unknownCredit);
         $unknownCredit = $unknownCredit->exists();
 
         $missingInvoiceReversal = DB::table('invoices')
@@ -139,7 +146,7 @@ final class CustomerOutstandingAsOfBalances
             ->where('invoices.status', InvoiceStatus::Reversed->value)
             ->where('invoices.invoice_date', '<=', $asOfDate)
             ->whereNull('reversal_dates.reversal_date');
-        $locations->apply($missingInvoiceReversal, $request, 'invoices.organization_unit_id');
+        $scopeInvoices($missingInvoiceReversal);
         $missingInvoiceReversal = $missingInvoiceReversal->exists();
 
         $missingCancellationDate = DB::table('invoices')
@@ -148,7 +155,7 @@ final class CustomerOutstandingAsOfBalances
             ->whereIn('invoices.status', [InvoiceStatus::Cancelled->value, InvoiceStatus::Void->value])
             ->where('invoices.invoice_date', '<=', $asOfDate)
             ->whereNull('invoices.cancelled_at');
-        $locations->apply($missingCancellationDate, $request, 'invoices.organization_unit_id');
+        $scopeInvoices($missingCancellationDate);
         $missingCancellationDate = $missingCancellationDate->exists();
 
         if ($missingPaymentReversal || $unknownCredit || $missingInvoiceReversal || $missingCancellationDate) {

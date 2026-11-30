@@ -13,21 +13,25 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
-use Illuminate\Database\Query\Builder;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Validation\ValidationException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
-use Modules\Customer\Models\Customer;
+use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Invoice\Enums\InvoiceType;
+use Modules\Payment\Contracts\HistoricalReceivableBalancesInterface;
 use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Data\AgreementContext;
-use Modules\VehicleRental\Enums\BaseChargeSource;
-use Modules\VehicleRental\Enums\UsageChargeSource;
-use Modules\VehicleRental\Models\CustomerAgreement;
 
 final class LesseeOutstandingReportService
 {
     public function __construct(
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
+        private readonly RentalBillingDocumentService $documents,
+        private readonly HistoricalReceivableBalancesInterface $historicalBalances,
+        private readonly TimezoneResolverInterface $timezones,
     ) {}
 
     /**
@@ -38,94 +42,56 @@ final class LesseeOutstandingReportService
     {
         $this->authorization->assertReport($context);
 
-        $asOfDate = ! empty($params['as_of_date'])
-            ? CarbonImmutable::parse($params['as_of_date'])->endOfDay()
-            : CarbonImmutable::today()->endOfDay();
+        $today = $this->timezones->todayDateString($context->tenantId, $context->organizationUnitId);
+        $asOfDate = CarbonImmutable::parse($params['as_of_date'] ?? $today)->startOfDay();
+        $date = $asOfDate->toDateString();
+        if ($date > $today) {
+            throw ValidationException::withMessages(['as_of_date' => ['The report date cannot be in the future.']]);
+        }
 
-        $selectedCustomerId = ! empty($params['customer_id']) ? (int) $params['customer_id'] : null;
-        $selectedAgreementId = ! empty($params['agreement_id']) ? (int) $params['agreement_id'] : null;
-        $agingBucket = (string) ($params['aging_bucket'] ?? 'all');
+        $selectedCustomerId = isset($params['customer_id']) ? (int) $params['customer_id'] : null;
+        $selectedAgreementId = isset($params['agreement_id']) ? (int) $params['agreement_id'] : null;
+        $agingBucket = $params['aging_bucket'] ?? 'all';
+        $liveStatuses = [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid, InvoiceStatus::Paid];
 
-        // Fetch customer agreements in tenant to cross-reference vehicles and durations
-        $customerAgreements = CustomerAgreement::query()
-            ->forTenant($context->tenantId)
-            ->with(['vehicleUses.vehicle'])
-            ->when($selectedAgreementId !== null, fn ($q) => $q->where('id', $selectedAgreementId))
-            ->when($selectedCustomerId !== null, fn ($q) => $q->where('customer_id', $selectedCustomerId))
-            ->get();
-
-        $agreementsByReference = $customerAgreements->keyBy('reference');
-        $agreementsByCustomer = $customerAgreements->groupBy('customer_id');
-
-        // Query outstanding customer invoices
-        $invoicesQuery = DB::table('invoices')
-            ->join('invoice_balances', 'invoice_balances.invoice_id', '=', 'invoices.id')
-            ->leftJoin('customers', 'customers.id', '=', 'invoices.party_id')
-            ->leftJoin('invoice_document_snapshots', function ($join) {
-                $join->on('invoice_document_snapshots.invoice_id', '=', 'invoices.id')
-                    ->on('invoice_document_snapshots.tenant_id', '=', 'invoices.tenant_id');
-            })
-            ->where('invoices.tenant_id', $context->tenantId)
+        $invoices = $this->documents->baseRentalInvoiceQuery($context)
+            ->where('invoices.direction', InvoiceDirection::Outbound)
             ->where('invoices.party_type', 'customer')
-            ->where('invoice_balances.remaining_amount', '>', 0)
-            ->where('invoices.invoice_date', '<=', $asOfDate->toDateString())
-            ->when($selectedCustomerId !== null, fn (Builder $q) => $q->where('invoices.party_id', $selectedCustomerId))
-            ->select([
-                'invoices.id as invoice_id',
-                'invoices.invoice_number',
-                'invoices.invoice_date',
-                'invoices.due_date',
-                'invoices.grand_total',
-                'invoice_balances.remaining_amount',
-                'invoices.party_id as customer_id',
-                'invoice_document_snapshots.supply_period_start',
-                'invoice_document_snapshots.supply_period_end',
-            ])
-            ->selectRaw("COALESCE(NULLIF(customers.name, ''), invoices.party_name_snapshot, 'Valued Customer') as customer_name")
-            ->selectRaw("COALESCE(NULLIF(customers.code, ''), invoices.party_code_snapshot, 'CUST') as customer_code")
-            ->selectRaw("COALESCE(NULLIF(customers.phone, ''), invoices.party_phone_snapshot, '') as customer_phone")
-            ->selectSub(
-                DB::table('invoice_sources')
-                    ->select('source_document_number')
-                    ->whereColumn('invoice_sources.invoice_id', 'invoices.id')
-                    ->whereColumn('invoice_sources.tenant_id', 'invoices.tenant_id')
-                    ->where(function (Builder $sq): void {
-                        $sq->whereIn('invoice_sources.source_type', [
-                            BaseChargeSource::Customer->value,
-                            UsageChargeSource::Customer->value,
-                            'vehicle_rental_customer_recovery',
-                            'base_rent',
-                            'excess_mileage',
-                            'overtime',
-                            'extra_hours',
-                            'night_out',
-                        ])->orWhere('invoice_sources.source_type', 'like', 'vehicle_rental_%');
-                    })
-                    ->limit(1),
-                'rental_agreement_number',
-            )
-            ->selectSub(
-                DB::table('invoice_lines')
-                    ->select('description')
-                    ->whereColumn('invoice_lines.invoice_id', 'invoices.id')
-                    ->whereColumn('invoice_lines.tenant_id', 'invoices.tenant_id')
-                    ->orderBy('invoice_lines.line_number')
-                    ->limit(1),
-                'line_description',
-            )
-            ->orderBy('customers.name')
-            ->orderBy('invoices.invoice_date')
-            ->orderBy('invoices.invoice_number');
+            ->where('invoices.invoice_type', '!=', InvoiceType::Credit)
+            ->where('invoices.invoice_date', '<=', $date)
+            ->when($selectedCustomerId !== null, fn (Builder $query) => $query->where('invoices.party_id', $selectedCustomerId))
+            ->with(['balance', 'customer.contacts', 'documentSnapshot', 'sources'])
+            ->select('invoices.*');
 
-        $rawInvoices = $invoicesQuery->get();
+        if ($date < $today) {
+            $invoiceIds = (clone $invoices)->select('invoices.id')->toBase();
+            $this->historicalBalances->assertCoverage(
+                $context->tenantId,
+                $date,
+                fn ($query) => $query->whereIn('invoices.id', $invoiceIds),
+            );
 
-        // Also fetch customer contacts to show Contact person if available
-        $customerIds = $rawInvoices->pluck('customer_id')->unique()->filter()->values()->all();
-        $customersWithContacts = Customer::query()
-            ->whereIn('id', $customerIds)
-            ->with('contacts')
-            ->get()
-            ->keyBy('id');
+            if ((clone $invoices)->whereHas('adjustmentAllocations')->exists()) {
+                throw ValidationException::withMessages(['as_of_date' => ['Historical balances for invoices with adjustment allocations cannot be verified. Select today.']]);
+            }
+
+            $invoices->joinSub($this->historicalBalances->balances($context->tenantId, $date), 'historical', 'historical.invoice_id', '=', 'invoices.id')
+                ->leftJoinSub($this->historicalBalances->invoiceReversalDates($context->tenantId), 'reversals', 'reversals.invoice_id', '=', 'invoices.id')
+                ->where(function (Builder $query) use ($liveStatuses, $date): void {
+                    $query->whereIn('invoices.status', $liveStatuses)
+                        ->orWhere(fn (Builder $reversed) => $reversed
+                            ->where('invoices.status', InvoiceStatus::Reversed)
+                            ->where('reversals.reversal_date', '>', $date));
+                })
+                ->where('historical.remaining_amount', '>', 0)
+                ->addSelect('historical.remaining_amount as historical_balance');
+        } else {
+            $invoices->whereIn('invoices.status', $liveStatuses)
+                ->whereRelation('balance', 'remaining_amount', '>', 0);
+        }
+
+        $rawInvoices = $invoices->orderBy('invoices.invoice_date')->orderBy('invoices.invoice_number')->orderBy('invoices.id')->get();
+        $contexts = $this->documents->bulkLoadRentalContexts($context, $rawInvoices);
 
         $groups = [];
         $grandTotalOriginal = '0.00';
@@ -133,85 +99,63 @@ final class LesseeOutstandingReportService
         $totalInvoicesCount = 0;
 
         foreach ($rawInvoices as $inv) {
-            $agreementRef = $inv->rental_agreement_number;
-            $matchedAgreement = $agreementRef !== null ? $agreementsByReference->get($agreementRef) : null;
-
-            // If not found by reference, try to find single active agreement for customer
-            if ($matchedAgreement === null && $agreementsByCustomer->has($inv->customer_id)) {
-                $matchedAgreement = $agreementsByCustomer->get($inv->customer_id)?->first();
-            }
-
-            // If filter by agreement is active and invoice does not match, skip
-            if ($selectedAgreementId !== null && $matchedAgreement?->id !== $selectedAgreementId) {
+            $rental = $contexts[$inv->id] ?? [];
+            $agreement = $rental['agreement'] ?? null;
+            if ($selectedAgreementId !== null && ($agreement['id'] ?? null) !== $selectedAgreementId) {
                 continue;
             }
 
-            $invoiceDate = CarbonImmutable::parse($inv->invoice_date);
-            $ageDays = max(0, $asOfDate->diffInDays($invoiceDate));
-
-            // Filter aging bucket if requested
-            if ($agingBucket === '0_30' && $ageDays > 30) {
-                continue;
-            }
-            if ($agingBucket === '31_60' && ($ageDays <= 30 || $ageDays > 60)) {
-                continue;
-            }
-            if ($agingBucket === '61_90' && ($ageDays <= 60 || $ageDays > 90)) {
-                continue;
-            }
-            if ($agingBucket === '90_plus' && $ageDays <= 90) {
+            $invoiceDate = $inv->invoice_date->startOfDay();
+            $ageDays = (int) $invoiceDate->diffInDays($asOfDate);
+            $bucket = match (true) {
+                $ageDays <= 30 => '0_30',
+                $ageDays <= 60 => '31_60',
+                $ageDays <= 90 => '61_90',
+                default => '90_plus',
+            };
+            if ($agingBucket !== 'all' && $agingBucket !== $bucket) {
                 continue;
             }
 
-            $periodLabel = ($inv->supply_period_start && $inv->supply_period_end)
-                ? CarbonImmutable::parse($inv->supply_period_start)->format('d/m/Y').' To '.CarbonImmutable::parse($inv->supply_period_end)->format('d/m/Y')
-                : (($matchedAgreement?->starts_on && $matchedAgreement?->ends_on)
-                    ? $matchedAgreement->starts_on->format('d/m/Y').' To '.$matchedAgreement->ends_on->format('d/m/Y')
-                    : ($agreementRef ?? 'Regular Billing'));
+            $snapshot = $inv->documentSnapshot;
+            $from = $snapshot?->supply_period_start?->toDateString() ?? ($agreement['starts_on'] ?? null);
+            $until = $snapshot?->supply_period_end?->toDateString() ?? ($agreement['ends_on'] ?? null);
+            $agreementRef = $agreement['reference'] ?? '-';
+            $periodLabel = $from !== null && $until !== null
+                ? CarbonImmutable::parse($from)->format('d/m/Y').' To '.CarbonImmutable::parse($until)->format('d/m/Y')
+                : $agreementRef;
 
-            $vehicleNo = '-';
-            if ($matchedAgreement !== null && $matchedAgreement->vehicleUses->isNotEmpty()) {
-                $primaryUse = $matchedAgreement->vehicleUses->firstWhere('replaces_use_id', null) ?? $matchedAgreement->vehicleUses->first();
-                $vehicleNo = $primaryUse?->vehicle_label_snapshot
-                    ?? $primaryUse?->vehicle?->registration_number
-                    ?? $primaryUse?->vehicle?->vehicle_number
-                    ?? '-';
-            }
-
-            $customerModel = $customersWithContacts->get($inv->customer_id);
-            $primaryContact = $customerModel?->contacts->first();
-            $contactName = $primaryContact?->name ?? '';
-            $contactPhone = $primaryContact?->phone ?? $inv->customer_phone ?? '';
-
-            $customerId = (int) $inv->customer_id;
+            $customer = $inv->customer;
+            $primaryContact = $customer?->contacts->first();
+            $customerId = (int) $inv->party_id;
             if (! isset($groups[$customerId])) {
                 $groups[$customerId] = [
                     'customer_id' => $customerId,
-                    'lessee_code' => $inv->customer_code ?? 'CUST-'.$customerId,
-                    'lessee_name' => $inv->customer_name,
-                    'phone' => $contactPhone,
-                    'contact_person' => $contactName,
+                    'lessee_code' => ($inv->party_code_snapshot ?: $customer?->code) ?? 'CUST',
+                    'lessee_name' => ($inv->party_name_snapshot ?: $customer?->name) ?? 'Customer',
+                    'phone' => $primaryContact?->phone ?? $customer?->phone ?? $inv->party_phone_snapshot ?? '',
+                    'contact_person' => $primaryContact?->name ?? '',
                     'subtotal_original_amount' => '0.00',
                     'subtotal_balance_amount' => '0.00',
                     'invoices' => [],
                 ];
             }
 
-            $originalAmount = number_format((float) $inv->grand_total, 2, '.', '');
-            $balanceAmount = number_format((float) $inv->remaining_amount, 2, '.', '');
+            $originalAmount = $this->math->round($inv->grand_total, 2);
+            $balanceAmount = $this->math->round((string) ($inv->historical_balance ?? $inv->balance->remaining_amount), 2);
 
             $groups[$customerId]['subtotal_original_amount'] = $this->math->add($groups[$customerId]['subtotal_original_amount'], $originalAmount, 2);
             $groups[$customerId]['subtotal_balance_amount'] = $this->math->add($groups[$customerId]['subtotal_balance_amount'], $balanceAmount, 2);
 
             $groups[$customerId]['invoices'][] = [
-                'invoice_id' => $inv->invoice_id,
+                'invoice_id' => $inv->id,
                 'txn_type' => 'Invoice',
                 'invoice_date' => $invoiceDate->format('d/m/Y'),
-                'raw_invoice_date' => $inv->invoice_date,
+                'raw_invoice_date' => $invoiceDate->toDateString(),
                 'invoice_number' => $inv->invoice_number,
                 'agreement_duration' => $periodLabel,
-                'agreement_reference' => $agreementRef ?? $matchedAgreement?->reference ?? '-',
-                'vehicle_no' => $vehicleNo,
+                'agreement_reference' => $agreementRef,
+                'vehicle_no' => ($rental['vehicle']['registration_number'] ?? null) ?: '-',
                 'original_amount' => $originalAmount,
                 'balance_amount' => $balanceAmount,
                 'age_days' => $ageDays,
@@ -223,6 +167,7 @@ final class LesseeOutstandingReportService
         }
 
         $lesseeGroups = array_values($groups);
+        usort($lesseeGroups, static fn (array $left, array $right): int => strcasecmp($left['lessee_name'], $right['lessee_name']));
         $tenantName = TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP');
 
         return [

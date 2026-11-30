@@ -18,6 +18,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceLineData;
@@ -38,12 +39,14 @@ use Modules\VehicleRental\Enums\VehicleFinanceInstallmentStatus;
 use Modules\VehicleRental\Models\VehicleFinanceAgreement;
 use Modules\VehicleRental\Models\VehicleFinanceInstallment;
 use Modules\VehicleRental\Models\VehicleFinanceStatusHistory;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class VehicleFinanceService
 {
     public function __construct(
         private readonly DecimalMath $math,
         private readonly InvoiceCreationService $invoices,
+        private readonly TimezoneResolverInterface $timezones,
     ) {}
 
     public function create(array $data, int $tenantId, ?int $organizationUnitId, ?int $userId): VehicleFinanceAgreement
@@ -69,8 +72,22 @@ final class VehicleFinanceService
                 throw new InvalidArgumentException('Initial finance deposit cannot exceed the principal amount.');
             }
 
+            $schedule = $data['schedule'] ?? [];
+            $interestMethod = ($data['interest_method'] ?? null) ?: 'flat';
+            $frequency = ($data['installment_frequency'] ?? null) ?: 'monthly';
+            if ($schedule === []) {
+                if ($interestMethod !== 'flat' || ! $this->math->isZero($residual)) {
+                    throw ValidationException::withMessages(['schedule' => ['Provide the lender’s installment schedule for reducing-balance interest or a residual amount.']]);
+                }
+                if ($this->installmentDueDate($startsAt, $count, $frequency)->toDateString() > $maturesAt->toDateString()) {
+                    throw ValidationException::withMessages(['matures_at' => ['Maturity must cover the last scheduled installment.']]);
+                }
+            } elseif (count($schedule) !== $count) {
+                throw ValidationException::withMessages(['schedule' => ['The lender schedule must include the declared number of installments.']]);
+            }
+
             $supplier = Supplier::query()->forTenant($tenantId)->findOrFail((int) $data['supplier_id']);
-            $vehicle = Vehicle::query()->forTenant($tenantId)->findOrFail((int) $data['vehicle_id']);
+            $vehicle = Vehicle::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['vehicle_id']);
             $currency = CurrencyModel::query()->findOrFail((int) $data['currency_id']);
             if (! empty($data['tax_group_id'])) {
                 TaxGroup::query()->forTenant($tenantId)->findOrFail((int) $data['tax_group_id']);
@@ -97,9 +114,9 @@ final class VehicleFinanceService
                 'principal_amount' => $data['principal_amount'],
                 'initial_deposit_amount' => $deposit,
                 'residual_value' => $residual,
-                'interest_method' => ! empty($data['interest_method']) ? $data['interest_method'] : 'flat',
+                'interest_method' => $interestMethod,
                 'annual_interest_rate' => (isset($data['annual_interest_rate']) && trim((string) $data['annual_interest_rate']) !== '') ? (string) $data['annual_interest_rate'] : '0.000000',
-                'installment_frequency' => ! empty($data['installment_frequency']) ? $data['installment_frequency'] : 'monthly',
+                'installment_frequency' => $frequency,
                 'installment_count' => $count,
                 'payment_term_days' => ! empty($data['payment_term_days']) ? (int) $data['payment_term_days'] : 0,
                 'tax_group_id' => ! empty($data['tax_group_id']) ? (int) $data['tax_group_id'] : null,
@@ -109,7 +126,7 @@ final class VehicleFinanceService
                 'updated_by' => $userId,
             ]);
 
-            $this->generateSchedule($agreement, $userId, $data['schedule'] ?? null);
+            $this->generateSchedule($agreement, $userId, $schedule);
             $this->recordHistory($agreement, null, VehicleFinanceAgreementStatus::Draft->value, $userId);
 
             return $agreement->load($this->relations());
@@ -118,7 +135,7 @@ final class VehicleFinanceService
 
     public function cancel(VehicleFinanceAgreement $agreement, int $expectedVersion, ?int $userId, ?string $reason = null): VehicleFinanceAgreement
     {
-        return DB::transaction(function () use ($agreement, $expectedVersion, $userId): VehicleFinanceAgreement {
+        return DB::transaction(function () use ($agreement, $expectedVersion, $userId, $reason): VehicleFinanceAgreement {
             $agreement = VehicleFinanceAgreement::query()->lockForUpdate()->findOrFail($agreement->getKey());
             $this->assertAgreementVersion($agreement, $expectedVersion);
 
@@ -131,7 +148,7 @@ final class VehicleFinanceService
             $agreement->updated_by = $userId;
             $agreement->save();
 
-            $this->recordHistory($agreement, VehicleFinanceAgreementStatus::Draft->value, VehicleFinanceAgreementStatus::Cancelled->value, $userId);
+            $this->recordHistory($agreement, VehicleFinanceAgreementStatus::Draft->value, VehicleFinanceAgreementStatus::Cancelled->value, $userId, reason: $reason);
 
             return $agreement->refresh()->load($this->relations());
         });
@@ -174,6 +191,9 @@ final class VehicleFinanceService
             if ($installment->invoice_id !== null) {
                 throw new InvalidArgumentException('The vehicle finance installment already has an invoice.');
             }
+            if ($this->math->isZero($installment->total_due) || in_array($installment->status, [VehicleFinanceInstallmentStatus::Waived, VehicleFinanceInstallmentStatus::Reversed], true)) {
+                throw ValidationException::withMessages(['installment' => ['A payable requires an installment with an amount due.']]);
+            }
 
             $agreement = $installment->financeAgreement;
             if ($agreement->status !== VehicleFinanceAgreementStatus::Active) {
@@ -181,18 +201,19 @@ final class VehicleFinanceService
             }
 
             $components = [
-                'Principal due' => (string) $installment->principal_due,
-                'Interest due' => (string) $installment->interest_due,
-                'Fee due' => (string) $installment->fee_due,
+                'Principal due' => [$installment->principal_due, '0'],
+                'Interest due' => [$installment->interest_due, '0'],
+                'Fee due' => [$installment->fee_due, $installment->tax_due],
             ];
 
             $lines = [];
             $sourceLines = [];
             $number = 1;
-            foreach ($components as $description => $amount) {
-                if ($this->math->isZero($amount)) {
+            foreach ($components as $description => [$amount, $tax]) {
+                if ($this->math->isZero($amount) && $this->math->isZero($tax)) {
                     continue;
                 }
+                $total = $this->math->add($amount, $tax);
                 $sourceLineId = ((int) $installment->getKey() * 10) + $number;
                 $lines[] = new InvoiceLineData(
                     lineNumber: $number,
@@ -200,8 +221,8 @@ final class VehicleFinanceService
                     quantity: '1.000000',
                     unitPrice: $amount,
                     lineType: InvoiceLineType::Charge,
-                    taxAmount: $description === 'Fee due' ? (string) $installment->tax_due : '0.000000',
-                    lineTotal: $this->math->add($amount, $description === 'Fee due' ? (string) $installment->tax_due : '0.000000'),
+                    taxAmount: $tax,
+                    lineTotal: $total,
                     sourceLineType: 'vehicle_finance_installment_component',
                     sourceLineId: $sourceLineId,
                 );
@@ -214,7 +235,7 @@ final class VehicleFinanceService
                     sourceQuantity: '1.000000',
                     invoicedQuantity: '1.000000',
                     sourceUnitPrice: $amount,
-                    sourceLineTotal: $this->math->add($amount, $description === 'Fee due' ? (string) $installment->tax_due : '0.000000'),
+                    sourceLineTotal: $total,
                     organizationUnitId: $installment->organization_unit_id,
                 );
                 $number++;
@@ -222,7 +243,7 @@ final class VehicleFinanceService
 
             $invoice = $this->invoices->create(new CreateInvoiceData(
                 tenantId: (int) $installment->tenant_id,
-                invoiceType: InvoiceType::Rental,
+                invoiceType: InvoiceType::Purchase,
                 direction: InvoiceDirection::Inbound,
                 invoiceDate: $invoiceDate,
                 organizationUnitId: $installment->organization_unit_id,
@@ -257,45 +278,43 @@ final class VehicleFinanceService
 
     public function refreshDueStatuses(int $tenantId, ?int $organizationUnitId, ?string $asAt = null): int
     {
-        $date = CarbonImmutable::parse($asAt ?? now())->toDateString();
+        $date = $asAt ?? $this->timezones->todayDateString($tenantId, $organizationUnitId);
+        $eligible = VehicleFinanceInstallment::query()
+            ->forContext($tenantId, $organizationUnitId)
+            ->whereNotIn('status', [VehicleFinanceInstallmentStatus::Waived->value, VehicleFinanceInstallmentStatus::Reversed->value])
+            ->whereRelation('financeAgreement', 'status', VehicleFinanceAgreementStatus::Active->value);
         $updated = 0;
 
-        VehicleFinanceInstallment::query()
-            ->forContext($tenantId, $organizationUnitId)
-            ->with(['invoice.balance', 'financeAgreement'])
-            ->whereNotIn('status', [VehicleFinanceInstallmentStatus::Waived->value, VehicleFinanceInstallmentStatus::Reversed->value])
-            ->chunkById(200, function ($installments) use ($date, &$updated): void {
-                foreach ($installments as $installment) {
-                    if ($installment->invoice !== null && ! in_array($installment->invoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void], true)) {
-                        $balance = (string) ($installment->invoice->balance?->balance_due ?? $installment->invoice->balance_due ?? $installment->total_due);
-                        $paid = $this->math->sub((string) $installment->total_due, $balance);
-                        $installment->paid_amount = $this->math->isNegative($paid) ? '0.000000' : $paid;
-                        $installment->balance_due = $this->math->isNegative($balance) ? '0.000000' : $balance;
-                    } elseif ($installment->invoice !== null) {
-                        $installment->invoice_id = null;
-                        $installment->paid_amount = '0.000000';
-                        $installment->balance_due = (string) $installment->total_due;
-                    }
-
-                    $new = match (true) {
-                        $this->math->isZero((string) $installment->balance_due) => VehicleFinanceInstallmentStatus::Paid,
-                        $installment->due_date->toDateString() < $date => VehicleFinanceInstallmentStatus::Overdue,
-                        $installment->due_date->toDateString() === $date => VehicleFinanceInstallmentStatus::Due,
-                        $this->math->compare((string) $installment->paid_amount, '0') > 0 => VehicleFinanceInstallmentStatus::PartiallyPaid,
-                        default => VehicleFinanceInstallmentStatus::Scheduled,
-                    };
-
-                    $old = $installment->status;
-                    $dirty = $installment->isDirty(['invoice_id', 'paid_amount', 'balance_due']);
-                    if ($old !== $new || $dirty) {
-                        $installment->status = $new;
-                        $installment->row_version = (int) $installment->row_version + 1;
-                        $installment->save();
-                        $this->recordHistory($installment->financeAgreement, $old instanceof VehicleFinanceInstallmentStatus ? $old->value : (string) $old, $new->value, null, (int) $installment->getKey());
-                        $updated++;
-                    }
+        foreach ((clone $eligible)->select('id')->lazyById(200) as $candidate) {
+            $updated += (int) DB::transaction(function () use ($eligible, $candidate, $date): bool {
+                $installment = (clone $eligible)->with(['invoice.balance', 'financeAgreement'])->lockForUpdate()->find($candidate->id);
+                if ($installment === null) {
+                    return false;
                 }
+
+                $invoice = $installment->invoice;
+                if ($invoice === null || in_array($invoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true)) {
+                    $installment->resetSettlement();
+                } else {
+                    $balance = $invoice->balance?->remaining_amount ?? $invoice->balance_due;
+                    $paid = $this->math->sub($installment->total_due, $balance);
+                    $installment->paid_amount = $this->math->isNegative($paid) ? '0.000000' : $paid;
+                    $installment->balance_due = $this->math->isNegative($balance) ? '0.000000' : $balance;
+                }
+
+                $old = $installment->status;
+                $installment->status = $installment->statusOn($date, $this->math);
+                if (! $installment->isDirty(['status', 'invoice_id', 'paid_amount', 'balance_due'])) {
+                    return false;
+                }
+
+                $installment->row_version += 1;
+                $installment->save();
+                $this->recordHistory($installment->financeAgreement, $old->value, $installment->status->value, null, $installment->id);
+
+                return true;
             });
+        }
 
         return $updated;
     }
@@ -403,27 +422,23 @@ final class VehicleFinanceService
     {
         return match ($frequency) {
             'weekly' => $start->addWeeks($number),
-            'quarterly' => $start->addMonths($number * 3),
-            'yearly' => $start->addYears($number),
-            default => $start->addMonths($number),
+            'quarterly' => $start->addMonthsNoOverflow($number * 3),
+            'yearly' => $start->addYearsNoOverflow($number),
+            default => $start->addMonthsNoOverflow($number),
         };
     }
 
     private function assertAgreementVersion(VehicleFinanceAgreement $agreement, int $expectedVersion): void
     {
         if ((int) $agreement->row_version !== $expectedVersion) {
-            throw ValidationException::withMessages([
-                'expected_version' => ['The vehicle finance agreement changed after it was loaded. Reload and review the latest version.'],
-            ]);
+            throw new ConflictHttpException('The vehicle finance agreement changed after it was loaded. Reload and review the latest version.');
         }
     }
 
     private function assertInstallmentVersion(VehicleFinanceInstallment $installment, int $expectedVersion): void
     {
         if ((int) $installment->row_version !== $expectedVersion) {
-            throw ValidationException::withMessages([
-                'expected_version' => ['The vehicle finance installment changed after it was loaded. Reload and review the latest version.'],
-            ]);
+            throw new ConflictHttpException('The vehicle finance installment changed after it was loaded. Reload and review the latest version.');
         }
     }
 
@@ -433,6 +448,7 @@ final class VehicleFinanceService
         string $newStatus,
         ?int $userId,
         ?int $installmentId = null,
+        ?string $reason = null,
     ): void {
         VehicleFinanceStatusHistory::query()->create([
             'tenant_id' => $agreement->tenant_id,
@@ -441,6 +457,7 @@ final class VehicleFinanceService
             'installment_id' => $installmentId,
             'old_status' => $oldStatus,
             'new_status' => $newStatus,
+            'reason' => $reason,
             'changed_by' => $userId,
             'changed_at' => now(),
         ]);

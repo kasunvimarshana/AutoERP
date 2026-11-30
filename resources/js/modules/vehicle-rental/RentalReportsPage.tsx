@@ -7,14 +7,21 @@
  */
 
 import { Link } from 'react-router-dom';
+import { hasPermission } from '@/modules/auth/accessControl';
+import { useAuth } from '@/modules/auth/AuthProvider';
 import { LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Panel } from '@/shared/components/Panel';
+import { agreementPermissions } from './agreements';
+import { CHART_PERMISSION } from './runningCharts';
+import { FINANCE_PERMISSION } from './vehicleFinanceApi';
+import { USE_PERMISSION } from './vehicleUse';
 
 interface ReportCard {
     title: string;
     description: string;
     to: string;
+    permission?: string;
     badge?: string;
     badgeColor?: string;
 }
@@ -26,6 +33,8 @@ interface ReportSection {
 }
 
 export default function RentalReportsPage() {
+    const auth = useAuth();
+    const canViewCharts = hasPermission(auth, CHART_PERMISSION.view);
     const sections: ReportSection[] = [
         {
             category: 'Fleet Operations & Compliance Reports',
@@ -49,6 +58,7 @@ export default function RentalReportsPage() {
                     title: 'Running Chart 31-Day Matrix Sheet',
                     description: 'Official monthly trip sheet with daily odometers, comparative/cumulative mileage, overtime hours, night outs, and pass outlays.',
                     to: '/vehicle-rental/running-chart/report',
+                    permission: CHART_PERMISSION.view,
                     badge: 'Lessee & Owner Sheet',
                     badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-200',
                 },
@@ -56,6 +66,7 @@ export default function RentalReportsPage() {
                     title: 'Vehicle Availability Query',
                     description: 'Search fleet availability across planned dispatches and active customer custody to prevent booking collisions.',
                     to: '/vehicle-rental/vehicles/available',
+                    permission: USE_PERMISSION.view,
                     badge: 'Dispatch',
                     badgeColor: 'bg-slate-100 text-slate-700 border-slate-200',
                 },
@@ -83,6 +94,7 @@ export default function RentalReportsPage() {
                     title: 'Customer Agreements & Base Rent Billing',
                     description: 'Active commercial customer contracts, base rent billing cycles, usage charge assessments, and security deposit receipts.',
                     to: '/vehicle-rental/customer/agreements',
+                    permission: agreementPermissions.customer.view,
                     badge: 'Contracts',
                     badgeColor: 'bg-slate-100 text-slate-800 border-slate-200',
                 },
@@ -117,6 +129,7 @@ export default function RentalReportsPage() {
                     title: 'Vehicle Finance & Bank Leasing Payables',
                     description: 'Bank leasing contracts, installment amortization schedules, due status sync, and inbound supplier invoices.',
                     to: '/vehicle-rental/finance-agreements',
+                    permission: FINANCE_PERMISSION.view,
                     badge: 'Bank Leases',
                     badgeColor: 'bg-slate-100 text-slate-800 border-slate-200',
                 },
@@ -132,7 +145,7 @@ export default function RentalReportsPage() {
             />
 
             {/* Featured Running Chart Banner */}
-            <div className="rounded-2xl border border-blue-200 bg-gradient-to-r from-blue-50/80 via-slate-50 to-white p-6 shadow-sm">
+            {canViewCharts && <div className="rounded-2xl border border-blue-200 bg-gradient-to-r from-blue-50/80 via-slate-50 to-white p-6 shadow-sm">
                 <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
                     <div>
                         <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-100 px-3 py-1 text-xs font-semibold text-blue-800">
@@ -154,7 +167,7 @@ export default function RentalReportsPage() {
                         </LinkButton>
                     </div>
                 </div>
-            </div>
+            </div>}
 
             {/* Report Sections */}
             <div className="space-y-6">
@@ -162,7 +175,7 @@ export default function RentalReportsPage() {
                     <Panel key={section.category} title={section.category}>
                         <p className="mb-4 text-xs text-slate-500">{section.description}</p>
                         <div className="grid gap-4 sm:grid-cols-2">
-                            {section.reports.map(report => (
+                            {section.reports.filter(report => !report.permission || hasPermission(auth, report.permission)).map(report => (
                                 <Link
                                     key={report.title}
                                     to={report.to}

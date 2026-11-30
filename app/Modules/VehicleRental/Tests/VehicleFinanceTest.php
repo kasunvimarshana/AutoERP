@@ -15,10 +15,13 @@ namespace Modules\VehicleRental\Tests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
+use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\VehicleRental\Enums\VehicleFinanceAgreementStatus;
 use Modules\VehicleRental\Enums\VehicleFinanceInstallmentStatus;
 use Modules\VehicleRental\Models\VehicleFinanceAgreement;
+use Modules\VehicleRental\Models\VehicleFinanceStatusHistory;
 use Modules\VehicleRental\Services\VehicleFinanceService;
 use Tests\TestCase;
 
@@ -65,11 +68,25 @@ final class VehicleFinanceTest extends TestCase
             // Generate payable invoice
             $invoice = $service->createPayableInvoice($first, '2026-01-15', $first->row_version, $context->actorId);
             $this->assertNotNull($invoice);
-            $this->assertSame(InvoiceType::Rental, $invoice->invoice_type);
+            $this->assertSame(InvoiceType::Purchase, $invoice->invoice_type);
             $this->assertSame(InvoiceDirection::Inbound, $invoice->direction);
 
             $first->refresh();
             $this->assertSame($invoice->id, $first->invoice_id);
+
+            $invoice->balance->forceFill(['remaining_amount' => '1.000000'])->save();
+            $service->refreshDueStatuses($context->tenantId, $context->organizationUnitId, '2026-01-20');
+            $first->refresh();
+            $this->assertSame('1.000000', $first->balance_due);
+            $this->assertSame(VehicleFinanceInstallmentStatus::PartiallyPaid, $first->status);
+            $this->assertSame(0, $service->refreshDueStatuses($context->tenantId, $context->organizationUnitId, '2026-01-20'));
+
+            app(InvoiceStatusService::class)->transition($invoice, InvoiceStatus::Cancelled, $context->actorId, 'Incorrect payable');
+            $first->refresh();
+            $this->assertNull($first->invoice_id);
+            $this->assertSame('0.000000', $first->paid_amount);
+            $this->assertSame($first->total_due, $first->balance_due);
+            $this->assertSame('Incorrect payable', VehicleFinanceStatusHistory::query()->where('installment_id', $first->id)->latest('id')->firstOrFail()->reason);
         });
     }
 
@@ -83,7 +100,7 @@ final class VehicleFinanceTest extends TestCase
             ->assertJsonPath('data', []);
 
         // 2. Store finance agreement
-        $createResponse = $this->postJson($this->rentalRoot.'/finance-agreements', [
+        $financeTerms = [
             'agreement_number' => 'VFA-API-001',
             'supplier_id' => $ownerData['party_id'],
             'vehicle_id' => $ownerData['vehicle_id'],
@@ -96,7 +113,12 @@ final class VehicleFinanceTest extends TestCase
             'annual_interest_rate' => '10.000000',
             'installment_frequency' => 'monthly',
             'installment_count' => 6,
-        ])->assertCreated();
+        ];
+        $this->postJson($this->rentalRoot.'/finance-agreements', $financeTerms + ['interest_method' => 'reducing'])
+            ->assertUnprocessable()->assertJsonValidationErrors('schedule');
+        $this->postJson($this->rentalRoot.'/finance-agreements', array_replace($financeTerms, ['matures_at' => '2026-04-01']))
+            ->assertUnprocessable()->assertJsonValidationErrors('matures_at');
+        $createResponse = $this->postJson($this->rentalRoot.'/finance-agreements', $financeTerms)->assertCreated();
 
         $agreementId = $createResponse->json('data.id');
         $version = $createResponse->json('data.row_version');
@@ -164,6 +186,11 @@ final class VehicleFinanceTest extends TestCase
             'expected_version' => $customDraft['row_version'],
             'reason' => 'Duplicate agreement entered in error',
         ])->assertOk()->assertJsonPath('data.status', 'cancelled');
+
+        $this->withTenantExecutionContext($context->tenantId, fn () => $this->assertSame(
+            'Duplicate agreement entered in error',
+            VehicleFinanceStatusHistory::query()->where('finance_agreement_id', $customDraft['id'])->latest('id')->firstOrFail()->reason,
+        ));
     }
 
     public function test_vehicle_finance_agreement_search_filtering(): void

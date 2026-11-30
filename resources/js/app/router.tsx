@@ -12,6 +12,7 @@ import { INCIDENT_PERMISSION, INCIDENT_REGISTER_PATH } from '@/modules/vehicle-r
 import { RESERVATION_PERMISSION, RESERVATION_REGISTER_PATH } from '@/modules/vehicle-rental/reservationApi';
 import { FINANCE_PERMISSION, FINANCE_REGISTER_PATH } from '@/modules/vehicle-rental/vehicleFinanceApi';
 import { EXPENSE_PERMISSION, EXPENSE_REGISTER_PATH } from '@/modules/vehicle-rental/rentalExpenseApi';
+import { RENTAL_REPORTS_PATH, RENTAL_REPORTS_PERMISSION } from '@/modules/vehicle-rental/rentalReportsApi';
 import { DASHBOARD_PATH as RENTAL_DASHBOARD_PATH, DASHBOARD_PERMISSION as RENTAL_DASHBOARD_PERMISSION } from '@/modules/vehicle-rental/rentalDashboardApi';
 import { AgreementKind, agreementPermissions } from '@/modules/vehicle-rental/agreements';
 import { lazy } from "react";
@@ -1181,14 +1182,14 @@ const appRouter = createBrowserRouter(
                         <Route path="/vehicle-rental/billing" element={<PermissionRoute anyOf={[agreementPermissions.customer.view, agreementPermissions.owner.view]}><RentalInvoicesAndBillsPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/vehicles/available" element={<PermissionRoute permission={USE_PERMISSION.view}><VehicleAvailabilityPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/running-chart/report" element={<PermissionRoute permission={CHART_PERMISSION.view}><RentalRunningChartReportPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports" element={<PermissionRoute permission={RENTAL_DASHBOARD_PERMISSION}><RentalReportsPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports/fleet-utilization" element={<PermissionRoute permission={RENTAL_DASHBOARD_PERMISSION}><FleetUtilizationReportPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports/revenue-licenses" element={<PermissionRoute permission={RENTAL_DASHBOARD_PERMISSION}><VehicleRevenueLicenseReportPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports/rental-revenue" element={<PermissionRoute permission={RENTAL_DASHBOARD_PERMISSION}><RentalRevenueReportPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports/lessee-outstanding" element={<PermissionRoute permission={RENTAL_DASHBOARD_PERMISSION}><LesseeOutstandingReportPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports/owner-disbursements" element={<PermissionRoute permission={RENTAL_DASHBOARD_PERMISSION}><OwnerDisbursementReportPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports/vehicle-profitability" element={<PermissionRoute permission={RENTAL_DASHBOARD_PERMISSION}><VehicleProfitabilityReportPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports/incidents-summary" element={<PermissionRoute permission={RENTAL_DASHBOARD_PERMISSION}><RentalIncidentReportPage /></PermissionRoute>} />
+                        <Route path={RENTAL_REPORTS_PATH} element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalReportsPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/fleet-utilization" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><FleetUtilizationReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/revenue-licenses" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><VehicleRevenueLicenseReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/rental-revenue" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalRevenueReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/lessee-outstanding" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><LesseeOutstandingReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/owner-disbursements" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><OwnerDisbursementReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/vehicle-profitability" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><VehicleProfitabilityReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/incidents-summary" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalIncidentReportPage /></PermissionRoute>} />
                         <Route
                             path="/vehicle-service/jobs"
                             element={<VehicleServiceJobListPage />}

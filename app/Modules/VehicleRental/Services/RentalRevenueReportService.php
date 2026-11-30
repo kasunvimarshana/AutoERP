@@ -14,14 +14,16 @@ namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Database\Eloquent\Collection;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
+use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Invoice\Enums\InvoiceType;
+use Modules\Invoice\Models\InvoiceLine;
 use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementStatus;
+use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
@@ -38,6 +40,7 @@ final class RentalRevenueReportService
     public function __construct(
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
+        private readonly RentalBillingDocumentService $documents,
     ) {}
 
     /**
@@ -160,23 +163,22 @@ final class RentalRevenueReportService
                 'status' => $agreement->status->value,
                 'period_start' => $agreement->starts_on->toDateString(),
                 'period_end' => $agreement->ends_on?->toDateString() ?? 'Open-ended',
-                'base_rent' => number_format((float) $baseRent, 2, '.', ''),
-                'excess_mileage' => number_format((float) $excessMileage, 2, '.', ''),
-                'overtime' => number_format((float) $totalOvertime, 2, '.', ''),
-                'night_out' => number_format((float) $nightOut, 2, '.', ''),
-                'toll_pass' => number_format((float) $tollPass, 2, '.', ''),
-                'total_revenue' => number_format((float) $totalAgreementRevenue, 2, '.', ''),
+                'base_rent' => $this->math->round($baseRent, 2),
+                'excess_mileage' => $this->math->round($excessMileage, 2),
+                'overtime' => $this->math->round($totalOvertime, 2),
+                'night_out' => $this->math->round($nightOut, 2),
+                'toll_pass' => $this->math->round($tollPass, 2),
+                'total_revenue' => $this->math->round($totalAgreementRevenue, 2),
             ];
         }
 
         // Build Lessee's All Invoice Listing (Summary) - matching legacy FoxPro prndebinv3_s.pdf
         $invoices = $this->buildInvoiceListing(
             $context,
-            $agreements,
-            $rows,
             $start,
             $end,
             $customerId,
+            $agreementId,
         );
 
         $tenantName = TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP');
@@ -202,17 +204,17 @@ final class RentalRevenueReportService
             ],
             'summary' => [
                 'total_agreements' => count($rows),
-                'total_base_rent' => number_format((float) $grandTotalBaseRent, 2, '.', ''),
-                'total_excess_mileage' => number_format((float) $grandTotalExcessMileage, 2, '.', ''),
-                'total_overtime' => number_format((float) $grandTotalOvertime, 2, '.', ''),
-                'total_night_out' => number_format((float) $grandTotalNightOut, 2, '.', ''),
-                'total_toll_pass' => number_format((float) $grandTotalTollPass, 2, '.', ''),
-                'grand_total_revenue' => number_format((float) $grandTotalRevenue, 2, '.', ''),
+                'total_base_rent' => $this->math->round($grandTotalBaseRent, 2),
+                'total_excess_mileage' => $this->math->round($grandTotalExcessMileage, 2),
+                'total_overtime' => $this->math->round($grandTotalOvertime, 2),
+                'total_night_out' => $this->math->round($grandTotalNightOut, 2),
+                'total_toll_pass' => $this->math->round($grandTotalTollPass, 2),
+                'grand_total_revenue' => $this->math->round($grandTotalRevenue, 2),
                 'total_invoices_count' => count($invoices),
-                'invoice_total_rental_charge' => number_format((float) array_sum(array_column($invoices, 'rental_charge_raw')), 2, '.', ''),
-                'invoice_total_excess_km' => number_format((float) array_sum(array_column($invoices, 'excess_km_charge_raw')), 2, '.', ''),
-                'invoice_total_vat' => number_format((float) array_sum(array_column($invoices, 'vat_amount_raw')), 2, '.', ''),
-                'invoice_grand_total' => number_format((float) array_sum(array_column($invoices, 'total_amount_raw')), 2, '.', ''),
+                'invoice_total_rental_charge' => $this->math->sum(array_column($invoices, 'rental_charge'), 2),
+                'invoice_total_excess_km' => $this->math->sum(array_column($invoices, 'excess_km_charge'), 2),
+                'invoice_total_vat' => $this->math->sum(array_column($invoices, 'vat_amount'), 2),
+                'invoice_grand_total' => $this->math->sum(array_column($invoices, 'total_amount'), 2),
             ],
             'rows' => $rows,
             'invoices' => $invoices,
@@ -222,186 +224,69 @@ final class RentalRevenueReportService
         ];
     }
 
-    /**
-     * @param  Collection<int, CustomerAgreement>  $agreements
-     * @param  array<int, array<string, mixed>>  $agreementRows
-     * @return array<int, array<string, mixed>>
-     */
+    /** @return list<array<string, mixed>> */
     private function buildInvoiceListing(
         AgreementContext $context,
-        $agreements,
-        array $agreementRows,
         CarbonImmutable $start,
         CarbonImmutable $end,
         ?int $customerId,
+        ?int $agreementId,
     ): array {
-        $startDate = $start->toDateString();
-        $endDate = $end->toDateString();
+        $documents = $this->documents->baseRentalInvoiceQuery($context)
+            ->where('direction', InvoiceDirection::Outbound)
+            ->where('party_type', 'customer')
+            ->where('invoice_type', '!=', InvoiceType::Credit)
+            ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid, InvoiceStatus::Paid])
+            ->whereBetween('invoice_date', [$start->toDateString(), $end->toDateString()])
+            ->when($customerId !== null, fn (Builder $query) => $query->where('party_id', $customerId))
+            ->with(['sources', 'lines', 'documentSnapshot'])
+            ->orderBy('invoice_date')
+            ->orderBy('invoice_number')
+            ->orderBy('id');
 
         $invoices = [];
+        $documents->chunk(200, function ($batch) use ($context, $agreementId, &$invoices): void {
+            $contexts = $this->documents->bulkLoadRentalContexts($context, $batch);
 
-        // Check if database invoices exist in the Invoice module
-        if (Schema::hasTable('invoices')) {
-            $dbInvoices = DB::table('invoices')
-                ->where('tenant_id', $context->tenantId)
-                ->where('party_type', 'customer')
-                ->where('invoice_date', '>=', $startDate)
-                ->where('invoice_date', '<=', $endDate)
-                ->when($customerId !== null, fn (\Illuminate\Database\Query\Builder $q) => $q->where('party_id', $customerId))
-                ->orderBy('invoice_date')
-                ->orderBy('invoice_number')
-                ->get();
-
-            if ($dbInvoices->isNotEmpty()) {
-                $agreementsByCustomer = $agreements->groupBy('customer_id');
-
-                foreach ($dbInvoices as $inv) {
-                    $matchedAgreement = $agreementsByCustomer->get($inv->party_id)?->first();
-                    $vehicleNo = '-';
-                    if ($matchedAgreement !== null && $matchedAgreement->vehicleUses->isNotEmpty()) {
-                        $primaryUse = $matchedAgreement->vehicleUses->firstWhere('replaces_use_id', null) ?? $matchedAgreement->vehicleUses->first();
-                        $vehicleNo = $primaryUse?->vehicle_label_snapshot
-                            ?? $primaryUse?->vehicle?->registration_number
-                            ?? $primaryUse?->vehicle?->vehicle_number
-                            ?? '-';
-                    }
-
-                    $customerDetails = ($inv->party_name_snapshot ?: 'Customer')
-                        .' '.($inv->party_code_snapshot ? '('.$inv->party_code_snapshot.')' : '')
-                        .' '.$start->format('d/m/y').' To '.$end->format('d/m/y');
-
-                    $grandTotal = (float) $inv->grand_total;
-                    $taxTotal = (float) $inv->tax_total;
-                    $subtotal = (float) $inv->subtotal;
-
-                    // Read lines to partition rental charge vs excess KM if available
-                    $rentalCharge = $subtotal;
-                    $excessKm = 0.0;
-
-                    if (Schema::hasTable('invoice_lines')) {
-                        $lines = DB::table('invoice_lines')
-                            ->where('invoice_id', $inv->id)
-                            ->where('tenant_id', $context->tenantId)
-                            ->get();
-
-                        if ($lines->isNotEmpty()) {
-                            $excessKm = (float) $lines->filter(fn ($l) => str_contains(strtolower((string) $l->description), 'excess') || str_contains(strtolower((string) $l->description), 'mileage'))->sum('line_total');
-                            $rentalCharge = max(0.0, $subtotal - $excessKm);
-                        }
-                    }
-
-                    $invoices[] = [
-                        'invoice_id' => $inv->id,
-                        'invoice_number' => $inv->invoice_number,
-                        'invoice_date' => CarbonImmutable::parse($inv->invoice_date)->format('d/m/y'),
-                        'raw_invoice_date' => $inv->invoice_date,
-                        'customer_details' => $customerDetails,
-                        'vehicle_number' => $vehicleNo,
-                        'rental_charge' => number_format($rentalCharge, 2, '.', ''),
-                        'rental_charge_raw' => $rentalCharge,
-                        'excess_km_charge' => number_format($excessKm, 2, '.', ''),
-                        'excess_km_charge_raw' => $excessKm,
-                        'vat_amount' => number_format($taxTotal, 2, '.', ''),
-                        'vat_amount_raw' => $taxTotal,
-                        'total_amount' => number_format($grandTotal, 2, '.', ''),
-                        'total_amount_raw' => $grandTotal,
-                    ];
+            foreach ($batch as $invoice) {
+                $rental = $contexts[$invoice->id] ?? [];
+                if ($agreementId !== null && ($rental['agreement']['id'] ?? null) !== $agreementId) {
+                    continue;
                 }
-            }
-        }
 
-        // 2. Check if billing cycles exist in vehicle_rental_billing_cycles
-        if (empty($invoices) && Schema::hasTable('vehicle_rental_billing_cycles')) {
-            $cycles = DB::table('vehicle_rental_billing_cycles')
-                ->where('tenant_id', $context->tenantId)
-                ->where('period_from', '<=', $endDate)
-                ->where('period_until', '>=', $startDate)
-                ->whereNotNull('customer_agreement_id')
-                ->when($customerId !== null, function ($q) use ($customerId) {
-                    $agrIds = CustomerAgreement::query()->where('customer_id', $customerId)->pluck('id');
-                    $q->whereIn('customer_agreement_id', $agrIds);
-                })
-                ->get();
+                $snapshot = $invoice->documentSnapshot;
+                $period = $snapshot?->supply_period_start && $snapshot?->supply_period_end
+                    ? $snapshot->supply_period_start->format('d/m/y').' To '.$snapshot->supply_period_end->format('d/m/y')
+                    : null;
+                $customerDetails = ($invoice->party_name_snapshot ?: 'Customer')
+                    .($invoice->party_code_snapshot ? ' ('.$invoice->party_code_snapshot.')' : '')
+                    .($period === null ? '' : ' '.$period);
 
-            if ($cycles->isNotEmpty()) {
-                $agreementsById = $agreements->keyBy('id');
-                foreach ($cycles as $cycle) {
-                    $matchedAgreement = $agreementsById->get($cycle->customer_agreement_id);
-                    $vehicleNo = '-';
-                    if ($matchedAgreement !== null && $matchedAgreement->vehicleUses->isNotEmpty()) {
-                        $primaryUse = $matchedAgreement->vehicleUses->firstWhere('replaces_use_id', null) ?? $matchedAgreement->vehicleUses->first();
-                        $vehicleNo = $primaryUse?->vehicle_label_snapshot
-                            ?? $primaryUse?->vehicle?->registration_number
-                            ?? $primaryUse?->vehicle?->vehicle_number
-                            ?? '-';
-                    }
-
-                    $customerDetails = ($matchedAgreement?->customer?->name ?? 'Customer')
-                        .' '.($matchedAgreement?->customer?->customer_number ? '('.$matchedAgreement->customer->customer_number.')' : '')
-                        .' '.$start->format('d/m/y').' To '.$end->format('d/m/y');
-
-                    $usageCharges = (float) $cycle->excess_km_amount + (float) $cycle->overtime_amount + (float) $cycle->night_out_amount + (float) $cycle->tolls_amount + (float) $cycle->additions_amount - (float) $cycle->deductions_amount;
-                    if ($usageCharges < 0) {
-                        $usageCharges = 0;
-                    }
-
-                    $cycle->loadMissing(['finalInvoice', 'supplementaryInvoice', 'initialInvoice']);
-                    $realInvoice = $cycle->finalInvoice ?? $cycle->supplementaryInvoice ?? $cycle->initialInvoice;
-                    $invoiceId = $realInvoice?->id ?? $cycle->id;
-                    $invoiceNumber = $realInvoice?->invoice_number ?? $cycle->cycle_number;
-
-                    $invoices[] = [
-                        'invoice_id' => $invoiceId,
-                        'invoice_number' => $invoiceNumber,
-                        'invoice_date' => CarbonImmutable::parse($cycle->period_until)->format('d/m/y'),
-                        'raw_invoice_date' => $cycle->period_until,
-                        'customer_details' => $customerDetails,
-                        'vehicle_number' => $vehicleNo,
-                        'rental_charge' => number_format((float) $cycle->base_rent_amount, 2, '.', ''),
-                        'rental_charge_raw' => (float) $cycle->base_rent_amount,
-                        'excess_km_charge' => number_format((float) $usageCharges, 2, '.', ''),
-                        'excess_km_charge_raw' => (float) $usageCharges,
-                        'vat_amount' => number_format((float) $cycle->tax_amount, 2, '.', ''),
-                        'vat_amount_raw' => (float) $cycle->tax_amount,
-                        'total_amount' => number_format((float) $cycle->total_billed_amount, 2, '.', ''),
-                        'total_amount_raw' => (float) $cycle->total_billed_amount,
-                    ];
-                }
-            }
-        }
-
-        // 3. Fallback: synthesize from agreement charges
-        if (empty($invoices) && ! empty($agreementRows)) {
-            foreach ($agreementRows as $index => $row) {
-                $baseAmt = (string) $row['base_rent'];
-                $excessAmt = (string) $row['excess_mileage'];
-                $totalAmt = (string) $row['total_revenue'];
-                $vatAmt = '0.00';
-                $grossWithVat = $totalAmt;
-
-                $invNo = 'EST-'.($row['agreement_reference'] ?? str_pad((string) ($index + 1), 5, '0', STR_PAD_LEFT));
-                $customerDetails = $row['customer_name']
-                    .($row['customer_code'] !== '-' ? ' ('.$row['customer_code'].')' : '')
-                    .' '.$start->format('d/m/y').' To '.$end->format('d/m/y');
+                $mileage = $invoice->lines->filter(static function (InvoiceLine $line): bool {
+                    return ($line->metadata['category'] ?? null) === BillingCycleItemCategory::ExcessKm->value
+                        || preg_match('/\b(excess\s+(?:km|mileage)|mileage)\b/i', $line->description ?? '') === 1;
+                });
+                $excess = $this->math->sum($mileage->map(fn (InvoiceLine $line) => $this->math->mul($line->quantity, $line->unit_price)));
+                $rentalAmount = $this->math->sub($invoice->subtotal, $excess);
 
                 $invoices[] = [
-                    'invoice_id' => $row['agreement_id'],
-                    'invoice_number' => $invNo,
-                    'invoice_date' => $end->format('d/m/y'),
-                    'raw_invoice_date' => $endDate,
+                    'invoice_id' => $invoice->id,
+                    'invoice_number' => $invoice->invoice_number,
+                    'invoice_date' => $invoice->invoice_date->format('d/m/Y'),
+                    'raw_invoice_date' => $invoice->invoice_date->toDateString(),
                     'customer_details' => $customerDetails,
-                    'vehicle_number' => $row['vehicle_number'],
-                    'rental_charge' => number_format((float) $baseAmt, 2, '.', ''),
-                    'rental_charge_raw' => (float) $baseAmt,
-                    'excess_km_charge' => number_format((float) $excessAmt, 2, '.', ''),
-                    'excess_km_charge_raw' => (float) $excessAmt,
-                    'vat_amount' => number_format((float) $vatAmt, 2, '.', ''),
-                    'vat_amount_raw' => (float) $vatAmt,
-                    'total_amount' => number_format((float) $grossWithVat, 2, '.', ''),
-                    'total_amount_raw' => (float) $grossWithVat,
+                    'vehicle_number' => ($rental['vehicle']['registration_number'] ?? null) ?: '-',
+                    'rental_charge' => $this->math->round($rentalAmount, 2),
+                    'rental_charge_raw' => (float) $rentalAmount,
+                    'excess_km_charge' => $this->math->round($excess, 2),
+                    'excess_km_charge_raw' => (float) $excess,
+                    'vat_amount' => $this->math->round($invoice->tax_total, 2),
+                    'vat_amount_raw' => (float) $invoice->tax_total,
+                    'total_amount' => $this->math->round($invoice->grand_total, 2),
+                    'total_amount_raw' => (float) $invoice->grand_total,
                 ];
             }
-        }
+        });
 
         return $invoices;
     }

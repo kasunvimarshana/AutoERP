@@ -16,6 +16,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
+use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Models\Invoice;
 use Modules\OrganizationUnit\Models\OrganizationUnitModel;
 use Modules\VehicleRental\Enums\VehicleFinanceInstallmentStatus;
@@ -66,6 +67,24 @@ final class VehicleFinanceInstallment extends TenantOwnedModel
     public function invoice(): BelongsTo
     {
         return $this->belongsTo(Invoice::class, 'invoice_id');
+    }
+
+    public function resetSettlement(): void
+    {
+        $this->invoice_id = null;
+        $this->paid_amount = '0.000000';
+        $this->balance_due = $this->total_due;
+    }
+
+    public function statusOn(string $date, DecimalMath $math): VehicleFinanceInstallmentStatus
+    {
+        return match (true) {
+            $math->isZero($this->balance_due) => VehicleFinanceInstallmentStatus::Paid,
+            $this->due_date->toDateString() < $date => VehicleFinanceInstallmentStatus::Overdue,
+            $this->due_date->toDateString() === $date => VehicleFinanceInstallmentStatus::Due,
+            $math->compare($this->paid_amount, '0') > 0 => VehicleFinanceInstallmentStatus::PartiallyPaid,
+            default => VehicleFinanceInstallmentStatus::Scheduled,
+        };
     }
 
     protected static function booted(): void

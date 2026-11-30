@@ -14,6 +14,10 @@ namespace Modules\VehicleRental\Tests;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use InvalidArgumentException;
+use Modules\Core\Tenancy\TenantFeature;
+use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Invoice\Models\Invoice;
+use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
@@ -370,9 +374,9 @@ final class RentalExpenseTest extends TestCase
 
     public function test_bill_allocation_api_endpoint(): void
     {
-        [$context, $customerData, $ownerData] = $this->loginFixture();
+        [$context, $customerData, $ownerData] = $this->loginFixture(modules: [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE]);
 
-        [$allocId, $agreementVersion] = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): array {
+        [$allocId, $agreementVersion, $expenseId, $expenseVersion] = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): array {
             $agreements = app(AgreementService::class);
             $customerAg = $agreements->create(AgreementKind::Customer, $context, $customerData);
             $activated = $agreements->change(AgreementKind::Customer, $context, $customerAg->id, $customerAg->row_version, AgreementAction::Activate);
@@ -396,7 +400,7 @@ final class RentalExpenseTest extends TestCase
                 ],
             ]);
 
-            return [$allocated->allocations->first()->id, $activated->row_version];
+            return [$allocated->allocations->first()->id, $activated->row_version, $allocated->id, $allocated->row_version];
         });
 
         $resp = $this->postJson($this->rentalRoot.'/expenses/allocations/'.$allocId.'/bill', [
@@ -408,5 +412,20 @@ final class RentalExpenseTest extends TestCase
         ])->assertCreated();
 
         $this->assertSame('1200.000000', $resp->json('data.grand_total'));
+
+        $reversal = ['status' => RentalExpenseStatus::Reversed->value, 'expected_version' => $expenseVersion];
+        $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId.'/transition', $reversal)->assertConflict();
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $resp): void {
+            $invoice = Invoice::query()->findOrFail($resp->json('data.id'));
+            app(InvoiceStatusService::class)->transition($invoice, InvoiceStatus::Cancelled, $context->actorId, 'Cancel expense recovery');
+        });
+        $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId.'/transition', $reversal)
+            ->assertOk()->assertJsonPath('data.allocations.0.status', 'reversed');
+        $this->postJson($this->rentalRoot.'/expenses/allocations/'.$allocId.'/bill', [
+            'expected_allocation_version' => 4,
+            'invoice_date' => '2026-09-19',
+            'exchange_rate' => '1.000000',
+        ])->assertUnprocessable()->assertJsonValidationErrors('allocation');
     }
 }

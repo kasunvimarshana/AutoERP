@@ -12,16 +12,12 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Requests;
 
-use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\ValidationException;
+use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Data\AgreementContext;
 
-final class VehicleRevenueLicenseReportRequest extends FormRequest
+final class VehicleRevenueLicenseReportRequest extends TenantScopedRequest
 {
-    public function authorize(): bool
-    {
-        return true;
-    }
-
     protected function prepareForValidation(): void
     {
         parent::prepareForValidation();
@@ -51,13 +47,10 @@ final class VehicleRevenueLicenseReportRequest extends FormRequest
 
     public function context(): AgreementContext
     {
-        $tenantId = (int) ($this->user()?->tenant_id ?? 1);
-        $orgUnitId = (int) ($this->user()?->organization_unit_id ?? 1);
+        if ($this->organizationUnitId() === null || $this->currentUserId() === null) {
+            throw ValidationException::withMessages(['context' => ['Select an organization and sign in before using Rental.']]);
+        }
 
-        return new AgreementContext(
-            tenantId: $tenantId,
-            organizationUnitId: $orgUnitId,
-            actorId: (int) ($this->user()?->id ?? 1),
-        );
+        return new AgreementContext($this->tenantId(), $this->organizationUnitId(), $this->currentUserId());
     }
 }

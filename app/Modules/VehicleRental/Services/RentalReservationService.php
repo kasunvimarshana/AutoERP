@@ -18,6 +18,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Customer\Models\Customer;
 use Modules\ReferenceData\Models\CurrencyModel;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
@@ -39,7 +40,7 @@ final class RentalReservationService
     private const TRANSITIONS = [
         RentalReservationStatus::Draft->value => [RentalReservationStatus::Pending->value, RentalReservationStatus::Confirmed->value, RentalReservationStatus::Cancelled->value],
         RentalReservationStatus::Pending->value => [RentalReservationStatus::Confirmed->value, RentalReservationStatus::Cancelled->value, RentalReservationStatus::Expired->value],
-        RentalReservationStatus::Confirmed->value => [RentalReservationStatus::Converted->value, RentalReservationStatus::Cancelled->value, RentalReservationStatus::Expired->value],
+        RentalReservationStatus::Confirmed->value => [RentalReservationStatus::Cancelled->value, RentalReservationStatus::Expired->value],
         RentalReservationStatus::Converted->value => [],
         RentalReservationStatus::Cancelled->value => [],
         RentalReservationStatus::Expired->value => [],
@@ -59,6 +60,7 @@ final class RentalReservationService
         private readonly VehicleUseAvailabilityBlocker $availability,
         private readonly AgreementService $agreements,
         private readonly GenerateSequenceNumberService $sequences,
+        private readonly TimezoneResolverInterface $timezones,
     ) {}
 
     public function create(array $data, int $tenantId, ?int $organizationUnitId, ?int $userId): RentalReservation
@@ -98,8 +100,8 @@ final class RentalReservationService
                 'requested_vehicle_category_id' => ! empty($data['requested_vehicle_category_id']) ? (int) $data['requested_vehicle_category_id'] : null,
                 'rental_mode' => $data['rental_mode'] instanceof DriverMode ? $data['rental_mode'] : DriverMode::from((string) $data['rental_mode']),
                 'billing_cycle' => $data['billing_cycle'] instanceof RentalBasis ? $data['billing_cycle'] : RentalBasis::from((string) $data['billing_cycle']),
-                'requested_start_at' => $start,
-                'requested_end_at' => $end,
+                'requested_start_at' => OperationalTime::database($start),
+                'requested_end_at' => OperationalTime::database($end),
                 'currency_id' => $currency->id,
                 'currency_code_snapshot' => $currency->code,
                 'estimated_amount' => (isset($data['estimated_amount']) && $data['estimated_amount'] !== '' && $data['estimated_amount'] !== null) ? (string) $data['estimated_amount'] : '0.000000',
@@ -129,8 +131,8 @@ final class RentalReservationService
 
             $merged = array_merge($reservation->toArray(), $data);
             $this->validateReferences($merged, (int) $reservation->tenant_id, $reservation->organization_unit_id);
-            $start = CarbonImmutable::parse((string) $merged['requested_start_at']);
-            $end = CarbonImmutable::parse((string) $merged['requested_end_at']);
+            $start = CarbonImmutable::parse($data['requested_start_at'] ?? $reservation->requested_start_at);
+            $end = CarbonImmutable::parse($data['requested_end_at'] ?? $reservation->requested_end_at);
             if (! $end->greaterThan($start)) {
                 throw new InvalidArgumentException('Reservation end must be after its start.');
             }
@@ -170,8 +172,8 @@ final class RentalReservationService
                     : $reservation->requested_vehicle_category_id,
                 'rental_mode' => isset($data['rental_mode']) ? ($data['rental_mode'] instanceof DriverMode ? $data['rental_mode'] : DriverMode::from((string) $data['rental_mode'])) : $reservation->rental_mode,
                 'billing_cycle' => isset($data['billing_cycle']) ? ($data['billing_cycle'] instanceof RentalBasis ? $data['billing_cycle'] : RentalBasis::from((string) $data['billing_cycle'])) : $reservation->billing_cycle,
-                'requested_start_at' => $start,
-                'requested_end_at' => $end,
+                'requested_start_at' => OperationalTime::database($start),
+                'requested_end_at' => OperationalTime::database($end),
                 'currency_id' => $currencyId,
                 'currency_code_snapshot' => $currencyCodeSnapshot,
                 'estimated_amount' => array_key_exists('estimated_amount', $data)
@@ -203,6 +205,12 @@ final class RentalReservationService
         ?string $reason = null,
     ): RentalReservation {
         return DB::transaction(function () use ($reservation, $to, $expectedVersion, $userId, $reason): RentalReservation {
+            if ($to === RentalReservationStatus::Confirmed && $reservation->requested_vehicle_id !== null) {
+                Vehicle::query()
+                    ->forTenant($reservation->tenant_id, $reservation->organization_unit_id)
+                    ->lockForUpdate()
+                    ->findOrFail($reservation->requested_vehicle_id);
+            }
             $reservation = RentalReservation::query()->lockForUpdate()->findOrFail($reservation->getKey());
             $this->assertVersion($reservation, $expectedVersion);
             $from = $reservation->status;
@@ -251,7 +259,9 @@ final class RentalReservationService
         AgreementContext $context,
     ): CustomerAgreement {
         return DB::transaction(function () use ($reservation, $agreementPayload, $expectedVersion, $context): CustomerAgreement {
-            $reservation = RentalReservation::query()->lockForUpdate()->findOrFail($reservation->getKey());
+            $reservation = RentalReservation::query()
+                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->lockForUpdate()->findOrFail($reservation->getKey());
             $this->assertVersion($reservation, $expectedVersion);
 
             if ($reservation->status !== RentalReservationStatus::Confirmed) {
@@ -271,12 +281,13 @@ final class RentalReservationService
                 ? array_merge($defaultTerms, $agreementPayload['terms'])
                 : $defaultTerms;
 
+            $timezone = $this->timezones->resolve($context->tenantId, $context->organizationUnitId);
             $payload = array_merge([
                 'party_id' => $reservation->customer_id,
                 'currency_id' => $reservation->currency_id,
-                'agreed_on' => now()->toDateString(),
-                'starts_on' => $reservation->requested_start_at->toDateString(),
-                'ends_on' => $reservation->requested_end_at->toDateString(),
+                'agreed_on' => $this->timezones->todayDateString($context->tenantId, $context->organizationUnitId),
+                'starts_on' => $reservation->requested_start_at->copy()->setTimezone($timezone)->toDateString(),
+                'ends_on' => $reservation->requested_end_at->copy()->setTimezone($timezone)->toDateString(),
                 'basis' => $reservation->billing_cycle->value,
                 'driver_mode' => $reservation->rental_mode->value,
                 'terms' => $mergedTerms,
@@ -361,7 +372,7 @@ final class RentalReservationService
         CurrencyModel::query()->where('is_active', true)->findOrFail((int) $data['currency_id']);
 
         if (! empty($data['requested_vehicle_id'])) {
-            Vehicle::query()->forTenant($tenantId)->findOrFail((int) $data['requested_vehicle_id']);
+            Vehicle::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['requested_vehicle_id']);
         }
         if (! empty($data['requested_vehicle_category_id'])) {
             VehicleCategory::query()->forTenant($tenantId)->findOrFail((int) $data['requested_vehicle_category_id']);

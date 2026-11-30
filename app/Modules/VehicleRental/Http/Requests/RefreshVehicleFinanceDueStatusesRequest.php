@@ -30,7 +30,7 @@ final class RefreshVehicleFinanceDueStatusesRequest extends TenantScopedRequest
     public function rules(): array
     {
         return [
-            'as_at' => ['nullable', 'date'],
+            'as_at' => ['nullable', 'date_format:Y-m-d'],
         ];
     }
 

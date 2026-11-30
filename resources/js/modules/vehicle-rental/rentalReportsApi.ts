@@ -9,6 +9,9 @@
 import { apiClient } from '@/shared/api/apiClient';
 import { exportReportBlob } from '@/shared/utils/reportExport';
 
+export const RENTAL_REPORTS_PATH = '/vehicle-rental/reports';
+export const RENTAL_REPORTS_PERMISSION = 'vehicle-rental.reports.view';
+
 export interface ReportHeader {
     company_name: string;
     report_title: string;

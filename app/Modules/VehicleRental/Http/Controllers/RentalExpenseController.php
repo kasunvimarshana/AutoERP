@@ -106,6 +106,7 @@ final class RentalExpenseController extends Controller
 
         $alloc = RentalExpenseAllocation::query()
             ->forTenant($context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
             ->findOrFail($allocation);
 
         $invoice = $this->service->billAllocation($alloc, $context, $request->validated());
@@ -140,7 +141,7 @@ final class RentalExpenseController extends Controller
             'invoice' => $updated->invoice ? [
                 'id' => $updated->invoice->id,
                 'invoice_number' => $updated->invoice->invoice_number,
-                'status' => (string) $updated->invoice->status,
+                'status' => $updated->invoice->status->value,
             ] : null,
             'customer' => $updated->customer ? ['id' => $updated->customer->id, 'name' => $updated->customer->name] : null,
             'supplier' => $updated->supplier ? ['id' => $updated->supplier->id, 'name' => $updated->supplier->name] : null,

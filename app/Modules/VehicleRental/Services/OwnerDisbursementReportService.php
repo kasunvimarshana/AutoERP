@@ -14,10 +14,11 @@ namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
+use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Payment\Enums\AllocationStatus;
+use Modules\Payment\Models\PaymentAllocation;
 use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementStatus;
@@ -26,6 +27,8 @@ use Modules\VehicleRental\Enums\DriverMode;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
+use Modules\VehicleRental\Enums\RunningChartEntryType;
+use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\UsageChargeComponent;
 use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\OwnerAgreement;
@@ -33,12 +36,15 @@ use Modules\VehicleRental\Models\OwnerBaseCharge;
 use Modules\VehicleRental\Models\OwnerUsageCharge;
 use Modules\VehicleRental\Models\RentalExpense;
 use Modules\VehicleRental\Models\RentalExpenseAllocation;
+use Modules\VehicleRental\Models\RunningChart;
 
 final class OwnerDisbursementReportService
 {
     public function __construct(
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
+        private readonly RentalBillingDocumentService $documents,
+        private readonly RentalCalendar $calendar,
     ) {}
 
     /**
@@ -364,16 +370,49 @@ final class OwnerDisbursementReportService
             )
             ->sum('total_amount'), 6);
 
+        $invoices = $this->documents->baseRentalInvoiceQuery($context)
+            ->where('direction', InvoiceDirection::Inbound)
+            ->where('party_type', 'supplier')
+            ->where('party_id', $agreement->supplier_id);
+        $payments = PaymentAllocation::query()
+            ->where('tenant_id', $context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
+            ->where('status', AllocationStatus::Active)
+            ->where('allocation_date', '<=', $endDate)
+            ->whereIn('invoice_id', (clone $invoices)->select('invoices.id'))
+            ->with('payment')
+            ->orderBy('allocation_date')
+            ->orderBy('id')
+            ->get();
+        $rentalContexts = $payments->isEmpty() ? [] : $this->documents->bulkLoadRentalContexts(
+            $context,
+            $invoices->whereKey($payments->pluck('invoice_id')->unique()->all())->with('sources')->get(),
+        );
+
+        $settlements = [];
         $priorSettlements = $zero;
-        if (Schema::hasTable('payments')) {
-            $priorSettlements = $this->math->normalize((string) DB::table('payments')
-                ->where('tenant_id', $context->tenantId)
-                ->where('party_id', $agreement->supplier_id)
-                ->where('direction', 'outbound')
-                ->where('payment_date', '<', $startDate)
-                ->whereNull('voided_at')
-                ->whereNotIn('document_status', ['voided', 'rejected', 'cancelled'])
-                ->sum('total_amount'), 6);
+        $totalSettlementsRawStr = $zero;
+        foreach ($payments as $allocation) {
+            if (($rentalContexts[$allocation->invoice_id]['agreement']['id'] ?? null) !== $agreement->id) {
+                continue;
+            }
+            $amount = $allocation->allocated_amount;
+            if ($allocation->allocation_date->toDateString() < $startDate) {
+                $priorSettlements = $this->math->add($priorSettlements, $amount);
+
+                continue;
+            }
+
+            $totalSettlementsRawStr = $this->math->add($totalSettlementsRawStr, $amount);
+            $formatted = $this->math->round($amount, 2);
+            $payment = $allocation->payment;
+            $settlements[] = [
+                'date' => $allocation->allocation_date->format('d/m/Y'),
+                'reference' => $payment->payment_number,
+                'description' => $payment->cheque_number ? 'Cheque '.$payment->cheque_number : 'Supplier payment',
+                'amount' => '( '.$formatted.' )',
+                'amount_raw' => $formatted,
+            ];
         }
 
         $priorGross = $this->math->add($priorBase, $priorUsage, 6);
@@ -506,16 +545,15 @@ final class OwnerDisbursementReportService
         );
 
         // Total commercial km from running charts during period, or fallback to mileage charges quantity
-        $useIds = $agreement->vehicleUses()->pluck('id')->all();
-        $totalKmRaw = 0.0;
-        if (! empty($useIds) && Schema::hasTable('vehicle_rental_running_charts')) {
-            $totalKmRaw = (float) DB::table('vehicle_rental_running_charts')
-                ->where('tenant_id', $context->tenantId)
-                ->whereIn('vehicle_use_id', $useIds)
-                ->where('starts_at', '<=', $end)
-                ->where('ends_at', '>=', $start)
-                ->sum('commercial_km');
-        }
+        $timezone = $this->calendar->timezone($context);
+        $totalKmRaw = (float) RunningChart::query()
+            ->forContext($context->tenantId, $context->organizationUnitId)
+            ->whereIn('vehicle_use_id', $agreement->vehicleUses()->select('id')->toBase())
+            ->where('status', RunningChartStatus::Finalized)
+            ->whereIn('entry_type', [RunningChartEntryType::Owner, RunningChartEntryType::Combined])
+            ->where('starts_at', '<=', OperationalTime::database(CarbonImmutable::parse($endDate, $timezone)->endOfDay()))
+            ->where('ends_at', '>=', OperationalTime::database(CarbonImmutable::parse($startDate, $timezone)->startOfDay()))
+            ->sum('commercial_km');
         if ($totalKmRaw <= 0.0 && $mileageCharges->isNotEmpty()) {
             $totalKmRaw = (float) $mileageCharges->sum('quantity');
         }
@@ -544,35 +582,6 @@ final class OwnerDisbursementReportService
             'vat_amount' => '0.00',
             'total_payable' => $this->math->add($totalPayablesRawStr, '0', 2),
         ];
-
-        // 4. Settlements during period (Outbound payments / cheques to owner)
-        $settlements = [];
-        $totalSettlementsRawStr = $zero;
-        if (Schema::hasTable('payments')) {
-            $payments = DB::table('payments')
-                ->where('tenant_id', $context->tenantId)
-                ->where('party_id', $agreement->supplier_id)
-                ->where('direction', 'outbound')
-                ->where('payment_date', '>=', $startDate)
-                ->where('payment_date', '<=', $endDate)
-                ->whereNull('voided_at')
-                ->whereNotIn('document_status', ['voided', 'rejected', 'cancelled'])
-                ->orderBy('payment_date')
-                ->get();
-
-            foreach ($payments as $p) {
-                $amtStr = $this->math->normalize((string) $p->total_amount, 6);
-                $amtFormatted = $this->math->add($amtStr, '0', 2);
-                $totalSettlementsRawStr = $this->math->add($totalSettlementsRawStr, $amtStr, 6);
-                $settlements[] = [
-                    'date' => CarbonImmutable::parse($p->payment_date)->format('d/m/y'),
-                    'reference' => $p->payment_number,
-                    'description' => $vehicleNo.($p->cheque_number ? " {$p->cheque_number} (cheque)" : ' Bank Transfer'),
-                    'amount' => '( '.$amtFormatted.' )',
-                    'amount_raw' => $amtFormatted,
-                ];
-            }
-        }
 
         // 5. Deductions for Repair / Maintenance
         $repairAllocations = RentalExpenseAllocation::query()

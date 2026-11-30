@@ -347,6 +347,16 @@ final class VehicleDriverReassignmentTest extends TestCase
                 'driver_name_snapshot' => 'Original Driver',
             ]);
 
+            $reversed = $charts->create($context, $use->id, $use->row_version, [
+                'reference' => 'RC-USE-REVERSED',
+                'starts_at' => '2026-09-17T08:00:00+00:00',
+                'ends_at' => '2026-09-17T18:00:00+00:00',
+                'driver_identity_source' => 'employee',
+                'driver_employee_id' => $driver1Id,
+            ]);
+            $reversed = $charts->change($context, $reversed->id, $reversed->row_version, RunningChartAction::Finalize);
+            $reversed = $charts->change($context, $reversed->id, $reversed->row_version, RunningChartAction::Reverse, reason: 'Duplicate travel record');
+
             $reassignmentService = app(VehicleDriverReassignmentService::class);
             $reassignment = $reassignmentService->reassignVehicleUseDriver(
                 $context,
@@ -370,6 +380,7 @@ final class VehicleDriverReassignmentTest extends TestCase
             $chart2->refresh();
             $this->assertSame($driver2Id, (int) $chart2->driver_employee_id);
             $this->assertSame('Replacement Driver', $chart2->driver_name_snapshot);
+            $this->assertSame($driver1Id, $reversed->fresh()->driver_employee_id);
 
             $previousVersion = $use->row_version;
             $use->refresh();

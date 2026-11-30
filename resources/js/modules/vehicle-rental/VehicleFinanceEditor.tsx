@@ -26,13 +26,21 @@ const currencies = (params: LookupLoadParams) => requestLookup<NamedResource>(en
 const vehicles = (params: LookupLoadParams) => requestLookup<Record<string, unknown>>(`${endpoints.vehicles}/lookup/active`, params)
     .then(result => ({ ...result, data: result.data.map(row => ({ id: Number(row.id), name: String(row.registration_number ?? row.vehicle_number), code: String(row.vehicle_number) })) }));
 
-function computeMaturity(startStr: string, months: number): string {
-    if (!startStr) return '';
-    const [datePart, timePart = '00:00'] = startStr.split('T');
-    const [y, m, d] = datePart.split('-').map(Number);
-    const date = new Date(Date.UTC(y, m - 1 + (Number.isFinite(months) && months > 0 ? months : 12), d));
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}T${timePart}`;
+function computeMaturity(start: string, count: number, frequency: string): string {
+    if (!start) return '';
+    const [datePart, time = '00:00'] = start.split('T');
+    const [year, month, day] = datePart.split('-').map(Number);
+    let date: Date;
+    if (frequency === 'weekly') {
+        date = new Date(Date.UTC(year, month - 1, day + count * 7));
+    } else {
+        const monthsPerInstallment = frequency === 'quarterly' ? 3 : frequency === 'yearly' ? 12 : 1;
+        const targetMonth = month - 1 + count * monthsPerInstallment;
+        const lastDay = new Date(Date.UTC(year, targetMonth + 1, 0)).getUTCDate();
+        date = new Date(Date.UTC(year, targetMonth, Math.min(day, lastDay)));
+    }
+    const pad = (value: number) => String(value).padStart(2, '0');
+    return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}T${time}`;
 }
 
 export function VehicleFinanceEditor({
@@ -49,12 +57,10 @@ export function VehicleFinanceEditor({
     const [vehicle, setVehicle] = useState<NamedResource | null>(null);
     const [agreementDate, setAgreementDate] = useState(today);
     const [startsAt, setStartsAt] = useState(initialStart);
-    const [maturesAt, setMaturesAt] = useState(() => computeMaturity(initialStart, 12));
+    const [maturesAt, setMaturesAt] = useState(() => computeMaturity(initialStart, 12, 'monthly'));
     const [currency, setCurrency] = useState<NamedResource | null>(null);
     const [principalAmount, setPrincipalAmount] = useState('');
     const [depositAmount, setDepositAmount] = useState('0.00');
-    const [residualValue, setResidualValue] = useState('0.00');
-    const [interestMethod, setInterestMethod] = useState('flat');
     const [annualRate, setAnnualRate] = useState('');
     const [frequency, setFrequency] = useState('monthly');
     const [count, setCount] = useState('12');
@@ -103,8 +109,8 @@ export function VehicleFinanceEditor({
             currency_id: currency.id,
             principal_amount: principalAmount.trim() || '0.00',
             initial_deposit_amount: depositAmount.trim() || '0.00',
-            residual_value: residualValue.trim() || '0.00',
-            interest_method: interestMethod,
+            residual_value: '0.00',
+            interest_method: 'flat',
             annual_interest_rate: annualRate.trim() || '0.00',
             installment_frequency: frequency,
             installment_count: count.trim() ? Number(count) : 1,
@@ -171,7 +177,7 @@ export function VehicleFinanceEditor({
                     value={startsAt}
                     onChange={e => {
                         setStartsAt(e.target.value);
-                        setMaturesAt(computeMaturity(e.target.value, Number(count) || 12));
+                        setMaturesAt(computeMaturity(e.target.value, Number(count) || 12, frequency));
                     }}
                     required
                     error={error?.fields.starts_at?.[0]}
@@ -207,7 +213,7 @@ export function VehicleFinanceEditor({
                     error={error?.fields.principal_amount?.[0]}
                 />
                 <Input
-                    label="Annual Interest Rate (%)"
+                    label="Annual Flat Interest Rate (%)"
                     value={annualRate}
                     onChange={e => setAnnualRate(e.target.value)}
                     placeholder="e.g. 12.00"
@@ -219,22 +225,17 @@ export function VehicleFinanceEditor({
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 <Select
-                    label="Interest Method"
-                    value={interestMethod}
-                    onChange={e => setInterestMethod(e.target.value)}
-                    options={[
-                        { value: 'flat', label: 'Flat Rate' },
-                        { value: 'reducing', label: 'Reducing Balance' },
-                    ]}
-                />
-                <Select
                     label="Installment Frequency"
                     value={frequency}
-                    onChange={e => setFrequency(e.target.value)}
+                    onChange={e => {
+                        setFrequency(e.target.value);
+                        setMaturesAt(computeMaturity(startsAt, Number(count) || 12, e.target.value));
+                    }}
                     options={[
                         { value: 'monthly', label: 'Monthly' },
                         { value: 'quarterly', label: 'Quarterly' },
                         { value: 'weekly', label: 'Weekly' },
+                        { value: 'yearly', label: 'Yearly' },
                     ]}
                 />
                 <Input
@@ -243,7 +244,7 @@ export function VehicleFinanceEditor({
                     value={count}
                     onChange={e => {
                         setCount(e.target.value);
-                        setMaturesAt(computeMaturity(startsAt, Number(e.target.value) || 12));
+                        setMaturesAt(computeMaturity(startsAt, Number(e.target.value) || 12, frequency));
                     }}
                     required
                     min={1}
@@ -251,7 +252,7 @@ export function VehicleFinanceEditor({
                 />
             </div>
 
-            <details open={Boolean((depositAmount && depositAmount !== '0.00') || (residualValue && residualValue !== '0.00') || (remarks && remarks.trim()))} className="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
+            <details open={Boolean((depositAmount && depositAmount !== '0.00') || (remarks && remarks.trim()))} className="rounded-lg border border-slate-200 bg-slate-50/50 p-4">
                 <summary className="cursor-pointer text-sm font-medium text-slate-700">
                     Additional lease terms & conditions (optional)
                 </summary>
@@ -262,13 +263,6 @@ export function VehicleFinanceEditor({
                         onChange={e => setDepositAmount(e.target.value)}
                         inputMode="decimal"
                         error={error?.fields.initial_deposit_amount?.[0]}
-                    />
-                    <Input
-                        label="Residual / Balloon Value"
-                        value={residualValue}
-                        onChange={e => setResidualValue(e.target.value)}
-                        inputMode="decimal"
-                        error={error?.fields.residual_value?.[0]}
                     />
                     <Input
                         label="Payment Term (Days)"

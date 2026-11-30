@@ -19,7 +19,6 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
-use InvalidArgumentException;
 use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Enums\AdjustmentEffect;
@@ -52,6 +51,7 @@ use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
 use Modules\VehicleRental\Models\OwnerUsageCharge;
 use Modules\VehicleRental\Models\RunningChart;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class RentalBillingDocumentService
 {
@@ -73,31 +73,27 @@ final class RentalBillingDocumentService
         return Invoice::query()
             ->where('invoices.tenant_id', $context->tenantId)
             ->where('invoices.organization_unit_id', $context->organizationUnitId)
-            ->where(function (Builder $q): void {
+            ->where(function (Builder $q) use ($context): void {
                 $q->whereHas('sources', function (Builder $sq): void {
                     $sq->where('source_type', 'like', 'vehicle_rental_%')
                         ->orWhere('source_type', 'like', 'rental_%');
                 })
-                    ->orWhereExists(function ($sub): void {
-                        $sub->selectRaw(1)
-                            ->from('vehicle_rental_billing_cycles')
-                            ->whereColumn('vehicle_rental_billing_cycles.initial_invoice_id', 'invoices.id')
-                            ->orWhereColumn('vehicle_rental_billing_cycles.supplementary_invoice_id', 'invoices.id')
-                            ->orWhereColumn('vehicle_rental_billing_cycles.final_invoice_id', 'invoices.id');
-                    });
+                    ->orWhereExists(BillingCycle::query()
+                        ->where('tenant_id', $context->tenantId)
+                        ->where('organization_unit_id', $context->organizationUnitId)
+                        ->where(fn (Builder $cycle) => $cycle
+                            ->whereColumn('initial_invoice_id', 'invoices.id')
+                            ->orWhereColumn('supplementary_invoice_id', 'invoices.id')
+                            ->orWhereColumn('final_invoice_id', 'invoices.id'))
+                        ->select('id'));
             });
     }
 
     public function listDocuments(AgreementContext $context, array $filters, int $perPage = 25): LengthAwarePaginator
     {
         $direction = $filters['direction'] ?? null;
-        $this->assertViewPermission($context, $direction);
-
-        $query = $this->baseRentalInvoiceQuery($context);
-
-        if ($direction !== null && $direction !== '') {
-            $query->where('direction', $direction);
-        }
+        $query = $this->baseRentalInvoiceQuery($context)
+            ->whereIn('direction', $this->visibleDirections($context, $direction));
 
         if (! empty($filters['status'])) {
             $query->where('status', $filters['status']);
@@ -215,18 +211,19 @@ final class RentalBillingDocumentService
 
     public function getSummary(AgreementContext $context): array
     {
-        $this->assertViewPermission($context, null);
+        $directions = $this->visibleDirections($context);
 
         $today = $this->timezoneResolver !== null
             ? $this->timezoneResolver->todayDateString($context->tenantId, $context->organizationUnitId)
             : CarbonImmutable::now()->toDateString();
 
         // Customer AR (Outbound)
-        $outboundInvoices = $this->baseRentalInvoiceQuery($context)
-            ->where('direction', InvoiceDirection::Outbound->value)
-            ->whereNotIn('status', [InvoiceStatus::Cancelled->value, InvoiceStatus::Void->value])
-            ->with(['balance'])
-            ->get();
+        $outboundInvoices = in_array(InvoiceDirection::Outbound->value, $directions, true)
+            ? $this->baseRentalInvoiceQuery($context)
+                ->where('direction', InvoiceDirection::Outbound->value)
+                ->whereNotIn('status', [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed])
+                ->with(['balance'])
+                ->get() : collect();
 
         $arTotalInvoiced = '0.000000';
         $arTotalCollected = '0.000000';
@@ -258,11 +255,12 @@ final class RentalBillingDocumentService
         }
 
         // Owner AP (Inbound)
-        $inboundInvoices = $this->baseRentalInvoiceQuery($context)
-            ->where('direction', InvoiceDirection::Inbound->value)
-            ->whereNotIn('status', [InvoiceStatus::Cancelled->value, InvoiceStatus::Void->value])
-            ->with(['balance', 'adjustments'])
-            ->get();
+        $inboundInvoices = in_array(InvoiceDirection::Inbound->value, $directions, true)
+            ? $this->baseRentalInvoiceQuery($context)
+                ->where('direction', InvoiceDirection::Inbound->value)
+                ->whereNotIn('status', [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed])
+                ->with(['balance', 'adjustments'])
+                ->get() : collect();
 
         $apTotalGrossBilled = '0.000000';
         $apTotalWhtWithheld = '0.000000';
@@ -340,7 +338,7 @@ final class RentalBillingDocumentService
             ])
             ->findOrFail($invoiceId);
 
-        $this->assertViewPermission($context, $invoice->direction instanceof InvoiceDirection ? $invoice->direction->value : (string) $invoice->direction);
+        $this->visibleDirections($context, $invoice->direction->value);
 
         $contexts = $this->bulkLoadRentalContexts($context, collect([$invoice]));
         $rentalContext = $contexts[$invoice->id] ?? null;
@@ -661,7 +659,7 @@ final class RentalBillingDocumentService
             ])
             ->findOrFail($invoiceId);
 
-        $this->assertViewPermission($context, $invoice->direction instanceof InvoiceDirection ? $invoice->direction->value : (string) $invoice->direction);
+        $this->visibleDirections($context, $invoice->direction->value);
 
         $cycle = BillingCycle::query()
             ->where('tenant_id', $context->tenantId)
@@ -837,21 +835,18 @@ final class RentalBillingDocumentService
     public function updateDocument(AgreementContext $context, int $invoiceId, array $data): array
     {
         return DB::transaction(function () use ($context, $invoiceId, $data): array {
-            $invoice = Invoice::query()
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
+            $invoice = $this->baseRentalInvoiceQuery($context)
                 ->lockForUpdate()
                 ->findOrFail($invoiceId);
 
+            $kind = $invoice->direction === InvoiceDirection::Outbound ? AgreementKind::Customer : AgreementKind::Owner;
+            $this->authorization->assertBilling($context, $kind);
             $this->statusService->assertEditable($invoice);
 
             $expectedVersion = (int) ($data['expected_version'] ?? 0);
             if ($expectedVersion !== (int) $invoice->row_version) {
-                throw new InvalidArgumentException('Invoice was changed by another request. Reload it before performing this action.');
+                throw new ConflictHttpException('Invoice was changed by another request. Reload it before performing this action.');
             }
-
-            $kind = $invoice->direction === InvoiceDirection::Outbound ? AgreementKind::Customer : AgreementKind::Owner;
-            $this->authorization->assertBilling($context, $kind);
 
             if (array_key_exists('due_date', $data)) {
                 if ($data['due_date'] !== null && $invoice->invoice_date !== null && (string) $data['due_date'] < $invoice->invoice_date->toDateString()) {
@@ -873,9 +868,7 @@ final class RentalBillingDocumentService
     public function cancelDocument(AgreementContext $context, int $invoiceId, int $expectedVersion, string $reason): array
     {
         return DB::transaction(function () use ($context, $invoiceId, $expectedVersion, $reason): array {
-            $invoice = Invoice::query()
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
+            $invoice = $this->baseRentalInvoiceQuery($context)
                 ->lockForUpdate()
                 ->findOrFail($invoiceId);
 
@@ -967,38 +960,30 @@ final class RentalBillingDocumentService
         });
     }
 
-    private function assertViewPermission(AgreementContext $context, ?string $direction): void
+    /** @return list<string> */
+    private function visibleDirections(AgreementContext $context, ?string $direction = null): array
     {
-        $canCustomer = false;
-        $canOwner = false;
+        if ($direction !== null && $direction !== '') {
+            $this->authorization->assert($context, $direction === InvoiceDirection::Outbound->value ? AgreementKind::Customer : AgreementKind::Owner, false);
 
-        try {
-            $this->authorization->assert($context, AgreementKind::Customer, false);
-            $canCustomer = true;
-        } catch (AuthorizationException) {
-            $canCustomer = false;
+            return [$direction];
         }
 
-        try {
-            $this->authorization->assert($context, AgreementKind::Owner, false);
-            $canOwner = true;
-        } catch (AuthorizationException) {
-            $canOwner = false;
+        $visible = [];
+        foreach ([InvoiceDirection::Outbound->value => AgreementKind::Customer, InvoiceDirection::Inbound->value => AgreementKind::Owner] as $value => $kind) {
+            try {
+                $this->authorization->assert($context, $kind, false);
+                $visible[] = $value;
+            } catch (AuthorizationException) {
+                continue;
+            }
         }
 
-        if ($direction === InvoiceDirection::Outbound->value || $direction === 'outbound') {
-            if (! $canCustomer) {
-                throw new AuthorizationException('This Rental action requires permission: '.RentalAuthorization::CUSTOMER_VIEW);
-            }
-        } elseif ($direction === InvoiceDirection::Inbound->value || $direction === 'inbound') {
-            if (! $canOwner) {
-                throw new AuthorizationException('This Rental action requires permission: '.RentalAuthorization::OWNER_VIEW);
-            }
-        } else {
-            if (! $canCustomer && ! $canOwner) {
-                throw new AuthorizationException('This Rental action requires permission: '.RentalAuthorization::CUSTOMER_VIEW);
-            }
+        if ($visible === []) {
+            throw new AuthorizationException('This Rental action requires permission to view customer or owner agreements.');
         }
+
+        return $visible;
     }
 
     private function formatDocumentItem(Invoice $invoice, ?array $context): array
@@ -1109,7 +1094,7 @@ final class RentalBillingDocumentService
 
         // 1. Direct billing cycles linked to these invoices
         $billingCycles = BillingCycle::query()
-            ->where('tenant_id', $context->tenantId)
+            ->forContext($context->tenantId, $context->organizationUnitId)
             ->where(function (Builder $b) use ($invoiceIds): void {
                 $b->whereIn('initial_invoice_id', $invoiceIds)
                     ->orWhereIn('supplementary_invoice_id', $invoiceIds)
@@ -1181,7 +1166,7 @@ final class RentalBillingDocumentService
 
         if (! empty($cycleIds)) {
             $extraCycles = BillingCycle::query()
-                ->where('tenant_id', $context->tenantId)
+                ->forContext($context->tenantId, $context->organizationUnitId)
                 ->whereIn('id', array_unique($cycleIds))
                 ->with([
                     'customerAgreement.party',
@@ -1201,42 +1186,25 @@ final class RentalBillingDocumentService
             $extraCycles = collect();
         }
 
-        // Base & Usage charges mapping to agreement id
-        $customerAgrIdsFromCharges = [];
-        if (! empty($customerBaseChargeIds)) {
-            $customerAgrIdsFromCharges = array_merge(
-                $customerAgrIdsFromCharges,
-                CustomerBaseCharge::query()->where('tenant_id', $context->tenantId)->whereIn('id', array_unique($customerBaseChargeIds))->pluck('agreement_id')->all()
-            );
-        }
-        if (! empty($customerUsageChargeIds)) {
-            $customerAgrIdsFromCharges = array_merge(
-                $customerAgrIdsFromCharges,
-                CustomerUsageCharge::query()->where('tenant_id', $context->tenantId)->whereIn('id', array_unique($customerUsageChargeIds))->pluck('agreement_id')->all()
-            );
-        }
-
-        $ownerAgrIdsFromCharges = [];
-        if (! empty($ownerBaseChargeIds)) {
-            $ownerAgrIdsFromCharges = array_merge(
-                $ownerAgrIdsFromCharges,
-                OwnerBaseCharge::query()->where('tenant_id', $context->tenantId)->whereIn('id', array_unique($ownerBaseChargeIds))->pluck('agreement_id')->all()
-            );
-        }
-        if (! empty($ownerUsageChargeIds)) {
-            $ownerAgrIdsFromCharges = array_merge(
-                $ownerAgrIdsFromCharges,
-                OwnerUsageCharge::query()->where('tenant_id', $context->tenantId)->whereIn('id', array_unique($ownerUsageChargeIds))->pluck('agreement_id')->all()
-            );
-        }
-
-        $allCustomerAgrIds = array_unique(array_filter($customerAgrIdsFromCharges));
-        $allOwnerAgrIds = array_unique(array_filter(array_merge($ownerAgreementIds, $ownerAgrIdsFromCharges)));
+        $chargeAgreements = [
+            BaseChargeSource::Customer->value => CustomerBaseCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+                ->whereIn('id', $customerBaseChargeIds)->pluck('agreement_id', 'id'),
+            UsageChargeSource::Customer->value => CustomerUsageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+                ->whereIn('id', $customerUsageChargeIds)->pluck('agreement_id', 'id'),
+            BaseChargeSource::Owner->value => OwnerBaseCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+                ->whereIn('id', $ownerBaseChargeIds)->pluck('agreement_id', 'id'),
+            UsageChargeSource::Owner->value => OwnerUsageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+                ->whereIn('id', $ownerUsageChargeIds)->pluck('agreement_id', 'id'),
+        ];
+        $allCustomerAgrIds = $chargeAgreements[BaseChargeSource::Customer->value]
+            ->concat($chargeAgreements[UsageChargeSource::Customer->value])->unique()->all();
+        $allOwnerAgrIds = $chargeAgreements[BaseChargeSource::Owner->value]
+            ->concat($chargeAgreements[UsageChargeSource::Owner->value])->concat($ownerAgreementIds)->unique()->all();
         $allAgreementRefs = array_unique(array_filter($agreementReferences));
 
         $customerAgreements = (! empty($allCustomerAgrIds) || ! empty($allAgreementRefs))
             ? CustomerAgreement::query()
-                ->where('tenant_id', $context->tenantId)
+                ->forContext($context->tenantId, $context->organizationUnitId)
                 ->where(function (Builder $b) use ($allCustomerAgrIds, $allAgreementRefs): void {
                     if (! empty($allCustomerAgrIds)) {
                         $b->whereIn('id', $allCustomerAgrIds);
@@ -1251,7 +1219,7 @@ final class RentalBillingDocumentService
 
         $ownerAgreements = (! empty($allOwnerAgrIds) || ! empty($allAgreementRefs))
             ? OwnerAgreement::query()
-                ->where('tenant_id', $context->tenantId)
+                ->forContext($context->tenantId, $context->organizationUnitId)
                 ->where(function (Builder $b) use ($allOwnerAgrIds, $allAgreementRefs): void {
                     if (! empty($allOwnerAgrIds)) {
                         $b->whereIn('id', $allOwnerAgrIds);
@@ -1292,10 +1260,9 @@ final class RentalBillingDocumentService
             }
 
             if ($cycle !== null) {
-                if ($kind === 'customer' && $cycle->customerAgreement) {
-                    $agr = $cycle->customerAgreement;
-                } elseif ($cycle->ownerAgreement) {
-                    $agr = $cycle->ownerAgreement;
+                $agr = $kind === 'customer' ? $cycle->customerAgreement : $cycle->ownerAgreement;
+                if ($agr !== null && (int) $agr->party?->id !== (int) $inv->party_id) {
+                    $agr = null;
                 }
 
                 $firstItem = $cycle->items->first();
@@ -1326,9 +1293,9 @@ final class RentalBillingDocumentService
                     if ($st === 'vehicle_rental_owner_settlement') {
                         $agr = $ownAgrById->get($sid);
                     } elseif ($st === BaseChargeSource::Customer->value || $st === UsageChargeSource::Customer->value) {
-                        $agr = $custAgrById->get($customerAgrIdsFromCharges[$sid] ?? null);
+                        $agr = $custAgrById->get($chargeAgreements[$st]->get($sid));
                     } elseif ($st === BaseChargeSource::Owner->value || $st === UsageChargeSource::Owner->value) {
-                        $agr = $ownAgrById->get($ownerAgrIdsFromCharges[$sid] ?? null);
+                        $agr = $ownAgrById->get($chargeAgreements[$st]->get($sid));
                     }
 
                     if ($agr === null && $source->source_document_number) {
@@ -1340,9 +1307,10 @@ final class RentalBillingDocumentService
                             : ($ownAgrByRef->get($docNum) ?? $ownAgrByRef->get($prefixRef));
                     }
 
-                    if ($agr !== null) {
+                    if ($agr !== null && (int) $agr->party?->id === (int) $inv->party_id) {
                         break;
                     }
+                    $agr = null;
                 }
             }
 

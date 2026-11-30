@@ -170,6 +170,20 @@ final class RunningChartFlexibleEntryTest extends TestCase
                 $request->attributes->set(config('core.current_user.id_attribute', 'current_user_id'), $context->actorId);
             });
 
+            $payload = [
+                'customer_agreement_id' => $use->customer_agreement_id,
+                'expected_version' => $use->row_version,
+                'entry_type' => 'customer',
+                'starts_at' => '2026-09-07T09:10:00+05:30',
+                'ends_at' => '2026-09-07T10:10:00+05:30',
+            ];
+            $this->tenantPostJson($context->tenantId, '/api/v1/vehicle-rental/running-charts', array_replace($payload, [
+                'expected_version' => 1,
+            ]))->assertConflict();
+            $this->tenantPostJson($context->tenantId, '/api/v1/vehicle-rental/running-charts', $payload + [
+                'owner_agreement_id' => $use->owner_agreement_id + 1,
+            ])->assertUnprocessable()->assertJsonValidationErrors('vehicle_use_id');
+
             // 1. Store via customer_agreement_id without vehicle_use_id
             $resCust = $this->tenantPostJson($context->tenantId, '/api/v1/vehicle-rental/running-charts', [
                 'customer_agreement_id' => $use->customer_agreement_id,

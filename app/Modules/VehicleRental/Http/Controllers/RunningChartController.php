@@ -15,7 +15,6 @@ namespace Modules\VehicleRental\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Validation\ValidationException;
-use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Constants\RunningChartFields;
 use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Enums\VehicleUseStatus;
@@ -52,7 +51,7 @@ final class RunningChartController
     public function store(AgreementRequest $request, ?int $use = null): JsonResponse
     {
         $data = $request->validate([
-            'vehicle_use_id' => [$use === null ? 'nullable' : 'nullable', 'integer', 'min:1'],
+            'vehicle_use_id' => ['nullable', 'integer', 'min:1'],
             'customer_agreement_id' => ['nullable', 'integer', 'min:1'],
             'owner_agreement_id' => ['nullable', 'integer', 'min:1'],
             'corrects_chart_id' => ['nullable', 'integer', 'min:1'],
@@ -60,44 +59,32 @@ final class RunningChartController
         if ($use !== null && isset($data['vehicle_use_id']) && (int) $data['vehicle_use_id'] !== $use) {
             throw ValidationException::withMessages(['vehicle_use_id' => ['Vehicle use in request payload does not match route URL parameter.']]);
         }
-        $useId = $use ?? (int) ($data['vehicle_use_id'] ?? 0);
+        $context = $request->context();
+        $useId = $use ?? ($data['vehicle_use_id'] ?? null);
         $expectedVersion = $request->expectedVersion();
-
-        if ($useId === 0) {
-            if (! empty($data['customer_agreement_id'])) {
-                $resolvedUse = VehicleUse::query()
-                    ->forContext($request->context()->tenantId, $request->context()->organizationUnitId)
-                    ->where('customer_agreement_id', (int) $data['customer_agreement_id'])
-                    ->whereIn('status', [VehicleUseStatus::InCustody, VehicleUseStatus::Planned, VehicleUseStatus::Returned])
-                    ->latest('starts_at')
-                    ->first();
-                if ($resolvedUse === null) {
-                    throw ValidationException::withMessages(['customer_agreement_id' => ['No active or eligible vehicle use found for this customer agreement.']]);
-                }
-                $useId = $resolvedUse->id;
-                if ($expectedVersion === AgreementFields::INITIAL_VERSION) {
-                    $expectedVersion = $resolvedUse->row_version;
-                }
-            } elseif (! empty($data['owner_agreement_id'])) {
-                $resolvedUse = VehicleUse::query()
-                    ->forContext($request->context()->tenantId, $request->context()->organizationUnitId)
-                    ->where('owner_agreement_id', (int) $data['owner_agreement_id'])
-                    ->whereIn('status', [VehicleUseStatus::InCustody, VehicleUseStatus::Planned, VehicleUseStatus::Returned])
-                    ->latest('starts_at')
-                    ->first();
-                if ($resolvedUse === null) {
-                    throw ValidationException::withMessages(['owner_agreement_id' => ['No active or eligible vehicle use found for this owner agreement.']]);
-                }
-                $useId = $resolvedUse->id;
-                if ($expectedVersion === AgreementFields::INITIAL_VERSION) {
-                    $expectedVersion = $resolvedUse->row_version;
-                }
-            } else {
+        $agreementFilters = array_filter([
+            'customer_agreement_id' => $data['customer_agreement_id'] ?? null,
+            'owner_agreement_id' => $data['owner_agreement_id'] ?? null,
+        ]);
+        if ($useId === null || $agreementFilters !== []) {
+            if ($useId === null && $agreementFilters === []) {
                 throw ValidationException::withMessages(['vehicle_use_id' => ['Select a vehicle dispatch or specify an agreement to record running chart evidence.']]);
             }
+
+            $matches = VehicleUse::query()
+                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->where($agreementFilters)
+                ->when($useId !== null, fn ($query) => $query->whereKey($useId))
+                ->whereIn('status', [VehicleUseStatus::InCustody, VehicleUseStatus::Planned, VehicleUseStatus::Returned])
+                ->limit(2)
+                ->pluck('id');
+            if ($matches->count() !== 1) {
+                throw ValidationException::withMessages(['vehicle_use_id' => ['Select the specific vehicle dispatch that matches the supplied agreement details.']]);
+            }
+            $useId = $matches->first();
         }
 
-        return (new RunningChartResource($this->charts->create($request->context(), $useId, $expectedVersion, $request->only(RunningChartFields::MUTABLE), isset($data['corrects_chart_id']) ? (int) $data['corrects_chart_id'] : null)))->response()->setStatusCode(Response::HTTP_CREATED);
+        return (new RunningChartResource($this->charts->create($context, (int) $useId, $expectedVersion, $request->only(RunningChartFields::MUTABLE), isset($data['corrects_chart_id']) ? (int) $data['corrects_chart_id'] : null)))->response()->setStatusCode(Response::HTTP_CREATED);
     }
 
     public function show(AgreementRequest $request, int $first, ?int $second = null): RunningChartResource

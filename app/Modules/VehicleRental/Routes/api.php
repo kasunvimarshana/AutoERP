@@ -92,6 +92,7 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
             ->whereNumber('agreement');
         Route::post('installments/{installment}/payable', [VehicleFinanceController::class, 'createPayable'])
             ->middleware('tenant.permission:'.RentalAuthorization::FINANCE_MANAGE)
+            ->middleware('tenant.feature:'.TenantFeature::INVOICE)
             ->whereNumber('installment');
         Route::patch('installments/refresh-due-statuses', [VehicleFinanceController::class, 'refreshDueStatuses'])
             ->middleware('tenant.permission:'.RentalAuthorization::FINANCE_MANAGE);
@@ -113,6 +114,7 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
             ->whereNumber('expense');
         Route::post('allocations/{allocation}/bill', [RentalExpenseController::class, 'billAllocation'])
             ->middleware('tenant.permission:'.RentalAuthorization::EXPENSE_MANAGE)
+            ->middleware('tenant.feature:'.TenantFeature::INVOICE)
             ->whereNumber('allocation');
         Route::post('allocations/{allocation}/unlink-invoice', [RentalExpenseController::class, 'unlinkAllocationInvoice'])
             ->middleware('tenant.permission:'.RentalAuthorization::EXPENSE_MANAGE)

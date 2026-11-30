@@ -18,7 +18,6 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Tenant\Models\TenantModel;
 use Modules\Vehicle\Models\Vehicle;
-use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\RunningChartStatus;
@@ -32,6 +31,7 @@ final class FleetUtilizationReportService
     public function __construct(
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
+        private readonly RentalCalendar $calendar,
     ) {}
 
     /**
@@ -49,8 +49,9 @@ final class FleetUtilizationReportService
         $startDate = (string) $params['start_date'];
         $endDate = (string) $params['end_date'];
 
-        $start = CarbonImmutable::parse($startDate)->startOfDay();
-        $end = CarbonImmutable::parse($endDate)->endOfDay();
+        $timezone = $this->calendar->timezone($context);
+        $start = CarbonImmutable::parse($startDate, $timezone)->startOfDay();
+        $end = CarbonImmutable::parse($endDate, $timezone)->endOfDay();
 
         if ($end->lessThan($start)) {
             throw ValidationException::withMessages(['end_date' => ['End date must be on or after start date.']]);
@@ -63,7 +64,7 @@ final class FleetUtilizationReportService
 
         // Query fleet vehicles
         $vehicles = Vehicle::query()
-            ->where('tenant_id', $context->tenantId)
+            ->forTenant($context->tenantId, $context->organizationUnitId)
             ->when($selectedVehicleId !== null, fn (Builder $q) => $q->where('id', $selectedVehicleId))
             ->orderBy('vehicle_number')
             ->get();
@@ -82,17 +83,17 @@ final class FleetUtilizationReportService
         $vehicleUses = VehicleUse::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->with(['customerAgreement.customer', 'vehicle'])
-            ->where('starts_at', '<=', $end->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
-            ->where(fn (Builder $q) => $q->whereNull('ends_at')->orWhere('ends_at', '>=', $start->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT)))
+            ->where('starts_at', '<=', OperationalTime::database($end))
+            ->where(fn (Builder $q) => $q->whereNull('ends_at')->orWhere('ends_at', '>=', OperationalTime::database($start)))
             ->orderBy('starts_at')
             ->get()
             ->groupBy('vehicle_id');
 
         // Query running charts in period
         $charts = RunningChart::query()
-            ->forTenant($context->tenantId)
-            ->where('starts_at', '>=', $start->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
-            ->where('starts_at', '<=', $end->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
+            ->forContext($context->tenantId, $context->organizationUnitId)
+            ->where('starts_at', '>=', OperationalTime::database($start))
+            ->where('starts_at', '<=', OperationalTime::database($end))
             ->whereIn('status', [RunningChartStatus::Draft->value, RunningChartStatus::Finalized->value])
             ->with('vehicleUse')
             ->get()

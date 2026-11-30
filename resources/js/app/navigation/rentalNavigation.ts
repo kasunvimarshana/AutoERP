@@ -13,6 +13,7 @@ import { RESERVATION_REGISTER_PATH, RESERVATION_PERMISSION } from '@/modules/veh
 import { FINANCE_REGISTER_PATH, FINANCE_PERMISSION } from '@/modules/vehicle-rental/vehicleFinanceApi';
 import { EXPENSE_REGISTER_PATH, EXPENSE_PERMISSION } from '@/modules/vehicle-rental/rentalExpenseApi';
 import { DASHBOARD_PATH, DASHBOARD_PERMISSION } from '@/modules/vehicle-rental/rentalDashboardApi';
+import { RENTAL_REPORTS_PATH, RENTAL_REPORTS_PERMISSION } from '@/modules/vehicle-rental/rentalReportsApi';
 import { TENANT_MODULE_CODE } from '@/app/access/tenantModules';
 import { AgreementKind, agreementPath, agreementPermissions } from '@/modules/vehicle-rental/agreements';
 import type { NavigationModuleItem } from './navigationTypes';
@@ -34,9 +35,10 @@ export const rentalNavigationItem: NavigationModuleItem = {
         FINANCE_PERMISSION.view,
         EXPENSE_PERMISSION.view,
         DASHBOARD_PERMISSION,
+        RENTAL_REPORTS_PERMISSION,
     ]),
     children: [
-        { id: 'rental-dashboard', type: 'link', label: 'Operations Dashboard', to: DASHBOARD_PATH, access: access([DASHBOARD_PERMISSION, agreementPermissions.customer.view, USE_PERMISSION.view]) },
+        { id: 'rental-dashboard', type: 'link', label: 'Operations Dashboard', to: DASHBOARD_PATH, access: access([DASHBOARD_PERMISSION]) },
         { id: 'rental-reservations', type: 'link', label: 'Reservations', to: RESERVATION_REGISTER_PATH, access: access([RESERVATION_PERMISSION.view]) },
         { id: 'rental-customer-agreements', type: 'link', label: 'Customer Agreements', to: agreementPath(AgreementKind.Customer), access: access([agreementPermissions.customer.view]) },
         { id: 'rental-owner-agreements', type: 'link', label: 'Owner Agreements', to: agreementPath(AgreementKind.Owner), access: access([agreementPermissions.owner.view]) },
@@ -49,6 +51,6 @@ export const rentalNavigationItem: NavigationModuleItem = {
         { id: 'rental-finance', type: 'link', label: 'Vehicle Finance', to: FINANCE_REGISTER_PATH, access: access([FINANCE_PERMISSION.view]) },
         { id: 'rental-incidents', type: 'link', label: 'Incident Evidence', to: INCIDENT_REGISTER_PATH, access: access([INCIDENT_PERMISSION.view]) },
         { id: 'rental-availability', type: 'link', label: 'Vehicle Availability', to: '/vehicle-rental/vehicles/available', access: access([USE_PERMISSION.view]) },
-        { id: 'rental-reports', type: 'link', label: 'Reports & Matrix Sheet', to: '/vehicle-rental/reports', access: access([DASHBOARD_PERMISSION, CHART_PERMISSION.view]) },
+        { id: 'rental-reports', type: 'link', label: 'Reports', to: RENTAL_REPORTS_PATH, access: access([RENTAL_REPORTS_PERMISSION]) },
     ],
 };

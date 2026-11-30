@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
@@ -43,6 +44,7 @@ use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
+use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
@@ -154,7 +156,7 @@ final class OwnerSettlementBillingService
                 ? (string) $input['wht_rate']
                 : '0.000000';
 
-            $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $context);
+            $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $context, lockExpenseAllocations: true);
 
             if ($this->math->compare($facts['gross_payable'], '0.000000') <= 0) {
                 throw ValidationException::withMessages(['settlement' => ['No payable rental charges found for the specified settlement period.']]);
@@ -332,6 +334,7 @@ final class OwnerSettlementBillingService
         CarbonImmutable $end,
         string $whtRate,
         AgreementContext $context,
+        bool $lockExpenseAllocations = false,
     ): array {
         $startDate = $start->toDateString();
         $endDate = $end->toDateString();
@@ -556,9 +559,18 @@ final class OwnerSettlementBillingService
         // Fetch maintenance expense chargebacks
         $expenseAllocations = RentalExpenseAllocation::query()
             ->where('tenant_id', $context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
             ->where('target_owner_agreement_id', $agreement->id)
+            ->where('allocation_type', RentalExpenseAllocationType::OwnerDeduction)
             ->where('status', RentalExpenseAllocationStatus::Confirmed->value)
             ->whereNull('invoice_id')
+            ->whereHas('expense', fn (Builder $expense) => $expense
+                ->where('organization_unit_id', $context->organizationUnitId)
+                ->whereIn('status', [RentalExpenseStatus::Approved, RentalExpenseStatus::Allocated])
+                ->where('currency_id', $agreement->currency_id)
+                ->where('expense_date', '<=', $endDate))
+            ->orderBy('id')
+            ->when($lockExpenseAllocations, fn (Builder $query) => $query->lockForUpdate())
             ->get();
 
         $maintenanceDeductions = '0.000000';

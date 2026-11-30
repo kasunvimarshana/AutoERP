@@ -25,7 +25,7 @@ describe('Vehicle Rental navigation', () => {
             'Vehicle Finance',
             'Incident Evidence',
             'Vehicle Availability',
-            'Reports & Matrix Sheet',
+            'Reports',
         ]);
     });
 });

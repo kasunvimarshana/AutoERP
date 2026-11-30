@@ -73,14 +73,15 @@ final class RentalExpenseService
     public function create(array $data, int $tenantId, ?int $organizationUnitId, ?int $userId): RentalExpense
     {
         return DB::transaction(function () use ($data, $tenantId, $organizationUnitId, $userId): RentalExpense {
-            $this->validateReferences($data, $tenantId);
+            $vehicle = Vehicle::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['vehicle_id']);
+            $organizationUnitId ??= $vehicle->organization_unit_id;
+            $this->validateReferences($data, $tenantId, $organizationUnitId);
 
             $net = $this->math->normalize((string) $data['net_amount']);
             $taxInput = isset($data['tax_amount']) && trim((string) $data['tax_amount']) !== '' ? (string) $data['tax_amount'] : '0.000000';
             $tax = $this->math->normalize($taxInput);
             $gross = $this->math->add($net, $tax);
 
-            $vehicle = Vehicle::query()->forTenant($tenantId)->findOrFail((int) $data['vehicle_id']);
             $currency = CurrencyModel::query()->findOrFail((int) $data['currency_id']);
 
             $fingerprint = hash('sha256', implode('|', [
@@ -155,6 +156,17 @@ final class RentalExpenseService
 
             if ($to === RentalExpenseStatus::Allocated) {
                 $this->createAllocations($expense, $allocations, $userId);
+            } elseif ($to === RentalExpenseStatus::Reversed) {
+                $splits = $expense->allocations()->orderBy('id')->lockForUpdate()->get();
+                if ($splits->contains(fn (RentalExpenseAllocation $split) => $split->invoice_id !== null)) {
+                    throw new ConflictHttpException('Cancel or reverse the linked billing documents before reversing this expense.');
+                }
+                foreach ($splits as $split) {
+                    $split->status = RentalExpenseAllocationStatus::Reversed;
+                    $split->row_version += 1;
+                    $split->updated_by = $userId;
+                    $split->save();
+                }
             }
 
             $expense->status = $to;
@@ -234,12 +246,17 @@ final class RentalExpenseService
         array $input,
     ): Invoice {
         return DB::transaction(function () use ($allocation, $context, $input): Invoice {
-            $lockedAlloc = RentalExpenseAllocation::query()
-                ->forTenant($context->tenantId)
+            $expense = RentalExpense::query()
+                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->lockForUpdate()
+                ->findOrFail($allocation->expense_id);
+
+            $lockedAlloc = $expense->allocations()
+                ->where('organization_unit_id', $context->organizationUnitId)
                 ->lockForUpdate()
                 ->findOrFail($allocation->getKey());
 
-            $expectedAllocVersion = (int) ($input['expected_allocation_version'] ?? $lockedAlloc->row_version);
+            $expectedAllocVersion = (int) ($input['expected_allocation_version'] ?? 0);
             if ($lockedAlloc->row_version !== $expectedAllocVersion) {
                 throw new ConflictHttpException('This expense allocation changed. Reload before billing.');
             }
@@ -252,6 +269,9 @@ final class RentalExpenseService
 
             if ($lockedAlloc->invoice_id !== null) {
                 throw new ConflictHttpException('This allocation has already been invoiced.');
+            }
+            if ($expense->status !== RentalExpenseStatus::Allocated || $lockedAlloc->status !== RentalExpenseAllocationStatus::Confirmed) {
+                throw ValidationException::withMessages(['allocation' => ['Only confirmed allocations on an allocated expense can be billed.']]);
             }
 
             if ($lockedAlloc->target_customer_agreement_id === null) {
@@ -275,9 +295,9 @@ final class RentalExpenseService
                 ]);
             }
 
-            $expense = RentalExpense::query()
-                ->forTenant($context->tenantId)
-                ->findOrFail($lockedAlloc->expense_id);
+            if ((int) $expense->currency_id !== (int) $agreement->currency_id) {
+                throw ValidationException::withMessages(['allocation' => ['The expense and customer agreement must use the same currency to bill this recovery.']]);
+            }
 
             $isDebitNote = ! empty($input['is_debit_note']);
             $invoiceType = $isDebitNote ? InvoiceType::Debit : InvoiceType::Sales;
@@ -364,6 +384,7 @@ final class RentalExpenseService
         return DB::transaction(function () use ($allocation, $context): RentalExpenseAllocation {
             $lockedAlloc = RentalExpenseAllocation::query()
                 ->forTenant($context->tenantId)
+                ->where('organization_unit_id', $context->organizationUnitId)
                 ->lockForUpdate()
                 ->findOrFail($allocation->getKey());
 
@@ -399,15 +420,22 @@ final class RentalExpenseService
             $supplierId = ! empty($row['supplier_id']) ? (int) $row['supplier_id'] : null;
 
             if (! empty($row['target_customer_agreement_id'])) {
-                $targetCustomer = CustomerAgreement::query()->forTenant((int) $expense->tenant_id)->findOrFail((int) $row['target_customer_agreement_id']);
+                $targetCustomer = CustomerAgreement::query()->forContext($expense->tenant_id, $expense->organization_unit_id)->findOrFail((int) $row['target_customer_agreement_id']);
+                if ($customerId !== null && $customerId !== (int) $targetCustomer->customer_id) {
+                    throw ValidationException::withMessages(['allocations' => ['The customer must match the selected agreement.']]);
+                }
                 $customerId = $customerId ?? (int) $targetCustomer->customer_id;
             }
             if (! empty($row['target_owner_agreement_id'])) {
-                $targetOwner = OwnerAgreement::query()->forTenant((int) $expense->tenant_id)->findOrFail((int) $row['target_owner_agreement_id']);
+                $targetOwner = OwnerAgreement::query()->forContext($expense->tenant_id, $expense->organization_unit_id)->findOrFail((int) $row['target_owner_agreement_id']);
+                if ($supplierId !== null && $supplierId !== (int) $targetOwner->supplier_id) {
+                    throw ValidationException::withMessages(['allocations' => ['The supplier must match the selected owner agreement.']]);
+                }
                 $supplierId = $supplierId ?? (int) $targetOwner->supplier_id;
             }
             if (! empty($row['target_vehicle_use_id'])) {
-                VehicleUse::query()->forTenant((int) $expense->tenant_id)->findOrFail((int) $row['target_vehicle_use_id']);
+                VehicleUse::query()->forContext($expense->tenant_id, $expense->organization_unit_id)
+                    ->where('vehicle_id', $expense->vehicle_id)->findOrFail((int) $row['target_vehicle_use_id']);
             }
             if ($customerId !== null) {
                 Customer::query()->forTenant((int) $expense->tenant_id)->findOrFail($customerId);
@@ -456,19 +484,26 @@ final class RentalExpenseService
         }
     }
 
-    private function validateReferences(array $data, int $tenantId): void
+    private function validateReferences(array $data, int $tenantId, ?int $organizationUnitId): void
     {
-        Vehicle::query()->forTenant($tenantId)->findOrFail((int) $data['vehicle_id']);
         CurrencyModel::query()->findOrFail((int) $data['currency_id']);
 
         if (! empty($data['customer_agreement_id'])) {
-            CustomerAgreement::query()->forTenant($tenantId)->findOrFail((int) $data['customer_agreement_id']);
+            CustomerAgreement::query()->where('tenant_id', $tenantId)
+                ->where('organization_unit_id', $organizationUnitId)->findOrFail((int) $data['customer_agreement_id']);
         }
         if (! empty($data['vehicle_use_id'])) {
-            VehicleUse::query()->forTenant($tenantId)->findOrFail((int) $data['vehicle_use_id']);
+            VehicleUse::query()->where('tenant_id', $tenantId)->where('organization_unit_id', $organizationUnitId)
+                ->where('vehicle_id', $data['vehicle_id'])
+                ->when(! empty($data['customer_agreement_id']), fn (Builder $use) => $use->where('customer_agreement_id', $data['customer_agreement_id']))
+                ->findOrFail((int) $data['vehicle_use_id']);
         }
         if (! empty($data['running_chart_id'])) {
-            RunningChart::query()->forTenant($tenantId)->findOrFail((int) $data['running_chart_id']);
+            RunningChart::query()->where('tenant_id', $tenantId)->where('organization_unit_id', $organizationUnitId)
+                ->when(! empty($data['vehicle_use_id']), fn (Builder $chart) => $chart->where('vehicle_use_id', $data['vehicle_use_id']))
+                ->whereHas('vehicleUse', fn (Builder $use) => $use->where('vehicle_id', $data['vehicle_id'])
+                    ->when(! empty($data['customer_agreement_id']), fn (Builder $query) => $query->where('customer_agreement_id', $data['customer_agreement_id'])))
+                ->findOrFail((int) $data['running_chart_id']);
         }
         if (! empty($data['supplier_id'])) {
             Supplier::query()->forTenant($tenantId)->findOrFail((int) $data['supplier_id']);

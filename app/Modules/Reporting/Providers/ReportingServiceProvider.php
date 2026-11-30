@@ -14,7 +14,9 @@ namespace Modules\Reporting\Providers;
 
 use Illuminate\Support\ServiceProvider;
 use Modules\Core\Contracts\PermissionDefinitionRegistryInterface;
+use Modules\Payment\Contracts\HistoricalReceivableBalancesInterface;
 use Modules\Reporting\Contracts\ReportDataProvider;
+use Modules\Reporting\Services\CustomerOutstandingAsOfBalances;
 use Modules\Reporting\Services\EloquentReportDataProvider;
 use Modules\Reporting\Services\ReportingAuthorizationService;
 
@@ -24,6 +26,7 @@ final class ReportingServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../Config/reporting.php', 'reporting');
         $this->app->bind(ReportDataProvider::class, EloquentReportDataProvider::class);
+        $this->app->bind(HistoricalReceivableBalancesInterface::class, CustomerOutstandingAsOfBalances::class);
     }
 
     public function boot(): void

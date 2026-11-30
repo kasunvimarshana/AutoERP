@@ -7,9 +7,12 @@
  */
 
 import { render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import RentalReportsPage from './RentalReportsPage';
+
+const auth = vi.hoisted(() => ({ roles: ['super admin'], permissions: [] as string[], permissionsLoaded: true }));
+vi.mock('@/modules/auth/AuthProvider', () => ({ useAuth: () => auth }));
 
 describe('RentalReportsPage', () => {
     it('renders report categories and all specialized report links', () => {
@@ -40,5 +43,17 @@ describe('RentalReportsPage', () => {
         expect(screen.getByText('Vehicle Owner Disbursement & Payables Ledger')).toBeInTheDocument();
         expect(screen.getByText('Fleet Vehicle Profitability & Unit Economics')).toBeInTheDocument();
         expect(screen.getByText('Rental Incident & Damage Risk Report')).toBeInTheDocument();
+    });
+
+    it('keeps reports usable for a reports-only role and hides links it cannot open', () => {
+        auth.roles = [];
+        auth.permissions = ['vehicle-rental.reports.view'];
+
+        render(<MemoryRouter><RentalReportsPage /></MemoryRouter>);
+
+        expect(screen.getByRole('link', { name: /Rental Revenue/ })).toHaveAttribute('href', '/vehicle-rental/reports/rental-revenue');
+        expect(screen.queryByRole('link', { name: /Open Running Chart Sheet/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: /Vehicle Availability Query/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: /Customer Agreements & Base Rent Billing/ })).not.toBeInTheDocument();
     });
 });

@@ -14,9 +14,12 @@ namespace Modules\VehicleRental\Tests;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Payment\Enums\AllocationStatus;
 use Modules\Vehicle\Enums\VehicleDocumentStatus;
 use Modules\Vehicle\Enums\VehicleDocumentType;
 use Modules\Vehicle\Models\VehicleDocument;
+use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Services\FleetUtilizationReportService;
 use Modules\VehicleRental\Services\LesseeOutstandingReportService;
@@ -104,6 +107,14 @@ final class RentalReportsTest extends TestCase
             self::assertNotNull($matched);
             self::assertSame('01/05/2026', $matched['expire_date']);
             self::assertSame('RL-2026-8899', $matched['document_number']);
+
+            $this->travelTo(now()->setDate(2026, 3, 1), function () use ($service, $context, $use): void {
+                $result = $service->generate($context, ['status' => 'active']);
+                $matched = collect($result['data'])->firstWhere('vehicle_id', $use->vehicle_id);
+                self::assertSame(61, $matched['days_remaining'] ?? null);
+                self::assertSame(1, $result['summary']['active_count']);
+                self::assertSame(0, $result['summary']['expiring_soon_count']);
+            });
         });
     }
 
@@ -129,7 +140,7 @@ final class RentalReportsTest extends TestCase
         });
     }
 
-    public function test_lessee_outstanding_report_groups_by_customer(): void
+    public function test_lessee_outstanding_uses_business_date_and_agreement_attribution(): void
     {
         $this->mock(RentalAuthorization::class, function ($mock): void {
             $mock->shouldReceive('assertReport')->zeroOrMoreTimes();
@@ -138,65 +149,82 @@ final class RentalReportsTest extends TestCase
         });
 
         $this->custodyFixture(function ($context, $use): void {
-            // Insert an outstanding invoice linked to the customer agreement
-            $invoiceId = DB::table('invoices')->insertGetId([
-                'tenant_id' => $context->tenantId,
-                'organization_unit_id' => $context->organizationUnitId,
+            $agreement = $use->customerAgreement;
+            $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
+            $invoiceValues = $scope + [
                 'party_type' => 'customer',
-                'party_id' => $use->customerAgreement->customer_id,
-                'invoice_number' => 'INV-TEST-001',
-                'invoice_type' => 'standard',
+                'party_id' => $agreement->customer_id,
+                'invoice_type' => 'rental',
                 'direction' => 'outbound',
                 'invoice_date' => '2026-09-10',
                 'due_date' => '2026-09-25',
-                'subtotal' => 50000.00,
-                'tax_total' => 0.00,
-                'discount_total' => 0.00,
-                'grand_total' => 50000.00,
-                'status' => 'issued',
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
+                'subtotal' => '50000.000000',
+                'grand_total' => '50000.000000',
+                'status' => InvoiceStatus::PartiallyPaid->value,
+            ];
+            $invoiceId = DB::table('invoices')->insertGetId($invoiceValues + ['invoice_number' => 'INV-TEST-001']);
 
-            DB::table('invoice_balances')->insert([
-                'tenant_id' => $context->tenantId,
-                'organization_unit_id' => $context->organizationUnitId,
+            DB::table('invoice_balances')->insert($scope + [
                 'invoice_id' => $invoiceId,
-                'invoice_total' => 50000.00,
-                'paid_amount' => 10000.00,
-                'remaining_amount' => 40000.00,
+                'invoice_total' => '50000.000000',
+                'paid_amount' => '10000.000000',
+                'remaining_amount' => '40000.000000',
                 'status' => 'partially_paid',
-                'created_at' => now(),
-                'updated_at' => now(),
             ]);
 
-            DB::table('invoice_sources')->insert([
-                'tenant_id' => $context->tenantId,
-                'organization_unit_id' => $context->organizationUnitId,
+            DB::table('invoice_sources')->insert($scope + [
                 'invoice_id' => $invoiceId,
-                'source_type' => 'base_rent',
+                'source_type' => BaseChargeSource::Customer->value,
                 'source_id' => 1,
-                'source_document_number' => $use->customerAgreement->reference,
-                'created_at' => now(),
-                'updated_at' => now(),
+                'source_document_number' => $agreement->reference,
+            ]);
+
+            $paymentId = DB::table('payments')->insertGetId($scope + [
+                'payment_number' => 'PAY-TEST-001',
+                'direction' => 'inbound',
+                'payment_type' => 'customer_receipt',
+                'payment_date' => '2026-10-02',
+                'total_amount' => '10000.000000',
+            ]);
+            DB::table('payment_allocations')->insert($scope + [
+                'payment_id' => $paymentId,
+                'invoice_id' => $invoiceId,
+                'invoice_number_snapshot' => 'INV-TEST-001',
+                'invoice_exchange_rate_snapshot' => '1.000000',
+                'invoice_total' => '50000.000000',
+                'invoice_balance_before' => '50000.000000',
+                'allocated_amount' => '10000.000000',
+                'invoice_balance_after' => '40000.000000',
+                'allocation_date' => '2026-10-02',
+                'status' => AllocationStatus::Active->value,
+            ]);
+
+            $unrelatedId = DB::table('invoices')->insertGetId($invoiceValues + ['invoice_number' => 'UNRELATED-001']);
+            DB::table('invoice_balances')->insert($scope + [
+                'invoice_id' => $unrelatedId,
+                'invoice_total' => '50000.000000',
+                'remaining_amount' => '50000.000000',
+                'status' => 'open',
             ]);
 
             $service = app(LesseeOutstandingReportService::class);
-            $result = $service->generate($context, [
-                'as_of_date' => '2026-10-01',
-                'aging_bucket' => 'all',
-            ]);
-
-            self::assertArrayHasKey('header', $result);
-            self::assertArrayHasKey('summary', $result);
-            self::assertArrayHasKey('groups', $result);
-            self::assertGreaterThanOrEqual(1, $result['summary']['total_lessees_count']);
-
-            $group = $result['groups'][0];
-            self::assertSame($use->customerAgreement->customer_id, $group['customer_id']);
+            $beforePayment = $service->generate($context, ['as_of_date' => '2026-10-01']);
+            $group = $beforePayment['groups'][0];
+            self::assertSame($agreement->customer_id, $group['customer_id']);
             self::assertCount(1, $group['invoices']);
             self::assertSame('INV-TEST-001', $group['invoices'][0]['invoice_number']);
-            self::assertSame('40000.00', $group['invoices'][0]['balance_amount']);
+            self::assertSame('50000.00', $group['invoices'][0]['balance_amount']);
+            self::assertSame(21, $group['invoices'][0]['age_days']);
+
+            $afterPayment = $service->generate($context, ['as_of_date' => '2026-10-11', 'aging_bucket' => '31_60']);
+            self::assertSame('40000.00', $afterPayment['groups'][0]['invoices'][0]['balance_amount']);
+            self::assertSame(31, $afterPayment['groups'][0]['invoices'][0]['age_days']);
+
+            $revenue = app(RentalRevenueReportService::class);
+            $filters = ['start_date' => '2026-09-01', 'end_date' => '2026-09-30', 'report_type' => 'invoice_listing'];
+            $listing = $revenue->generate($context, $filters + ['agreement_id' => $agreement->id]);
+            self::assertSame([$invoiceId], array_column($listing['invoices'], 'invoice_id'));
+            self::assertSame([], $revenue->generate($context, $filters + ['agreement_id' => $agreement->id + 1])['invoices']);
         });
     }
 
@@ -222,6 +250,45 @@ final class RentalReportsTest extends TestCase
             self::assertArrayHasKey('wht_ledger', $ownerData);
             self::assertArrayHasKey('total_gross_payable', $ownerData['summary']);
             self::assertArrayHasKey('total_wht_amount', $ownerData['summary']);
+
+            $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
+            $owner = $use->ownerAgreement;
+            $billId = DB::table('invoices')->insertGetId($scope + [
+                'invoice_number' => 'RENTAL-BILL-001',
+                'invoice_type' => 'purchase',
+                'direction' => 'inbound',
+                'party_type' => 'supplier',
+                'party_id' => $owner->supplier_id,
+                'invoice_date' => '2026-09-15',
+                'grand_total' => '2500.000000',
+                'status' => InvoiceStatus::PartiallyPaid->value,
+            ]);
+            DB::table('invoice_sources')->insert($scope + [
+                'invoice_id' => $billId,
+                'source_type' => 'vehicle_rental_owner_settlement',
+                'source_id' => $owner->id,
+            ]);
+            $paymentId = DB::table('payments')->insertGetId($scope + [
+                'payment_number' => 'OWNER-PAYMENT-001',
+                'payment_type' => 'supplier_payment',
+                'direction' => 'outbound',
+                'party_type' => 'supplier',
+                'party_id' => $owner->supplier_id,
+                'payment_date' => '2026-09-16',
+                'total_amount' => '1500.000000',
+            ]);
+            DB::table('payment_allocations')->insert($scope + [
+                'payment_id' => $paymentId,
+                'invoice_id' => $billId,
+                'invoice_number_snapshot' => 'RENTAL-BILL-001',
+                'invoice_exchange_rate_snapshot' => '1.000000',
+                'invoice_total' => '2500.000000',
+                'invoice_balance_before' => '2500.000000',
+                'allocated_amount' => '500.000000',
+                'invoice_balance_after' => '2000.000000',
+                'allocation_date' => '2026-09-18',
+                'status' => AllocationStatus::Active->value,
+            ]);
 
             $whtLedgerData = $ownerService->generate($context, [
                 'start_date' => '2026-09-01',
@@ -256,6 +323,9 @@ final class RentalReportsTest extends TestCase
             self::assertArrayHasKey('settlements', $detail1Data['statement']);
             self::assertArrayHasKey('repair_deductions', $detail1Data['statement']);
             self::assertArrayHasKey('balance_closing', $detail1Data['statement']);
+            self::assertSame(['OWNER-PAYMENT-001'], array_column($detail1Data['statement']['settlements'], 'reference'));
+            self::assertSame('500.00', $detail1Data['statement']['settlements'][0]['amount_raw']);
+            self::assertSame('18/09/2026', $detail1Data['statement']['settlements'][0]['date']);
 
             $detail2Data = $ownerService->generate($context, [
                 'start_date' => '2026-09-01',

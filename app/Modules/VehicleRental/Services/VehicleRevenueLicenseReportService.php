@@ -14,7 +14,6 @@ namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
-use Modules\Core\Services\DecimalMath;
 use Modules\Tenant\Models\TenantModel;
 use Modules\Vehicle\Enums\VehicleDocumentType;
 use Modules\Vehicle\Models\Vehicle;
@@ -25,7 +24,7 @@ use Modules\VehicleRental\Models\OwnerAgreement;
 final class VehicleRevenueLicenseReportService
 {
     public function __construct(
-        private readonly DecimalMath $math,
+        private readonly RentalCalendar $calendar,
         private readonly RentalAuthorization $authorization,
     ) {}
 
@@ -42,11 +41,11 @@ final class VehicleRevenueLicenseReportService
         $statusFilter = (string) ($params['status'] ?? 'all');
         $selectedVehicleId = ! empty($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
 
-        $today = CarbonImmutable::today();
+        $today = $this->calendar->today($context);
 
         // Query fleet vehicles with documents
         $vehicles = Vehicle::query()
-            ->where('tenant_id', $context->tenantId)
+            ->forTenant($context->tenantId, $context->organizationUnitId)
             ->when($selectedVehicleId !== null, fn (Builder $q) => $q->where('id', $selectedVehicleId))
             ->with(['documents' => function ($docQuery) {
                 $docQuery->where('document_type', VehicleDocumentType::RevenueLicense->value)
@@ -57,7 +56,7 @@ final class VehicleRevenueLicenseReportService
 
         // Query active owner agreements to identify owner/lessor
         $ownerAgreements = OwnerAgreement::query()
-            ->forTenant($context->tenantId)
+            ->forContext($context->tenantId, $context->organizationUnitId)
             ->with('party')
             ->whereIn('status', [AgreementStatus::Active->value, AgreementStatus::Closed->value])
             ->orderByDesc('starts_on')
@@ -65,9 +64,6 @@ final class VehicleRevenueLicenseReportService
             ->groupBy('vehicle_id');
 
         $rows = [];
-        $expiredCount = 0;
-        $expiringSoonCount = 0;
-        $activeCount = 0;
 
         foreach ($vehicles as $vehicle) {
             $regNumber = $vehicle->registration_number ?? $vehicle->vehicle_number;
@@ -79,12 +75,12 @@ final class VehicleRevenueLicenseReportService
             $rawExpiry = $doc?->expiry_date?->toDateString()
                 ?? ($vehicle->metadata['revenue_license_expiry'] ?? null);
 
-            $expiryDate = $rawExpiry !== null ? CarbonImmutable::parse($rawExpiry) : null;
+            $expiryDate = $rawExpiry !== null ? CarbonImmutable::parse($rawExpiry, $today->timezone) : null;
 
-            if ($startDate !== null && $expiryDate !== null && $expiryDate->lt(CarbonImmutable::parse($startDate))) {
+            if ($startDate !== null && $expiryDate !== null && $expiryDate->lt(CarbonImmutable::parse($startDate, $today->timezone))) {
                 continue;
             }
-            if ($endDate !== null && $expiryDate !== null && $expiryDate->gt(CarbonImmutable::parse($endDate))) {
+            if ($endDate !== null && $expiryDate !== null && $expiryDate->gt(CarbonImmutable::parse($endDate, $today->timezone))) {
                 continue;
             }
 
@@ -96,17 +92,14 @@ final class VehicleRevenueLicenseReportService
                 $status = 'expired';
                 $statusLabel = 'Expired';
                 $daysRemaining = (int) $today->diffInDays($expiryDate, false);
-                $expiredCount++;
-            } elseif ($expiryDate->diffInDays($today) <= 30) {
+            } elseif ($today->diffInDays($expiryDate) <= 30) {
                 $status = 'expiring_soon';
                 $statusLabel = 'Expiring Soon';
                 $daysRemaining = (int) $today->diffInDays($expiryDate);
-                $expiringSoonCount++;
             } else {
                 $status = 'active';
                 $statusLabel = 'Valid';
                 $daysRemaining = (int) $today->diffInDays($expiryDate);
-                $activeCount++;
             }
 
             if ($statusFilter !== 'all' && $statusFilter !== $status) {
@@ -127,9 +120,10 @@ final class VehicleRevenueLicenseReportService
             ];
         }
 
+        $counts = array_count_values(array_column($rows, 'status'));
         $periodDescription = ($startDate && $endDate)
             ? "For The Period From {$startDate} To {$endDate} - All Vehicle"
-            : 'As of '.now()->format('d/m/Y').' - All Vehicle';
+            : 'As of '.$today->format('d/m/Y').' - All Vehicle';
 
         $tenantName = TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP');
 
@@ -145,9 +139,9 @@ final class VehicleRevenueLicenseReportService
             ],
             'summary' => [
                 'total_vehicles' => count($rows),
-                'expired_count' => $expiredCount,
-                'expiring_soon_count' => $expiringSoonCount,
-                'active_count' => $activeCount,
+                'expired_count' => $counts['expired'] ?? 0,
+                'expiring_soon_count' => $counts['expiring_soon'] ?? 0,
+                'active_count' => $counts['active'] ?? 0,
             ],
             'data' => $rows,
         ];

@@ -160,6 +160,7 @@ final class RentalReservationTest extends TestCase
 
         $reservationId = $createResponse->json('data.id');
         $version = $createResponse->json('data.row_version');
+        $createResponse->assertJsonPath('data.requested_start_at', '2026-11-25T04:30:00+00:00');
 
         // 3. Show Reservation should return 200
         $this->getJson($this->rentalRoot.'/reservations/'.$reservationId)
@@ -183,6 +184,11 @@ final class RentalReservationTest extends TestCase
         ])->assertOk();
 
         $version = $transitionResponse->json('data.row_version');
+
+        $this->patchJson($this->rentalRoot.'/reservations/'.$reservationId.'/transition', [
+            'expected_version' => $version,
+            'status' => RentalReservationStatus::Converted->value,
+        ])->assertUnprocessable()->assertJsonValidationErrors('status');
 
         // 6. Convert to Agreement
         $convertResponse = $this->postJson($this->rentalRoot.'/reservations/'.$reservationId.'/convert', [

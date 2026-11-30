@@ -17,7 +17,7 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
-use Modules\Hr\Models\HrEmployee;
+use Modules\Hr\Services\EmployeeQueryService;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
@@ -50,6 +50,7 @@ final class VehicleDriverReassignmentService
         private readonly RentalAuthorization $authorization,
         private readonly VehicleUseService $vehicleUses,
         private readonly BaseRentPreview $baseRentPreview,
+        private readonly EmployeeQueryService $employees,
     ) {}
 
     public function reassignRunningChartDriver(
@@ -85,14 +86,13 @@ final class VehicleDriverReassignmentService
                 throw ValidationException::withMessages(['running_chart' => ['Cannot reassign driver on a running chart that has been billed in a finalized billing cycle.']]);
             }
 
-            $driver = HrEmployee::query()
-                ->where('tenant_id', $context->tenantId)
-                ->findOrFail($newDriverEmployeeId);
+            $driver = $this->employees->employee($newDriverEmployeeId, $context->tenantId, $context->organizationUnitId);
 
             // Assert driver is not on overlapping running chart
             $hasOverlap = RunningChart::query()
-                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->forTenant($context->tenantId)
                 ->where('id', '!=', $chart->id)
+                ->where('status', '!=', RunningChartStatus::Reversed)
                 ->where('driver_employee_id', $driver->id)
                 ->where('starts_at', '<', $chart->ends_at)
                 ->where('ends_at', '>', $chart->starts_at)
@@ -319,30 +319,29 @@ final class VehicleDriverReassignmentService
                 throw new ConflictHttpException("Vehicle use version mismatch: expected {$expectedVersion}, currently {$currentUse->row_version}.");
             }
 
-            $driver = HrEmployee::query()
-                ->where('tenant_id', $context->tenantId)
-                ->findOrFail($newDriverEmployeeId);
+            $driver = $this->employees->employee($newDriverEmployeeId, $context->tenantId, $context->organizationUnitId);
 
             $effective = CarbonImmutable::parse($effectiveAt);
 
             // Assert driver has no overlapping running chart after effective cutover
             $hasOverlap = RunningChart::query()
-                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->forTenant($context->tenantId)
+                ->where('status', '!=', RunningChartStatus::Reversed)
                 ->where('driver_employee_id', $driver->id)
-                ->where('starts_at', '<=', $effective->addHours(12))
-                ->where('ends_at', '>=', $effective)
+                ->where('starts_at', '<=', OperationalTime::database($effective->addHours(12)))
+                ->where('ends_at', '>=', OperationalTime::database($effective))
                 ->exists();
 
             if ($hasOverlap) {
                 throw ValidationException::withMessages(['driver_employee_id' => ['The selected driver is already assigned to an overlapping running chart.']]);
             }
 
-            // Update unfinalized running charts for this vehicle use starting on or after effectiveAt
+            // Apply the new driver to editable charts ending on or after the cutover.
             $unfinalizedCharts = RunningChart::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->where('vehicle_use_id', $currentUse->id)
-                ->where('ends_at', '>=', $effective)
-                ->where('status', '!=', RunningChartStatus::Finalized->value)
+                ->where('ends_at', '>=', OperationalTime::database($effective))
+                ->where('status', RunningChartStatus::Draft)
                 ->lockForUpdate()
                 ->get();
 
@@ -370,7 +369,7 @@ final class VehicleDriverReassignmentService
             $reassignment->financial_status = ReassignmentFinancialStatus::None;
             $reassignment->financial_delta_amount = '0.000000';
             $reassignment->reason = trim($reason);
-            $reassignment->occurred_at = $effective;
+            $reassignment->occurred_at = OperationalTime::database($effective);
             $reassignment->user_id = $context->actorId;
             $reassignment->save();
 

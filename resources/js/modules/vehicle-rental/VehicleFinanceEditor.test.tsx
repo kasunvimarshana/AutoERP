@@ -64,6 +64,17 @@ beforeEach(() => {
 });
 
 describe('VehicleFinanceEditor', () => {
+    it('calculates maturity on the selected installment calendar', () => {
+        render(<VehicleFinanceEditor onSaved={vi.fn()} onCancel={vi.fn()} />);
+
+        fireEvent.change(screen.getByLabelText('Finance Start Date'), { target: { value: '2026-01-31T00:00' } });
+        fireEvent.change(screen.getByLabelText('Installment Count'), { target: { value: '1' } });
+        expect(screen.getByLabelText('Maturity Date')).toHaveValue('2026-02-28T00:00');
+
+        fireEvent.change(screen.getByLabelText('Installment Frequency'), { target: { value: 'weekly' } });
+        expect(screen.getByLabelText('Maturity Date')).toHaveValue('2026-02-07T00:00');
+    });
+
     it('creates a vehicle finance agreement with controlled lookups', async () => {
         const onSaved = vi.fn();
         const onCancel = vi.fn();
@@ -85,7 +96,7 @@ describe('VehicleFinanceEditor', () => {
 
         // Fill explicit amounts
         fireEvent.change(screen.getByLabelText(/Principal Financed Amount/i), { target: { value: '1000000.00' } });
-        fireEvent.change(screen.getByLabelText(/Annual Interest Rate/i), { target: { value: '12.00' } });
+        fireEvent.change(screen.getByLabelText(/Annual Flat Interest Rate/i), { target: { value: '12.00' } });
 
         // Submit form
         const submitBtn = screen.getByRole('button', { name: 'Generate Schedule & Create Agreement' });

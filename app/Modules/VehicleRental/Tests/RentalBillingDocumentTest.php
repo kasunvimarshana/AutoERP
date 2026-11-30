@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Tests;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Finance\Enums\FinanceAccountRoleCode;
 use Modules\Finance\Enums\FinancePostingProfileCode;
@@ -67,6 +68,44 @@ final class RentalBillingDocumentTest extends TestCase
 {
     use BuildsRentalFixture;
     use RefreshDatabase;
+
+    public function test_billing_list_and_summary_are_restricted_to_the_viewers_side(): void
+    {
+        [$context, $customer, $owner] = $this->loginFixture(
+            [RentalAuthorization::CUSTOMER_VIEW],
+            [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE],
+        );
+        $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
+        foreach ([
+            ['outbound', 'customer', $customer, BaseChargeSource::Customer],
+            ['inbound', 'supplier', $owner, BaseChargeSource::Owner],
+        ] as [$direction, $party, $agreement, $source]) {
+            $invoiceId = DB::table('invoices')->insertGetId($scope + [
+                'invoice_number' => $direction,
+                'invoice_type' => $direction === 'outbound' ? 'sales' : 'purchase',
+                'direction' => $direction,
+                'party_type' => $party,
+                'party_id' => $agreement['party_id'],
+                'invoice_date' => '2026-09-01',
+                'subtotal' => '5000',
+                'grand_total' => '5000',
+                'status' => InvoiceStatus::Posted->value,
+            ]);
+            DB::table('invoice_sources')->insert($scope + [
+                'invoice_id' => $invoiceId,
+                'source_type' => $source->value,
+                'source_id' => $invoiceId,
+            ]);
+        }
+
+        $root = $this->rentalRoot.'/billing';
+        $this->getJson($root.'/documents')->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.direction', 'outbound');
+        $this->getJson($root.'/documents?direction=inbound')->assertForbidden();
+        $this->getJson($root.'/summary')->assertOk()
+            ->assertJsonPath('data.customer_ar.total_invoiced', '5000.000000')
+            ->assertJsonPath('data.owner_ap.total_gross_billed', '0.000000');
+    }
 
     public function test_rental_billing_documents_list_and_filter_by_direction(): void
     {
@@ -429,6 +468,11 @@ final class RentalBillingDocumentTest extends TestCase
         $updated = $updateRes->json('data');
         $this->assertSame('2026-09-25', $updated['due_date']);
         $this->assertSame('Updated terms for rental', $updated['notes']);
+
+        $this->putJson("/api/v1/vehicle-rental/billing/documents/{$invoiceId}", [
+            'expected_version' => $rowVersion,
+            'notes' => 'Stale change',
+        ])->assertConflict();
 
         // 3. Reject Due Date Before Invoice Date
         $invalidDateRes = $this->putJson("/api/v1/vehicle-rental/billing/documents/{$invoiceId}", [
