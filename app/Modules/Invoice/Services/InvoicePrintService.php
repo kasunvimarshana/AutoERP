@@ -30,6 +30,7 @@ use Modules\Invoice\Enums\AdjustmentType;
 use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoiceDocumentKind;
 use Modules\Invoice\Enums\InvoicePrintLayout;
+use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Models\InvoiceAdjustment;
@@ -118,6 +119,7 @@ final class InvoicePrintService
             : $this->purchaser($invoice);
         $taxLabel = $this->taxLabel($invoice->lines);
         $resolvedLayout = $requestedLayout ?? $this->resolveLayout($invoice, printer: $printer);
+        $showsFinancialDetail = ! $resolvedLayout->exists && ($resolvedLayout->settings['show_financial_detail'] ?? false);
         $layout = $resolvedLayout->toLegacyPrintLayout();
         $usesFocusedPrint = $this->usesFocusedPrint($invoice);
         $usesOutboundLayout = $this->isOutbound($invoice)
@@ -125,7 +127,7 @@ final class InvoicePrintService
                 InvoiceType::Service->value,
                 InvoiceType::Sales->value,
             ], true);
-        $isOutboundA4 = $usesOutboundLayout && $layout === InvoicePrintLayout::StandardA4;
+        $isOutboundA4 = ! $showsFinancialDetail && $usesOutboundLayout && $layout === InvoicePrintLayout::StandardA4;
         $isOutboundContinuous = $usesOutboundLayout && $layout === InvoicePrintLayout::Continuous85By55;
         $lines = $this->lines($invoice->lines, $currency);
 
@@ -182,6 +184,8 @@ final class InvoicePrintService
                 'invoice_type' => $this->label($this->enumValue($invoice->invoice_type)),
                 'direction' => $this->label($this->enumValue($invoice->direction)),
                 'status' => $this->label($this->enumValue($invoice->status)),
+                'status_value' => $this->enumValue($invoice->status),
+                'kind' => $kind->value,
                 'tax_label' => $taxLabel,
                 'currency' => $currency,
                 'supplier' => $supplier,
@@ -206,6 +210,13 @@ final class InvoicePrintService
                 'amounts' => $this->amounts($invoice, $currency, $taxLabel, $usesFocusedPrint),
             ],
         ];
+
+        if ($showsFinancialDetail) {
+            $result['financial_detail'] = $this->executionContext->runForTenant(
+                (int) $invoice->tenant_id,
+                fn (): array => $this->financialDetail($invoice, $currency, $result['document']['purchaser_reference_fields'], $resolvedLayout),
+            );
+        }
 
         if ($resolvedLayout->isBlade() && ! empty($resolvedLayout->blade_content) && $this->customBladeRenderer !== null) {
             $result['custom_blade_html'] = $this->customBladeRenderer->render(
@@ -250,9 +261,17 @@ final class InvoicePrintService
                 'item' => $this->lineItemLabel($line),
                 'display_name' => $this->lineDisplayName($line),
                 'description' => (string) $line->description,
+                'formula' => $this->nullableString($line->metadata['rental_formula'] ?? null),
+                'original_amount' => isset($line->metadata['rental_original_amount'])
+                    ? $this->money($line->metadata['rental_original_amount'], $currency) : null,
+                'line_deductions' => array_map(fn (array $deduction): array => [
+                    'label' => $deduction['label'],
+                    'amount' => $this->money($deduction['amount'], $currency),
+                ], $line->metadata['rental_line_deductions'] ?? []),
                 'quantity' => [
                     'raw' => (string) $line->quantity,
                     'display' => $this->formatDecimal($line->quantity, self::QUANTITY_SCALE),
+                    'exact_display' => rtrim(rtrim($this->formatDecimal($line->quantity, DecimalMath::SCALE), '0'), '.'),
                 ],
                 'uom' => $this->nullableString($line->uom_code_snapshot)
                     ?? $this->nullableString($line->uom_name_snapshot),
@@ -292,6 +311,54 @@ final class InvoicePrintService
             'paid_total' => $this->labeledMoney('Paid', $invoice->paid_total, $currency),
             'credit_total' => $this->labeledMoney($usesFocusedPrint ? 'Credit' : 'Credits', $invoice->credit_total, $currency),
             'balance_due' => $this->labeledMoney('Balance due', $invoice->balance_due, $currency),
+        ];
+    }
+
+    private function financialDetail(Invoice $invoice, array $currency, array $references, InvoiceLayout $layout): array
+    {
+        $invoice->loadMissing(['sources', 'creditAllocations']);
+        $referenceLabels = $layout->settings['reference_labels'] ?? [];
+        $references = collect($references)->filter(fn (array $reference): bool => in_array($reference['label'], $referenceLabels, true));
+        $sourceNumbers = $invoice->sources->pluck('source_document_number')->filter()->unique()->diff($references->pluck('value'))->values();
+
+        $creditInvoiceIds = $invoice->creditAllocations->where('credit_source_type', 'invoice')->pluck('credit_source_id')->unique();
+        $creditNumbers = $creditInvoiceIds->isEmpty() ? collect() : Invoice::query()
+            ->where('tenant_id', $invoice->tenant_id)->where('organization_unit_id', $invoice->organization_unit_id)
+            ->where('direction', $invoice->direction)->where('party_type', $invoice->party_type)->where('party_id', $invoice->party_id)
+            ->whereIn('id', $creditInvoiceIds)->pluck('invoice_number', 'id');
+        $payments = $invoice->party_id === null ? [] : $this->paymentMethods->settledAllocationsForInvoice(
+            (int) $invoice->id,
+            (int) $invoice->tenant_id,
+            $invoice->organization_unit_id,
+            $invoice->direction,
+            $invoice->party_type,
+            (int) $invoice->party_id,
+        );
+
+        return [
+            'references' => $references->all(),
+            'source_numbers' => $sourceNumbers->all(),
+            'line_total' => $this->money($this->math->sum($invoice->lines->pluck('line_total')->all()), $currency),
+            'adjustments' => $invoice->adjustments->sortBy('id')->map(fn (InvoiceAdjustment $adjustment): array => [
+                'label' => $adjustment->name,
+                'type' => $this->label($adjustment->adjustment_type->value),
+                'description' => $adjustment->description,
+                'amount' => $this->money($adjustment->effect === AdjustmentEffect::Decrease
+                    ? $this->math->sub('0', (string) $adjustment->amount)
+                    : $adjustment->amount, $currency),
+            ])->values()->all(),
+            'payments' => array_map(fn (array $payment): array => [
+                ...$payment,
+                'amount' => $this->money($payment['amount'], $currency),
+            ], $payments),
+            'credits' => $invoice->creditAllocations->sortBy('id')->map(fn ($credit): array => [
+                'label' => $credit->credit_source_type === 'invoice'
+                    ? ($creditNumbers[$credit->credit_source_id] ?? 'Invoice credit')
+                    : $this->label($credit->credit_source_type),
+                'amount' => $this->money($credit->allocated_amount, $currency),
+            ])->values()->all(),
+            'is_payable' => in_array($invoice->status, [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid, InvoiceStatus::Paid], true)
+                && $invoice->invoice_type !== InvoiceType::Credit,
         ];
     }
 

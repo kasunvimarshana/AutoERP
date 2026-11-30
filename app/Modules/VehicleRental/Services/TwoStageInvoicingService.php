@@ -3369,10 +3369,12 @@ final class TwoStageInvoicingService
     private function applyDeductionsAsDiscounts(array $lines, array $sourceLines, iterable $deductionItems): array
     {
         $remainingDeductions = '0.000000';
-        $deductionDescriptions = [];
+        $deductions = [];
         foreach ($deductionItems as $item) {
-            $remainingDeductions = $this->math->add($remainingDeductions, (string) $item->amount, 6);
-            $deductionDescriptions[] = trim($item->description.' ('.$item->category->value.'): '.$item->amount);
+            if ($this->math->isPositive($item->amount)) {
+                $remainingDeductions = $this->math->add($remainingDeductions, $item->amount);
+                $deductions[] = ['label' => $item->description, 'remaining' => $item->amount];
+            }
         }
 
         if ($this->math->isZero($remainingDeductions) || empty($lines)) {
@@ -3381,21 +3383,33 @@ final class TwoStageInvoicingService
 
         $updatedLines = [];
         $updatedSourceLines = [];
+        $deductionIndex = 0;
 
         foreach ($lines as $idx => $line) {
             $sourceLine = $sourceLines[$idx];
-            $available = $this->math->sub($line->unitPrice, $line->discountAmount, 6);
+            $available = $this->math->sub($this->math->mul($line->quantity, $line->unitPrice), $line->discountAmount);
 
             if ($this->math->compare($remainingDeductions, '0.000000') > 0 && $this->math->compare($available, '0.000000') > 0) {
                 $discountToApply = $this->math->compare($remainingDeductions, $available) >= 0 ? $available : $remainingDeductions;
                 $newDiscount = $this->math->add($line->discountAmount, $discountToApply, 6);
                 $remainingDeductions = $this->math->sub($remainingDeductions, $discountToApply, 6);
 
-                $updatedDesc = $line->description.' [Less discount: '.$discountToApply.']';
+                $lineDeductions = [];
+                $leftToAllocate = $discountToApply;
+                while ($this->math->isPositive($leftToAllocate)) {
+                    $deduction = $deductions[$deductionIndex];
+                    $amount = $this->math->compare($deduction['remaining'], $leftToAllocate) > 0 ? $leftToAllocate : $deduction['remaining'];
+                    $lineDeductions[] = ['label' => $deduction['label'], 'amount' => $amount];
+                    $leftToAllocate = $this->math->sub($leftToAllocate, $amount);
+                    $deductions[$deductionIndex]['remaining'] = $this->math->sub($deduction['remaining'], $amount);
+                    if ($this->math->isZero($deductions[$deductionIndex]['remaining'])) {
+                        $deductionIndex++;
+                    }
+                }
 
                 $updatedLines[] = new InvoiceLineData(
                     lineNumber: $line->lineNumber,
-                    description: $updatedDesc,
+                    description: $line->description,
                     quantity: $line->quantity,
                     unitPrice: $line->unitPrice,
                     lineType: $line->lineType,
@@ -3407,7 +3421,7 @@ final class TwoStageInvoicingService
                     lineTotal: null,
                     sourceLineType: $line->sourceLineType,
                     sourceLineId: $line->sourceLineId,
-                    metadata: $line->metadata,
+                    metadata: [...($line->metadata ?? []), 'rental_line_deductions' => $lineDeductions],
                 );
 
                 $updatedSourceLines[] = new InvoiceSourceLineData(

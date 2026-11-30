@@ -369,6 +369,7 @@ export function RentalBillingDocumentDetailModal({
                                         {detail.lines.some(l => Number(l.discount_amount) > 0) && (
                                             <th className="py-2.5 px-3 text-right">Discount</th>
                                         )}
+                                        <th className="py-2.5 px-3 text-right">Other charge</th>
                                         <th className="py-2.5 px-3 text-right">Tax</th>
                                         <th className="py-2.5 px-3 text-right">Total</th>
                                     </tr>
@@ -381,6 +382,11 @@ export function RentalBillingDocumentDetailModal({
                                                 <td className="py-2 px-3 text-center text-slate-400">{line.line_number}</td>
                                                 <td className="py-2 px-3 font-medium text-slate-900">
                                                     {line.description}
+                                                    {line.deductions?.map((deduction, index) => (
+                                                        <p key={index} className="mt-1 text-xs text-slate-600">
+                                                            Included discount ? {deduction.label} (<MoneyDisplay value={deduction.amount} currency={detail.currency.code} />)
+                                                        </p>
+                                                    ))}
                                                     {line.formula && <p className="mt-1 text-xs text-slate-600">{line.formula}</p>}
                                                     {line.override_reason && (
                                                         <p className="mt-1 text-xs text-slate-600">
@@ -389,24 +395,25 @@ export function RentalBillingDocumentDetailModal({
                                                     )}
                                                 </td>
                                                 <td className="py-2 px-3 text-right font-mono">{line.quantity}</td>
-                                                <td className="py-2 px-3 text-right font-mono"><MoneyDisplay value={line.unit_price} /></td>
+                                                <td className="py-2 px-3 text-right font-mono"><MoneyDisplay value={line.unit_price} currency={detail.currency.code} /></td>
                                                 {hasLineDiscounts && (
                                                     <td className="py-2 px-3 text-right font-mono text-amber-700">
                                                         {Number(line.discount_amount) > 0 ? (
-                                                            <>- <MoneyDisplay value={line.discount_amount} /></>
+                                                            <>- <MoneyDisplay value={line.discount_amount} currency={detail.currency.code} /></>
                                                         ) : (
                                                             '-'
                                                         )}
                                                     </td>
                                                 )}
-                                                <td className="py-2 px-3 text-right font-mono text-slate-500"><MoneyDisplay value={line.tax_total} /></td>
-                                                <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900"><MoneyDisplay value={line.grand_total} /></td>
+                                                <td className="py-2 px-3 text-right font-mono"><MoneyDisplay value={line.charge_amount ?? '0'} currency={detail.currency.code} /></td>
+                                                <td className="py-2 px-3 text-right font-mono text-slate-500"><MoneyDisplay value={line.tax_total} currency={detail.currency.code} /></td>
+                                                <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900"><MoneyDisplay value={line.grand_total} currency={detail.currency.code} /></td>
                                             </tr>
                                         );
                                     })}
                                     {detail.lines.length === 0 && (
                                         <tr>
-                                            <td colSpan={detail.lines.some(l => Number(l.discount_amount) > 0) ? 7 : 6} className="py-4 text-center text-slate-400">
+                                            <td colSpan={detail.lines.some(l => Number(l.discount_amount) > 0) ? 8 : 7} className="py-4 text-center text-slate-400">
                                                 No itemized lines recorded.
                                             </td>
                                         </tr>
@@ -446,7 +453,7 @@ export function RentalBillingDocumentDetailModal({
                                                 </td>
                                                 <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">
                                                     {adj.effect === 'decrease' ? '- ' : '+ '}
-                                                    <MoneyDisplay value={adj.amount} />
+                                                    <MoneyDisplay value={adj.amount} currency={detail.currency.code} />
                                                 </td>
                                             </tr>
                                         ))}
@@ -456,120 +463,26 @@ export function RentalBillingDocumentDetailModal({
                         </div>
                     )}
 
-                    {/* Comprehensive Financial Breakdown Card */}
                     <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-                        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                            Comprehensive Financial Breakdown
-                        </h4>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                            <div className="space-y-1.5 border-b sm:border-b-0 sm:border-r border-slate-200 sm:pr-4 pb-3 sm:pb-0">
-                                <div className="flex justify-between text-slate-600">
-                                    <span>Base Lease / Rental Fee:</span>
-                                    <span className="font-mono font-medium text-slate-800">
-                                        <MoneyDisplay value={detail.financial_breakdown?.base_rent_amount ?? detail.subtotal} />
-                                    </span>
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">Document totals</h4>
+                        <dl className="space-y-1.5 text-sm">
+                            {[
+                                { label: 'Charges before discounts and tax', amount: detail.subtotal },
+                                { label: 'Additional charges', amount: detail.charge_total, optional: true },
+                                { label: 'Discounts, deductions and withholding', amount: detail.discount_total, optional: true },
+                                { label: 'Tax', amount: detail.tax_total, optional: true },
+                                { label: 'Other adjustments', amount: detail.adjustment_total, optional: true },
+                                { label: detail.direction === 'outbound' ? 'Invoice total' : 'Net bill total', amount: detail.grand_total },
+                                { label: 'Payments applied', amount: detail.paid_total },
+                                { label: 'Credits applied', amount: detail.credit_total },
+                                { label: 'Outstanding balance', amount: detail.balance_due },
+                            ].filter(row => !row.optional || Number(row.amount) !== 0 && row.amount !== undefined).map(row => (
+                                <div key={row.label} className="flex justify-between gap-3">
+                                    <dt>{row.label}</dt>
+                                    <dd><MoneyDisplay value={row.amount ?? '0'} currency={detail.currency.code} /></dd>
                                 </div>
-                                {Number(detail.financial_breakdown?.driver_amount) > 0 && (
-                                    <div className="flex justify-between text-slate-600">
-                                        <span>Driver Services / Allowance:</span>
-                                        <span className="font-mono font-medium text-slate-800">
-                                            <MoneyDisplay value={detail.financial_breakdown.driver_amount} />
-                                        </span>
-                                    </div>
-                                )}
-                                {Number(detail.financial_breakdown?.excess_km_amount) > 0 && (
-                                    <div className="flex justify-between text-slate-600">
-                                        <span>Excess Mileage Charges:</span>
-                                        <span className="font-mono font-medium text-slate-800">
-                                            <MoneyDisplay value={detail.financial_breakdown.excess_km_amount} />
-                                        </span>
-                                    </div>
-                                )}
-                                {Number(detail.financial_breakdown?.overtime_amount) > 0 && (
-                                    <div className="flex justify-between text-slate-600">
-                                        <span>Driver Overtime Services:</span>
-                                        <span className="font-mono font-medium text-slate-800">
-                                            <MoneyDisplay value={detail.financial_breakdown.overtime_amount} />
-                                        </span>
-                                    </div>
-                                )}
-                                {Number(detail.financial_breakdown?.night_out_amount) > 0 && (
-                                    <div className="flex justify-between text-slate-600">
-                                        <span>Night-Out Allowances:</span>
-                                        <span className="font-mono font-medium text-slate-800">
-                                            <MoneyDisplay value={detail.financial_breakdown.night_out_amount} />
-                                        </span>
-                                    </div>
-                                )}
-                                {Number(detail.financial_breakdown?.tolls_amount) > 0 && (
-                                    <div className="flex justify-between text-slate-600">
-                                        <span>Tolls & Highway Charges:</span>
-                                        <span className="font-mono font-medium text-slate-800">
-                                            <MoneyDisplay value={detail.financial_breakdown.tolls_amount} />
-                                        </span>
-                                    </div>
-                                )}
-                                {Number(detail.financial_breakdown?.additions_amount) > 0 && (
-                                    <div className="flex justify-between text-slate-600">
-                                        <span>Ad-Hoc Additions:</span>
-                                        <span className="font-mono font-medium text-slate-800">
-                                            <MoneyDisplay value={detail.financial_breakdown.additions_amount} />
-                                        </span>
-                                    </div>
-                                )}
-                            </div>
-
-                            <div className="space-y-1.5 sm:pl-2">
-                                {Number(detail.financial_breakdown?.deductions_amount) > 0 && (
-                                    <div className="flex justify-between text-amber-700">
-                                        <span>Contractual Deductions & Discounts:</span>
-                                        <span className="font-mono font-medium">
-                                            - <MoneyDisplay value={detail.financial_breakdown.deductions_amount} />
-                                        </span>
-                                    </div>
-                                )}
-                                {Number(detail.financial_breakdown?.wht_withheld ?? detail.wht_amount) > 0 && (
-                                    <div className="flex justify-between text-amber-700">
-                                        <span>
-                                            {detail.adjustments?.find(a => a.adjustment_type === 'withholding')?.name || 'Statutory Withholding Tax (WHT):'}
-                                        </span>
-                                        <span className="font-mono font-medium">
-                                            - <MoneyDisplay value={detail.financial_breakdown?.wht_withheld ?? detail.wht_amount} />
-                                        </span>
-                                    </div>
-                                )}
-                                {Number(detail.financial_breakdown?.maintenance_deductions) > 0 && (
-                                    <div className="flex justify-between text-amber-700">
-                                        <span>Fleet Maintenance Deductions:</span>
-                                        <span className="font-mono font-medium">
-                                            - <MoneyDisplay value={detail.financial_breakdown.maintenance_deductions} />
-                                        </span>
-                                    </div>
-                                )}
-                                {Number(detail.tax_total) > 0 && (
-                                    <div className="flex justify-between text-slate-600">
-                                        <span>Applicable Tax Total:</span>
-                                        <span className="font-mono font-medium text-slate-800">
-                                            + <MoneyDisplay value={detail.tax_total} />
-                                        </span>
-                                    </div>
-                                )}
-                                <div className="flex justify-between text-sm font-bold text-slate-900 pt-2 border-t border-slate-200">
-                                    <span>{detail.direction === 'outbound' ? 'Grand Total Due:' : 'Net Payable to Owner:'}</span>
-                                    <span className="font-mono text-emerald-700"><MoneyDisplay value={detail.grand_total} /></span>
-                                </div>
-                                <div className="flex justify-between text-slate-600 pt-0.5">
-                                    <span>Total Paid / Allocated:</span>
-                                    <span className="font-mono font-medium text-emerald-600"><MoneyDisplay value={detail.paid_total} /></span>
-                                </div>
-                                <div className="flex justify-between text-sm font-bold pt-1 border-t border-slate-200">
-                                    <span>Outstanding Balance:</span>
-                                    <span className={`font-mono ${Number(detail.balance_due) > 0 ? 'text-rose-600 font-extrabold' : 'text-slate-500'}`}>
-                                        <MoneyDisplay value={detail.balance_due} />
-                                    </span>
-                                </div>
-                            </div>
-                        </div>
+                            ))}
+                        </dl>
                     </div>
 
                     {/* Payment History & Allocations */}

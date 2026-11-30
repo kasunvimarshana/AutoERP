@@ -14,9 +14,11 @@ namespace Modules\VehicleRental\Tests;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Finance\Enums\FinanceAccountRoleCode;
 use Modules\Finance\Enums\FinancePostingProfileCode;
+use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceAdjustmentData;
 use Modules\Invoice\DTOs\InvoiceLineData;
@@ -32,6 +34,9 @@ use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceCreationService;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Invoice\Services\TaxedSourceInvoiceFactory;
+use Modules\Payment\Constants\PaymentPermission;
+use Modules\Payment\DTOs\PaymentLineData;
+use Modules\Payment\Models\PaymentMethod;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
@@ -58,6 +63,8 @@ use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\BaseRentBilling;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
+use Modules\VehicleRental\Services\RentalChargeDocuments;
+use Modules\VehicleRental\Services\RentalPaymentService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
 use Modules\VehicleRental\Services\VehicleUseService;
@@ -68,6 +75,118 @@ final class RentalBillingDocumentTest extends TestCase
 {
     use BuildsRentalFixture;
     use RefreshDatabase;
+
+    public function test_signed_rental_templates_show_only_their_own_charges_and_posted_payments(): void
+    {
+        [$context, $customerData, $ownerData] = $this->loginFixture([
+            ...array_keys(RentalAuthorization::descriptions()),
+            ...array_keys(PaymentPermission::descriptions()),
+            InvoicePermission::VIEW,
+        ], [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE, TenantFeature::PAYMENT]);
+
+        [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit] = $this->withTenantExecutionContext(
+            $context->tenantId,
+            function () use ($context, $customerData, $ownerData): array {
+                FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+                FinancePostingFixture::seedCustomerPaymentProfiles($context->tenantId, $context->organizationUnitId);
+                FinancePostingFixture::seedSupplierPaymentProfiles($context->tenantId, $context->organizationUnitId);
+                $method = PaymentMethod::query()->create([
+                    'tenant_id' => $context->tenantId,
+                    'code' => 'CASH-RENTAL',
+                    'name' => 'Cash',
+                    'method_type' => 'cash',
+                    'direction_allowed' => 'both',
+                    'requires_reference' => false,
+                    'is_active' => true,
+                ]);
+                $agreements = app(AgreementService::class);
+                $customer = $agreements->create(AgreementKind::Customer, $context, array_replace($customerData, [
+                    'reference' => 'PRINT-CUSTOMER-AGREEMENT',
+                    'starts_on' => '2026-09-01',
+                    'terms' => ['base_rate' => '30000'],
+                ]));
+                $customer = $agreements->change(AgreementKind::Customer, $context, $customer->id, $customer->row_version, AgreementAction::Activate);
+                $owner = $agreements->create(AgreementKind::Owner, $context, array_replace($ownerData, [
+                    'reference' => 'PRINT-OWNER-AGREEMENT',
+                    'starts_on' => '2026-09-01',
+                    'terms' => ['base_rate' => '20000'],
+                ]));
+                $owner = $agreements->change(AgreementKind::Owner, $context, $owner->id, $owner->row_version, AgreementAction::Activate);
+
+                $invoicing = app(TwoStageInvoicingService::class);
+                $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $customer->id, [
+                    'period_from' => '2026-09-01',
+                    'period_until' => '2026-09-30',
+                    'issue_initial_invoice' => false,
+                ]);
+                foreach ([
+                    ['item_type' => 'addition', 'category' => 'driver_allowance', 'description' => 'Customer driver service', 'unit_rate' => '600'],
+                    ['item_type' => 'deduction', 'category' => 'goodwill_discount', 'description' => 'Customer service discount', 'unit_rate' => '200'],
+                ] as $item) {
+                    $invoicing->addItem($context, $cycle->id, $item, $cycle->row_version);
+                    $cycle->refresh();
+                }
+                $customerInvoice = $invoicing->finalize($context, $cycle->id, ['invoice_date' => '2026-09-30'], $cycle->row_version)->supplementaryInvoice;
+                $ownerBill = app(OwnerSettlementBillingService::class)->generateOwnerSettlementBill($context, $owner->id, [
+                    'start_date' => '2026-09-01',
+                    'end_date' => '2026-09-30',
+                    'invoice_date' => '2026-09-30',
+                    'wht_rate' => '5',
+                ]);
+                $posting = app(InvoiceStatusService::class);
+                foreach ([$customerInvoice, $ownerBill] as $invoice) {
+                    $approved = $posting->transition($invoice, InvoiceStatus::Approved, $context->actorId);
+                    $posting->transition($approved, InvoiceStatus::Posted, $context->actorId);
+                }
+                $payments = app(RentalPaymentService::class);
+                $input = ['payment_date' => '2026-09-30', 'exchange_rate' => '1.000000'];
+                $receipt = $payments->recordCustomerReceipt(
+                    $context, $customer->id, $customer->row_version, $input,
+                    [new PaymentLineData(amount: '10000', paymentMethodId: $method->id)],
+                    [['invoice_id' => $customerInvoice->id, 'amount' => '10000']],
+                );
+                $disbursement = $payments->recordOwnerDisbursement(
+                    $context, $owner->id, $owner->fresh()->row_version, $input,
+                    [new PaymentLineData(amount: '5000', paymentMethodId: $method->id)],
+                    [['invoice_id' => $ownerBill->id, 'amount' => '5000']],
+                );
+
+                $documents = app(RentalChargeDocuments::class);
+                $creditInput = ['invoice_date' => '2026-09-30', 'exchange_rate' => '1.000000', 'expected_version' => $customer->row_version];
+                try {
+                    $documents->issueAdjustment(AgreementKind::Customer, $context, $customer, 'credit_note', '100', 'Wrong side',
+                        $creditInput + ['target_invoice_id' => $ownerBill->id]);
+                    self::fail('A Customer credit was accepted against the Owner bill.');
+                } catch (ValidationException $exception) {
+                    $this->assertArrayHasKey('target_invoice_id', $exception->errors());
+                }
+                $credit = DB::transaction(fn () => $documents->issueAdjustment(
+                    AgreementKind::Customer, $context, $customer, 'credit_note', '100', 'Additional service credit',
+                    $creditInput + ['target_invoice_id' => $customerInvoice->id],
+                ));
+
+                return [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit];
+            },
+        );
+
+        $customerLinks = $this->postJson("/api/v1/invoices/{$customerInvoice->id}/signed-print")->assertOk()->json('data');
+        $ownerLinks = $this->postJson("/api/v1/invoices/{$ownerBill->id}/signed-print")->assertOk()->json('data');
+        $creditLinks = $this->postJson("/api/v1/invoices/{$credit->id}/signed-print")->assertOk()->json('data');
+        $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Credit remaining']);
+        $this->get($customerLinks['print_url'])->assertOk()
+            ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', 'Customer service discount', $receipt->payment_number, $credit->invoice_number, '20,300.00'])
+            ->assertDontSee(['PRINT-OWNER-AGREEMENT', $disbursement->payment_number, 'Statutory Withholding Tax Deduction']);
+        $this->get($ownerLinks['print_url'])->assertOk()
+            ->assertSee(['Vehicle Owner Bill', 'PRINT-OWNER-AGREEMENT', 'Statutory Withholding Tax Deduction (5%)', $disbursement->payment_number, '14,000.00'])
+            ->assertDontSee(['PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', $receipt->payment_number, $credit->invoice_number]);
+        foreach ([$customerLinks, $ownerLinks] as $links) {
+            $pdf = $this->get($links['pdf_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
+            $this->assertStringStartsWith('%PDF', $pdf->getContent());
+        }
+        $lines = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}")->assertOk()->json('data.lines');
+        $this->assertSame('29800.000000', $lines[0]['grand_total']);
+        $this->assertSame('600.000000', $lines[1]['grand_total']);
+    }
 
     public function test_billing_list_and_summary_are_restricted_to_the_viewers_side(): void
     {

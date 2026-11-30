@@ -12,6 +12,8 @@ declare(strict_types=1);
 
 namespace Modules\Invoice\Contracts;
 
+use Modules\Invoice\Enums\InvoiceDirection;
+
 interface InvoicePaymentMethodProviderInterface
 {
     /** @return list<string> */
@@ -19,5 +21,15 @@ interface InvoicePaymentMethodProviderInterface
         int $invoiceId,
         int $tenantId,
         ?int $organizationUnitId,
+    ): array;
+
+    /** @return list<array{number: string, date: ?string, method: string, amount: string}> */
+    public function settledAllocationsForInvoice(
+        int $invoiceId,
+        int $tenantId,
+        ?int $organizationUnitId,
+        InvoiceDirection $invoiceDirection,
+        string $partyType,
+        int $partyId,
     ): array;
 }

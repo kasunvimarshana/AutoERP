@@ -33,6 +33,7 @@ use Modules\Invoice\Models\InvoiceLine;
 use Modules\Invoice\Services\InvoiceBalanceService;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Payment\Enums\AllocationStatus;
+use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
@@ -347,6 +348,12 @@ final class RentalBillingDocumentService
             ->where('tenant_id', $context->tenantId)
             ->where('organization_unit_id', $context->organizationUnitId)
             ->where('invoice_id', $invoice->id)
+            ->whereHas('payment', fn (Builder $payment) => $payment
+                ->where('tenant_id', $context->tenantId)
+                ->where('organization_unit_id', $context->organizationUnitId)
+                ->where('party_type', $invoice->party_type)
+                ->where('party_id', $invoice->party_id)
+                ->where('direction', $invoice->direction === InvoiceDirection::Outbound ? PaymentDirection::Inbound : PaymentDirection::Outbound))
             ->with(['payment.lines'])
             ->orderByDesc('allocation_date')
             ->orderByDesc('id')
@@ -396,9 +403,11 @@ final class RentalBillingDocumentService
             'quantity' => (string) $line->quantity,
             'unit_price' => (string) $line->unit_price,
             'discount_amount' => (string) ($line->discount_amount ?? '0.000000'),
-            'subtotal' => (string) $line->subtotal,
-            'tax_total' => (string) $line->tax_total,
-            'grand_total' => (string) $line->grand_total,
+            'subtotal' => $this->math->mul($line->quantity, $line->unit_price),
+            'tax_total' => (string) $line->tax_amount,
+            'grand_total' => (string) $line->line_total,
+            'charge_amount' => (string) $line->charge_amount,
+            'deductions' => $line->metadata['rental_line_deductions'] ?? [],
             'line_type' => $line->line_type instanceof InvoiceLineType ? $line->line_type->value : (string) $line->line_type,
         ])->values()->all();
 
@@ -1058,6 +1067,8 @@ final class RentalBillingDocumentService
             'subtotal' => (string) $invoice->subtotal,
             'tax_total' => (string) $invoice->tax_total,
             'discount_total' => (string) $invoice->discount_total,
+            'charge_total' => (string) $invoice->charge_total,
+            'adjustment_total' => (string) $invoice->adjustment_total,
             'grand_total' => $grandTotal,
             'paid_total' => $paidTotal,
             'credit_total' => (string) ($invoice->credit_total ?? $invoice->balance?->credit_allocated_amount ?? '0.000000'),

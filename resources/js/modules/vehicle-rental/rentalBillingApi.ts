@@ -28,6 +28,8 @@ export interface RentalBillingDocument {
     subtotal: string;
     tax_total: string;
     discount_total: string;
+    charge_total?: string;
+    adjustment_total?: string;
     grand_total: string;
     paid_total: string;
     credit_total: string;
@@ -72,6 +74,8 @@ export interface RentalBillingLine {
     tax_total: string;
     grand_total: string;
     line_type: string;
+    charge_amount?: string;
+    deductions?: Array<{ label: string; amount: string }>;
     formula?: string | null;
     generated_amount?: string | null;
     override_reason?: string | null;

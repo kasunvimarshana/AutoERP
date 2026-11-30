@@ -15,8 +15,10 @@ namespace Modules\VehicleRental\Providers;
 use Illuminate\Support\ServiceProvider;
 use Modules\Core\Contracts\PermissionDefinitionRegistryInterface;
 use Modules\Core\Tenancy\TenantFeature;
+use Modules\Invoice\Contracts\InvoiceDefaultPrintLayoutProviderInterface;
 use Modules\Invoice\Contracts\InvoiceSourceRestorationHandlerInterface;
 use Modules\Vehicle\Contracts\VehicleAvailabilityBlockerInterface;
+use Modules\VehicleRental\Services\Invoice\RentalInvoicePrintLayoutProvider;
 use Modules\VehicleRental\Services\Invoice\VehicleRentalInvoiceRestorationHandler;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\VehicleUseAvailabilityBlocker;
@@ -30,6 +32,7 @@ final class VehicleRentalServiceProvider extends ServiceProvider
 
         $this->app->singleton(VehicleRentalInvoiceRestorationHandler::class);
         $this->app->tag([VehicleRentalInvoiceRestorationHandler::class], InvoiceSourceRestorationHandlerInterface::TAG);
+        $this->app->tag([RentalInvoicePrintLayoutProvider::class], InvoiceDefaultPrintLayoutProviderInterface::TAG);
     }
 
     public function boot(): void

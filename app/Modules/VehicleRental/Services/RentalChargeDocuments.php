@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
@@ -144,10 +145,24 @@ final class RentalChargeDocuments
             $targetInvoice = Invoice::query()
                 ->where('tenant_id', $context->tenantId)
                 ->where('organization_unit_id', $context->organizationUnitId)
-                ->findOrFail($targetInvoiceId);
+                ->where('direction', $direction)
+                ->where('party_type', $partyType)
+                ->where('party_id', $partyId)
+                ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
+                ->where('invoice_type', '!=', InvoiceType::Credit)
+                ->whereHas('sources', fn (Builder $source) => $source->where(function (Builder $matching) use ($agreement, $customer): void {
+                    $matching->where('source_document_number', $agreement->reference);
+                    if (! $customer) {
+                        $matching->orWhere(fn (Builder $owner) => $owner
+                            ->where('source_type', OwnerSettlementBillingService::SOURCE_TYPE)
+                            ->where('source_id', $agreement->id));
+                    }
+                }))
+                ->lockForUpdate()
+                ->find($targetInvoiceId);
 
-            if ((int) $targetInvoice->party_id !== (int) $partyId) {
-                throw ValidationException::withMessages(['target_invoice_id' => ['The selected target invoice does not belong to this agreement party.']]);
+            if ($targetInvoice === null) {
+                throw ValidationException::withMessages(['target_invoice_id' => ['Select an open posted document for this agreement and party.']]);
             }
         }
 
@@ -238,22 +253,12 @@ final class RentalChargeDocuments
         );
 
         if ($isCredit && $targetInvoice !== null) {
-            if ($invoice->status === InvoiceStatus::Draft) {
-                try {
-                    $invoice = $this->invoiceStatusService->transition($invoice, InvoiceStatus::Approved, $context->actorId, 'Credit note auto-approved');
-                } catch (\Throwable) {
-                }
-            }
-            if ($invoice->status === InvoiceStatus::Approved) {
-                try {
-                    $invoice = $this->invoiceStatusService->transition($invoice, InvoiceStatus::Posted, $context->actorId, 'Credit note auto-posted');
-                } catch (\Throwable) {
-                }
-            }
-
+            $invoice = $this->invoiceStatusService->transition($invoice, InvoiceStatus::Approved, $context->actorId, 'Credit note auto-approved');
+            $invoice = $this->invoiceStatusService->transition($invoice, InvoiceStatus::Posted, $context->actorId, 'Credit note auto-posted');
             $targetRemaining = (string) ($targetInvoice->balance?->remaining_amount ?? $targetInvoice->balance_due ?? '0.000000');
             if ($this->math->compare($targetRemaining, '0.000000') > 0) {
-                $allocAmount = $this->math->compare($amount, $targetRemaining) > 0 ? $targetRemaining : $amount;
+                $creditTotal = (string) $invoice->grand_total;
+                $allocAmount = $this->math->compare($creditTotal, $targetRemaining) > 0 ? $targetRemaining : $creditTotal;
                 $this->balanceUpdater->allocateCredit($targetInvoice, 'invoice', $invoice->id, $allocAmount);
             }
 

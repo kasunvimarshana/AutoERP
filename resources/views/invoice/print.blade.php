@@ -296,6 +296,9 @@ Phone: +94713525253
             {!! $safeCustomCss !!}
         </style>
     @endif
+    @isset($financial_detail)
+        @include('invoice.partials.rental-style')
+    @endisset
 </head>
 <body class="{{ $print_layout['css_class'] }}{{ $isOutboundA4 ? ' layout-outbound-a4' : '' }}{{ $isOutboundContinuous ? ' layout-outbound-continuous' : '' }}{{ $isPdf ? ' pdf-output' : '' }}">
 
@@ -309,7 +312,11 @@ Phone: +94713525253
 @endif
 
 <main class="sheet">
-    @if (($layout['template_type'] ?? '') === 'blade' && ! empty($custom_blade_html))
+    @if (isset($financial_detail) && ($layout['view_template'] ?? '') === 'invoice.layouts.rental-customer')
+        @include('invoice.layouts.rental-customer')
+    @elseif (isset($financial_detail) && ($layout['view_template'] ?? '') === 'invoice.layouts.rental-owner')
+        @include('invoice.layouts.rental-owner')
+    @elseif (($layout['template_type'] ?? '') === 'blade' && ! empty($custom_blade_html))
         {!! $custom_blade_html !!}
     @elseif (($layout['view_template'] ?? '') === 'invoice.layouts.modern')
         @include('invoice.layouts.modern')

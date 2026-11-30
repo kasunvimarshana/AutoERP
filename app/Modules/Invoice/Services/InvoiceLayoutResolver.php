@@ -12,8 +12,10 @@ declare(strict_types=1);
 
 namespace Modules\Invoice\Services;
 
+use Illuminate\Container\Attributes\Tag;
 use Modules\Configuration\Contracts\ConfigurationResolverInterface;
 use Modules\Core\Contracts\TenantExecutionContextInterface;
+use Modules\Invoice\Contracts\InvoiceDefaultPrintLayoutProviderInterface;
 use Modules\Invoice\Contracts\InvoiceLayoutResolverInterface;
 use Modules\Invoice\Enums\InvoicePrintLayout;
 use Modules\Invoice\Models\Invoice;
@@ -25,6 +27,8 @@ final readonly class InvoiceLayoutResolver implements InvoiceLayoutResolverInter
         private ConfigurationResolverInterface $configuration,
         private TenantExecutionContextInterface $executionContext,
         private InvoiceLayoutProvisioner $provisioner,
+        #[Tag(InvoiceDefaultPrintLayoutProviderInterface::TAG)]
+        private iterable $defaultLayoutProviders = [],
     ) {}
 
     public function resolve(Invoice $invoice, ?string $explicitLayoutCode = null, ?string $printer = null): InvoiceLayout
@@ -64,6 +68,13 @@ final readonly class InvoiceLayoutResolver implements InvoiceLayoutResolverInter
                     ->first();
 
                 if ($layout instanceof InvoiceLayout) {
+                    return $layout;
+                }
+            }
+
+            foreach ($this->defaultLayoutProviders as $provider) {
+                $layout = $provider->layoutFor($invoice);
+                if ($layout !== null) {
                     return $layout;
                 }
             }
