@@ -42,6 +42,7 @@ export interface AuditNamedScope {
 export interface AuditLogSummary {
     id: number;
     event_uuid: string;
+    scope_type: 'tenant' | 'platform';
     event_category: AuditEventCategory;
     event_name: string;
     source_module: string;
@@ -75,7 +76,6 @@ export interface AuditRequestContext {
 }
 
 export interface AuditLogDetail extends AuditLogSummary {
-    tenant: AuditNamedScope;
     source: AuditSource;
     sensitive_details_visible: boolean;
     producer_key?: string | null;

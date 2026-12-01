@@ -15,6 +15,7 @@ namespace Modules\Audit\Http\Resources;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 use LogicException;
+use Modules\Audit\Services\AuditPayloadSanitizer;
 use Modules\Core\DTOs\DataRecord;
 
 final class AuditLogDetailResource extends JsonResource
@@ -32,10 +33,6 @@ final class AuditLogDetailResource extends JsonResource
 
         $data = [
             ...$summary,
-            'tenant' => [
-                'id' => $record->get('tenant_id'),
-                'name' => $record->get('tenant_name'),
-            ],
             'source' => [
                 'module' => $record->get('source_module'),
                 'type' => $record->get('source_type'),
@@ -49,11 +46,13 @@ final class AuditLogDetailResource extends JsonResource
             return $data;
         }
 
+        $sanitizer = app(AuditPayloadSanitizer::class);
+
         return [
             ...$data,
             'producer_key' => $record->get('producer_key'),
-            'changes' => $record->get('changes'),
-            'metadata' => $record->get('metadata'),
+            'changes' => $sanitizer->redactStoredPayload($record->get('changes')),
+            'metadata' => $sanitizer->redactStoredPayload($record->get('metadata')),
             'request' => [
                 'id' => $record->get('request_id'),
                 'method' => $record->get('request_method'),

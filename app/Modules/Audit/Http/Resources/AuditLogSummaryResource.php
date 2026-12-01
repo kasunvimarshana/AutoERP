@@ -27,6 +27,7 @@ final class AuditLogSummaryResource extends JsonResource
         return [
             'id' => (int) $record->require('id'),
             'event_uuid' => (string) $record->require('event_uuid'),
+            'scope_type' => (string) $record->require('scope_type'),
             'event_category' => (string) $record->require('event_category'),
             'event_name' => (string) $record->require('event_name'),
             'source_module' => (string) $record->require('source_module'),

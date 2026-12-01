@@ -4,7 +4,7 @@ The Audit module owns immutable audit-event storage, validation, sanitization, a
 
 ## Writing an event
 
-Feature modules depend only on `AuditRecorderInterface` and emit an `AuditEventData` after the owning business transaction succeeds. The active tenant, organization unit, user, impersonator, and request context are resolved by the Audit module and cannot be supplied by normal callers.
+Feature modules depend on `AuditRecorderInterface` and append required audit evidence inside the transaction that changes the business record. The active tenant, organization unit, user, impersonator, and request context are resolved by the Audit module. For HTTP activity, the audit request ID uses the same server-generated correlation ID as the API response.
 Trusted background jobs and integrations use `SystemAuditEventData`; they must provide a valid tenant scope, while the Audit module validates any organization-unit ownership before append. Authenticated events snapshot the guard, provider, application, impersonator, and request context from trusted accessors.
 
 Use `recordSystem()` only for trusted jobs or integrations without an authenticated user. System scope identifiers are validated before append.
@@ -14,6 +14,7 @@ Use `recordSystem()` only for trusted jobs or integrations without an authentica
 ## Centralized, Configurable Sanitization and Validation System
 
 The Audit module provides a centralized, decoupled architecture for event validation and payload sanitization adhering to SOLID, DRY, and KISS principles:
+
 - **Zero Magic Values**: All validation checks (`AuditValidationCheck`) and sanitization checks (`AuditSanitizationCheck`) are defined via PHP Backed Enums.
 - **Independent Configuration**: Every single check can be independently enabled or disabled via `config/audit.php` and environment variables.
 - **Global Toggles**: Master switches (`audit.validation.enabled` and `audit.sanitization.enabled`) allow globally bypassing validation or sanitization when needed (e.g. specialized bulk replay pipelines).
@@ -22,6 +23,7 @@ The Audit module provides a centralized, decoupled architecture for event valida
 - **Timezone Drift Protection**: Guarantees UTC normalization during cursor pagination encode/decode cycles regardless of local server or client timezone offsets.
 
 ### Validation Checks (`audit.validation.checks.*`)
+
 - `event_name`: Canonical lowercase dot/hyphen/underscore identifier format and max length.
 - `event_category`: Membership in canonical `AuditEventCategory` enum.
 - `source_module`: Canonical module identifier format and max length.
@@ -46,6 +48,7 @@ The Audit module provides a centralized, decoupled architecture for event valida
 - `ownership_organization_scope`: Validates organization unit belongs to target tenant.
 
 ### Sanitization Checks (`audit.sanitization.checks.*`)
+
 - `redact_sensitive_keys`: Recursively detects and masks configured sensitive keys (`password`, `token`, `secret`, `card_number`, etc.) with `[REDACTED]`.
 - `max_depth`: Enforces maximum payload nesting depth (`audit.payload.max_depth`).
 - `max_items_per_level`: Enforces maximum array items per level (`audit.payload.max_items_per_level`).
@@ -61,11 +64,13 @@ The Audit module provides a centralized, decoupled architecture for event valida
 
 - Audit rows are append-only; application update/delete APIs do not exist.
 - Historical rows intentionally have no foreign keys so actor/scope snapshots survive source-record deletion.
-- Payload keys configured as sensitive are redacted recursively before persistence.
+- Payload keys configured as sensitive are redacted recursively before persistence and when older records are shown.
 - Payload depth, item count, string length, tag count, and encoded size are bounded.
 - `occurred_at` records the business event time; `recorded_at` records append time.
-- Read access is tenant-scoped and organization-scoped unless the actor has `audit.logs.view_tenant`.
+- Tenant readers see tenant events in the active organization unit. `audit.logs.view_tenant` extends access to all tenant events for that tenant, including events without an organization unit.
+- Platform readers with `platform.audit.view` see tenant and platform events. Filtering by a tenant includes platform events targeting that tenant.
 - Changes, metadata, producer keys, and request context require `audit.logs.view_sensitive`.
+- Platform readers require `platform.audit.sensitive.view` to see the same protected fields.
 
 ## Event categories
 

@@ -400,7 +400,7 @@ final class ConfigurationEntryService
         $definition = $this->definitionForMutation($context, $key, $platform);
         $normalized = $this->validator->validate($definition, $value);
 
-        $stored = DB::transaction(function () use ($context, $definition, $normalized): StoredConfigurationValue {
+        $stored = DB::transaction(function () use ($context, $definition, $normalized, $platform): StoredConfigurationValue {
             if ($this->repository->findExact($context, $definition->key) !== null) {
                 throw new ConflictHttpException('A configuration override already exists in the selected scope.');
             }
@@ -433,7 +433,7 @@ final class ConfigurationEntryService
                 $definition->valueType,
                 $definition->sensitive,
             );
-            $this->recordChange('created', $definition, $created, null, $normalized);
+            $this->recordChange('created', $definition, $created, null, $normalized, $platform);
 
             return $created;
         }, 3);
@@ -458,6 +458,7 @@ final class ConfigurationEntryService
             $definition,
             $expectedVersion,
             $normalized,
+            $platform,
         ): StoredConfigurationValue {
             $current = $this->repository->findExact($context, $definition->key)
                 ?? throw new NotFoundHttpException('The configuration override was not found in the selected scope.');
@@ -486,7 +487,7 @@ final class ConfigurationEntryService
                 $definition->valueType,
                 $definition->sensitive,
             );
-            $this->recordChange('updated', $definition, $updated, $before, $normalized);
+            $this->recordChange('updated', $definition, $updated, $before, $normalized, $platform);
 
             return $updated;
         }, 3);
@@ -504,7 +505,7 @@ final class ConfigurationEntryService
     ): void {
         $definition = $this->definitionForMutation($context, $key, $platform);
 
-        DB::transaction(function () use ($context, $definition, $expectedVersion): void {
+        DB::transaction(function () use ($context, $definition, $expectedVersion, $platform): void {
             $current = $this->repository->findExact($context, $definition->key)
                 ?? throw new NotFoundHttpException('The configuration override was not found in the selected scope.');
             $before = $this->codec->decode($definition, $current->storedValue);
@@ -518,7 +519,7 @@ final class ConfigurationEntryService
                 $definition->valueType,
                 $definition->sensitive,
             );
-            $this->recordChange('removed', $definition, $current, $before, null);
+            $this->recordChange('removed', $definition, $current, $before, null, $platform);
         }, 3);
 
         $this->resolver->forget($context, $definition->key);
@@ -564,6 +565,7 @@ final class ConfigurationEntryService
             $revisionId,
             $expectedVersion,
             $reason,
+            $platform,
         ): ?StoredConfigurationValue {
             $target = $this->revisions->find($context, $revisionId, $definition->key);
             if (
@@ -629,7 +631,7 @@ final class ConfigurationEntryService
             );
             $auditStored = $result ?? $current;
             if ($auditStored instanceof StoredConfigurationValue) {
-                $this->recordChange('rolled_back', $definition, $auditStored, $before, $after);
+                $this->recordChange('rolled_back', $definition, $auditStored, $before, $after, $platform);
             }
 
             return $result;
@@ -779,6 +781,7 @@ final class ConfigurationEntryService
         StoredConfigurationValue $stored,
         mixed $before,
         mixed $after,
+        bool $platform,
     ): void {
         $changes = $definition->sensitive
             ? ['value_changed' => $before !== $after]
@@ -808,17 +811,8 @@ final class ConfigurationEntryService
             tags: ['configuration', $this->ownerTag($definition->owner)],
         );
 
-        if ($stored->scope === ConfigurationScope::GLOBAL) {
-            $this->audit->recordPlatform($event);
-
-            return;
-        }
-
-        // Platform operators can administer tenant/organization overrides without a
-        // tenant request context. Preserve tenant ownership in the audit payload by
-        // recording a platform event with explicit target metadata.
-        if ($this->currentTenant->currentTenantId() === null) {
-            $this->audit->recordPlatform($event);
+        if ($platform) {
+            $this->audit->recordPlatform($event, $stored->tenantId);
 
             return;
         }

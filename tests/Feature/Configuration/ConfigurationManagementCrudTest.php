@@ -15,11 +15,25 @@ namespace Tests\Feature\Configuration;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Modules\Audit\Constants\AuditEventCategory;
+use Modules\Audit\Constants\AuditPermission;
+use Modules\Audit\Contracts\AuditRecorderInterface;
+use Modules\Audit\Data\AuditEventData;
+use Modules\Audit\Data\PlatformAuditActorData;
+use Modules\Audit\Data\SystemAuditEventData;
+use Modules\Audit\Exceptions\AuditWriteException;
+use Modules\Audit\Models\AuditLog;
+use Modules\Auth\Services\Credentials\PasswordCredentialService;
 use Modules\Configuration\Constants\ConfigurationKey;
 use Modules\Configuration\Constants\ConfigurationPermission;
 use Modules\Configuration\Constants\ConfigurationScope;
 use Modules\Configuration\Contracts\MailConfigurationResolverInterface;
 use Modules\Configuration\Contracts\SystemPreferencesResolverInterface;
+use Modules\Core\Authorization\PlatformPermission;
+use Modules\Core\Contracts\TenantExecutionContextInterface;
+use Modules\User\Constants\PlatformOperatorStatus;
+use Modules\User\Models\PlatformOperatorModel;
+use Modules\User\Models\PlatformPermissionModel;
 use Tests\Support\ActiveTenantSubscriptionFixture;
 use Tests\Support\OrganizationUnitFixture;
 use Tests\Support\TenantAuthenticationFixture;
@@ -29,6 +43,148 @@ use Tests\TestCase;
 final class ConfigurationManagementCrudTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_configuration_crud_audit_evidence_is_append_only_and_permission_scoped(): void
+    {
+        $context = $this->createAuthContext([
+            ConfigurationPermission::ENTRIES_MANAGE_ORGANIZATION,
+            AuditPermission::LOGS_VIEW,
+        ]);
+        $tenantId = $context['tenant_id'];
+        $entries = '/api/v1/configuration/organization/entries';
+        $key = ConfigurationKey::MAIL_HOST;
+        $create = $this->withAuth($context)->postJson($entries, ['key' => $key, 'value' => 'mail.example.test'])->assertCreated();
+        $this->withAuth($context)->patchJson($entries.'/'.$key, ['value' => 'new.example.test', 'expected_version' => 1])->assertOk();
+        $this->withAuth($context)->deleteJson($entries.'/'.$key, ['expected_version' => 2])->assertNoContent();
+
+        $recorder = app(AuditRecorderInterface::class);
+        $platformEvent = new AuditEventData(
+            eventName: 'audit.test.platform_target',
+            eventCategory: AuditEventCategory::ADMINISTRATION,
+            sourceModule: 'audit',
+            subjectType: 'tenant',
+            subjectId: (string) $tenantId,
+            metadata: ['API_KEY' => 'fixture credential'],
+        );
+        $recorder->recordPlatformActor($platformEvent, new PlatformAuditActorData('job', 'test', 'Test job'), $tenantId);
+        $platformLog = AuditLog::query()->where('event_name', $platformEvent->eventName)->sole();
+
+        $jobEvent = new SystemAuditEventData(
+            event: new AuditEventData('audit.test.job', AuditEventCategory::SYSTEM, 'audit', 'tenant', (string) $tenantId, producerKey: 'audit-test-job'),
+            tenantId: $tenantId,
+            actorType: 'job',
+            actorId: 'test',
+            actorName: 'Test job',
+        );
+        $recorder->recordSystem($jobEvent);
+        try {
+            $recorder->recordSystem($jobEvent);
+            self::fail('Expected the duplicate audit append to be rejected.');
+        } catch (AuditWriteException $exception) {
+            self::assertSame('Audit event could not be recorded.', $exception->getMessage());
+        }
+        $jobLog = AuditLog::query()->where('event_name', 'audit.test.job')->sole();
+        $recorder->recordSystem(new SystemAuditEventData(
+            event: new AuditEventData('audit.test.organization_job', AuditEventCategory::SYSTEM, 'audit', 'organization_unit', (string) $context['organization_unit_id']),
+            tenantId: $tenantId,
+            actorType: 'job',
+            actorId: 'test',
+            actorName: 'Test job',
+            organizationUnitId: $context['organization_unit_id'],
+        ));
+        $organizationJob = AuditLog::query()->where('event_name', 'audit.test.organization_job')->sole();
+        self::assertSame('Main', $organizationJob->organization_unit_name);
+
+        $uri = '/api/v1/audit-logs';
+        $this->withAuth($context)->getJson($uri)->assertOk()
+            ->assertJsonCount(4, 'data')
+            ->assertJsonMissingPath('data.0.changes');
+        $created = AuditLog::query()->where('event_name', 'configuration.entry.created')->sole();
+        $details = $uri.'/'.$created->getKey();
+        $this->withAuth($context)->getJson($details)->assertOk()
+            ->assertHeader('Cache-Control', 'no-store, private')
+            ->assertJsonPath('data.sensitive_details_visible', false)
+            ->assertJsonMissingPath('data.request');
+        $this->withAuth($context)->getJson($uri.'/'.$jobLog->getKey())->assertNotFound();
+        $this->withAuth($context)->getJson($uri.'/'.PHP_INT_MAX.'0')->assertNotFound();
+        $this->withAuth($context)->getJson($uri.'?cursor=invalid')->assertUnprocessable();
+        $this->withAuth($context)->postJson($uri, [])->assertMethodNotAllowed();
+        $this->withAuth($context)->patchJson($details, [])->assertMethodNotAllowed();
+        $this->withAuth($context)->deleteJson($details)->assertMethodNotAllowed();
+
+        $tenantAuditor = $this->createAuthContext([
+            AuditPermission::LOGS_VIEW,
+            AuditPermission::LOGS_VIEW_TENANT,
+            AuditPermission::LOGS_VIEW_SENSITIVE,
+        ], $tenantId, $context['organization_unit_id']);
+        $this->withAuth($tenantAuditor)->getJson($uri.'/'.$platformLog->getKey())->assertNotFound();
+        $this->withAuth($tenantAuditor)->getJson($uri.'/'.$jobLog->getKey())->assertOk()
+            ->assertJsonPath('data.request.id', null);
+        $this->withAuth($tenantAuditor)->getJson($details)->assertOk()
+            ->assertJsonPath('data.changes.after', 'mail.example.test')
+            ->assertJsonPath('data.request.id', $create->headers->get('X-Correlation-ID'))
+            ->assertJsonPath('data.request.method', 'POST');
+
+        $operator = app(TenantExecutionContextInterface::class)->runAsControlPlane(fn () => PlatformOperatorModel::query()->create([
+            'first_name' => 'Audit',
+            'last_name' => 'Operator',
+            'email' => 'audit-operator@example.test',
+            'status' => PlatformOperatorStatus::ACTIVE,
+            'credentials_ready_at' => now(),
+            'activated_at' => now(),
+        ]));
+        $password = 'Audit-Fixture-42!';
+        app(PasswordCredentialService::class)->provision((int) $operator->getKey(), $password);
+        $view = PlatformPermissionModel::query()->firstOrCreate(['name' => PlatformPermission::AUDIT_VIEW], ['description' => 'View audit', 'is_active' => true]);
+        $operator->permissionAssignments()->create(['platform_permission_id' => $view->getKey()]);
+        $token = $this->flushHeaders()->postJson('/api/v1/platform/auth/login', [
+            'email' => $operator->email,
+            'password' => $password,
+        ])->assertOk()->json('token');
+
+        $platformUri = '/api/v1/platform/audit-logs';
+        $this->withToken($token)->getJson($platformUri.'?tenant_id='.$tenantId)->assertOk()->assertJsonCount(6, 'data');
+        $this->withToken($token)->getJson($platformUri.'/'.$platformLog->getKey())->assertOk()
+            ->assertJsonPath('data.scope_type', 'platform')
+            ->assertJsonMissingPath('data.metadata');
+        $sensitive = PlatformPermissionModel::query()->firstOrCreate(['name' => PlatformPermission::AUDIT_SENSITIVE_VIEW], ['description' => 'View audit payloads', 'is_active' => true]);
+        $operator->permissionAssignments()->create(['platform_permission_id' => $sensitive->getKey()]);
+        $this->withToken($token)->getJson($platformUri.'/'.$platformLog->getKey())->assertOk()
+            ->assertJsonPath('data.metadata.API_KEY', '[REDACTED]');
+
+        $manage = PlatformPermissionModel::query()->firstOrCreate(['name' => PlatformPermission::CONFIGURATION_MANAGE], ['description' => 'Manage configuration', 'is_active' => true]);
+        $operator->permissionAssignments()->create(['platform_permission_id' => $manage->getKey()]);
+        $platformConfig = '/api/v1/platform/configuration';
+        $this->withToken($token)->postJson($platformConfig.'/tenants/'.$tenantId.'/entries', [
+            'key' => ConfigurationKey::BRANDING_COMPANY_NAME,
+            'value' => 'Target tenant',
+        ])->assertCreated();
+        $this->withToken($token)->getJson($platformUri.'?tenant_id='.$tenantId.'&event_name=configuration.entry.created')
+            ->assertOk()->assertJsonCount(2, 'data')->assertJsonPath('data.0.scope_type', 'platform');
+
+        $document = [
+            'schema_version' => 1,
+            'scope' => ConfigurationScope::GLOBAL,
+            'entries' => [['key' => ConfigurationKey::BRANDING_COMPANY_NAME, 'value' => 'Global configuration import']],
+        ];
+        $digest = $this->withToken($token)->postJson($platformConfig.'/import/preview', ['document' => $document])
+            ->assertOk()->json('data.confirmation_digest');
+        $import = ['document' => $document, 'confirmation_digest' => $digest, 'reason' => 'Verify configuration import audit'];
+        $failSummary = true;
+        AuditLog::creating(static function (AuditLog $log) use (&$failSummary): void {
+            if ($failSummary && $log->event_name === 'configuration.global_import_applied') {
+                throw new AuditWriteException('Test audit writer failure.');
+            }
+        });
+        $this->withToken($token)->postJson($platformConfig.'/import/apply', $import)->assertInternalServerError();
+        $this->withToken($token)->getJson($platformConfig.'/global/entries/'.ConfigurationKey::BRANDING_COMPANY_NAME)->assertNotFound();
+        $this->withToken($token)->getJson($platformUri.'?event_name=configuration.entry.created')
+            ->assertOk()->assertJsonCount(2, 'data');
+        $failSummary = false;
+        $this->withToken($token)->postJson($platformConfig.'/import/apply', $import)->assertOk()->assertJsonPath('data.created', 1);
+        $this->withToken($token)->getJson($platformUri.'?event_name=configuration.global_import_applied')
+            ->assertOk()->assertJsonCount(1, 'data');
+    }
 
     public function test_tenant_can_create_view_update_and_delete_tenant_configuration(): void
     {

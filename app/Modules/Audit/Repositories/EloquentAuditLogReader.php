@@ -13,20 +13,26 @@ declare(strict_types=1);
 namespace Modules\Audit\Repositories;
 
 use DateTimeImmutable;
-use DateTimeInterface;
 use DateTimeZone;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
+use JsonException;
 use Modules\Audit\Data\AuditCursorPage;
 use Modules\Audit\Data\AuditQueryData;
 use Modules\Audit\Data\AuditReadScope;
 use Modules\Audit\Models\AuditLog;
 use Modules\Core\DTOs\DataRecord;
-use Throwable;
 
 final class EloquentAuditLogReader implements AuditLogReaderInterface
 {
+    private const SUMMARY_COLUMNS = [
+        'id', 'event_uuid', 'scope_type', 'event_category', 'event_name', 'source_module',
+        'actor_type', 'actor_id', 'actor_name', 'subject_type', 'subject_id', 'subject_reference',
+        'tenant_id', 'tenant_name', 'organization_unit_id', 'organization_unit_name',
+        'tags', 'occurred_at', 'recorded_at',
+    ];
+
     public function __construct(private readonly AuditLog $model) {}
 
     public function findVisibleById(AuditReadScope $scope, int $id): ?DataRecord
@@ -55,27 +61,16 @@ final class EloquentAuditLogReader implements AuditLogReaderInterface
             });
         }
 
-        $models = $builder->limit($query->perPage + 1)->get();
+        $models = $builder->limit($query->perPage + 1)->get(self::SUMMARY_COLUMNS);
         $hasMore = $models->count() > $query->perPage;
         $models = $models->take($query->perPage)->values();
 
-        $items = $models
-            ->filter(static fn (mixed $model): bool => $model instanceof Model)
-            ->map(fn (Model $model): DataRecord => $this->toRecord($model))
-            ->values()
-            ->all();
+        $items = $models->map(fn (AuditLog $model): DataRecord => $this->toRecord($model))->all();
 
         $nextCursor = null;
-        if ($hasMore && $models->isNotEmpty()) {
-            /** @var Model $last */
-            $last = $models->last();
-            $occurredAt = $last->getAttribute('occurred_at');
-            $occurredAtUtc = $occurredAt instanceof DateTimeInterface
-                ? DateTimeImmutable::createFromInterface($occurredAt)->setTimezone(new DateTimeZone('UTC'))
-                : (new DateTimeImmutable((string) $occurredAt, new DateTimeZone('UTC')))->setTimezone(new DateTimeZone('UTC'));
-
+        if ($hasMore && ($last = $models->last()) instanceof AuditLog) {
             $nextCursor = $this->encodeCursor(
-                $occurredAtUtc,
+                $last->getAttribute('occurred_at'),
                 (int) $last->getKey(),
             );
         }
@@ -97,9 +92,13 @@ final class EloquentAuditLogReader implements AuditLogReaderInterface
             throw new InvalidArgumentException('Tenant audit scope requires a tenant identifier.');
         }
 
-        $query->where('tenant_id', $scope->tenantId);
+        $query->where('scope_type', 'tenant')->where('tenant_id', $scope->tenantId);
 
         if (! $scope->tenantWide) {
+            if ($scope->organizationUnitId === null) {
+                throw new InvalidArgumentException('Organization audit scope requires an organization-unit identifier.');
+            }
+
             $query->where('organization_unit_id', $scope->organizationUnitId);
         }
 
@@ -139,7 +138,7 @@ final class EloquentAuditLogReader implements AuditLogReaderInterface
     private function decodeCursor(string $cursor): array
     {
         $cursor = trim($cursor);
-        if ($cursor === '') {
+        if (preg_match('/^[A-Za-z0-9_-]+$/D', $cursor) !== 1) {
             throw new InvalidArgumentException('Invalid audit cursor.');
         }
 
@@ -156,7 +155,7 @@ final class EloquentAuditLogReader implements AuditLogReaderInterface
 
         try {
             $payload = json_decode($decoded, true, 4, JSON_THROW_ON_ERROR);
-        } catch (Throwable) {
+        } catch (JsonException) {
             throw new InvalidArgumentException('Invalid audit cursor.');
         }
 
@@ -165,22 +164,22 @@ final class EloquentAuditLogReader implements AuditLogReaderInterface
             || ! isset($payload['occurred_at'], $payload['id'])
             || ! is_string($payload['occurred_at'])
             || (! is_int($payload['id']) && (! is_string($payload['id']) || ! ctype_digit($payload['id'])))
+            || preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/D', $payload['occurred_at']) !== 1
         ) {
             throw new InvalidArgumentException('Invalid audit cursor.');
         }
 
-        $id = (int) $payload['id'];
-        if ($id <= 0) {
+        $id = filter_var(ltrim((string) $payload['id'], '0'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($id === false) {
             throw new InvalidArgumentException('Invalid audit cursor.');
         }
 
-        try {
-            $occurredAt = (new DateTimeImmutable($payload['occurred_at']))->setTimezone(new DateTimeZone('UTC'));
-        } catch (Throwable) {
+        $occurredAt = DateTimeImmutable::createFromFormat(DATE_ATOM, $payload['occurred_at']);
+        if ($occurredAt === false || DateTimeImmutable::getLastErrors() !== false) {
             throw new InvalidArgumentException('Invalid audit cursor.');
         }
 
-        return [$occurredAt, $id];
+        return [$occurredAt->setTimezone(new DateTimeZone('UTC')), $id];
     }
 
     private function encodeCursor(DateTimeImmutable $occurredAt, int $id): string

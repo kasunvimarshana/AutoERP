@@ -12,7 +12,6 @@ declare(strict_types=1);
 
 namespace Modules\Audit\Services;
 
-use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
@@ -24,10 +23,12 @@ use Modules\Audit\Data\PlatformAuditActorData;
 use Modules\Audit\Data\SystemAuditEventData;
 use Modules\Audit\Exceptions\AuditWriteException;
 use Modules\Audit\Repositories\AuditLogWriterInterface;
+use Modules\Core\Contracts\ClockInterface;
 use Modules\Core\Contracts\CurrentOrganizationUnitContextAccessorInterface;
 use Modules\Core\Contracts\CurrentTenantContextAccessorInterface;
 use Modules\Core\Contracts\CurrentUserContextAccessorInterface;
 use Modules\Core\Contracts\PlatformOperatorCheckerInterface;
+use Modules\Core\Contracts\TenantExecutionContextInterface;
 use Throwable;
 
 final class RecordAuditEvent implements AuditRecorderInterface
@@ -42,6 +43,8 @@ final class RecordAuditEvent implements AuditRecorderInterface
         private readonly CurrentOrganizationUnitContextAccessorInterface $currentOrganizationUnit,
         private readonly CurrentUserContextAccessorInterface $currentUser,
         private readonly PlatformOperatorCheckerInterface $platformOperators,
+        private readonly ClockInterface $clock,
+        private readonly TenantExecutionContextInterface $executionContext,
     ) {}
 
     public function record(AuditEventData $event): void
@@ -58,7 +61,7 @@ final class RecordAuditEvent implements AuditRecorderInterface
 
         $actor = $user->user();
         $token = $user->tokenPayload();
-        $tenantName = $this->nullableString($tenant->tenant()->get('name')) ?? 'Tenant #'.$tenant->tenantId();
+        $tenantName = $this->nullableString($tenant->tenant()->get('name'));
 
         $this->append($event, [
             'scope_type' => 'tenant',
@@ -136,28 +139,26 @@ final class RecordAuditEvent implements AuditRecorderInterface
     public function recordSystem(SystemAuditEventData $event): void
     {
         $this->validator->validateSystem($event);
-        $scope = $this->ownership->validateSystemScope($event->tenantId, $event->organizationUnitId);
 
-        $this->append($event->event, [
-            'scope_type' => 'tenant',
-            'tenant_id' => $event->tenantId,
-            'tenant_name' => $scope['tenant_name'],
-            'organization_unit_id' => $event->organizationUnitId,
-            'organization_unit_name' => $scope['organization_unit_name'],
-            'actor_type' => trim($event->actorType),
-            'actor_id' => trim($event->actorId),
-            'actor_name' => trim($event->actorName),
-            'actor_guard' => null,
-            'actor_provider' => null,
-            'application_id' => $this->nullableTrim($event->applicationId),
-            'impersonator_user_id' => null,
-            'request_id' => null,
-            'request_method' => null,
-            'route_name' => null,
-            'route_path' => null,
-            'ip_address' => null,
-            'user_agent' => null,
-        ]);
+        $this->executionContext->runForTenant($event->tenantId, function () use ($event): void {
+            $scope = $this->ownership->validateSystemScope($event->tenantId, $event->organizationUnitId);
+
+            $this->append($event->event, [
+                'scope_type' => 'tenant',
+                'tenant_id' => $event->tenantId,
+                'tenant_name' => $scope['tenant_name'],
+                'organization_unit_id' => $event->organizationUnitId,
+                'organization_unit_name' => $scope['organization_unit_name'],
+                'actor_type' => trim($event->actorType),
+                'actor_id' => trim($event->actorId),
+                'actor_name' => trim($event->actorName),
+                'actor_guard' => null,
+                'actor_provider' => null,
+                'application_id' => $this->nullableTrim($event->applicationId),
+                'impersonator_user_id' => null,
+                ...$this->requestContext->withoutRequest(),
+            ]);
+        });
     }
 
     /** @param array<string, mixed> $context */
@@ -168,8 +169,9 @@ final class RecordAuditEvent implements AuditRecorderInterface
         $tags = $this->sanitizer->sanitizeTags($event->tags);
         $this->sanitizer->assertPayloadSize($changes, $metadata, $tags);
 
-        $occurredAt = ($event->occurredAt ?? new DateTimeImmutable('now', new DateTimeZone('UTC')))
-            ->setTimezone(new DateTimeZone('UTC'));
+        $utc = new DateTimeZone('UTC');
+        $recordedAt = $this->clock->now()->setTimezone($utc);
+        $occurredAt = ($event->occurredAt ?? $recordedAt)->setTimezone($utc);
 
         $producerKey = $this->nullableTrim($event->producerKey);
         $tenantScope = is_numeric($context['tenant_id'] ?? null) ? (string) $context['tenant_id'] : 'platform';
@@ -194,7 +196,7 @@ final class RecordAuditEvent implements AuditRecorderInterface
             'metadata' => $metadata,
             'tags' => $tags === [] ? null : $tags,
             'occurred_at' => $occurredAt->format('Y-m-d H:i:s'),
-            'recorded_at' => (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d H:i:s'),
+            'recorded_at' => $recordedAt->format('Y-m-d H:i:s'),
         ];
 
         try {
@@ -218,7 +220,7 @@ final class RecordAuditEvent implements AuditRecorderInterface
             }
         }
 
-        return 'User '.$actor->getAuthIdentifier();
+        return 'User name unavailable';
     }
 
     private function nullableTrim(?string $value): ?string

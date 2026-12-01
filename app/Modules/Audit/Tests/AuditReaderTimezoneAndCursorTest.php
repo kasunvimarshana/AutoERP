@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Audit\Tests;
 
+use Illuminate\Http\Request;
 use InvalidArgumentException;
 use Modules\Audit\Data\AuditQueryData;
 use Modules\Audit\Data\AuditReadScope;
@@ -19,6 +20,7 @@ use Modules\Audit\Models\AuditLog;
 use Modules\Audit\Repositories\EloquentAuditLogReader;
 use Modules\Audit\Services\AuditOwnershipValidator;
 use Modules\Audit\Services\AuditQueryFactory;
+use Modules\Audit\Services\AuditRequestContextResolver;
 use Modules\Core\Contracts\OrganizationUnitDirectoryInterface;
 use Modules\Core\Contracts\TenantDirectoryInterface;
 use Modules\Core\Contracts\TimezoneResolverInterface;
@@ -26,6 +28,16 @@ use Tests\TestCase;
 
 final class AuditReaderTimezoneAndCursorTest extends TestCase
 {
+    public function test_cli_request_placeholder_does_not_create_http_evidence(): void
+    {
+        $this->app->instance('request', Request::create('/'));
+
+        $snapshot = app(AuditRequestContextResolver::class)->resolve();
+        self::assertNull($snapshot['request_id']);
+        self::assertNull($snapshot['request_method']);
+        self::assertNull($snapshot['route_path']);
+    }
+
     public function test_cursor_decoding_rejects_malformed_input_gracefully(): void
     {
         $reader = new EloquentAuditLogReader(new AuditLog);
@@ -67,7 +79,7 @@ final class AuditReaderTimezoneAndCursorTest extends TestCase
         }
 
         // Invalid IDs (negative, zero, float string)
-        foreach ([-1, 0, '1.5', 'not-a-number'] as $badId) {
+        foreach ([-1, 0, '1.5', 'not-a-number', (string) PHP_INT_MAX.'0'] as $badId) {
             $badCursor = rtrim(strtr(base64_encode(json_encode(['occurred_at' => '2026-11-28T12:00:00Z', 'id' => $badId])), '+/', '-_'), '=');
             try {
                 $reader->cursorPage($scope, new AuditQueryData(cursor: $badCursor));
@@ -76,6 +88,30 @@ final class AuditReaderTimezoneAndCursorTest extends TestCase
                 self::assertSame('Invalid audit cursor.', $e->getMessage());
             }
         }
+
+        foreach (['', 'now', '2026-02-30T00:00:00+00:00', '2026-01-01T25:00:00+00:00'] as $invalidDate) {
+            $cursor = rtrim(strtr(base64_encode(json_encode(['occurred_at' => $invalidDate, 'id' => 1])), '+/', '-_'), '=');
+            try {
+                $reader->cursorPage($scope, new AuditQueryData(cursor: $cursor));
+                self::fail('Expected an invalid audit cursor to be rejected.');
+            } catch (InvalidArgumentException $exception) {
+                self::assertSame('Invalid audit cursor.', $exception->getMessage());
+            }
+        }
+    }
+
+    public function test_date_boundaries_are_resolved_independently_across_civil_time_transitions(): void
+    {
+        $resolver = $this->createMock(TimezoneResolverInterface::class);
+        $resolver->method('resolve')->willReturnOnConsecutiveCalls('America/Sao_Paulo', 'Pacific/Apia');
+        $factory = new AuditQueryFactory($resolver);
+
+        $day = $factory->fromValidated(['from_date' => '2018-11-04', 'to_date' => '2018-11-04']);
+        self::assertSame('2018-11-04T03:00:00+00:00', $day->fromUtc?->format(DATE_ATOM));
+        self::assertSame('2018-11-05T02:00:00+00:00', $day->toUtcExclusive?->format(DATE_ATOM));
+
+        $skipped = $factory->fromValidated(['from_date' => '2011-12-30', 'to_date' => '2011-12-30']);
+        self::assertSame($skipped->fromUtc?->getTimestamp(), $skipped->toUtcExclusive?->getTimestamp());
     }
 
     public function test_query_factory_handles_invalid_timezone_gracefully(): void

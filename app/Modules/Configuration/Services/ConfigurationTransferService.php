@@ -143,7 +143,8 @@ final class ConfigurationTransferService
 
         /** @var list<array<string, mixed>> $previewEntries */
         $previewEntries = $preview['entries'];
-        $result = DB::transaction(function () use ($previewEntries): array {
+
+        return DB::transaction(function () use ($previewEntries, $reason): array {
             $created = 0;
             $updated = 0;
             $unchanged = 0;
@@ -178,26 +179,25 @@ final class ConfigurationTransferService
                 $unchanged++;
             }
 
-            return compact('created', 'updated', 'unchanged');
+            $result = compact('created', 'updated', 'unchanged');
+            $this->audit->recordPlatform(new AuditEventData(
+                eventName: 'configuration.global_import_applied',
+                eventCategory: AuditEventCategory::CONFIGURATION,
+                sourceModule: 'configuration',
+                subjectType: 'configuration_transfer',
+                subjectId: (string) $this->clock->now()->getTimestamp(),
+                subjectReference: 'Global configuration import',
+                changes: $result,
+                metadata: [
+                    'reason' => $reason,
+                    'schema_version' => self::SCHEMA_VERSION,
+                    'entry_count' => count($previewEntries),
+                ],
+                tags: ['configuration', 'platform', 'import'],
+            ));
+
+            return $result;
         }, 3);
-
-        $this->audit->recordPlatform(new AuditEventData(
-            eventName: 'configuration.global_import_applied',
-            eventCategory: AuditEventCategory::CONFIGURATION,
-            sourceModule: 'configuration',
-            subjectType: 'configuration_transfer',
-            subjectId: (string) $this->clock->now()->getTimestamp(),
-            subjectReference: 'Global configuration import',
-            changes: $result,
-            metadata: [
-                'reason' => $reason,
-                'schema_version' => self::SCHEMA_VERSION,
-                'entry_count' => count($previewEntries),
-            ],
-            tags: ['configuration', 'platform', 'import'],
-        ));
-
-        return $result;
     }
 
     private function assertCanView(): void

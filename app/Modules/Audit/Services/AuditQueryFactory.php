@@ -63,8 +63,9 @@ final class AuditQueryFactory
             return null;
         }
 
-        $date = DateTimeImmutable::createFromFormat('!Y-m-d', trim($value), $timezone);
-        if (! $date instanceof DateTimeImmutable) {
+        $utc = new DateTimeZone('UTC');
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d', trim($value), $utc);
+        if (! $date instanceof DateTimeImmutable || DateTimeImmutable::getLastErrors() !== false) {
             return null;
         }
 
@@ -72,7 +73,8 @@ final class AuditQueryFactory
             $date = $date->modify('+1 day');
         }
 
-        return $date->setTimezone(new DateTimeZone('UTC'));
+        // Resolve the boundary in the display timezone after the civil date arithmetic.
+        return (new DateTimeImmutable($date->format('Y-m-d'), $timezone))->setTimezone($utc);
     }
 
     private function nullableString(mixed $value): ?string

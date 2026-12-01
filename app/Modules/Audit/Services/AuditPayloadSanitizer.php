@@ -17,11 +17,11 @@ use Closure;
 use DateTimeInterface;
 use Illuminate\Contracts\Support\Arrayable;
 use InvalidArgumentException;
+use JsonException;
 use JsonSerializable;
 use Modules\Audit\Constants\AuditSanitizationCheck;
 use Modules\Audit\Contracts\AuditCheckConfigInterface;
 use Stringable;
-use Throwable;
 use UnitEnum;
 
 final class AuditPayloadSanitizer
@@ -50,6 +50,24 @@ final class AuditPayloadSanitizer
         $sanitized = $this->sanitizeValue($payload, 0, []);
 
         return $sanitized;
+    }
+
+    /** @param array<string, mixed>|null $payload @return array<string, mixed>|null */
+    public function redactStoredPayload(?array $payload): ?array
+    {
+        if ($payload === null || ! $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::RedactSensitiveKeys)) {
+            return $payload;
+        }
+
+        foreach ($payload as $key => $value) {
+            if (is_string($key) && $this->isSensitiveKey($key)) {
+                $payload[$key] = $this->config->redactedValue();
+            } elseif (is_array($value)) {
+                $payload[$key] = $this->redactStoredPayload($value);
+            }
+        }
+
+        return $payload;
     }
 
     /** @param list<string> $tags @return list<string> */
@@ -82,8 +100,7 @@ final class AuditPayloadSanitizer
             }
 
             if ($checkEncoding) {
-                $tag = str_replace("\0", '', $tag);
-                $tag = mb_convert_encoding($tag, 'UTF-8', 'UTF-8');
+                $tag = $this->sanitizeEncoding($tag);
             }
 
             $tag = trim($tag);
@@ -116,11 +133,15 @@ final class AuditPayloadSanitizer
             return;
         }
 
-        $encoded = json_encode([
-            'changes' => $changes,
-            'metadata' => $metadata,
-            'tags' => $tags,
-        ], JSON_THROW_ON_ERROR);
+        try {
+            $encoded = json_encode([
+                'changes' => $changes,
+                'metadata' => $metadata,
+                'tags' => $tags,
+            ], JSON_THROW_ON_ERROR);
+        } catch (JsonException $exception) {
+            throw new InvalidArgumentException('Audit payload could not be encoded as JSON.', previous: $exception);
+        }
 
         $maxBytes = $this->config->maxJsonBytes();
         if (strlen($encoded) > $maxBytes) {
@@ -153,9 +174,16 @@ final class AuditPayloadSanitizer
             }
 
             $checkRedact = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::RedactSensitiveKeys);
+            $checkEncoding = $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::SanitizeEncoding);
             $result = [];
 
             foreach ($value as $key => $item) {
+                if (is_string($key) && $checkEncoding) {
+                    $key = $this->sanitizeEncoding($key);
+                }
+                if (array_key_exists($key, $result)) {
+                    throw new InvalidArgumentException('Audit payload has duplicate keys after encoding normalization.');
+                }
                 if ($checkRedact && is_string($key) && $this->isSensitiveKey($key)) {
                     $result[$key] = $this->config->redactedValue();
 
@@ -170,8 +198,7 @@ final class AuditPayloadSanitizer
 
         if (is_string($value)) {
             if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::SanitizeEncoding)) {
-                $value = str_replace("\0", '', $value);
-                $value = mb_convert_encoding($value, 'UTF-8', 'UTF-8');
+                $value = $this->sanitizeEncoding($value);
             }
 
             if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::MaxStringLength)) {
@@ -179,6 +206,10 @@ final class AuditPayloadSanitizer
             }
 
             return $value;
+        }
+
+        if (is_float($value) && ! is_finite($value)) {
+            throw new InvalidArgumentException('Audit payload numbers must be finite.');
         }
 
         if (is_scalar($value) || $value === null) {
@@ -194,7 +225,7 @@ final class AuditPayloadSanitizer
         }
 
         if ($value instanceof BackedEnum) {
-            return $value->value;
+            return $this->sanitizeValue($value->value, $depth, $visited);
         }
 
         if ($value instanceof UnitEnum) {
@@ -230,28 +261,11 @@ final class AuditPayloadSanitizer
             }
 
             if ($value instanceof Stringable) {
-                $str = (string) $value;
-                if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::SanitizeEncoding)) {
-                    $str = str_replace("\0", '', $str);
-                    $str = mb_convert_encoding($str, 'UTF-8', 'UTF-8');
-                }
-                if ($this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::MaxStringLength)) {
-                    $this->assertStringLength($str);
-                }
-
-                return $str;
+                return $this->sanitizeValue((string) $value, $depth, $visited);
             }
 
             if (! $this->config->isSanitizationCheckEnabled(AuditSanitizationCheck::AllowedTypes)) {
-                try {
-                    return $this->sanitizeValue((array) $value, $depth + 1, $visited);
-                } catch (Throwable) {
-                    if (method_exists($value, '__toString')) {
-                        return (string) $value;
-                    }
-
-                    return '['.get_class($value).']';
-                }
+                return $this->sanitizeValue(get_object_vars($value), $depth + 1, $visited);
             }
         }
 
@@ -279,10 +293,16 @@ final class AuditPayloadSanitizer
 
     private function normalizeKey(string $key): string
     {
-        $key = preg_replace('/(?<!^)[A-Z]/', '_$0', trim($key)) ?? $key;
-        $key = strtolower(str_replace(['-', ' ', '.'], '_', $key));
+        $key = str_replace("\0", '', $key);
+        $key = preg_replace('/([A-Z]+)([A-Z][a-z])/', '$1_$2', $key) ?? $key;
+        $key = preg_replace('/([a-z0-9])([A-Z])/', '$1_$2', $key) ?? $key;
 
-        return trim(preg_replace('/_+/', '_', $key) ?? $key, '_');
+        return strtolower(trim(preg_replace('/[^a-zA-Z0-9]+/', '_', $key) ?? $key, '_'));
+    }
+
+    private function sanitizeEncoding(string $value): string
+    {
+        return mb_convert_encoding(str_replace("\0", '', $value), 'UTF-8', 'UTF-8');
     }
 
     private function assertStringLength(string $value): void

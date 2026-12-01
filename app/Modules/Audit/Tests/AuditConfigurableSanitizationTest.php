@@ -16,6 +16,7 @@ use DateTimeImmutable;
 use InvalidArgumentException;
 use JsonSerializable;
 use Modules\Audit\Constants\AuditSanitizationCheck;
+use Modules\Audit\Contracts\AuditCheckConfigInterface;
 use Modules\Audit\Services\AuditCheckConfig;
 use Modules\Audit\Services\AuditPayloadSanitizer;
 use Stringable;
@@ -49,6 +50,48 @@ final class SampleAuditStringable implements Stringable
 
 final class AuditConfigurableSanitizationTest extends TestCase
 {
+    public function test_payload_keys_are_normalized_safely_and_credential_variants_are_redacted(): void
+    {
+        $sanitizer = new AuditPayloadSanitizer;
+        $result = $sanitizer->sanitize([
+            'API_KEY' => 'api credential',
+            'clientAccessToken' => 'access credential',
+            'headers[AUTHORIZATION]' => 'bearer credential',
+            "pass\0word" => 'password',
+            "broken\xFF" => "value\0",
+            'session_timeout_minutes' => 35,
+        ]);
+
+        self::assertSame([
+            'API_KEY' => '[REDACTED]',
+            'clientAccessToken' => '[REDACTED]',
+            'headers[AUTHORIZATION]' => '[REDACTED]',
+            'password' => '[REDACTED]',
+            mb_convert_encoding("broken\xFF", 'UTF-8', 'UTF-8') => 'value',
+            'session_timeout_minutes' => 35,
+        ], $result);
+        $sanitizer->assertPayloadSize($result, null, []);
+    }
+
+    public function test_normalizing_payload_keys_does_not_silently_overwrite_evidence(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('duplicate keys after encoding normalization');
+
+        (new AuditPayloadSanitizer)->sanitize(["a\0b" => 'first', 'ab' => 'second']);
+    }
+
+    public function test_check_overrides_use_one_instance_and_are_cleared_with_the_scope(): void
+    {
+        $config = app(AuditCheckConfig::class);
+        self::assertSame($config, app(AuditCheckConfigInterface::class));
+        $config->setSanitizationCheck('redact_sensitive_keys', false);
+        self::assertSame(['password' => 'fixture'], app(AuditPayloadSanitizer::class)->sanitize(['password' => 'fixture']));
+
+        $this->app->forgetScopedInstances();
+        self::assertSame(['password' => '[REDACTED]'], app(AuditPayloadSanitizer::class)->sanitize(['password' => 'fixture']));
+    }
+
     public function test_redact_sensitive_keys_can_be_disabled_independently(): void
     {
         $payload = ['password' => 'supersecret', 'username' => 'alice'];

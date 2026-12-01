@@ -30,8 +30,9 @@ Route::prefix('api/v1/audit-logs')
         'auth:'.$protectedGuard,
         $currentUserMiddleware,
         $currentTenantMiddleware,
-        $currentOrganizationUnitMiddleware,
+        $currentOrganizationUnitMiddleware.':optional',
         'tenant.permission:'.AuditPermission::LOGS_VIEW,
+        'cache.headers:private;no_store',
     ])
     ->name('audit.logs.')
     ->group(function (): void {
@@ -51,6 +52,7 @@ Route::prefix('api/v1/platform/audit-logs')
         $currentUserMiddleware,
         $platformOperator,
         'platform.permission:'.PlatformPermission::AUDIT_VIEW,
+        'cache.headers:private;no_store',
     ])
     ->name('platform.audit.logs.')
     ->group(function (): void {

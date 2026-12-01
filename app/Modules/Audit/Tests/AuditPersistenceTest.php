@@ -14,9 +14,11 @@ namespace Modules\Audit\Tests;
 
 use DateTimeImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Request;
 use LogicException;
 use Modules\Audit\Data\AuditQueryData;
 use Modules\Audit\Data\AuditReadScope;
+use Modules\Audit\Http\Resources\AuditLogDetailResource;
 use Modules\Audit\Models\AuditLog;
 use Modules\Audit\Repositories\EloquentAuditLogReader;
 use Tests\TestCase;
@@ -81,11 +83,53 @@ final class AuditPersistenceTest extends TestCase
         $log->delete();
     }
 
+    public function test_summary_and_cursor_keep_utc_with_a_non_utc_application_timezone(): void
+    {
+        $timezone = date_default_timezone_get();
+        date_default_timezone_set('Asia/Colombo');
+
+        try {
+            $older = $this->auditLog(10, 100, 'older', '2026-06-22T09:00:00+00:00');
+            $newer = $this->auditLog(10, 100, 'newer', '2026-06-22T10:00:00+00:00');
+            $reader = new EloquentAuditLogReader(new AuditLog);
+            $scope = new AuditReadScope(10, 100, false);
+
+            $page = $reader->cursorPage($scope, new AuditQueryData(perPage: 1));
+            self::assertSame($newer->getKey(), $page->items[0]->get('id'));
+            self::assertSame('2026-06-22T10:00:00.000000Z', $page->items[0]->get('occurred_at'));
+            self::assertSame('2026-06-22T10:00:00.000000Z', $page->items[0]->get('recorded_at'));
+            self::assertNotNull($page->nextCursor);
+            self::assertFalse($page->items[0]->has('metadata'));
+
+            $next = $reader->cursorPage($scope, new AuditQueryData(perPage: 1, cursor: $page->nextCursor));
+            self::assertSame($older->getKey(), $next->items[0]->get('id'));
+            self::assertNull($next->nextCursor);
+        } finally {
+            date_default_timezone_set($timezone);
+        }
+    }
+
+    public function test_detail_redacts_legacy_payloads_without_mutating_append_only_evidence(): void
+    {
+        $log = $this->auditLog(10, 100, 'legacy', metadata: [
+            'nested' => ['API_KEY' => 'legacy fixture credential', 'note' => 'retained'],
+        ]);
+        $record = (new EloquentAuditLogReader(new AuditLog))->findVisibleById(
+            new AuditReadScope(10, 100, false),
+            (int) $log->getKey(),
+        );
+        $details = (new AuditLogDetailResource($record, true))->resolve(Request::create('/'));
+
+        self::assertSame(['API_KEY' => '[REDACTED]', 'note' => 'retained'], $details['metadata']['nested']);
+        self::assertSame('legacy fixture credential', $log->fresh()->metadata['nested']['API_KEY']);
+    }
+
     private function auditLog(
         int $tenantId,
         ?int $organizationUnitId,
         string $subjectId,
         string $occurredAt = '2026-06-22 09:00:00',
+        ?array $metadata = null,
     ): AuditLog {
         return AuditLog::query()->create([
             'event_uuid' => sprintf('00000000-0000-4000-8000-%012d', AuditLog::query()->count() + 1),
@@ -103,7 +147,7 @@ final class AuditPersistenceTest extends TestCase
             'subject_id' => $subjectId,
             'source_module' => 'audit',
             'changes' => null,
-            'metadata' => null,
+            'metadata' => $metadata,
             'tags' => ['test'],
             'occurred_at' => new DateTimeImmutable($occurredAt),
             'recorded_at' => new DateTimeImmutable($occurredAt),

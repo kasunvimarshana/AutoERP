@@ -32,8 +32,8 @@ final class AuditServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../Config/audit.php', 'audit');
 
-        $this->app->singleton(AuditCheckConfigInterface::class, AuditCheckConfig::class);
-        $this->app->singleton(AuditCheckConfig::class);
+        $this->app->scoped(AuditCheckConfig::class);
+        $this->app->alias(AuditCheckConfig::class, AuditCheckConfigInterface::class);
 
         $this->app->singleton(
             AuditLogWriterInterface::class,

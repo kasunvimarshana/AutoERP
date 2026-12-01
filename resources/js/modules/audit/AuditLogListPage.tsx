@@ -7,6 +7,7 @@
  */
 
 import { useMemo, useState, type FormEvent } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { DataTable, type DataColumn } from '@/shared/components/DataTable';
@@ -17,13 +18,19 @@ import { Select } from '@/shared/components/Select';
 import { useApi } from '@/shared/hooks/useApi';
 import { formatBusinessDateTimeWithSeconds } from '@/shared/utils/businessDate';
 import { auditApi } from './auditApi';
+import { auditFiltersToSearchParams, readAuditFilters, useTenantAuditScopeKey } from './auditNavigation';
 import { AUDIT_EVENT_CATEGORIES, type AuditListFilters, type AuditLogSummary } from './auditTypes';
 
-const emptyFilters: AuditListFilters = { per_page: 25 };
-
 export default function AuditLogListPage() {
-    const [draft, setDraft] = useState<AuditListFilters>(emptyFilters);
-    const [filters, setFilters] = useState<AuditListFilters>(emptyFilters);
+    const [searchParams, setSearchParams] = useSearchParams();
+    const scope = useTenantAuditScopeKey();
+    const search = searchParams.toString();
+    return <AuditLogList key={JSON.stringify([scope, search])} search={search} setFilters={setSearchParams} />;
+}
+
+function AuditLogList({ search, setFilters }: { search: string; setFilters: (params: URLSearchParams) => void }) {
+    const filters = useMemo(() => readAuditFilters(new URLSearchParams(search)), [search]);
+    const [draft, setDraft] = useState<AuditListFilters>(filters);
     const [cursorHistory, setCursorHistory] = useState<string[]>([]);
     const cursor = cursorHistory.at(-1);
     const request = useApi(
@@ -57,19 +64,19 @@ export default function AuditLogListPage() {
             header: '',
             className: 'text-right',
             mobile: false,
-            render: (row) => <LinkButton variant="secondary" className="min-h-8 px-3 py-1 text-xs" to={`/administration/audit-logs/${row.id}`}>View</LinkButton>,
+            render: (row) => <LinkButton variant="secondary" className="min-h-8 px-3 py-1 text-xs" to={{ pathname: `/administration/audit-logs/${row.id}`, search }}>View</LinkButton>,
         },
-    ], []);
+    ], [search]);
 
     const applyFilters = (event: FormEvent) => {
         event.preventDefault();
-        setFilters(cleanFilters(draft));
+        setFilters(auditFiltersToSearchParams(draft));
         setCursorHistory([]);
     };
 
     const resetFilters = () => {
-        setDraft(emptyFilters);
-        setFilters(emptyFilters);
+        setDraft({});
+        setFilters(new URLSearchParams());
         setCursorHistory([]);
     };
 
@@ -85,7 +92,7 @@ export default function AuditLogListPage() {
                     <Input label="Source module" value={draft.source_module ?? ''} onChange={(event) => setDraft({ ...draft, source_module: event.target.value })} placeholder="purchase" />
                     <Select label="Actor type" value={draft.actor_type ?? ''} options={actorOptions} placeholder="All actor types" onChange={(event) => setDraft({ ...draft, actor_type: event.target.value })} />
                     <Input label="Subject type" value={draft.subject_type ?? ''} onChange={(event) => setDraft({ ...draft, subject_type: event.target.value })} />
-                    <Select label="Rows" value={String(draft.per_page ?? 25)} options={pageSizeOptions} onChange={(event) => setDraft({ ...draft, per_page: Number(event.target.value) })} />
+                    <Select label="Rows" value={String(draft.per_page ?? '')} options={pageSizeOptions} placeholder="Default" onChange={(event) => setDraft({ ...draft, per_page: Number(event.target.value) || undefined })} />
                     <Input label="From date" type="date" value={draft.from_date ?? ''} onChange={(event) => setDraft({ ...draft, from_date: event.target.value })} />
                     <Input label="To date" type="date" value={draft.to_date ?? ''} onChange={(event) => setDraft({ ...draft, to_date: event.target.value })} />
                 </div>
@@ -94,13 +101,15 @@ export default function AuditLogListPage() {
                     <Button type="submit">Apply filters</Button>
                 </div>
             </form>
-            <ErrorAlert error={request.error} />
-            {request.loading ? <LoadingState label="Loading audit logs..." /> : (
+            <ErrorAlert error={request.error} title="Unable to load audit logs" inline />
+            {request.loading ? <LoadingState label="Loading audit logs..." /> : request.error ? (
+                <Button className="mt-3" variant="secondary" onClick={request.reload}>Retry</Button>
+            ) : (
                 <DataTable
                     rows={request.data?.data ?? []}
                     columns={columns}
                     rowKey={(row) => row.id}
-                    rowHref={(row) => `/administration/audit-logs/${row.id}`}
+                    rowHref={(row) => `/administration/audit-logs/${row.id}${search ? `?${search}` : ''}`}
                     emptyMessage="No audit events match the current filters."
                 />
             )}
@@ -110,10 +119,6 @@ export default function AuditLogListPage() {
             </div>
         </>
     );
-}
-
-function cleanFilters(filters: AuditListFilters): AuditListFilters {
-    return Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== '' && value !== null && value !== undefined)) as AuditListFilters;
 }
 
 function formatDateTime(value: string): string {

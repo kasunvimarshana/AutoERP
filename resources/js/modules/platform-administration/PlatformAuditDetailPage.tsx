@@ -6,43 +6,54 @@
  * Phone: +94713525253
  */
 
-import { LinkButton } from '@/shared/components/Button';
+import { Button, LinkButton } from '@/shared/components/Button';
+import { parseAuditId, platformAuditTenantLabel } from '@/modules/audit/auditNavigation';
+import type { AuditLogDetail } from '@/modules/audit/auditTypes';
+import { useOptionalAuth } from '@/modules/auth/AuthProvider';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Panel } from '@/shared/components/Panel';
 import { useApi } from '@/shared/hooks/useApi';
-import { Link, useParams } from 'react-router-dom';
+import { useLocation, useParams } from 'react-router-dom';
 import { platformAdministrationApi } from './platformAdministrationApi';
-import { parsePositiveInteger } from '@/shared/utils/routeParams';
 import { formatPlatformDateTime, humanizePlatformValue } from './platformAdministrationPresentation';
 
 export default function PlatformAuditDetailPage() {
     const { id: idParam } = useParams();
-    const id = parsePositiveInteger(idParam);
+    const { search } = useLocation();
+    const auth = useOptionalAuth();
+    return <PlatformAuditDetail key={JSON.stringify([auth?.user?.id, auth?.permissions, idParam])} id={parseAuditId(idParam)} search={search} />;
+}
+
+function PlatformAuditDetail({ id, search }: { id: number | null; search: string }) {
     const request = useApi((signal) => platformAdministrationApi.getAudit(id ?? 0, signal), [id], id !== null, true);
-
-    if (id === null) {
-        return <div className="py-20 text-center"><ContentHeader title="Invalid audit link" description="This link does not identify a valid audit event. No data request was sent." /><Link className="text-sm font-semibold text-blue-600 hover:text-blue-800 hover:underline" to="/administration/platform-audit">Return to platform audit</Link></div>;
-    }
-    if (request.loading) return <LoadingState label="Loading platform audit event..." />;
-    if (request.error) return <ErrorAlert error={request.error} title="Unable to load platform audit event" />;
-    if (!request.data) return null;
-
     const record = request.data;
     return (
         <>
             <ContentHeader
-                title={humanizePlatformValue(record.event_name)}
-                description="Read-only platform audit event. Audit records are evidence and cannot be edited from this screen."
-                actions={<LinkButton variant="secondary" to="/administration/platform-audit">Back to audit</LinkButton>}
+                title={id === null ? 'Invalid audit link' : record ? humanizePlatformValue(record.event_name) : 'Platform audit event'}
+                actions={<LinkButton variant="secondary" to={{ pathname: '/administration/platform-audit', search }}>Back to audit</LinkButton>}
             />
+            <ErrorAlert error={request.error} title="Unable to load platform audit event" inline />
+            {id === null ? <p>Open an event from the platform audit list.</p> : null}
+            {request.loading ? <LoadingState label="Loading platform audit event..." /> : null}
+            {request.error ? <Button className="mt-3" variant="secondary" onClick={request.reload}>Retry</Button> : null}
+            {record && !request.loading && !request.error ? <PlatformAuditEvidence record={record} /> : null}
+        </>
+    );
+}
+
+function PlatformAuditEvidence({ record }: { record: AuditLogDetail }) {
+    return (
             <div className="space-y-5">
                 <Panel title="Event summary">
                     <dl className="grid gap-4 text-sm md:grid-cols-2 xl:grid-cols-4">
+                        <Detail label="Event UUID" value={record.event_uuid} />
                         <Detail label="Category" value={humanizePlatformValue(record.event_category)} />
                         <Detail label="Source module" value={humanizePlatformValue(record.source_module)} />
-                        <Detail label="Tenant scope" value={record.tenant.name ?? 'Platform control plane'} />
+                        <Detail label="Event scope" value={humanizePlatformValue(record.scope_type)} />
+                        <Detail label="Tenant scope" value={platformAuditTenantLabel(record)} />
                         <Detail label="Organization unit" value={record.organization_unit.name ?? 'Not applicable'} />
                         <Detail label="Actor" value={record.actor.name ?? humanizePlatformValue(record.actor.type)} />
                         <Detail label="Subject" value={record.subject.reference ?? humanizePlatformValue(record.subject.type)} />
@@ -62,6 +73,7 @@ export default function PlatformAuditDetailPage() {
 
                 {record.sensitive_details_visible ? (
                     <>
+                        {record.producer_key ? <Panel title="Producer"><dl><Detail label="Producer key" value={record.producer_key} /></dl></Panel> : null}
                         <Panel title="Recorded changes">
                             <StructuredObject value={record.changes} empty="No structured changes were recorded." />
                         </Panel>
@@ -71,11 +83,14 @@ export default function PlatformAuditDetailPage() {
                         {record.request ? (
                             <Panel title="Request context">
                                 <dl className="grid gap-4 text-sm md:grid-cols-2 xl:grid-cols-3">
+                                    <Detail label="Request ID" value={record.request.id ?? 'Not captured'} />
                                     <Detail label="HTTP method" value={record.request.method ?? 'Not captured'} />
-                                    <Detail label="Route" value={record.request.route_name ?? record.request.route_path ?? 'Not captured'} />
+                                    <Detail label="Route name" value={record.request.route_name ?? 'Not captured'} />
+                                    <Detail label="Route path" value={record.request.route_path ?? 'Not captured'} />
                                     <Detail label="IP address" value={record.request.ip_address ?? 'Not captured'} />
                                     <Detail label="Authentication guard" value={record.request.actor_guard ?? 'Not captured'} />
                                     <Detail label="Authentication provider" value={record.request.actor_provider ?? 'Not captured'} />
+                                    <Detail label="Application" value={record.request.application_id ?? 'Not captured'} />
                                     <Detail label="User agent" value={record.request.user_agent ?? 'Not captured'} />
                                 </dl>
                             </Panel>
@@ -87,7 +102,6 @@ export default function PlatformAuditDetailPage() {
                     </div>
                 )}
             </div>
-        </>
     );
 }
 

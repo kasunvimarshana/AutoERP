@@ -52,9 +52,10 @@ final class PlatformAuditLogController extends Controller
         ]);
     }
 
-    public function show(ViewPlatformAuditLogRequest $request, int $id): AuditLogDetailResource
+    public function show(ViewPlatformAuditLogRequest $request, string $id): AuditLogDetailResource
     {
-        $record = $this->get->execute($id);
+        $key = filter_var(ltrim($id, '0'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $record = $key === false ? null : $this->get->execute($key);
         if ($record === null) {
             throw (new ModelNotFoundException)->setModel(AuditLog::class, [$id]);
         }

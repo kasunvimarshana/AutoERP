@@ -7,6 +7,7 @@
  */
 
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TestRouter } from '@/test/TestRouter';
 import PlatformAuditPage from './PlatformAuditPage';
@@ -54,11 +55,31 @@ describe('PlatformAuditPage', () => {
             tenant_id: 7,
             subject_type: 'tenant_domain',
             subject_id: '44',
-            per_page: 25,
         }), expect.any(AbortSignal)));
 
         expect(await screen.findByText(/scoped to the related tenant domain/i)).toBeInTheDocument();
         expect(await screen.findByDisplayValue('Acme Mobility · ACME')).toBeInTheDocument();
         expect(screen.queryByText(/^44$/)).not.toBeInTheDocument();
+    });
+
+    it('keeps the tenant filter when the tenant snapshot lookup is unavailable', async () => {
+        const user = userEvent.setup();
+        apiMocks.getPlatformTenantTarget.mockRejectedValue(new Error('Tenant no longer available'));
+
+        render(
+            <TestRouter initialEntries={['/administration/platform-audit?tenant_id=7&subject_type=tenant_domain&subject_id=44']}>
+                <PlatformAuditPage />
+            </TestRouter>,
+        );
+
+        expect(await screen.findByDisplayValue('Tenant name unavailable')).toBeInTheDocument();
+        await user.type(screen.getByLabelText('Event name'), 'tenant.domain.deleted');
+        await user.click(screen.getByRole('button', { name: 'Apply filters' }));
+
+        await waitFor(() => expect(apiMocks.listAudit).toHaveBeenLastCalledWith(expect.objectContaining({
+            tenant_id: 7,
+            event_name: 'tenant.domain.deleted',
+            subject_id: '44',
+        }), expect.any(AbortSignal)));
     });
 });

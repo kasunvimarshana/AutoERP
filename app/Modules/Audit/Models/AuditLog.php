@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Audit\Models;
 
+use Illuminate\Support\Facades\Date;
 use LogicException;
 use Modules\Core\Models\CoreModel;
 
@@ -77,5 +78,15 @@ final class AuditLog extends CoreModel
             'occurred_at' => 'immutable_datetime',
             'recorded_at' => 'immutable_datetime',
         ];
+    }
+
+    protected function asDateTime($value)
+    {
+        // Audit timestamps are stored as UTC wall-clock values without an offset.
+        if (is_string($value) && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D', $value) === 1) {
+            return Date::createFromFormat('!'.$this->getDateFormat(), $value, 'UTC');
+        }
+
+        return parent::asDateTime($value)->utc();
     }
 }
