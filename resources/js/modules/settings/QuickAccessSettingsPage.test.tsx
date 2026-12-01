@@ -6,11 +6,12 @@
  * Phone: +94713525253
  */
 
-import { beforeEach, describe, expect, it } from 'vitest';
-import { render, screen, within, fireEvent } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, within, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { TestRouter } from '@/test/TestRouter';
 import QuickAccessSettingsPage from './QuickAccessSettingsPage';
+import * as quickAccessApi from './quickAccessApi';
 import {
     DEFAULT_QUICK_ACCESS_ITEMS,
     QUICK_ACCESS_STORAGE_KEY,
@@ -21,6 +22,7 @@ describe('QuickAccessSettingsPage', () => {
     beforeEach(() => {
         window.localStorage.clear();
     });
+    afterEach(() => vi.restoreAllMocks());
 
     it('renders the page header, summary banner, table with default items, and live preview', () => {
         render(
@@ -106,6 +108,8 @@ describe('QuickAccessSettingsPage', () => {
     });
 
     it('adds a new shortcut via modal with form validation and persistence', async () => {
+        const fetchSettings = vi.spyOn(quickAccessApi, 'fetchQuickAccessSettings');
+        const saveSettings = vi.spyOn(quickAccessApi, 'saveQuickAccessSettings');
         const user = userEvent.setup();
         render(
             <TestRouter>
@@ -132,7 +136,7 @@ describe('QuickAccessSettingsPage', () => {
         await user.click(within(modal).getByRole('button', { name: 'Save Shortcut' }));
 
         // Modal should close and item should be in table
-        expect(screen.queryByRole('dialog', { name: 'Add Quick Access Shortcut' })).not.toBeInTheDocument();
+        await waitFor(() => expect(modal).not.toBeInTheDocument());
         const table = screen.getByRole('table');
         expect(within(table).getByText('Customer Directory')).toBeInTheDocument();
         expect(within(table).getByText('/customers')).toBeInTheDocument();
@@ -140,6 +144,8 @@ describe('QuickAccessSettingsPage', () => {
 
         const stored = getStoredQuickAccessItems();
         expect(stored.some((i) => i.label === 'Customer Directory' && i.to === '/customers')).toBe(true);
+        expect(fetchSettings).not.toHaveBeenCalled();
+        expect(saveSettings).not.toHaveBeenCalled();
     });
 
     it('edits an existing shortcut and updates localStorage', async () => {
@@ -161,7 +167,7 @@ describe('QuickAccessSettingsPage', () => {
 
         await user.click(within(dialog).getByRole('button', { name: 'Save Changes' }));
 
-        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
         const table = screen.getByRole('table');
         expect(within(table).getByText('New Direct Sale')).toBeInTheDocument();
 

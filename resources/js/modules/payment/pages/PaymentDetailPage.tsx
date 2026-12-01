@@ -6,6 +6,7 @@
  * Phone: +94713525253
  */
 
+import { exportDocument } from '@/shared/utils/reportExport';
 import { useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
@@ -244,9 +245,9 @@ export default function PaymentDetailPage() {
                 {canVoid && <Button variant="danger" loading={busy} onClick={() => void runPaymentAction('void')}>Void</Button>}
                 {canDeleteDraft && <Button variant="danger" loading={busy} onClick={() => setDeleteConfirmOpen(true)}>Delete draft</Button>}
                 {canPrintCheque && <LinkButton to={`/payments/${id}/lines/${chequeLine.id}/cheque-print`}>Print cheque</LinkButton>}
-                <Button variant="secondary" onClick={() => window.open(getPaymentReceiptUrl(id, 'print'), '_blank')}>Print receipt</Button>
-                <Button variant="secondary" onClick={() => window.open(getPaymentReceiptUrl(id, 'html'), '_blank')}>View receipt</Button>
-                <Button variant="secondary" onClick={() => window.open(getPaymentReceiptUrl(id, 'pdf'), '_blank')}>PDF receipt</Button>
+                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'print'), 'print')}>Print receipt</Button>
+                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'html'), 'html')}>View receipt</Button>
+                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'pdf'), 'pdf')}>PDF receipt</Button>
             </div>}
         />
         <Panel className="p-0">

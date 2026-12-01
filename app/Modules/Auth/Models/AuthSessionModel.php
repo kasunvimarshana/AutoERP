@@ -12,11 +12,22 @@ declare(strict_types=1);
 
 namespace Modules\Auth\Models;
 
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Modules\Core\Models\TenantOwnedModel;
 
 final class AuthSessionModel extends TenantOwnedModel
 {
     protected $table = 'auth_sessions';
+
+    public function accessTokens(): HasMany
+    {
+        return $this->hasMany(AuthAccessTokenModel::class, 'session_id');
+    }
+
+    public function authorizationCodes(): HasMany
+    {
+        return $this->hasMany(AuthAuthorizationCodeModel::class, 'session_id');
+    }
 
     protected $fillable = [
         'public_id', 'tenant_id', 'organization_unit_id', 'provider_id', 'identity_id',

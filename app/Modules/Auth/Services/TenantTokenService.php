@@ -112,7 +112,7 @@ final readonly class TenantTokenService
 
         return $this->runForTenant($locator['tenant_id'], function () use ($locator, $parsed): array {
             try {
-                return $this->database->transaction(function () use ($locator, $parsed): array {
+                $result = $this->database->transaction(function () use ($locator, $parsed): array|AuthFailure {
                     $refresh = AuthRefreshTokenModel::query()
                         ->whereKey($locator['id'])
                         ->where('tenant_id', $locator['tenant_id'])
@@ -144,7 +144,8 @@ final readonly class TenantTokenService
 
                     if ($this->values->isExpired($refresh->getAttribute('expires_at'))) {
                         $this->expireTenantRefresh($refresh);
-                        throw new AuthFailure(AuthErrorCode::TOKEN_EXPIRED, 'The refresh session has expired.', 401);
+
+                        return new AuthFailure(AuthErrorCode::TOKEN_EXPIRED, 'The refresh session has expired.', 401);
                     }
 
                     $session = AuthSessionModel::query()
@@ -163,7 +164,8 @@ final readonly class TenantTokenService
                     $userId = (int) $session->getAttribute('user_id');
                     if ($this->tenantUsers->findActiveTenantById($tenantId, $userId) === null) {
                         $this->revokeTenantSessionLocked($session, 'tenant_user_inactive');
-                        throw $this->invalidToken();
+
+                        return $this->invalidToken();
                     }
 
                     $access = AuthAccessTokenModel::query()
@@ -184,6 +186,13 @@ final readonly class TenantTokenService
                         GrantType::REFRESH_TOKEN,
                     );
 
+                    if ($isWithinGrace) {
+                        $replacement = $this->restoreTenantReplacement($refresh, $parsed['digest']);
+                        if ($replacement !== null) {
+                            return $replacement;
+                        }
+                    }
+
                     if ($status === TokenStatus::ACTIVE->value) {
                         $now = $this->clock->now();
                         $refresh->forceFill([
@@ -201,8 +210,14 @@ final readonly class TenantTokenService
                         GrantType::REFRESH_TOKEN,
                         (string) $refresh->getAttribute('family_id'),
                         (int) $refresh->getKey(),
+                        $parsed['digest'],
                     );
                 }, 3);
+                if ($result instanceof AuthFailure) {
+                    throw $result;
+                }
+
+                return $result;
             } catch (AuthFamilyCompromiseRequested $compromise) {
                 $this->compromiseTenantFamily($compromise->refreshToken, $compromise->reason);
                 throw new AuthFailure(
@@ -226,6 +241,25 @@ final readonly class TenantTokenService
                     ->first();
 
                 if ($session instanceof AuthSessionModel) {
+                    $this->revokeTenantSessionLocked($session, $reason);
+                }
+            }, 3);
+        });
+    }
+
+    public function revokeUserSessions(int $tenantId, int $userId, string $reason, ?int $organizationUnitId = null): void
+    {
+        $this->runForTenant($tenantId, function () use ($tenantId, $userId, $reason, $organizationUnitId): void {
+            $this->database->transaction(function () use ($tenantId, $userId, $reason, $organizationUnitId): void {
+                $sessions = AuthSessionModel::query()
+                    ->where('tenant_id', $tenantId)
+                    ->where('user_id', $userId)
+                    ->where('status', SessionStatus::ACTIVE->value)
+                    ->when($organizationUnitId !== null, fn ($query) => $query->where('organization_unit_id', $organizationUnitId))
+                    ->lockForUpdate()
+                    ->lazyById();
+
+                foreach ($sessions as $session) {
                     $this->revokeTenantSessionLocked($session, $reason);
                 }
             }, 3);
@@ -314,6 +348,7 @@ final readonly class TenantTokenService
         GrantType $grantType,
         string $familyId,
         ?int $parentRefreshTokenId,
+        ?string $parentDigest = null,
     ): array {
         $now = $this->clock->now();
         $accessExpiresAt = $now->modify('+'.$this->config->accessTokenTtlSeconds.' seconds');
@@ -327,7 +362,9 @@ final readonly class TenantTokenService
             $refreshExpiresAt = new \DateTimeImmutable($sessionExpiresAt->format(DATE_ATOM));
         }
 
-        $accessSecret = $this->codec->issue(AuthTokenKeyPrefix::TENANT_ACCESS);
+        $accessSecret = $parentDigest === null
+            ? $this->codec->issue(AuthTokenKeyPrefix::TENANT_ACCESS)
+            : $this->codec->issueReplacement(AuthTokenKeyPrefix::TENANT_ACCESS, $parentDigest);
         $access = AuthAccessTokenModel::query()->create([
             'tenant_id' => (int) $session->getAttribute('tenant_id'),
             'session_id' => (int) $session->getKey(),
@@ -343,7 +380,9 @@ final readonly class TenantTokenService
             'row_version' => 1,
         ]);
 
-        $refreshSecret = $this->codec->issue(AuthTokenKeyPrefix::TENANT_REFRESH);
+        $refreshSecret = $parentDigest === null
+            ? $this->codec->issue(AuthTokenKeyPrefix::TENANT_REFRESH)
+            : $this->codec->issueReplacement(AuthTokenKeyPrefix::TENANT_REFRESH, $parentDigest);
         AuthRefreshTokenModel::query()->create([
             'tenant_id' => (int) $session->getAttribute('tenant_id'),
             'access_token_id' => (int) $access->getKey(),
@@ -367,6 +406,42 @@ final readonly class TenantTokenService
             'refresh_token' => $refreshSecret['plain'],
             'refresh_token_expires_at' => $refreshExpiresAt->format(DATE_ATOM),
             'scopes' => $scopes,
+        ];
+    }
+
+    private function restoreTenantReplacement(AuthRefreshTokenModel $parent, string $parentDigest): ?array
+    {
+        $refreshSecret = $this->codec->issueReplacement(AuthTokenKeyPrefix::TENANT_REFRESH, $parentDigest);
+        $refresh = AuthRefreshTokenModel::query()
+            ->where('parent_refresh_token_id', $parent->getKey())
+            ->where('family_id', $parent->getAttribute('family_id'))
+            ->where('refresh_key', $refreshSecret['key'])
+            ->first();
+        if ($refresh === null) {
+            // A request started before the deployment may have rotated with a random child.
+            return null;
+        }
+
+        $accessSecret = $this->codec->issueReplacement(AuthTokenKeyPrefix::TENANT_ACCESS, $parentDigest);
+        $access = AuthAccessTokenModel::query()->whereKey($refresh->getAttribute('access_token_id'))
+            ->where('token_key', $accessSecret['key'])
+            ->first();
+
+        if ($refresh->getAttribute('status') !== TokenStatus::ACTIVE->value
+            || $this->values->isExpired($refresh->getAttribute('expires_at'))
+            || $access === null
+            || $access->getAttribute('status') !== TokenStatus::ACTIVE->value
+            || $this->values->isExpired($access->getAttribute('expires_at'))) {
+            throw new AuthFailure(AuthErrorCode::REFRESH_SUPERSEDED, 'This refresh has already been superseded.', 409);
+        }
+
+        return [
+            'token_type' => 'Bearer',
+            'access_token' => $accessSecret['plain'],
+            'access_token_expires_at' => $this->values->atom($access->getAttribute('expires_at')),
+            'refresh_token' => $refreshSecret['plain'],
+            'refresh_token_expires_at' => $this->values->atom($refresh->getAttribute('expires_at')),
+            'scopes' => $this->normalizeTenantScopes($access->getAttribute('scopes')),
         ];
     }
 

@@ -179,6 +179,14 @@ final class AuthenticatedRentalJourneyTest extends TestCase
             $payment = $this->postJson($path.'/'.$action, ['expected_version' => $payment['row_version']])->assertOk()->json('data');
         }
         $this->assertSame('posted', $payment['posting_status']);
+        $authenticatedHeaders = $this->defaultHeaders;
+        $receipt = $path.'/receipt/export/print';
+        $this->withoutHeader('Authorization')->get($receipt)
+            ->assertUnauthorized()
+            ->assertJsonPath('error.code', 'AUTHENTICATION_FAILED');
+        $this->withHeaders($authenticatedHeaders)->get($receipt)
+            ->assertOk()
+            ->assertSee($payment['payment_number']);
         $this->assertDatabaseCount('finance_journal_entries', 1);
         $invoice = $this->postJson(self::ROOT.'/customer/agreements/'.$agreement['id'].'/base-charges', [
             'policy' => BaseRentPolicy::ActualCalendarDays->value, 'expected_version' => $agreement['row_version'],

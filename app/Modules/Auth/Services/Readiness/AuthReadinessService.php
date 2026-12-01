@@ -13,6 +13,8 @@ declare(strict_types=1);
 namespace Modules\Auth\Services\Readiness;
 
 use App\Support\ApplicationKeyConfiguration;
+use Illuminate\Auth\RequestGuard;
+use Illuminate\Contracts\Auth\Factory as AuthFactory;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Database\DatabaseManager;
@@ -20,9 +22,12 @@ use Illuminate\Support\Facades\Schema;
 use Modules\Auth\Services\AccessTokenRouter;
 use Modules\Auth\Services\PlatformAuthenticationService;
 use Modules\Auth\Services\PlatformAuthProfileBuilder;
+use Modules\Auth\Services\PlatformRefreshTokenCookie;
+use Modules\Auth\Services\RefreshTokenCookie;
 use Modules\Auth\Services\Security\OpaqueTokenCodec;
 use Modules\Auth\Services\TenantAuthenticationService;
 use Modules\Auth\Services\TenantAuthProfileBuilder;
+use Modules\Auth\Services\TenantRefreshTokenCookie;
 use Modules\Core\Contracts\PlatformPermissionCheckerInterface;
 use Modules\Core\Contracts\PlatformPermissionDirectoryInterface;
 use Modules\User\Contracts\PlatformOperatorAuthenticationDirectoryInterface;
@@ -49,6 +54,10 @@ final readonly class AuthReadinessService
         $checks[] = $this->check('database_connection', fn (): string => $this->databaseReady());
         $checks[] = $this->check('required_schema', fn (): string => $this->schemaReady());
         $checks[] = $this->check('cache_store', fn (): string => $this->cacheReady());
+        $checks[] = $this->check('tenant_api_guard', fn (): string => $this->bearerGuardReady('protected_route_guard', 'token_guard_driver'));
+        $checks[] = $this->check('platform_api_guard', fn (): string => $this->bearerGuardReady('platform_protected_route_guard', 'platform_token_guard_driver'));
+        $checks[] = $this->check('tenant_refresh_cookie', fn (): string => $this->refreshCookieReady(TenantRefreshTokenCookie::class, 'api.v1.auth'));
+        $checks[] = $this->check('platform_refresh_cookie', fn (): string => $this->refreshCookieReady(PlatformRefreshTokenCookie::class, 'api.v1.platform.auth'));
         $checks[] = $this->check('platform_permission_binding', fn (): string => $this->resolveBinding(PlatformPermissionCheckerInterface::class));
         $checks[] = $this->check('platform_permission_directory_binding', fn (): string => $this->resolveBinding(PlatformPermissionDirectoryInterface::class));
         $checks[] = $this->check('tenant_directory_binding', fn (): string => $this->resolveBinding(TenantUserAuthenticationDirectoryInterface::class));
@@ -192,6 +201,30 @@ final readonly class AuthReadinessService
         $resolved = $this->container->make($abstract);
 
         return sprintf('%s resolves to %s.', $abstract, $resolved::class);
+    }
+
+    private function bearerGuardReady(string $guardKey, string $driverKey): string
+    {
+        $guard = (string) config('module-auth.'.$guardKey);
+        $driver = config('module-auth.'.$driverKey);
+        if ($driver === null || $driver === '' || config('auth.guards.'.$guard.'.driver') !== $driver
+            || config('module-auth.token_guard_driver') === config('module-auth.platform_token_guard_driver')
+            || ! $this->container->make(AuthFactory::class)->guard($guard) instanceof RequestGuard) {
+            throw new \RuntimeException('The configured API guard must use its own registered bearer-token driver.');
+        }
+
+        return sprintf('%s uses the %s bearer-token driver.', $guard, $driver);
+    }
+
+    /** @param class-string<RefreshTokenCookie> $cookieClass */
+    private function refreshCookieReady(string $cookieClass, string $routePrefix): string
+    {
+        $cookie = $this->container->make($cookieClass);
+        foreach (['login', 'refresh', 'logout'] as $action) {
+            $cookie->assertUsableAt(route($routePrefix.'.'.$action, absolute: false));
+        }
+
+        return 'Cookie settings match the authentication endpoints.';
     }
 
     /** @return array{name:string,ready:bool,message:string} */

@@ -12,6 +12,8 @@ import {
     AUTH_SESSION_MARKER_KEY,
     clearStoredAuthSession,
     commitAuthSession,
+    getStoredApiContext,
+    updateRefreshedSession,
 } from '@/shared/api/authSessionStorage';
 import { authApi } from './authApi';
 import { AuthProvider, useAuth } from './AuthProvider';
@@ -43,23 +45,26 @@ describe('AuthProvider session marker handling', () => {
         vi.mocked(authApi.me).mockReset();
     });
 
-    it('restores the current user without rotating the cross-tab session marker', async () => {
-        vi.mocked(authApi.me).mockResolvedValue({
-            user: {
-                id: 1,
-                name: 'Platform Administrator',
-                email: 'admin@example.com',
-                is_platform_operator: true,
-            },
-            tenant: null,
-            organization_unit: null,
-            roles: ['Platform Operator'],
-            permissions: ['platform.tenants.view'],
-            enabled_modules: null,
-            is_platform_operator: true,
-        });
+    it('preserves the marker and the newer access token when the profile request triggers refresh', async () => {
         commitAuthSession({ accessToken: 'platform-token', tenantId: null, authMode: 'platform' });
-        const marker = window.localStorage.getItem(AUTH_SESSION_MARKER_KEY);
+        const marker = getStoredApiContext().sessionMarker!;
+        vi.mocked(authApi.me).mockImplementation(async () => {
+            updateRefreshedSession('refreshed-platform-token', marker);
+            return {
+                user: {
+                    id: 1,
+                    name: 'Platform Administrator',
+                    email: 'admin@example.com',
+                    is_platform_operator: true,
+                },
+                tenant: null,
+                organization_unit: null,
+                roles: ['Platform Operator'],
+                permissions: ['platform.tenants.view'],
+                enabled_modules: null,
+                is_platform_operator: true,
+            };
+        });
 
         render(
             <AuthProvider>
@@ -71,5 +76,6 @@ describe('AuthProvider session marker handling', () => {
 
         expect(authApi.me).toHaveBeenCalledOnce();
         expect(window.localStorage.getItem(AUTH_SESSION_MARKER_KEY)).toBe(marker);
+        expect(getStoredApiContext().accessToken).toBe('refreshed-platform-token');
     });
 });

@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import { NavigationIcon } from '@/app/navigation/NavigationIcon';
 import type { NavigationIconName, NavigationSection } from '@/app/navigation/navigationTypes';
 import { tenantWorkspaceNavigationSections } from '@/app/navigation/tenantWorkspaceNavigation';
@@ -71,8 +71,7 @@ export default function QuickAccessSettingsPage() {
     const [selectedPreset, setSelectedPreset] = useState<string>('');
     const [formData, setFormData] = useState<ItemFormState>(EMPTY_FORM);
     const [formErrors, setFormErrors] = useState<Partial<Record<keyof ItemFormState, string>>>({});
-    const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
-    const [feedbackType, setFeedbackType] = useState<'success' | 'error'>('success');
+    const [feedback, setFeedback] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
     const { confirm, confirmDialog } = useConfirmDialog();
 
     // Drag-and-drop state
@@ -107,13 +106,16 @@ export default function QuickAccessSettingsPage() {
     const hiddenCount = items.filter((item) => !item.enabled).length;
     const restrictedCount = items.filter((item) => item.enabled && !isItemAccessible(item)).length;
 
-    const showFeedback = (message: string, type: 'success' | 'error' = 'success') => {
-        setFeedbackMessage(message);
-        setFeedbackType(type);
-        setTimeout(() => setFeedbackMessage(null), 5000);
-    };
+    useEffect(() => {
+        if (!feedback) return;
+        const timer = window.setTimeout(() => setFeedback(null), 5000);
+        return () => window.clearTimeout(timer);
+    }, [feedback]);
+
+    const showFeedback = (message: string, type: 'success' | 'error' = 'success') => setFeedback({ message, type });
 
     const handleOpenAdd = () => {
+        setFeedback(null);
         setEditingId(null);
         setSelectedPreset('');
         setFormData({
@@ -129,6 +131,7 @@ export default function QuickAccessSettingsPage() {
     };
 
     const handleOpenEdit = (item: QuickAccessItemConfig) => {
+        setFeedback(null);
         setEditingId(item.id);
         setSelectedPreset('');
         setFormData({
@@ -161,8 +164,8 @@ export default function QuickAccessSettingsPage() {
     const handleToggleEnabled = async (itemId: string) => {
         const next = items.map((item) => (item.id === itemId ? { ...item, enabled: !item.enabled } : item));
         const res = await updateItems(next);
-        if (res.conflict) {
-            showFeedback(res.message || 'Conflict detected; refreshed with latest settings.', 'error');
+        if (!res.success) {
+            showFeedback(res.message || 'Failed to save settings.', 'error');
         } else {
             showFeedback('Updated menu visibility.');
         }
@@ -178,8 +181,8 @@ export default function QuickAccessSettingsPage() {
         next[targetIndex] = temp;
 
         const res = await updateItems(next);
-        if (res.conflict) {
-            showFeedback(res.message || 'Conflict detected; refreshed with latest settings.', 'error');
+        if (!res.success) {
+            showFeedback(res.message || 'Failed to save settings.', 'error');
         } else {
             showFeedback('Reordered quick access shortcuts.');
         }
@@ -216,8 +219,8 @@ export default function QuickAccessSettingsPage() {
         setDragOverIndex(null);
 
         const res = await updateItems(next);
-        if (res.conflict) {
-            showFeedback(res.message || 'Conflict detected; refreshed with latest settings.', 'error');
+        if (!res.success) {
+            showFeedback(res.message || 'Failed to save settings.', 'error');
         } else {
             showFeedback('Reordered quick access shortcuts via drag-and-drop.');
         }
@@ -239,8 +242,8 @@ export default function QuickAccessSettingsPage() {
 
         const next = items.filter((i) => i.id !== item.id);
         const res = await updateItems(next);
-        if (res.conflict) {
-            showFeedback(res.message || 'Conflict detected; refreshed with latest settings.', 'error');
+        if (!res.success) {
+            showFeedback(res.message || 'Failed to save settings.', 'error');
         } else {
             showFeedback(`Removed "${item.label}" from Quick Access.`);
         }
@@ -256,7 +259,7 @@ export default function QuickAccessSettingsPage() {
         if (!confirmed) return;
 
         const res = await resetToDefaults();
-        if (res.success || !res.message?.includes('409')) {
+        if (res.success) {
             showFeedback('Reset Quick Access menu to default settings.');
         } else {
             showFeedback(res.message || 'Failed to reset settings.', 'error');
@@ -321,11 +324,10 @@ export default function QuickAccessSettingsPage() {
         }
 
         const res = await updateItems(next);
-        setModalOpen(false);
-
-        if (res.conflict) {
-            showFeedback(res.message || 'Conflict detected; refreshed with latest settings.', 'error');
+        if (!res.success) {
+            showFeedback(res.message || 'Failed to save settings.', 'error');
         } else {
+            setModalOpen(false);
             showFeedback(editingId ? `Updated shortcut "${cleanItem.label}".` : `Added new shortcut "${cleanItem.label}".`);
         }
     };
@@ -392,20 +394,20 @@ export default function QuickAccessSettingsPage() {
                 )}
             />
 
-            {feedbackMessage && (
-                feedbackType === 'error' ? (
+            {feedback && !modalOpen && (
+                feedback.type === 'error' ? (
                     <div className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800" role="alert">
-                        <span>{feedbackMessage}</span>
-                        <button type="button" onClick={() => setFeedbackMessage(null)} className="text-xs font-semibold underline ml-4 cursor-pointer">
+                        <span>{feedback.message}</span>
+                        <button type="button" onClick={() => setFeedback(null)} className="text-xs font-semibold underline ml-4 cursor-pointer">
                             Dismiss
                         </button>
                     </div>
                 ) : (
-                    <SuccessAlert message={feedbackMessage} onDismiss={() => setFeedbackMessage(null)} />
+                    <SuccessAlert message={feedback.message} onDismiss={() => setFeedback(null)} />
                 )
             )}
 
-            {configError && !feedbackMessage && (
+            {configError && !feedback && !modalOpen && (
                 <div className="flex items-center justify-between rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800" role="alert">
                     <span>{configError}</span>
                     <button type="button" onClick={() => refreshFromServer()} className="text-xs font-semibold underline ml-4 cursor-pointer">
@@ -697,6 +699,7 @@ export default function QuickAccessSettingsPage() {
                 onClose={() => setModalOpen(false)}
             >
                 <form noValidate onSubmit={handleSaveForm} className="space-y-4">
+                    {feedback?.type === 'error' && <p role="alert" className="text-sm text-rose-800">{feedback.message}</p>}
                     {!editingId && (
                         <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
                             <Select

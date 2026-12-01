@@ -26,3 +26,18 @@ export function openSameOriginUrl(value: string): boolean {
     window.open(url, '_blank', 'noopener,noreferrer');
     return true;
 }
+
+export async function openSameOriginPreview(loadUrl: () => Promise<string>): Promise<void> {
+    const preview = window.open('', '_blank');
+    if (!preview) throw new Error('The document preview was blocked. Allow popups for AutoERP and try again.');
+    preview.opener = null;
+
+    try {
+        const url = resolveSameOriginUrl(await loadUrl());
+        if (!url) throw new Error('The server returned an invalid document link.');
+        preview.location.replace(url);
+    } catch (error) {
+        preview.close();
+        throw error;
+    }
+}

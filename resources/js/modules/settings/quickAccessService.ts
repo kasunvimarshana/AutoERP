@@ -385,6 +385,7 @@ export function useQuickAccessConfig() {
     const auth = useAuthSafe();
     const tenantId = auth?.tenant?.id ?? null;
     const userId = auth?.user?.id ?? null;
+    const canSync = tenantId !== null && userId !== null;
     const storageKey = getQuickAccessStorageKey(tenantId, userId);
 
     const [items, setItems] = useState<QuickAccessItemConfig[]>(() => getStoredQuickAccessItems(storageKey));
@@ -395,6 +396,10 @@ export function useQuickAccessConfig() {
     const [error, setError] = useState<string | null>(null);
 
     const refreshFromServer = useCallback(async (signal?: AbortSignal) => {
+        if (!canSync) {
+            setIsLoading(false);
+            return getStoredQuickAccessItems(storageKey);
+        }
         setIsLoading(true);
         setError(null);
         try {
@@ -418,7 +423,7 @@ export function useQuickAccessConfig() {
                 setIsLoading(false);
             }
         }
-    }, [storageKey]);
+    }, [canSync, storageKey]);
 
     useEffect(() => {
         // Fast initial load from LocalStorage cache
@@ -462,8 +467,9 @@ export function useQuickAccessConfig() {
         // Optimistic update: cache immediately in LocalStorage and fire event so header dropdown updates instantly
         const saved = saveQuickAccessItems(nextItems, storageKey, rowVersion);
         setItems(saved);
-        setIsSaving(true);
         setError(null);
+        if (!canSync) return { success: true };
+        setIsSaving(true);
 
         try {
             const response = await saveQuickAccessSettings(saved, rowVersion);
@@ -475,10 +481,11 @@ export function useQuickAccessConfig() {
             return { success: true };
         } catch (err: unknown) {
             const apiErr = err as { status?: number; message?: string };
+            setItems(saveQuickAccessItems(items, storageKey, rowVersion));
             if (apiErr.status === 409) {
                 // Concurrency conflict: reload latest from database
                 await refreshFromServer();
-                const conflictMsg = 'Quick Access settings were updated in another session. Refreshed with latest settings.';
+                const conflictMsg = 'Quick Access settings were updated in another session. Review the settings before saving again.';
                 setError(conflictMsg);
                 return { success: false, conflict: true, message: conflictMsg };
             }
@@ -495,15 +502,23 @@ export function useQuickAccessConfig() {
         setItems(defaults);
         setRowVersion(null);
         setIsDefault(true);
-        setIsSaving(true);
         setError(null);
+        if (!canSync) return { success: true };
+        setIsSaving(true);
 
         try {
-            await resetQuickAccessSettings();
+            const response = await resetQuickAccessSettings(rowVersion);
+            setItems(saveQuickAccessItems(response.items, storageKey, response.row_version));
+            setRowVersion(response.row_version);
+            setIsDefault(response.is_default);
             return { success: true };
         } catch (err: unknown) {
-            const apiErr = err as { message?: string };
+            const apiErr = err as { status?: number; message?: string };
             const errorMsg = apiErr.message || 'Failed to reset settings on server.';
+            setItems(saveQuickAccessItems(items, storageKey, rowVersion));
+            setRowVersion(rowVersion);
+            setIsDefault(isDefault);
+            if (apiErr.status === 409) await refreshFromServer();
             setError(errorMsg);
             return { success: false, message: errorMsg };
         } finally {

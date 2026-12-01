@@ -13,25 +13,24 @@ declare(strict_types=1);
 namespace Modules\Auth\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
-use Modules\Auth\Constants\AuthErrorCode;
-use Modules\Auth\Exceptions\AuthFailure;
 use Modules\Auth\Http\Requests\ListSessionsRequest;
 use Modules\Auth\Http\Requests\RevokeSessionRequest;
 use Modules\Auth\Http\Responses\AuthResponseFactory;
 use Modules\Auth\Services\TenantSessionService;
+use Modules\Core\Contracts\CurrentUserContextAccessorInterface;
 
 final class TenantSessionController extends Controller
 {
     public function __construct(
         private readonly TenantSessionService $sessions,
         private readonly AuthResponseFactory $responses,
+        private readonly CurrentUserContextAccessorInterface $currentUser,
     ) {}
 
     public function index(ListSessionsRequest $request): JsonResponse
     {
-        $token = $this->tokenPayload($request);
+        $token = $this->currentUser->requireCurrent()->tokenPayload();
 
         return $this->responses->success([
             'data' => $this->sessions->listForUser(
@@ -43,7 +42,7 @@ final class TenantSessionController extends Controller
 
     public function revoke(RevokeSessionRequest $request, string $session): JsonResponse
     {
-        $token = $this->tokenPayload($request);
+        $token = $this->currentUser->requireCurrent()->tokenPayload();
         $this->sessions->revokeByPublicId(
             (int) $token['tenant_id'],
             (int) $token['tenant_user_id'],
@@ -52,20 +51,5 @@ final class TenantSessionController extends Controller
         );
 
         return $this->responses->success();
-    }
-
-    /** @return array<string,mixed> */
-    private function tokenPayload(Request $request): array
-    {
-        $payload = $request->attributes->get('auth_access_token');
-        if (! is_array($payload)) {
-            throw new AuthFailure(
-                AuthErrorCode::UNAUTHORIZED_ACCESS,
-                'Authentication is required.',
-                401,
-            );
-        }
-
-        return $payload;
     }
 }

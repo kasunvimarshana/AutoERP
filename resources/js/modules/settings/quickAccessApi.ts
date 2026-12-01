@@ -38,10 +38,10 @@ export async function saveQuickAccessSettings(
     return response.data.data;
 }
 
-export async function resetQuickAccessSettings(signal?: AbortSignal): Promise<QuickAccessApiResponse> {
+export async function resetQuickAccessSettings(rowVersion: number | null, signal?: AbortSignal): Promise<QuickAccessApiResponse> {
     const response = await apiClient.delete<{ data: QuickAccessApiResponse }>(
         '/api/v1/user/quick-access',
-        { signal },
+        { signal, data: { row_version: rowVersion } },
     );
     return response.data.data;
 }

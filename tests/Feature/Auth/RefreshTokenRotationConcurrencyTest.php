@@ -17,7 +17,12 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Modules\Auth\Constants\AuthErrorCode;
+use Modules\Auth\Enums\TokenStatus;
+use Modules\Auth\Models\AuthAccessTokenModel;
+use Modules\Auth\Services\AuthRetentionService;
 use Modules\Auth\Services\Credentials\PasswordCredentialService;
+use Modules\Core\Contracts\OrganizationUnitAuthScopeRevokerInterface;
+use Modules\Core\Contracts\TenantExecutionContextInterface;
 use Modules\Tenant\Constants\TenantStatus;
 use Modules\User\Constants\PlatformOperatorStatus;
 use Modules\User\Constants\UserOrganizationUnitStatus;
@@ -101,7 +106,9 @@ final class RefreshTokenRotationConcurrencyTest extends TestCase
             ->assertJsonStructure(['token', 'user', 'tenant']);
 
         $token2 = (string) $refresh2->json('token');
-        self::assertNotSame('', $token2);
+        self::assertSame($token1, $token2);
+        $replacement = $refresh1->getCookie($cookieName, false)->getValue();
+        self::assertSame($replacement, $refresh2->getCookie($cookieName, false)->getValue());
 
         // 4. Confirm session remains active in database
         $this->assertDatabaseHas('auth_sessions', [
@@ -122,6 +129,30 @@ final class RefreshTokenRotationConcurrencyTest extends TestCase
             ->getJson('/api/v1/auth/me')
             ->assertOk()
             ->assertJsonPath('user.email', $email);
+
+        $this->flushHeaders()->getJson('/api/v1/auth/me')
+            ->assertUnauthorized()
+            ->assertHeader('WWW-Authenticate', 'Bearer')
+            ->assertJsonPath('error.code', 'AUTHENTICATION_FAILED');
+
+        $this->app->make(TenantExecutionContextInterface::class)->runForTenant(
+            $tenantId,
+            static fn () => AuthAccessTokenModel::query()
+                ->where('status', TokenStatus::REVOKED->value)
+                ->update(['updated_at' => now()->subDays(31)]),
+        );
+        $purged = $this->app->make(AuthRetentionService::class)->purge();
+        self::assertSame(0, $purged['tenant_access_tokens']);
+
+        $this->app->make(OrganizationUnitAuthScopeRevokerInterface::class)
+            ->revokeForUserOrganizationUnit($tenantId, $userId, $organizationUnitId);
+        $this->withToken($token1)->getJson('/api/v1/auth/me')->assertUnauthorized();
+        $this->assertDatabaseHas('auth_sessions', [
+            'tenant_id' => $tenantId,
+            'user_id' => $userId,
+            'status' => 'revoked',
+            'revocation_reason' => 'Organization-unit access was removed.',
+        ]);
     }
 
     public function test_tenant_refresh_token_rotation_detects_reuse_and_revokes_after_grace_period(): void
@@ -249,10 +280,20 @@ final class RefreshTokenRotationConcurrencyTest extends TestCase
         $refresh2 = $this->postRefresh('/api/v1/platform/auth/refresh', $cookieName, $initialCookie)
             ->assertOk();
         $token2 = (string) $refresh2->json('token');
+        self::assertNotSame('', $token1);
+        self::assertSame($token1, $token2);
+        $replacement = $refresh1->getCookie($cookieName, false)->getValue();
+        self::assertSame($replacement, $refresh2->getCookie($cookieName, false)->getValue());
 
-        // Both tokens work on platform /me
-        $this->withToken($token1)->getJson('/api/v1/platform/auth/me')->assertOk();
-        $this->withToken($token2)->getJson('/api/v1/platform/auth/me')->assertOk();
+        $nextRefresh = $this->postRefresh('/api/v1/platform/auth/refresh', $cookieName, $replacement)
+            ->assertOk();
+        $this->postRefresh('/api/v1/platform/auth/refresh', $cookieName, $initialCookie)
+            ->assertConflict()
+            ->assertCookieMissing($cookieName)
+            ->assertJsonPath('error.code', AuthErrorCode::REFRESH_SUPERSEDED);
+
+        $this->withToken($token1)->getJson('/api/v1/platform/auth/me')->assertUnauthorized();
+        $this->withToken((string) $nextRefresh->json('token'))->getJson('/api/v1/platform/auth/me')->assertOk();
 
         // Platform session is still active
         $this->assertDatabaseHas('auth_platform_sessions', [

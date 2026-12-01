@@ -6,6 +6,7 @@
  * Phone: +94713525253
  */
 
+import { exportDocument } from '@/shared/utils/reportExport';
 import React, { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { Modal } from '@/shared/components/Modal';
 import { Button } from '@/shared/components/Button';
@@ -348,7 +349,7 @@ export function AgreementPaymentModal({
                         <div className="flex justify-center gap-3 pt-2">
                             <Button
                                 variant="secondary"
-                                onClick={() => window.open(getPaymentReceiptPrintUrl(successPaymentId), '_blank')}
+                                onClick={() => exportDocument(getPaymentReceiptPrintUrl(successPaymentId), 'print')}
                             >
                                 🖨️ Print Receipt / Voucher
                             </Button>

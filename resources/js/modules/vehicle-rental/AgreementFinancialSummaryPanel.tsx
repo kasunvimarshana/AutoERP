@@ -6,6 +6,7 @@
  * Phone: +94713525253
  */
 
+import { exportDocument } from '@/shared/utils/reportExport';
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
@@ -727,7 +728,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                             <td className="px-4 py-3 font-semibold text-slate-900">
                                                 <button
                                                     type="button"
-                                                    onClick={() => window.open(getPaymentReceiptPrintUrl(p.id), '_blank')}
+                                                    onClick={() => exportDocument(getPaymentReceiptPrintUrl(p.id), 'print')}
                                                     className="font-semibold text-blue-600 hover:text-blue-800 hover:underline inline-flex items-center gap-1 cursor-pointer"
                                                     title="Click to view and print official receipt"
                                                 >
@@ -811,7 +812,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                     )}
                                                     <Button
                                                         variant="ghost"
-                                                        onClick={() => window.open(getPaymentReceiptPrintUrl(p.id), '_blank')}
+                                                        onClick={() => exportDocument(getPaymentReceiptPrintUrl(p.id), 'print')}
                                                         className="text-xs py-1 px-2"
                                                     >
                                                         Receipt
@@ -956,7 +957,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                 <div className="flex justify-end gap-1.5">
                                                     <Button
                                                         variant="ghost"
-                                                        onClick={() => window.open(getBillingCycleExportUrl(cycle.id, 'pdf'), '_blank')}
+                                                        onClick={() => exportDocument(getBillingCycleExportUrl(cycle.id, 'pdf'), 'pdf')}
                                                     >
                                                         Statement
                                                     </Button>

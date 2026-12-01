@@ -14,6 +14,7 @@ namespace Tests\Feature\Auth;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Modules\Auth\Constants\AuthErrorCode;
 use Modules\Auth\Exceptions\AuthFailure;
 use Modules\Auth\Http\Responses\AuthResponseFactory;
@@ -23,6 +24,22 @@ use Tests\TestCase;
 
 final class AuthErrorContractTest extends TestCase
 {
+    public function test_missing_bearer_logs_a_correlation_reference_without_request_headers(): void
+    {
+        Log::shouldReceive('notice')->once()->withArgs(static fn (string $message, array $context): bool => (
+            $message === 'API authentication rejected.'
+            && $context['route'] === 'api/v1/auth/me'
+            && $context['reason'] === 'bearer_missing'
+            && is_string($context['correlation_id'])
+            && ! array_key_exists('headers', $context)
+        ));
+
+        $this->getJson('/api/v1/auth/me')
+            ->assertUnauthorized()
+            ->assertHeader('WWW-Authenticate', 'Bearer')
+            ->assertJsonPath('error.code', 'AUTHENTICATION_FAILED');
+    }
+
     public function test_auth_failure_preserves_code_details_and_correlation_id(): void
     {
         $request = Request::create('/api/v1/platform/auth/login', 'POST');

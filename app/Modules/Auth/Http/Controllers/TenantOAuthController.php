@@ -13,7 +13,6 @@ declare(strict_types=1);
 namespace Modules\Auth\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Modules\Auth\Constants\AuthErrorCode;
 use Modules\Auth\Exceptions\AuthFailure;
@@ -24,6 +23,7 @@ use Modules\Auth\Services\OAuthAuthorizationService;
 use Modules\Auth\Services\TenantAuthProfileBuilder;
 use Modules\Auth\Services\TenantRefreshTokenCookie;
 use Modules\Auth\Services\TenantTokenService;
+use Modules\Core\Contracts\CurrentUserContextAccessorInterface;
 
 final class TenantOAuthController extends Controller
 {
@@ -33,12 +33,13 @@ final class TenantOAuthController extends Controller
         private readonly TenantAuthProfileBuilder $profiles,
         private readonly TenantRefreshTokenCookie $cookie,
         private readonly AuthResponseFactory $responses,
+        private readonly CurrentUserContextAccessorInterface $currentUser,
     ) {}
 
     public function authorize(AuthorizeClientRequest $request): JsonResponse
     {
         try {
-            $token = $this->tokenPayload($request);
+            $token = $this->currentUser->requireCurrent()->tokenPayload();
             $data = $this->oauth->authorize(
                 (int) $token['tenant_id'],
                 (int) $token['tenant_user_id'],
@@ -82,21 +83,6 @@ final class TenantOAuthController extends Controller
         } catch (AuthFailure $failure) {
             return $this->responses->failure($failure);
         }
-    }
-
-    /** @return array<string,mixed> */
-    private function tokenPayload(Request $request): array
-    {
-        $payload = $request->attributes->get('auth_access_token');
-        if (! is_array($payload)) {
-            throw new AuthFailure(
-                AuthErrorCode::UNAUTHORIZED_ACCESS,
-                'Authentication is required.',
-                401,
-            );
-        }
-
-        return $payload;
     }
 
     /** @param array<string,mixed> $tokens */

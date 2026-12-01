@@ -202,9 +202,15 @@ final class UserQuickAccessApiTest extends TestCase
             'user_id' => $context['user_id'],
         ]);
 
-        // Delete / Reset
         $this->withAuth($context)
             ->deleteJson('/api/v1/user/quick-access')
+            ->assertConflict()
+            ->assertJsonPath('error.code', 'USER_STALE_RECORD');
+        $this->withAuth($context)
+            ->deleteJson('/api/v1/user/quick-access', ['row_version' => 2])
+            ->assertConflict();
+        $this->withAuth($context)
+            ->deleteJson('/api/v1/user/quick-access', ['row_version' => 1])
             ->assertOk()
             ->assertJsonPath('data.is_default', true)
             ->assertJsonPath('data.row_version', null);

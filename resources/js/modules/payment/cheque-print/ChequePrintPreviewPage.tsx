@@ -6,6 +6,7 @@
  * Phone: +94713525253
  */
 
+import { exportDocument } from '@/shared/utils/reportExport';
 import { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
@@ -194,14 +195,12 @@ export default function ChequePrintPreviewPage() {
                             onChange={(event) => setNotes(event.target.value)}
                         />
                         {pdfUrl ? (
-                            <a
-                                href={pdfUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50 transition-colors"
+                            <Button
+                                variant="secondary"
+                                onClick={() => exportDocument(pdfUrl, 'pdf')}
                             >
                                 Download PDF
-                            </a>
+                            </Button>
                         ) : null}
                         <Button
                             variant="secondary"

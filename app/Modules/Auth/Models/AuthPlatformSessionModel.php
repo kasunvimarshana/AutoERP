@@ -12,11 +12,17 @@ declare(strict_types=1);
 
 namespace Modules\Auth\Models;
 
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Modules\Core\Models\CoreModel;
 
 final class AuthPlatformSessionModel extends CoreModel
 {
     protected $table = 'auth_platform_sessions';
+
+    public function accessTokens(): HasMany
+    {
+        return $this->hasMany(AuthPlatformAccessTokenModel::class, 'platform_session_id');
+    }
 
     protected $fillable = [
         'public_id', 'platform_operator_id', 'status', 'ip_address', 'user_agent',

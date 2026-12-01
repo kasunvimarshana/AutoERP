@@ -24,7 +24,7 @@ const invoiceApiMocks = vi.hoisted(() => ({
 }));
 
 const navigationMocks = vi.hoisted(() => ({
-    openSameOriginUrl: vi.fn(),
+    openSameOriginPreview: vi.fn((loadUrl: () => Promise<string>) => loadUrl()),
 }));
 
 vi.mock('../vehicleServiceApi', () => apiMocks);
@@ -176,7 +176,7 @@ describe('VehicleServicePaymentPreparePage', () => {
         await user.click(screen.getByRole('button', { name: 'Print bill' }));
 
         await waitFor(() => expect(invoiceApiMocks.getInvoiceSignedPrintLink).toHaveBeenCalledWith(11));
-        expect(navigationMocks.openSameOriginUrl).toHaveBeenCalledWith('/signed/invoices/11/print');
+        await expect(navigationMocks.openSameOriginPreview.mock.results[0]?.value).resolves.toBe('/signed/invoices/11/print');
     });
 
     it('shows the remaining balance and payment methods after a full payment posts', async () => {

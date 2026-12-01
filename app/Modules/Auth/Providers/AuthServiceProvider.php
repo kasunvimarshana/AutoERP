@@ -12,6 +12,8 @@ declare(strict_types=1);
 
 namespace Modules\Auth\Providers;
 
+use Closure;
+use Illuminate\Auth\RequestGuard;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Router;
@@ -19,6 +21,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Passport\Passport;
 use Modules\Auth\Console\Commands\AuthClientCreateCommand;
 use Modules\Auth\Console\Commands\AuthIncidentLookupCommand;
 use Modules\Auth\Console\Commands\AuthReadinessCommand;
@@ -58,6 +61,7 @@ final class AuthServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
+        Passport::ignoreRoutes();
         $this->mergeConfigFrom(__DIR__.'/../Config/auth.php', 'module-auth');
         $this->app->bind(PasswordHasherInterface::class, PasswordHasher::class);
 
@@ -122,16 +126,19 @@ final class AuthServiceProvider extends ServiceProvider
 
     private function resetResolvedBearerGuardsWhenRequestChanges(): void
     {
-        $this->app->rebinding('request', static function ($app, Request $request): void {
-            if ($app->resolved('auth') && trim((string) $request->bearerToken()) !== '') {
+        $previousRequestHadBearer = false;
+        $this->app->rebinding('request', static function ($app, Request $request) use (&$previousRequestHadBearer): void {
+            $hasBearer = trim((string) $request->bearerToken()) !== '';
+            if ($app->resolved('auth') && ($hasBearer || $previousRequestHadBearer)) {
                 $app['auth']->forgetGuards();
             }
+            $previousRequestHadBearer = $hasBearer;
         });
     }
 
     private function configureGuards(): void
     {
-        Auth::viaRequest(
+        $this->registerBearerGuard(
             (string) config('module-auth.token_guard_driver', 'module-auth-token'),
             function (Request $request) {
                 $payload = $this->validatedPayload($request);
@@ -148,7 +155,7 @@ final class AuthServiceProvider extends ServiceProvider
             },
         );
 
-        Auth::viaRequest(
+        $this->registerBearerGuard(
             (string) config('module-auth.platform_token_guard_driver', 'module-platform-token'),
             function (Request $request) {
                 $payload = $this->validatedPayload($request);
@@ -165,10 +172,16 @@ final class AuthServiceProvider extends ServiceProvider
         );
     }
 
+    private function registerBearerGuard(string $driver, Closure $resolveUser): void
+    {
+        Auth::extend($driver, static fn ($app): RequestGuard => new RequestGuard($resolveUser, $app['request']));
+    }
+
     /** @return array<string,mixed> */
     private function validatedPayload(Request $request): array
     {
-        $existing = $request->attributes->get('auth_access_token');
+        $attribute = (string) config('module-auth.current_user_context.token_payload_attribute', 'auth_access_token');
+        $existing = $request->attributes->get($attribute);
         if (is_array($existing)) {
             return $existing;
         }
@@ -180,10 +193,12 @@ final class AuthServiceProvider extends ServiceProvider
 
         try {
             $payload = $this->app->make(AccessTokenRouter::class)->validate($plainToken);
-            $request->attributes->set('auth_access_token', $payload);
+            $request->attributes->set($attribute, $payload);
 
             return $payload;
-        } catch (AuthFailure) {
+        } catch (AuthFailure $failure) {
+            $request->attributes->set('auth_rejection_reason', $failure->errorCode);
+
             return [];
         }
     }

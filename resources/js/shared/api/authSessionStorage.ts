@@ -13,6 +13,7 @@ export interface StoredApiContext {
     tenantId: number | null;
     authMode: AuthMode;
     hasSession: boolean;
+    sessionMarker: string | null;
 }
 
 export interface AuthSessionContext {
@@ -44,18 +45,22 @@ const LEGACY_AUTH_KEYS = [
 ];
 
 let accessTokenInMemory: string | null = null;
+let accessTokenSessionMarker: string | null = null;
 
 export function getStoredApiContext(): StoredApiContext {
+    const sessionMarker = window.localStorage.getItem(AUTH_SESSION_MARKER_KEY);
     return {
-        accessToken: accessTokenInMemory,
+        accessToken: accessTokenSessionMarker === sessionMarker ? accessTokenInMemory : null,
         tenantId: storedPositiveInteger(TENANT_KEY),
         authMode: storedAuthMode(),
-        hasSession: window.localStorage.getItem(AUTH_SESSION_MARKER_KEY) !== null,
+        hasSession: sessionMarker !== null,
+        sessionMarker,
     };
 }
 
 export function setTransientAccessToken(accessToken: string | null): void {
     accessTokenInMemory = normalizeToken(accessToken);
+    accessTokenSessionMarker = window.localStorage.getItem(AUTH_SESSION_MARKER_KEY);
 }
 
 export function commitAuthSession(context: AuthSessionContext, options: CommitAuthSessionOptions = {}): void {
@@ -64,26 +69,29 @@ export function commitAuthSession(context: AuthSessionContext, options: CommitAu
         throw new Error('An access token is required to commit an authenticated session.');
     }
 
-    accessTokenInMemory = accessToken;
     setPositiveInteger(TENANT_KEY, context.authMode === 'tenant' ? context.tenantId : null);
     window.localStorage.setItem(AUTH_MODE_KEY, context.authMode);
     LEGACY_AUTH_KEYS.forEach((key) => window.localStorage.removeItem(key));
     if ((options.notifyOtherTabs ?? true) || window.localStorage.getItem(AUTH_SESSION_MARKER_KEY) === null) {
         window.localStorage.setItem(AUTH_SESSION_MARKER_KEY, createSessionMarker());
     }
+    setTransientAccessToken(accessToken);
 }
 
-export function updateRefreshedSession(accessToken: string): void {
+export function updateRefreshedSession(accessToken: string, sessionMarker: string): boolean {
+    if (window.localStorage.getItem(AUTH_SESSION_MARKER_KEY) !== sessionMarker) return false;
     const normalizedToken = normalizeToken(accessToken);
     if (normalizedToken === null) {
         throw new Error('A refreshed access token is required.');
     }
 
-    accessTokenInMemory = normalizedToken;
+    setTransientAccessToken(normalizedToken);
+    return true;
 }
 
 export function clearStoredAuthSession(): void {
     accessTokenInMemory = null;
+    accessTokenSessionMarker = null;
     window.localStorage.removeItem(TENANT_KEY);
     window.localStorage.removeItem(AUTH_MODE_KEY);
     LEGACY_AUTH_KEYS.forEach((key) => window.localStorage.removeItem(key));

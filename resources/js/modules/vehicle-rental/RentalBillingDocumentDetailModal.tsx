@@ -6,6 +6,8 @@
  * Phone: +94713525253
  */
 
+import { openSameOriginPreview } from '@/shared/utils/safeNavigation';
+import { exportDocument } from '@/shared/utils/reportExport';
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { Modal } from '@/shared/components/Modal';
@@ -166,8 +168,10 @@ export function RentalBillingDocumentDetailModal({
         setError(null);
         setPrinting(true);
         try {
-            const res = await getInvoiceSignedPrintLink(detail.id);
-            window.open(format === 'pdf' ? res.pdf_url : res.print_url, '_blank', 'noopener');
+            await openSameOriginPreview(async () => {
+                const links = await getInvoiceSignedPrintLink(detail.id);
+                return format === 'pdf' ? links.pdf_url : links.print_url;
+            });
         } catch (err) {
             setError(toApiError(err));
         } finally {
@@ -572,7 +576,7 @@ export function RentalBillingDocumentDetailModal({
                                                 {p.receipt_url && (
                                                     <button
                                                         type="button"
-                                                        onClick={() => window.open(p.receipt_url!, '_blank')}
+                                                        onClick={() => exportDocument(p.receipt_url!, 'print')}
                                                         className="text-xs text-blue-600 hover:text-blue-800 font-medium underline"
                                                     >
                                                         Print Receipt
@@ -664,7 +668,7 @@ export function RentalBillingDocumentDetailModal({
                                 <Button
                                     type="button"
                                     variant="secondary"
-                                    onClick={() => window.open(detail.statement_url + '?format=print', '_blank', 'noopener')}
+                                    onClick={() => exportDocument(detail.statement_url + '?format=print', 'print')}
                                 >
                                     Statement
                                 </Button>

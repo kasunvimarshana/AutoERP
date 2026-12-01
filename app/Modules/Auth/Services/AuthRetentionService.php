@@ -14,9 +14,20 @@ namespace Modules\Auth\Services;
 
 use DateTimeInterface;
 use Illuminate\Database\DatabaseManager;
+use Illuminate\Database\Eloquent\Builder;
 use Modules\Auth\Enums\AuthorizationCodeStatus;
 use Modules\Auth\Enums\SessionStatus;
 use Modules\Auth\Enums\TokenStatus;
+use Modules\Auth\Models\AuthAccessTokenModel;
+use Modules\Auth\Models\AuthAuthorizationCodeModel;
+use Modules\Auth\Models\AuthLoginAttemptModel;
+use Modules\Auth\Models\AuthPlatformAccessTokenModel;
+use Modules\Auth\Models\AuthPlatformLoginAttemptModel;
+use Modules\Auth\Models\AuthPlatformRefreshTokenModel;
+use Modules\Auth\Models\AuthPlatformSessionModel;
+use Modules\Auth\Models\AuthProcessedIntegrationEventModel;
+use Modules\Auth\Models\AuthRefreshTokenModel;
+use Modules\Auth\Models\AuthSessionModel;
 use Modules\Core\Contracts\ClockInterface;
 use Modules\Core\Contracts\TenantExecutionContextInterface;
 
@@ -53,7 +64,7 @@ final readonly class AuthRetentionService
             ): array {
                 $counts = [];
 
-                $counts['authorization_codes'] = $this->database->table('auth_authorization_codes')
+                $counts['authorization_codes'] = AuthAuthorizationCodeModel::query()
                     ->where('expires_at', '<', $codeCutoff)
                     ->whereIn('status', [
                         AuthorizationCodeStatus::CONSUMED->value,
@@ -62,9 +73,9 @@ final readonly class AuthRetentionService
                         AuthorizationCodeStatus::ACTIVE->value,
                     ])->delete();
 
-                $counts['tenant_login_attempts'] = $this->database->table('auth_login_attempts')
+                $counts['tenant_login_attempts'] = AuthLoginAttemptModel::query()
                     ->where('attempted_at', '<', $attemptCutoff)->delete();
-                $counts['platform_login_attempts'] = $this->database->table('auth_platform_login_attempts')
+                $counts['platform_login_attempts'] = AuthPlatformLoginAttemptModel::query()
                     ->where('attempted_at', '<', $attemptCutoff)->delete();
 
                 $terminalTokens = [
@@ -76,37 +87,21 @@ final readonly class AuthRetentionService
                     $tokenCutoff,
                     $terminalTokens,
                 );
-                $counts['platform_refresh_tokens'] = $this->database->table('auth_platform_refresh_tokens')
-                    ->where(function ($query) use ($terminalTokens, $tokenCutoff): void {
-                        $query->whereIn('status', $terminalTokens)
-                            ->where('updated_at', '<', $tokenCutoff);
-                    })->orWhere('expires_at', '<', $tokenCutoff)->delete();
+                $counts['platform_refresh_tokens'] = $this->eligible(AuthPlatformRefreshTokenModel::query(), $terminalTokens, $tokenCutoff)->delete();
 
                 $terminalAccess = [TokenStatus::REVOKED->value, TokenStatus::EXPIRED->value];
-                $counts['tenant_access_tokens'] = $this->database->table('auth_access_tokens')
-                    ->where(function ($query) use ($terminalAccess, $tokenCutoff): void {
-                        $query->whereIn('status', $terminalAccess)
-                            ->where('updated_at', '<', $tokenCutoff);
-                    })->orWhere('expires_at', '<', $tokenCutoff)->delete();
-                $counts['platform_access_tokens'] = $this->database->table('auth_platform_access_tokens')
-                    ->where(function ($query) use ($terminalAccess, $tokenCutoff): void {
-                        $query->whereIn('status', $terminalAccess)
-                            ->where('updated_at', '<', $tokenCutoff);
-                    })->orWhere('expires_at', '<', $tokenCutoff)->delete();
+                $counts['tenant_access_tokens'] = $this->eligible(AuthAccessTokenModel::query(), $terminalAccess, $tokenCutoff)
+                    ->doesntHave('refreshTokens')->delete();
+                $counts['platform_access_tokens'] = $this->eligible(AuthPlatformAccessTokenModel::query(), $terminalAccess, $tokenCutoff)
+                    ->doesntHave('refreshTokens')->delete();
 
                 $terminalSessions = [SessionStatus::REVOKED->value, SessionStatus::EXPIRED->value];
-                $counts['tenant_sessions'] = $this->database->table('auth_sessions')
-                    ->where(function ($query) use ($terminalSessions, $sessionCutoff): void {
-                        $query->whereIn('status', $terminalSessions)
-                            ->where('updated_at', '<', $sessionCutoff);
-                    })->orWhere('expires_at', '<', $sessionCutoff)->delete();
-                $counts['platform_sessions'] = $this->database->table('auth_platform_sessions')
-                    ->where(function ($query) use ($terminalSessions, $sessionCutoff): void {
-                        $query->whereIn('status', $terminalSessions)
-                            ->where('updated_at', '<', $sessionCutoff);
-                    })->orWhere('expires_at', '<', $sessionCutoff)->delete();
+                $counts['tenant_sessions'] = $this->eligible(AuthSessionModel::query(), $terminalSessions, $sessionCutoff)
+                    ->doesntHave('accessTokens')->doesntHave('authorizationCodes')->delete();
+                $counts['platform_sessions'] = $this->eligible(AuthPlatformSessionModel::query(), $terminalSessions, $sessionCutoff)
+                    ->doesntHave('accessTokens')->delete();
 
-                $counts['processed_events'] = $this->database->table('auth_processed_integration_events')
+                $counts['processed_events'] = AuthProcessedIntegrationEventModel::query()
                     ->where('processed_at', '<', $eventCutoff)->delete();
                 $counts['invitation_deliveries'] = $this->database->table('auth_registration_invitation_deliveries')
                     ->where('updated_at', '<', $deliveryCutoff)
@@ -126,35 +121,34 @@ final readonly class AuthRetentionService
         $deletedTotal = 0;
 
         do {
-            $candidateIds = $this->database->table('auth_refresh_tokens as candidate')
-                ->where(function ($query) use ($terminalStatuses, $cutoff): void {
-                    $query->where(function ($terminal) use ($terminalStatuses, $cutoff): void {
-                        $terminal->whereIn('candidate.status', $terminalStatuses)
-                            ->where('candidate.updated_at', '<', $cutoff);
-                    })->orWhere('candidate.expires_at', '<', $cutoff);
-                })
-                ->whereNotExists(function ($query): void {
-                    $query->selectRaw('1')
-                        ->from('auth_refresh_tokens as child')
-                        ->whereColumn('child.parent_refresh_token_id', 'candidate.id');
-                })
-                ->orderByDesc('candidate.id')
+            $candidateIds = $this->eligible(AuthRefreshTokenModel::query(), $terminalStatuses, $cutoff)
+                ->doesntHave('children')
+                ->orderByDesc('id')
                 ->limit(self::REFRESH_PURGE_BATCH_SIZE)
-                ->pluck('candidate.id')
-                ->map(static fn (mixed $id): int => (int) $id)
+                ->pluck('id')
                 ->all();
 
             if ($candidateIds === []) {
                 break;
             }
 
-            $deleted = $this->database->table('auth_refresh_tokens')
-                ->whereIn('id', $candidateIds)
+            $deleted = AuthRefreshTokenModel::query()
+                ->whereKey($candidateIds)
                 ->delete();
 
             $deletedTotal += $deleted;
         } while ($deleted > 0);
 
         return $deletedTotal;
+    }
+
+    /** @param list<string> $terminalStatuses */
+    private function eligible(Builder $query, array $terminalStatuses, DateTimeInterface $cutoff): Builder
+    {
+        return $query->where(function (Builder $eligible) use ($terminalStatuses, $cutoff): void {
+            $eligible->where(function (Builder $terminal) use ($terminalStatuses, $cutoff): void {
+                $terminal->whereIn('status', $terminalStatuses)->where('updated_at', '<', $cutoff);
+            })->orWhere('expires_at', '<', $cutoff);
+        });
     }
 }

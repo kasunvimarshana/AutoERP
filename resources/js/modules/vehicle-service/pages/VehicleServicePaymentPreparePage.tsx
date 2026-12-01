@@ -19,7 +19,7 @@ import { LoadingState } from '@/shared/components/LoadingState';
 import { Panel } from '@/shared/components/Panel';
 import { Select } from '@/shared/components/Select';
 import { useApi } from '@/shared/hooks/useApi';
-import { openSameOriginUrl } from '@/shared/utils/safeNavigation';
+import { openSameOriginPreview } from '@/shared/utils/safeNavigation';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
 import { compareDecimalStrings, nonNegativeDecimal, subtractDecimal, sumDecimals } from '@/shared/utils/decimal';
 import { formatMoney } from '@/shared/utils/formatMoney';
@@ -280,16 +280,12 @@ export default function VehicleServicePaymentPreparePage() {
         setRows((current) => current.map((row) => row.kind === kind ? { ...row, ...update } : row));
     };
     const printInvoice = async (targetInvoiceId: number) => {
+        setError(null);
         try {
-            const json = await getInvoiceSignedPrintLink(targetInvoiceId);
-            if (json.print_url) {
-                openSameOriginUrl(json.print_url);
-                return;
-            }
-        } catch {
-            // Use the invoice print page when a signed link is unavailable.
+            await openSameOriginPreview(async () => (await getInvoiceSignedPrintLink(targetInvoiceId)).print_url);
+        } catch (requestError: unknown) {
+            setError(toApiError(requestError));
         }
-        openSameOriginUrl(`/invoices/${targetInvoiceId}/print`);
     };
     const shareInvoiceViaWhatsApp = async () => {
         if (!completedInvoice) return;

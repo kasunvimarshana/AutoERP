@@ -58,22 +58,6 @@ return Application::configure(basePath: dirname(__DIR__))
         EnsureApplicationKeyCommand::class,
     ])
     ->withMiddleware(function (Middleware $middleware): void {
-        $trustedProxies = array_values(array_filter(array_map(
-            static fn (string $proxy): string => trim($proxy),
-            explode(',', (string) env('TRUSTED_PROXIES', '')),
-        )));
-        if ($trustedProxies !== []) {
-            $middleware->trustProxies(at: $trustedProxies);
-        }
-
-        $middleware->alias([
-            (string) env('CORE_CURRENT_USER_MIDDLEWARE_ALIAS', 'current.user') => CurrentUserMiddleware::class,
-            (string) env('CORE_CURRENT_TENANT_MIDDLEWARE_ALIAS', 'current.tenant') => CurrentTenantMiddleware::class,
-            (string) env('CORE_RESOLVE_CURRENT_TENANT_MIDDLEWARE_ALIAS', 'resolve.current-tenant') => ResolveCurrentTenantMiddleware::class,
-            (string) env('CORE_REQUIRE_CURRENT_TENANT_ACCESS_MIDDLEWARE_ALIAS', 'require.current-tenant-access') => RequireCurrentTenantAccessMiddleware::class,
-            (string) env('CORE_CURRENT_ORGANIZATION_UNIT_MIDDLEWARE_ALIAS', 'current.organization-unit') => CurrentOrganizationUnitMiddleware::class,
-        ]);
-
         // Route model binding must never query tenant-owned models before the
         // authenticated tenant execution context has been established.
         $middleware->priority([
@@ -112,9 +96,22 @@ return Application::configure(basePath: dirname(__DIR__))
         };
 
         $exceptions->render(function (AuthenticationException $exception, Request $request) use ($errorResponse) {
-            return $request->is('api/*') || $request->expectsJson()
-                ? $errorResponse(401, 'Unauthenticated.')
-                : null;
+            if (! ($request->is('api/*') || $request->expectsJson())) {
+                return null;
+            }
+
+            logger()->notice('API authentication rejected.', [
+                'correlation_id' => $request->attributes->get(RequestCorrelationIdMiddleware::ATTRIBUTE),
+                'method' => $request->method(),
+                'route' => $request->route()?->uri(),
+                'guards' => $exception->guards(),
+                'reason' => $request->attributes->get('auth_rejection_reason')
+                    ?? (trim((string) $request->bearerToken()) === '' ? 'bearer_missing' : 'bearer_rejected'),
+            ]);
+
+            return $errorResponse(401, 'Unauthenticated.')
+                ->header('Cache-Control', 'no-store, private')
+                ->header('WWW-Authenticate', 'Bearer');
         });
 
         $exceptions->render(function (AuthorizationException $exception, Request $request) use ($errorResponse) {
@@ -197,7 +194,7 @@ return Application::configure(basePath: dirname(__DIR__))
                     logger()->error('Unhandled API HTTP exception.', $context);
                 }
 
-                return $errorResponse($status, $message);
+                return $errorResponse($status, $message)->withHeaders($exception->getHeaders());
             }
 
             logger()->error('Unhandled API exception.', $context);

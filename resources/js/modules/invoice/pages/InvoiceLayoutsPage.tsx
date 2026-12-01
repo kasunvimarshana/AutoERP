@@ -6,6 +6,7 @@
  * Phone: +94713525253
  */
 
+import { exportDocument } from '@/shared/utils/reportExport';
 import { useState } from 'react';
 import { useAuth } from '@/modules/auth/AuthProvider';
 import { hasPermission } from '@/modules/auth/accessControl';
@@ -302,14 +303,13 @@ export default function InvoiceLayoutsPage() {
                                     >
                                         Preview
                                     </Button>
-                                    <a
-                                        href={getInvoiceBladeExportUrl(layout.id || layout.code)}
-                                        download={`${layout.code}.blade.php`}
-                                        className="inline-flex items-center rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs hover:bg-slate-50"
-                                        title="Download layout template file"
+                                    <Button
+                                        variant="secondary"
+                                        size="sm"
+                                        onClick={() => exportDocument(getInvoiceBladeExportUrl(layout.id || layout.code), 'blade.php', `${layout.code}.blade.php`)}
                                     >
                                         Export
-                                    </a>
+                                    </Button>
                                 </div>
 
                                 <div className="flex items-center gap-1.5">

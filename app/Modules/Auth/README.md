@@ -121,6 +121,10 @@ Generic token issuance, public token introspection, generic verification challen
 
 `auth:incident {correlationId}` locates a support reference in local structured Laravel logs without exposing server logs through a browser endpoint.
 
+For a guard rejection, the incident log records the route, guard, and whether credentials were missing or rejected. The public response keeps the generic `AUTHENTICATION_FAILED` code. Protected browser previews and downloads use the authenticated API client. Signed invoice URLs are issued by the versioned invoice API.
+
+Build workspace assets with `VITE_API_BASE_URL=/` so each tenant's verified host supplies the API origin. Deploy behind an HTTPS proxy that forwards the original host, scheme, and `Authorization` header. Configure `TRUSTED_PROXIES` with the proxy addresses and rebuild Laravel's configuration cache when settings change.
+
 `auth:retention:purge` removes expired authorization codes, tokens, sessions, login-attempt history, legacy registration-invitation delivery operations, and processed integration events in dependency-safe order using configured retention periods.
 
 Auth configuration is validated during provider boot. Invalid TTL, rate-limit, password, OAuth-scope, cookie, or retention configuration must fail startup rather than silently use an unsafe fallback. Route-level throttling provides a coarse IP boundary; the service-level account/account-IP throttle is the authoritative credential-abuse policy. Both depend on the cache probe covered by `auth:readiness`.

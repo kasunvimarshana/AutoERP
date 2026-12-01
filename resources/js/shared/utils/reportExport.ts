@@ -7,6 +7,8 @@
  */
 
 import { apiClient } from '@/shared/api/apiClient';
+import { toApiError } from '@/shared/api/apiError';
+import { notifyError } from '@/shared/notifications/appToast';
 
 export interface ReportExportOptions {
     url: string;
@@ -16,11 +18,16 @@ export interface ReportExportOptions {
     filename?: string;
 }
 
+export function exportDocument(url: string, format: string, filename?: string): void {
+    void exportReportBlob({ url, format, filename })
+        .catch((error: unknown) => notifyError(toApiError(error)));
+}
+
 export async function exportReportBlob({
     url,
     params,
     format,
-    previewWindow,
+    previewWindow = format === 'print' || format === 'html' ? window.open('', '_blank') : null,
     filename,
 }: ReportExportOptions): Promise<void> {
     try {
@@ -32,7 +39,7 @@ export async function exportReportBlob({
         const rawContentType = response.headers ? response.headers['content-type'] : undefined;
         const contentType = typeof rawContentType === 'string' && rawContentType !== ''
             ? rawContentType
-            : (format === 'pdf' ? 'application/pdf' : 'text/html');
+            : response.data.type || 'application/octet-stream';
         const blob = new Blob([response.data], { type: contentType });
         const blobUrl = URL.createObjectURL(blob);
 
@@ -42,10 +49,11 @@ export async function exportReportBlob({
                 previewWindow.location.replace(blobUrl);
             } else {
                 const opened = window.open(blobUrl, '_blank');
-                if (!opened && previewWindow === null) {
+                if (!opened) {
                     URL.revokeObjectURL(blobUrl);
                     throw new Error('The report preview was blocked. Allow popups for AutoERP and try again.');
                 }
+                opened.opener = null;
             }
             window.setTimeout(() => URL.revokeObjectURL(blobUrl), 120_000);
             return;
@@ -53,7 +61,12 @@ export async function exportReportBlob({
 
         const link = document.createElement('a');
         link.href = blobUrl;
-        link.download = filename || (format === 'pdf' ? 'report.pdf' : `report.${format}`);
+        const disposition = response.headers?.['content-disposition'];
+        const attachment = typeof disposition === 'string'
+            ? /(?:^|;)\s*filename\s*=\s*(?:"([^"]+)"|([^;]+))/i.exec(disposition)
+            : null;
+        const attachmentName = attachment?.[1] ?? attachment?.[2]?.trim();
+        link.download = filename || attachmentName || `report.${format}`;
         document.body.appendChild(link);
         link.click();
         link.remove();

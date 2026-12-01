@@ -18,7 +18,7 @@ export function isPublicApiRequest(url: string | undefined): boolean {
     const path = requestPath(url);
     if (path === '') return false;
 
-    return PUBLIC_API_EXACT_PATHS.has(path);
+    return PUBLIC_API_EXACT_PATHS.has(path.replace(/\/+$/, ''));
 }
 
 export function requestPath(url: string | undefined): string {

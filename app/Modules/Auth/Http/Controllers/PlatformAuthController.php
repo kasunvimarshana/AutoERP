@@ -78,7 +78,11 @@ final class PlatformAuthController extends Controller
 
             return $this->withRefreshCookie($payload);
         } catch (AuthFailure $failure) {
-            return $this->cookie->forget($this->responses->failure($failure));
+            $response = $this->responses->failure($failure);
+
+            return $failure->errorCode === AuthErrorCode::REFRESH_SUPERSEDED
+                ? $response
+                : $this->cookie->forget($response);
         }
     }
 

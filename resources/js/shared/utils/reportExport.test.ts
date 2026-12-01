@@ -69,6 +69,21 @@ describe('exportReportBlob', () => {
         clickSpy.mockRestore();
     });
 
+    it('uses the server attachment name for authenticated document downloads', async () => {
+        vi.mocked(apiClient.get).mockResolvedValue({
+            data: new Blob(['%PDF-1.4'], { type: 'application/pdf' }),
+            headers: { 'content-disposition': 'attachment; filename="payment-receipt-RCT-21.pdf"' },
+        } as never);
+        const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+            expect(this.download).toBe('payment-receipt-RCT-21.pdf');
+        });
+
+        await exportReportBlob({ url: '/api/v1/payments/21/receipt/export/pdf', format: 'pdf' });
+
+        expect(clickSpy).toHaveBeenCalledOnce();
+        clickSpy.mockRestore();
+    });
+
     it('closes preview window and rethrows on api error', async () => {
         const error = new Error('Network error');
         vi.mocked(apiClient.get).mockRejectedValue(error);

@@ -32,6 +32,8 @@ final class AuthErrorCode
 
     public const TOKEN_EXPIRED = 'AUTH_TOKEN_EXPIRED';
 
+    public const REFRESH_SUPERSEDED = 'AUTH_REFRESH_SUPERSEDED';
+
     public const TOKEN_REVOKED = 'AUTH_TOKEN_REVOKED';
 
     public const UNAUTHORIZED_ACCESS = 'AUTH_UNAUTHORIZED_ACCESS';

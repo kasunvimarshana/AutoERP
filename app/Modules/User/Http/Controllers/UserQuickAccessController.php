@@ -57,10 +57,12 @@ final class UserQuickAccessController extends AbstractUserCrudController
 
     public function destroy(Request $request): JsonResponse
     {
+        $validated = $request->validate(['row_version' => ['nullable', 'integer', 'min:1']]);
+        $rowVersion = isset($validated['row_version']) ? (int) $validated['row_version'] : null;
         $tenantId = (int) $request->attributes->get('current_user_record_tenant_id');
         $userId = (int) $request->attributes->get('current_user_record_id');
 
-        $result = $this->service->reset($tenantId, $userId);
+        $result = $this->service->reset($tenantId, $userId, $rowVersion);
         if ($result->isFailure()) {
             return $this->errorResponse($result);
         }

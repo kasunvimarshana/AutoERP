@@ -82,7 +82,7 @@ final readonly class PlatformTokenService
 
         return $this->runAsControlPlane(function () use ($key, $parsed): array {
             try {
-                return $this->database->transaction(function () use ($key, $parsed): array {
+                $result = $this->database->transaction(function () use ($key, $parsed): array|AuthFailure {
                     $refresh = AuthPlatformRefreshTokenModel::query()
                         ->where('refresh_key', $key)
                         ->lockForUpdate()
@@ -113,7 +113,8 @@ final readonly class PlatformTokenService
 
                     if ($this->values->isExpired($refresh->getAttribute('expires_at'))) {
                         $this->expirePlatformRefresh($refresh);
-                        throw new AuthFailure(AuthErrorCode::TOKEN_EXPIRED, 'The refresh session has expired.', 401);
+
+                        return new AuthFailure(AuthErrorCode::TOKEN_EXPIRED, 'The refresh session has expired.', 401);
                     }
 
                     $session = AuthPlatformSessionModel::query()
@@ -130,7 +131,8 @@ final readonly class PlatformTokenService
                     $operatorId = (int) $session->getAttribute('platform_operator_id');
                     if ($this->platformOperators->findActivePlatformById($operatorId) === null) {
                         $this->revokePlatformSessionLocked($session, 'platform_operator_inactive');
-                        throw $this->invalidToken();
+
+                        return $this->invalidToken();
                     }
 
                     $access = AuthPlatformAccessTokenModel::query()
@@ -142,6 +144,13 @@ final readonly class PlatformTokenService
 
                     if (! $access instanceof AuthPlatformAccessTokenModel) {
                         throw new PlatformAuthFamilyCompromiseRequested($refresh, 'refresh_access_graph_invalid');
+                    }
+
+                    if ($isWithinGrace) {
+                        $replacement = $this->restorePlatformReplacement($refresh, $parsed['digest']);
+                        if ($replacement !== null) {
+                            return $replacement;
+                        }
                     }
 
                     if ($status === TokenStatus::ACTIVE->value) {
@@ -160,8 +169,14 @@ final readonly class PlatformTokenService
                         GrantType::REFRESH_TOKEN,
                         (string) $refresh->getAttribute('family_id'),
                         (int) $refresh->getKey(),
+                        $parsed['digest'],
                     );
                 }, 3);
+                if ($result instanceof AuthFailure) {
+                    throw $result;
+                }
+
+                return $result;
             } catch (PlatformAuthFamilyCompromiseRequested $compromise) {
                 $this->compromisePlatformFamily($compromise->refreshToken, $compromise->reason);
                 throw new AuthFailure(
@@ -255,6 +270,7 @@ final readonly class PlatformTokenService
         GrantType $grantType,
         string $familyId,
         ?int $parentRefreshTokenId,
+        ?string $parentDigest = null,
     ): array {
         $now = $this->clock->now();
         $sessionExpiresAt = $session->getAttribute('expires_at');
@@ -268,7 +284,9 @@ final readonly class PlatformTokenService
             $refreshExpiresAt = new \DateTimeImmutable($sessionExpiresAt->format(DATE_ATOM));
         }
 
-        $accessSecret = $this->codec->issue(AuthTokenKeyPrefix::PLATFORM_ACCESS);
+        $accessSecret = $parentDigest === null
+            ? $this->codec->issue(AuthTokenKeyPrefix::PLATFORM_ACCESS)
+            : $this->codec->issueReplacement(AuthTokenKeyPrefix::PLATFORM_ACCESS, $parentDigest);
         $access = AuthPlatformAccessTokenModel::query()->create([
             'platform_session_id' => (int) $session->getKey(),
             'platform_operator_id' => (int) $session->getAttribute('platform_operator_id'),
@@ -282,7 +300,9 @@ final readonly class PlatformTokenService
             'row_version' => 1,
         ]);
 
-        $refreshSecret = $this->codec->issue(AuthTokenKeyPrefix::PLATFORM_REFRESH);
+        $refreshSecret = $parentDigest === null
+            ? $this->codec->issue(AuthTokenKeyPrefix::PLATFORM_REFRESH)
+            : $this->codec->issueReplacement(AuthTokenKeyPrefix::PLATFORM_REFRESH, $parentDigest);
         AuthPlatformRefreshTokenModel::query()->create([
             'access_token_id' => (int) $access->getKey(),
             'parent_refresh_token_id' => $parentRefreshTokenId,
@@ -304,6 +324,42 @@ final readonly class PlatformTokenService
             'refresh_token' => $refreshSecret['plain'],
             'refresh_token_expires_at' => $refreshExpiresAt->format(DATE_ATOM),
             'scopes' => $scopes,
+        ];
+    }
+
+    private function restorePlatformReplacement(AuthPlatformRefreshTokenModel $parent, string $parentDigest): ?array
+    {
+        $refreshSecret = $this->codec->issueReplacement(AuthTokenKeyPrefix::PLATFORM_REFRESH, $parentDigest);
+        $refresh = AuthPlatformRefreshTokenModel::query()
+            ->where('parent_refresh_token_id', $parent->getKey())
+            ->where('family_id', $parent->getAttribute('family_id'))
+            ->where('refresh_key', $refreshSecret['key'])
+            ->first();
+        if ($refresh === null) {
+            // A request started before the deployment may have rotated with a random child.
+            return null;
+        }
+
+        $accessSecret = $this->codec->issueReplacement(AuthTokenKeyPrefix::PLATFORM_ACCESS, $parentDigest);
+        $access = AuthPlatformAccessTokenModel::query()->whereKey($refresh->getAttribute('access_token_id'))
+            ->where('token_key', $accessSecret['key'])
+            ->first();
+
+        if ($refresh->getAttribute('status') !== TokenStatus::ACTIVE->value
+            || $this->values->isExpired($refresh->getAttribute('expires_at'))
+            || $access === null
+            || $access->getAttribute('status') !== TokenStatus::ACTIVE->value
+            || $this->values->isExpired($access->getAttribute('expires_at'))) {
+            throw new AuthFailure(AuthErrorCode::REFRESH_SUPERSEDED, 'This refresh has already been superseded.', 409);
+        }
+
+        return [
+            'token_type' => 'Bearer',
+            'access_token' => $accessSecret['plain'],
+            'access_token_expires_at' => $this->values->atom($access->getAttribute('expires_at')),
+            'refresh_token' => $refreshSecret['plain'],
+            'refresh_token_expires_at' => $this->values->atom($refresh->getAttribute('expires_at')),
+            'scopes' => ['platform'],
         ];
     }
 

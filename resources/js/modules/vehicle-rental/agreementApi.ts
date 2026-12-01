@@ -321,7 +321,7 @@ export const reverseAgreementPayment = (kind: AgreementKind, agreementId: number
 export const refundAgreementPayment = (kind: AgreementKind, agreementId: number, paymentId: number, payload: RefundRentalPaymentPayload) =>
     apiClient.post<ApiResource<AgreementPayment>>(`${url(kind)}/${agreementId}/payments/${paymentId}/refund`, payload).then(r => r.data.data);
 
-export const getPaymentReceiptPrintUrl = (paymentId: number) => `/api/v1/payments/${paymentId}/receipt`;
+export const getPaymentReceiptPrintUrl = (paymentId: number) => `/api/v1/payments/${paymentId}/receipt/export/print`;
 
 export interface FinancialAdjustmentPayload {
     expected_version: number;

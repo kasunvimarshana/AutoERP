@@ -8,7 +8,7 @@
 
 import { useEffect, useState } from 'react';
 import { DASHBOARD_PATH, PLATFORM_HOME_PATH } from '@/app/routePaths';
-import { Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { ApiError, errorDetail, fieldError } from '@/shared/api/apiError';
 import { Button } from '@/shared/components/Button';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
@@ -20,7 +20,6 @@ import { isCentralPlatformHost, workspaceLoginUrl } from './platformHost';
 
 export default function LoginPage() {
     const auth = useAuth();
-    const navigate = useNavigate();
     const location = useLocation();
     const [authMode, setAuthMode] = useState<AuthMode>('tenant');
     const [loginIdentifier, setLoginIdentifier] = useState('');
@@ -31,16 +30,21 @@ export default function LoginPage() {
     const [submitting, setSubmitting] = useState(false);
 
     useEffect(() => {
+        const previousTitle = document.title;
         document.title = 'Login - AutoERP';
+        return () => { document.title = previousTitle; };
     }, []);
 
-    if (auth.isLoading && !auth.user) return <LoadingState label="Checking your session..." fullPage />;
-    if (auth.isAuthenticated) return <Navigate to={auth.isPlatformOperator ? PLATFORM_HOME_PATH : DASHBOARD_PATH} replace />;
-
     const requestedPath = location.state && typeof location.state === 'object' && 'from' in location.state
-        ? String(location.state.from)
+        && typeof location.state.from === 'string' && /^\/(?![\/\\])/.test(location.state.from)
+        ? location.state.from
         : null;
-    const destination = authMode === 'platform' ? PLATFORM_HOME_PATH : requestedPath ?? DASHBOARD_PATH;
+
+    if (auth.isLoading && !auth.user) return <LoadingState label="Checking your session..." fullPage />;
+    if (auth.isAuthenticated) {
+        return <Navigate to={auth.isPlatformOperator ? PLATFORM_HOME_PATH : requestedPath ?? DASHBOARD_PATH} replace />;
+    }
+
     const tenantLoginRequiresWorkspace = authMode === 'tenant' && isCentralPlatformHost();
 
     function changeAuthMode(mode: AuthMode) {
@@ -71,7 +75,6 @@ export default function LoginPage() {
                 identifier: loginIdentifier,
                 password,
             });
-            navigate(destination, { replace: true });
         } catch (nextError) {
             const apiError = nextError instanceof ApiError ? nextError : new ApiError('Login failed.', null);
             setError(apiError);

@@ -30,6 +30,18 @@ class RefreshTokenCookie
         return is_string($value) && trim($value) !== '' ? trim($value) : null;
     }
 
+    public function assertUsableAt(string $routePath): void
+    {
+        $path = $this->path();
+        if ($routePath !== $path && ! str_starts_with($routePath, rtrim($path, '/').'/')) {
+            throw new ConfigurationException('The refresh cookie path does not include its authentication endpoint.');
+        }
+        Cookie::create($this->name())->withSameSite($this->sameSite());
+        if (app()->isProduction() && ! $this->secure()) {
+            throw new ConfigurationException('Production refresh cookies must require HTTPS.');
+        }
+    }
+
     public function attach(
         JsonResponse $response,
         string $refreshToken,

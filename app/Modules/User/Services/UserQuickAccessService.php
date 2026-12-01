@@ -12,7 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\User\Services;
 
-use Illuminate\Database\QueryException;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Modules\Core\Results\Error;
 use Modules\Core\Results\Result;
@@ -66,7 +66,7 @@ final class UserQuickAccessService
      */
     public function get(int $tenantId, int $userId): array
     {
-        $record = UserQuickAccessModel::where('tenant_id', $tenantId)
+        $record = UserQuickAccessModel::query()->where('tenant_id', $tenantId)
             ->where('user_id', $userId)
             ->first();
 
@@ -141,7 +141,7 @@ final class UserQuickAccessService
         }
 
         return DB::transaction(function () use ($tenantId, $userId, $sanitized, $expectedVersion): Result {
-            $record = UserQuickAccessModel::where('tenant_id', $tenantId)
+            $record = UserQuickAccessModel::query()->where('tenant_id', $tenantId)
                 ->where('user_id', $userId)
                 ->lockForUpdate()
                 ->first();
@@ -173,7 +173,7 @@ final class UserQuickAccessService
             }
 
             try {
-                $created = UserQuickAccessModel::create([
+                $created = UserQuickAccessModel::query()->create([
                     'tenant_id' => $tenantId,
                     'user_id' => $userId,
                     'items' => $sanitized,
@@ -185,7 +185,7 @@ final class UserQuickAccessService
                     'is_default' => false,
                     'row_version' => (int) $created->row_version,
                 ]);
-            } catch (QueryException) {
+            } catch (UniqueConstraintViolationException) {
                 return Result::failure(new Error(
                     UserErrorCode::STALE_RECORD,
                     'Quick Access settings were updated by another session. Please reload to see the latest changes.'
@@ -197,16 +197,28 @@ final class UserQuickAccessService
     /**
      * @return Result<array{items: list<array<string, mixed>>, is_default: bool, row_version: null}>
      */
-    public function reset(int $tenantId, int $userId): Result
+    public function reset(int $tenantId, int $userId, ?int $expectedVersion): Result
     {
-        UserQuickAccessModel::where('tenant_id', $tenantId)
-            ->where('user_id', $userId)
-            ->delete();
+        return DB::transaction(function () use ($tenantId, $userId, $expectedVersion): Result {
+            $record = UserQuickAccessModel::query()->where('tenant_id', $tenantId)
+                ->where('user_id', $userId)
+                ->lockForUpdate()
+                ->first();
 
-        return Result::success([
-            'items' => self::DEFAULT_ITEMS,
-            'is_default' => true,
-            'row_version' => null,
-        ]);
+            if ($record?->row_version !== $expectedVersion) {
+                return Result::failure(new Error(
+                    UserErrorCode::STALE_RECORD,
+                    'Quick Access settings were changed by another session. Reload before resetting.'
+                ));
+            }
+
+            $record?->delete();
+
+            return Result::success([
+                'items' => self::DEFAULT_ITEMS,
+                'is_default' => true,
+                'row_version' => null,
+            ]);
+        }, 3);
     }
 }

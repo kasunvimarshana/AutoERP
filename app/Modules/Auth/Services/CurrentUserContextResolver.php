@@ -25,9 +25,6 @@ final class CurrentUserContextResolver implements CurrentUserContextResolverInte
     public function resolve(Request $request): ?CurrentUserContext
     {
         $tokenPayloadAttribute = $this->configString('token_payload_attribute', 'auth_access_token');
-        $tokenPayload = $request->attributes->get($tokenPayloadAttribute);
-        $tokenPayload = is_array($tokenPayload) ? $tokenPayload : [];
-
         foreach ($this->candidateGuards($request) as $guardName) {
             $user = $this->authFactory->guard($guardName)->user();
             if (! $user instanceof Authenticatable) {
@@ -38,6 +35,8 @@ final class CurrentUserContextResolver implements CurrentUserContextResolverInte
             if ($userId === null) {
                 continue;
             }
+            $tokenPayload = $request->attributes->get($tokenPayloadAttribute);
+            $tokenPayload = is_array($tokenPayload) ? $tokenPayload : [];
 
             return new CurrentUserContext(
                 $user,

@@ -7,11 +7,12 @@
  */
 
 import { fireEvent, render, screen } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/shared/api/apiError';
 import { useAuth } from './AuthProvider';
 import { ProtectedRoute } from './ProtectedRoute';
+import LoginPage from './LoginPage';
 
 vi.mock('./AuthProvider', () => ({ useAuth: vi.fn() }));
 
@@ -80,5 +81,28 @@ describe('ProtectedRoute session recovery', () => {
         vi.mocked(useAuth).mockReturnValue(authState() as ReturnType<typeof useAuth>);
         renderRoute();
         expect(screen.getByText('Platform login')).toBeInTheDocument();
+    });
+
+    it('returns a signed-in workspace user to the requested document', () => {
+        vi.mocked(useAuth).mockReturnValue(authState({
+            authMode: 'tenant',
+            isAuthenticated: true,
+        }) as ReturnType<typeof useAuth>);
+
+        function RequestedDocument() {
+            const location = useLocation();
+            return <div>{location.pathname + location.search + location.hash}</div>;
+        }
+
+        render(
+            <MemoryRouter initialEntries={[{ pathname: '/login', state: { from: '/payments/42?tab=receipt#details' } }]}>
+                <Routes>
+                    <Route path="/login" element={<LoginPage />} />
+                    <Route path="/dashboard" element={<div>Dashboard</div>} />
+                    <Route path="/payments/42" element={<RequestedDocument />} />
+                </Routes>
+            </MemoryRouter>,
+        );
+        expect(screen.getByText('/payments/42?tab=receipt#details')).toBeInTheDocument();
     });
 });

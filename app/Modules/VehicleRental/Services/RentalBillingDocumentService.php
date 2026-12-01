@@ -328,7 +328,7 @@ final class RentalBillingDocumentService
                 'status' => $alloc->status instanceof AllocationStatus ? $alloc->status->value : (string) $alloc->status,
                 'applied' => $alloc->status === AllocationStatus::Active
                     && $payment?->posting_status === PaymentPostingStatus::Posted,
-                'receipt_url' => $alloc->payment_id ? "/api/v1/payments/{$alloc->payment_id}/receipt" : null,
+                'receipt_url' => $alloc->payment_id ? "/api/v1/payments/{$alloc->payment_id}/receipt/export/print" : null,
             ];
         })->values()->all();
 

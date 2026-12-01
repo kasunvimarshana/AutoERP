@@ -55,6 +55,22 @@ final readonly class OpaqueTokenCodec
         $key = $prefix.$this->base64Url(random_bytes(self::LOOKUP_KEY_BYTES));
         $secret = $this->base64Url(random_bytes(self::SECRET_BYTES));
 
+        return $this->token($key, $secret);
+    }
+
+    /** @return array{plain:string,key:string,digest:string} */
+    public function issueReplacement(string $prefix, string $parentDigest): array
+    {
+        $material = $prefix."\0".$parentDigest;
+        $key = hash_hmac('sha256', "rotation-key\0".$material, $this->digestKey, true);
+        $secret = hash_hmac('sha256', "rotation-secret\0".$material, $this->digestKey, true);
+
+        return $this->token($prefix.$this->base64Url(substr($key, 0, self::LOOKUP_KEY_BYTES)), $this->base64Url($secret));
+    }
+
+    /** @return array{plain:string,key:string,digest:string} */
+    private function token(string $key, string $secret): array
+    {
         return [
             'plain' => $key.'.'.$secret,
             'key' => $key,

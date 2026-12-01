@@ -27,7 +27,7 @@ import type { NamedResource } from '@/shared/types/common';
 import { compareDecimalStrings, isNonNegativeDecimal, isPositiveDecimal, nonNegativeDecimal, subtractDecimal, sumDecimals } from '@/shared/utils/decimal';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
 import { formatMoney } from '@/shared/utils/formatMoney';
-import { openSameOriginUrl } from '@/shared/utils/safeNavigation';
+import { openSameOriginPreview } from '@/shared/utils/safeNavigation';
 import { closePendingWhatsAppWindow, confirmPendingWhatsAppShare, navigateToWhatsApp, openPendingWhatsAppWindow } from '@/shared/utils/whatsAppNavigation';
 import { readableRelation } from '@/shared/utils/object';
 import { parsePositiveInteger } from '@/shared/utils/routeParams';
@@ -367,10 +367,7 @@ export default function PaymentEntryPage() {
         setPrinting(true);
         setShareError(null);
         try {
-            const link = await getInvoiceSignedPrintLink(sellingInvoice.id);
-            if (!link.print_url || !openSameOriginUrl(link.print_url)) {
-                throw new Error('Could not open the invoice print link.');
-            }
+            await openSameOriginPreview(async () => (await getInvoiceSignedPrintLink(sellingInvoice.id)).print_url);
         } catch (requestError) {
             setShareError(toApiError(requestError));
         } finally {

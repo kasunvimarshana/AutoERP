@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Auth\Models;
 
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Modules\Core\Models\TenantOwnedModel;
 
 final class AuthRefreshTokenModel extends TenantOwnedModel
@@ -25,6 +26,11 @@ final class AuthRefreshTokenModel extends TenantOwnedModel
     ];
 
     protected $hidden = ['refresh_digest'];
+
+    public function children(): HasMany
+    {
+        return $this->hasMany(self::class, 'parent_refresh_token_id');
+    }
 
     protected function casts(): array
     {

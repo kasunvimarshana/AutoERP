@@ -57,10 +57,21 @@ describe('authSessionStorage', () => {
 
     it('updates a rotated access token without persisting it', () => {
         commitAuthSession({ accessToken: 'old-token', tenantId: 8, authMode: 'tenant' });
-        updateRefreshedSession('new-token');
+        updateRefreshedSession('new-token', getStoredApiContext().sessionMarker!);
 
         expect(getStoredApiContext().accessToken).toBe('new-token');
         expect(window.localStorage.getItem('autoerp.access_token')).toBeNull();
+    });
+
+    it('discards in-memory credentials and late refreshes from a replaced cross-tab session', () => {
+        commitAuthSession({ accessToken: 'old-token', tenantId: 8, authMode: 'tenant' });
+        const originalMarker = getStoredApiContext().sessionMarker!;
+
+        window.localStorage.setItem(AUTH_SESSION_MARKER_KEY, 'replacement-session');
+
+        expect(getStoredApiContext().accessToken).toBeNull();
+        expect(updateRefreshedSession('late-token', originalMarker)).toBe(false);
+        expect(getStoredApiContext().accessToken).toBeNull();
     });
 
     it('can restore session context without rotating the cross-tab session marker', () => {
@@ -106,6 +117,7 @@ describe('authSessionStorage', () => {
             tenantId: null,
             authMode: 'tenant',
             hasSession: false,
+            sessionMarker: null,
         });
     });
 });

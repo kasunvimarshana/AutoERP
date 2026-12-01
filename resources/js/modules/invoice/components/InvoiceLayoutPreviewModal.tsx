@@ -6,6 +6,7 @@
  * Phone: +94713525253
  */
 
+import { exportDocument } from '@/shared/utils/reportExport';
 import { useEffect, useState, useRef } from 'react';
 import { Modal } from '@/shared/components/Modal';
 import { Button } from '@/shared/components/Button';
@@ -94,13 +95,13 @@ export function InvoiceLayoutPreviewModal({
                     </div>
                     <div className="flex items-center gap-2">
                         {layout.template_type === 'blade' && (
-                            <a
-                                href={getInvoiceBladeExportUrl(layout.id || layout.code)}
-                                download={`${layout.code}.blade.php`}
-                                className="inline-flex items-center rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 shadow-xs hover:bg-slate-50"
+                            <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => exportDocument(getInvoiceBladeExportUrl(layout.id || layout.code), 'blade.php', `${layout.code}.blade.php`)}
                             >
                                 Download .blade.php
-                            </a>
+                            </Button>
                         )}
                         <Button
                             variant="secondary"

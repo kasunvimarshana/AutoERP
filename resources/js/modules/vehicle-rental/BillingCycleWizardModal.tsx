@@ -6,6 +6,7 @@
  * Phone: +94713525253
  */
 
+import { exportDocument } from '@/shared/utils/reportExport';
 import React, { useEffect, useRef, useState } from 'react';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { Button } from '@/shared/components/Button';
@@ -538,13 +539,13 @@ export function BillingCycleWizardModal({
                                         <div className="flex gap-2">
                                             <Button
                                                 variant="secondary"
-                                                onClick={() => window.open(getBillingCycleExportUrl(currentCycle.id, 'pdf'), '_blank')}
+                                                onClick={() => exportDocument(getBillingCycleExportUrl(currentCycle.id, 'pdf'), 'pdf')}
                                             >
                                                 Statement (PDF)
                                             </Button>
                                             <Button
                                                 variant="ghost"
-                                                onClick={() => window.open(getBillingCycleExportUrl(currentCycle.id, 'print'), '_blank')}
+                                                onClick={() => exportDocument(getBillingCycleExportUrl(currentCycle.id, 'print'), 'print')}
                                             >
                                                 Print
                                             </Button>
@@ -988,13 +989,13 @@ export function BillingCycleWizardModal({
                                             <div className="flex gap-2">
                                                 <Button
                                                     variant="secondary"
-                                                    onClick={() => window.open(getBillingCycleExportUrl(currentCycle.id, 'pdf'), '_blank')}
+                                                    onClick={() => exportDocument(getBillingCycleExportUrl(currentCycle.id, 'pdf'), 'pdf')}
                                                 >
                                                     Statement (PDF)
                                                 </Button>
                                                 <Button
                                                     variant="ghost"
-                                                    onClick={() => window.open(getBillingCycleExportUrl(currentCycle.id, 'print'), '_blank')}
+                                                    onClick={() => exportDocument(getBillingCycleExportUrl(currentCycle.id, 'print'), 'print')}
                                                 >
                                                     Print
                                                 </Button>

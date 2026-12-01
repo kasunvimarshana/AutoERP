@@ -9,16 +9,19 @@
 import axios, { type InternalAxiosRequestConfig } from 'axios';
 import { isRefreshInProgress, refreshAccessToken, shouldAttemptAuthRefresh } from './authRefreshCoordinator';
 import { getStoredApiContext } from './authSessionStorage';
-import { toApiError } from './apiError';
+import { ApiError, toApiError } from './apiError';
 import { isPublicApiRequest, requestPath } from './requestClassification';
 import { serializeQueryParams } from './queryParams';
 
 interface AuthRetryConfig extends InternalAxiosRequestConfig {
     autoerpAuthRetried?: boolean;
+    autoerpSessionMarker?: string | null;
 }
 
+const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || '/';
+
 export const apiClient = axios.create({
-    baseURL: import.meta.env.VITE_API_BASE_URL || '/',
+    baseURL: apiBaseUrl,
     headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
@@ -31,6 +34,14 @@ export const apiClient = axios.create({
 });
 
 apiClient.interceptors.request.use(async (config) => {
+    const request = config as AuthRetryConfig;
+    const target = new URL(apiClient.getUri(config), window.location.origin);
+    const apiOrigin = new URL(apiBaseUrl, window.location.origin).origin;
+    if (target.origin !== apiOrigin || !['http:', 'https:'].includes(target.protocol)) {
+        throw new ApiError('The request was rejected because its destination is outside the configured API.', null);
+    }
+
+    const sessionMarker = getStoredApiContext().sessionMarker;
     if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
         config.headers.delete('Content-Type');
     }
@@ -44,6 +55,11 @@ apiClient.interceptors.request.use(async (config) => {
     }
 
     const context = getStoredApiContext();
+    if (context.sessionMarker !== sessionMarker
+        || (request.autoerpAuthRetried && request.autoerpSessionMarker !== sessionMarker)) {
+        throw new ApiError('The active session changed while the request was in progress.', null, 'AUTH_SESSION_CHANGED', 'cancelled');
+    }
+    request.autoerpSessionMarker = sessionMarker;
     if (isPublicApiRequest(config.url)) {
         config.headers.delete('Authorization');
     } else if (shouldAttachAuthorizationHeader(config.url, context.accessToken)) {
@@ -61,12 +77,22 @@ apiClient.interceptors.request.use(async (config) => {
 apiClient.interceptors.response.use(
     (response) => response,
     async (error: unknown) => {
-        if (!axios.isAxiosError(error) || error.response?.status !== 401 || !error.config) {
-            return Promise.reject(toApiError(error));
+        if (!axios.isAxiosError(error)) throw toApiError(error);
+        const response = error.response;
+        if (response?.data instanceof Blob && response.data.type.includes('json')) {
+            try {
+                response.data = JSON.parse(await response.data.text());
+            } catch {
+                // Preserve the HTTP status when the error body cannot be decoded.
+            }
+        }
+        if (response?.status !== 401 || !error.config) {
+            throw toApiError(error);
         }
 
         const config = error.config as AuthRetryConfig;
-        if (config.autoerpAuthRetried || !shouldAttemptAuthRefresh(config.url)) {
+        if (config.autoerpAuthRetried || config.autoerpSessionMarker !== getStoredApiContext().sessionMarker
+            || !shouldAttemptAuthRefresh(config.url)) {
             return Promise.reject(toApiError(error));
         }
 

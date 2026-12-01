@@ -138,27 +138,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         authLoadId.current = loadId;
         setIsLoading(true);
         setBootstrapError(null);
+        const storedContext = getStoredApiContext();
 
         try {
-            let storedContext = getStoredApiContext();
             if (!storedContext.hasSession) {
                 clearAuthState(false);
                 return;
             }
 
-            let accessToken = storedContext.accessToken;
-            if (!accessToken) {
-                accessToken = await refreshAccessToken();
-                if (signal?.aborted) return;
-                setToken(accessToken);
-                storedContext = getStoredApiContext();
+            if (!storedContext.accessToken) {
+                await refreshAccessToken();
             }
+            if (signal?.aborted || authLoadId.current !== loadId
+                || getStoredApiContext().sessionMarker !== storedContext.sessionMarker) return;
 
             const current = await authApi.me(storedContext.authMode, signal);
-            if (signal?.aborted) return;
+            const currentContext = getStoredApiContext();
+            if (signal?.aborted || authLoadId.current !== loadId
+                || currentContext.sessionMarker !== storedContext.sessionMarker || !currentContext.accessToken) return;
 
             commitSession({
-                token: accessToken,
+                token: currentContext.accessToken,
                 user: current.user,
                 tenant: current.tenant,
                 organizationUnit: current.organization_unit,
@@ -171,7 +171,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 notifyOtherTabs: options.notifyOtherTabs ?? false,
             });
         } catch (error: unknown) {
-            if (signal?.aborted) return;
+            if (signal?.aborted || authLoadId.current !== loadId
+                || getStoredApiContext().sessionMarker !== storedContext.sessionMarker) return;
             const apiError = toApiError(error);
             if (isDefinitiveSessionFailure(apiError)) {
                 clearAuthState();
@@ -187,6 +188,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }, [clearAuthState, commitSession]);
 
     const login = useCallback(async (payload: LoginPayload) => {
+        authLoadId.current += 1;
         setIsLoading(true);
         setBootstrapError(null);
         try {
@@ -230,11 +232,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const logout = useCallback(async () => {
         const current = getStoredApiContext();
         try {
-            if (current.accessToken) {
+            if (current.hasSession && !current.accessToken) {
+                await refreshAccessToken();
+            }
+            if ((current.hasSession || current.accessToken)
+                && getStoredApiContext().sessionMarker === current.sessionMarker) {
                 await authApi.logout(current.authMode);
             }
         } finally {
-            clearAuthState();
+            if (getStoredApiContext().sessionMarker === current.sessionMarker) clearAuthState();
         }
     }, [clearAuthState]);
 

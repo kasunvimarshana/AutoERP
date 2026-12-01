@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\Core\Providers;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Routing\Router;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\ServiceProvider;
 use Modules\Core\Configuration\CoreConfigKey;
@@ -27,6 +28,11 @@ use Modules\Core\Contracts\TenantExecutionContextInterface;
 use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Contracts\TransactionManagerInterface;
 use Modules\Core\Contracts\UuidGeneratorInterface;
+use Modules\Core\Http\Middleware\CurrentOrganizationUnitMiddleware;
+use Modules\Core\Http\Middleware\CurrentTenantMiddleware;
+use Modules\Core\Http\Middleware\CurrentUserMiddleware;
+use Modules\Core\Http\Middleware\RequireCurrentTenantAccessMiddleware;
+use Modules\Core\Http\Middleware\ResolveCurrentTenantMiddleware;
 use Modules\Core\Http\Responses\ApiErrorResponseFactory;
 use Modules\Core\Services\DecimalMath;
 use Modules\Core\Services\DefaultTimezoneResolver;
@@ -86,9 +92,15 @@ final class CoreServiceProvider extends ServiceProvider
         );
     }
 
-    public function boot(): void
+    public function boot(Router $router): void
     {
         Model::preventSilentlyDiscardingAttributes();
+
+        $router->aliasMiddleware((string) config('core.current_user.middleware_alias'), CurrentUserMiddleware::class);
+        $router->aliasMiddleware((string) config('core.current_tenant.middleware_alias'), CurrentTenantMiddleware::class);
+        $router->aliasMiddleware((string) config('core.current_tenant.resolver_middleware_alias'), ResolveCurrentTenantMiddleware::class);
+        $router->aliasMiddleware((string) config('core.current_tenant.access_middleware_alias'), RequireCurrentTenantAccessMiddleware::class);
+        $router->aliasMiddleware((string) config('core.current_organization_unit.middleware_alias'), CurrentOrganizationUnitMiddleware::class);
 
         $this->publishes([
             __DIR__.'/../Config/core.php' => config_path('core.php'),

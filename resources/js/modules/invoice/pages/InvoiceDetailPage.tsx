@@ -35,7 +35,7 @@ import { ActionMenu } from '@/shared/components/ActionMenu';
 import { Input } from '@/shared/components/Input';
 import { Modal } from '@/shared/components/Modal';
 import { ReversalDialog, type ReversalFacts } from '@/shared/components/ReversalDialog';
-import { openSameOriginUrl } from '@/shared/utils/safeNavigation';
+import { openSameOriginPreview } from '@/shared/utils/safeNavigation';
 import { closePendingWhatsAppWindow, confirmPendingWhatsAppShare, navigateToWhatsApp, openPendingWhatsAppWindow } from '@/shared/utils/whatsAppNavigation';
 import { Tabs, type TabItem } from '@/shared/components/Tabs';
 import { Panel } from '@/shared/components/Panel';
@@ -157,7 +157,6 @@ export default function InvoiceDetailPage() {
         && settlementStatuses.includes(value.status as typeof settlementStatuses[number])
         && isPositiveDecimal(value.balance_due ?? '0');
     const canShareViaWhatsApp = value.direction === 'outbound' && value.party_type === 'customer' && ['posted', 'partially_paid', 'paid'].includes(value.status ?? '');
-    const printUrl = `/invoices/${id}/print`;
 
     const runAction = async (nextAction: 'approve' | 'post') => {
         setAction(nextAction);
@@ -232,34 +231,16 @@ export default function InvoiceDetailPage() {
         }
     };
 
-    const handlePrintWithLayout = async (layoutCode?: string) => {
+    const openDocumentWithLayout = async (format: 'print' | 'pdf', layoutCode?: string) => {
+        setActionError(null);
         try {
-            const json = await getInvoiceSignedPrintLink(id, undefined, layoutCode);
-            if (json.print_url) {
-                openSameOriginUrl(json.print_url);
-                return;
-            }
-        } catch {
-            // fallback to direct print URL
+            await openSameOriginPreview(async () => {
+                const links = await getInvoiceSignedPrintLink(id, undefined, layoutCode);
+                return format === 'pdf' ? links.pdf_url : links.print_url;
+            });
+        } catch (error: unknown) {
+            setActionError(toApiError(error));
         }
-
-        const fallbackUrl = layoutCode ? `${printUrl}?layout=${encodeURIComponent(layoutCode)}` : printUrl;
-        openSameOriginUrl(fallbackUrl);
-    };
-
-    const handleDownloadPdfWithLayout = async (layoutCode?: string) => {
-        try {
-            const json = await getInvoiceSignedPrintLink(id, undefined, layoutCode);
-            if (json.pdf_url) {
-                window.open(json.pdf_url, '_blank', 'noopener');
-                return;
-            }
-        } catch {
-            // fallback
-        }
-
-        const fallbackPdfUrl = layoutCode ? `/invoices/${id}/pdf?layout=${encodeURIComponent(layoutCode)}` : `/invoices/${id}/pdf`;
-        window.open(fallbackPdfUrl, '_blank');
     };
 
     const handleAssignLayout = async (layoutId: number | null) => {
@@ -314,8 +295,8 @@ export default function InvoiceDetailPage() {
                         {!isRetiredSourceInvoice && ['draft', 'approved'].includes(value.status ?? '') && canCancel ? (
                             <Button variant="danger" loading={action === 'cancel'} onClick={() => { setCancelReason(''); setActionError(null); setCancelDialogOpen(true); }}>Cancel</Button>
                         ) : null}
-                        <Button variant="secondary" onClick={() => void handlePrintWithLayout()}>Print</Button>
-                        <Button variant="secondary" onClick={() => void handleDownloadPdfWithLayout()}>Download PDF</Button>
+                        <Button variant="secondary" onClick={() => void openDocumentWithLayout('print')}>Print</Button>
+                        <Button variant="secondary" onClick={() => void openDocumentWithLayout('pdf')}>Download PDF</Button>
                         {availableLayouts.data && availableLayouts.data.length > 0 && (
                             <ActionMenu label="Layouts" triggerClassName="min-h-9 py-1 px-2.5 text-xs">
                                 <div className="py-1 min-w-[240px]">
@@ -360,7 +341,7 @@ export default function InvoiceDetailPage() {
                                             key={l.code}
                                             type="button"
                                             className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100"
-                                            onClick={() => void handlePrintWithLayout(l.code)}
+                                            onClick={() => void openDocumentWithLayout('print', l.code)}
                                         >
                                             <span className="font-medium text-slate-900">{l.name}</span>
                                             <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">{l.paper_size_label}</span>
