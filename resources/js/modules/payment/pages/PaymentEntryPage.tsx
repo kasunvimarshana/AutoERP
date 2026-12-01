@@ -134,6 +134,7 @@ export default function PaymentEntryPage() {
     const [reference, setReference] = useState('');
     const [exchangeRate, setExchangeRate] = useState('1.000000');
     const [exchangeRateExpanded, setExchangeRateExpanded] = useState(false);
+    const [allocationRate, setAllocationRate] = useState<{ currencyId: number; value: string } | null>(null);
     const [party, setParty] = useState<NamedResource | null>(null);
     const [lines, setLines] = useState<PaymentLineDraft[]>([emptyLine(1)]);
     const [sellingRows, setSellingRows] = useState<SellingPaymentRow[]>(emptySellingRows);
@@ -252,35 +253,43 @@ export default function PaymentEntryPage() {
     const isInvoiceSettlement = invoiceId !== null || initializedInvoiceId !== null;
     const isSellingMode = sellingViewRequested || sellingInvoice !== null;
     const openRentalDocs = useApi(
-        () => getPartyOpenRentalDocuments(partyKind, party?.id ?? 0),
+        (signal) => getPartyOpenRentalDocuments(partyKind, party?.id ?? 0, signal),
         [partyKind, party?.id],
         party !== null && !isInvoiceSettlement && !isSellingMode && !busy,
     );
 
-    const openDocs = useMemo(() => openRentalDocs.data?.documents ?? [], [openRentalDocs.data?.documents]);
-    const agreements = useMemo(() => openRentalDocs.data?.agreements ?? [], [openRentalDocs.data?.agreements]);
+    const partyDocuments = openRentalDocs.data;
+    const currentPartyDocuments = partyDocuments?.party.id === party?.id && partyDocuments?.party.kind === partyKind
+        ? partyDocuments
+        : null;
+    const openDocs = useMemo(() => currentPartyDocuments?.documents ?? [], [currentPartyDocuments]);
+    const agreements = currentPartyDocuments?.agreements ?? [];
     const filteredDocs = useMemo(() => {
         if (agreementFilter === 'all') return openDocs;
         return openDocs.filter((d) => String(d.agreement_id) === agreementFilter);
     }, [openDocs, agreementFilter]);
 
     const total = useMemo(() => sumDecimals(lines.map((line) => line.amount || '0.000000')), [lines]);
-    const totalAllocated = useMemo(() => {
-        const amounts = Object.values(docAllocations).filter((v) => isPositiveDecimal(v));
-        return sumDecimals(amounts.length > 0 ? amounts : [ZERO_AMOUNT]);
-    }, [docAllocations]);
-    const totalOpenDocsBalance = useMemo(() => {
-        return sumDecimals(openDocs.map((d) => d.remaining_amount || ZERO_AMOUNT));
-    }, [openDocs]);
-    const unappliedAdvance = useMemo(() => {
-        if (compareDecimalStrings(total, totalAllocated) > 0) {
-            return nonNegativeDecimal(subtractDecimal(total, totalAllocated));
-        }
-        return ZERO_AMOUNT;
-    }, [total, totalAllocated]);
-    const balanceAfterAllocations = useMemo(() => {
-        return nonNegativeDecimal(subtractDecimal(totalOpenDocsBalance, totalAllocated));
-    }, [totalOpenDocsBalance, totalAllocated]);
+    const selectedAllocations = Object.entries(docAllocations).filter(([, amount]) => isPositiveDecimal(amount));
+    const allocatedDocs = openDocs.filter((doc) => isPositiveDecimal(docAllocations[doc.id] ?? ''));
+    const firstAllocatedDoc = allocatedDocs[0];
+    const allocationCurrencyId = firstAllocatedDoc?.currency_id ?? null;
+    const hasMixedAllocationCurrencies = allocatedDocs.some((doc) => (doc.currency_id ?? null) !== allocationCurrencyId);
+    const createCurrencyId = settlementInvoice.data?.currency?.id ?? allocationCurrencyId ?? undefined;
+    const createExchangeRate = settlementInvoice.data
+        ? exchangeRate
+        : allocationRate?.currencyId === allocationCurrencyId
+            ? allocationRate.value
+            : firstAllocatedDoc?.exchange_rate ?? '';
+    const summaryCurrencyDoc = firstAllocatedDoc ?? openDocs[0];
+    const summaryCurrencyId = summaryCurrencyDoc?.currency_id ?? null;
+    const summaryDocs = openDocs.filter((doc) => (doc.currency_id ?? null) === summaryCurrencyId);
+    const showAllocationSummary = !hasMixedAllocationCurrencies
+        && (firstAllocatedDoc !== undefined || summaryDocs.length === openDocs.length);
+    const totalAllocated = sumDecimals(selectedAllocations.map(([, amount]) => amount));
+    const totalOpenDocsBalance = sumDecimals(summaryDocs.map((doc) => doc.remaining_amount));
+    const unappliedAdvance = nonNegativeDecimal(subtractDecimal(total, totalAllocated));
+    const balanceAfterAllocations = nonNegativeDecimal(subtractDecimal(totalOpenDocsBalance, totalAllocated));
     const hasAllocationsOverRemaining = useMemo(() => {
         return openDocs.some((doc) => {
             const allocated = docAllocations[doc.id];
@@ -290,8 +299,17 @@ export default function PaymentEntryPage() {
     const allocationsExceedTotal = invoiceId === null && compareDecimalStrings(totalAllocated, total) > 0;
     const activeCurrency = settlementInvoice.data?.currency?.code
         ?? editPayment.data?.currency?.code
-        ?? openDocs[0]?.currency_code
+        ?? summaryCurrencyDoc?.currency_code
         ?? undefined;
+
+    const changeParty = (next: NamedResource | null) => {
+        if (next?.id !== party?.id) {
+            setDocAllocations({});
+            setAgreementFilter('all');
+            setAllocationRate(null);
+        }
+        setParty(next);
+    };
 
     const updateDocAllocation = (invId: number, amount: string) => {
         setDocAllocations((prev) => ({
@@ -314,6 +332,7 @@ export default function PaymentEntryPage() {
 
     const clearAllAllocations = () => {
         setDocAllocations({});
+        setAllocationRate(null);
     };
 
     const sellingBalance = sellingInvoice?.balance_due ?? ZERO_AMOUNT;
@@ -352,9 +371,10 @@ export default function PaymentEntryPage() {
         && (!isEditMode || editPayment.data?.document_status === 'draft')
         && !hasAllocationsOverRemaining
         && !allocationsExceedTotal
+        && (isEditMode || isInvoiceSettlement || (!hasMixedAllocationCurrencies && selectedAllocations.length === allocatedDocs.length))
         && (sellingInvoice ? sellingAmountsValid && sellingLinesValid : invoiceAmountValid)
         && (invoiceId === null || party !== null)
-        && (!settlementInvoice.data?.currency?.id || isPositiveDecimal(exchangeRate))
+        && (!createCurrencyId || isEditMode || isPositiveDecimal(createExchangeRate))
         && (sellingInvoice || lines.every((line) => lineIsValid(
             line,
             methodRows.find((method) => String(method.id) === line.paymentMethodId),
@@ -431,8 +451,7 @@ export default function PaymentEntryPage() {
                 allocated_amount: sellingInvoice ? sellingPaymentTotal : total,
                 allocation_date: paymentDate,
                 allocation_method: ALLOCATION_METHOD_SPECIFIC_INVOICE,
-            }] : Object.entries(docAllocations)
-                .filter(([_, amt]) => isPositiveDecimal(amt))
+            }] : selectedAllocations
                 .map(([invId, amt]) => ({
                     invoice_id: Number(invId),
                     allocated_amount: amt,
@@ -464,8 +483,8 @@ export default function PaymentEntryPage() {
                     payment_date: paymentDate,
                     party_type: party ? partyType : undefined,
                     party_id: party?.id,
-                    currency_id: settlementInvoice.data?.currency?.id ?? undefined,
-                    exchange_rate: settlementInvoice.data?.currency?.id ? exchangeRate : undefined,
+                    currency_id: createCurrencyId,
+                    exchange_rate: createCurrencyId ? createExchangeRate : undefined,
                     reference_number: reference.trim() || undefined,
                     notes: notes.trim() || (settlementInvoice.data
                         ? `Settlement initiated from invoice ${settlementInvoice.data.invoice_number ?? settlementInvoice.data.id}.`
@@ -685,13 +704,19 @@ export default function PaymentEntryPage() {
                             setPaymentType(value);
                             if (value === PAYMENT_TYPE_SUPPLIER_PAYMENT) setDirection(PAYMENT_DIRECTION_OUTBOUND);
                             if (value === PAYMENT_TYPE_CUSTOMER_RECEIPT || value === 'advance') setDirection(PAYMENT_DIRECTION_INBOUND);
-                            setParty(null);
+                            changeParty(null);
                         }} />
-                        <Select label="Direction" value={direction} options={directionOptions} disabled={invoiceId !== null || isEditMode} onChange={(event) => setDirection(event.target.value)} />
+                        <Select label="Direction" value={direction} options={directionOptions} disabled={invoiceId !== null || isEditMode} onChange={(event) => {
+                            setDirection(event.target.value);
+                            changeParty(null);
+                        }} />
                         <Input label="Payment date" type="date" max={today()} value={paymentDate} onChange={(event) => setPaymentDate(event.target.value)} hint={paymentDate < today() ? 'Backdated payment · Reason is required for cash receipts' : undefined} />
                         <Input label="Reference" value={reference} onChange={(event) => setReference(event.target.value)} />
                         <Input label="Payment notes / reason" value={notes} onChange={(event) => setNotes(event.target.value)} hint={paymentDate < today() ? 'Reason required when posting backdated cash receipts' : 'Optional internal reference or reason'} error={fieldError(error, 'notes')} />
                         {settlementInvoice.data?.currency?.id ? <Input label={`Exchange rate · ${settlementInvoice.data.currency.code ?? 'currency'} to base`} inputMode="decimal" value={exchangeRate} onChange={(event) => setExchangeRate(event.target.value)} required /> : null}
+                        {!isEditMode && !isInvoiceSettlement && allocationCurrencyId !== null && !hasMixedAllocationCurrencies && (
+                            <Input label={`Exchange rate · ${firstAllocatedDoc?.currency_code ?? 'currency'} to base`} inputMode="decimal" value={createExchangeRate} onChange={(event) => setAllocationRate({ currencyId: allocationCurrencyId, value: event.target.value })} required />
+                        )}
                         {invoiceId !== null || isEditMode ? (
                             <div>
                                 <div className="mb-1.5 block text-sm font-medium text-slate-700">Settlement party</div>
@@ -700,8 +725,8 @@ export default function PaymentEntryPage() {
                                 </div>
                             </div>
                         ) : partyType === 'customer'
-                            ? <CustomerLookupSelect value={party as never} onChange={(next) => setParty(next as NamedResource | null)} />
-                            : <SupplierLookupSelect value={party as never} onChange={(next) => setParty(next as NamedResource | null)} />}
+                            ? <CustomerLookupSelect value={party as never} onChange={changeParty} />
+                            : <SupplierLookupSelect value={party as never} onChange={changeParty} />}
                     </div>
                 </Panel>
 
@@ -815,7 +840,7 @@ export default function PaymentEntryPage() {
                                         </table>
                                     </div>
 
-                                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                                    {showAllocationSummary && <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                                         <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
                                             <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Total Tendered</div>
                                             <div className="mt-1 text-xl font-bold tabular-nums text-slate-900">
@@ -840,14 +865,19 @@ export default function PaymentEntryPage() {
                                                 <MoneyDisplay value={balanceAfterAllocations} currency={activeCurrency} />
                                             </div>
                                         </div>
-                                    </div>
+                                    </div>}
 
+                                    {!isEditMode && hasMixedAllocationCurrencies && (
+                                        <p className="text-sm font-medium text-rose-700">
+                                            Allocate each payment to documents in a single currency.
+                                        </p>
+                                    )}
                                     {hasAllocationsOverRemaining && (
                                         <p className="text-sm font-medium text-rose-700">
                                             One or more allocation amounts exceed the document's remaining balance.
                                         </p>
                                     )}
-                                    {allocationsExceedTotal && (
+                                    {!hasMixedAllocationCurrencies && allocationsExceedTotal && (
                                         <p className="text-sm font-medium text-rose-700">
                                             Total allocated amount cannot exceed the total payment amount tendered.
                                         </p>

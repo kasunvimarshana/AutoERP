@@ -259,6 +259,7 @@ export interface PartyOpenDocument {
     due_date?: string | null;
     currency_id?: number | null;
     currency_code: string | null;
+    exchange_rate: string;
     total_amount: string;
     remaining_amount: string;
     balance_due: string;

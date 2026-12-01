@@ -44,6 +44,7 @@ use Modules\Supplier\Services\SupplierAuthorizationService;
 use Modules\User\Constants\UserGuard;
 use Modules\User\Constants\UserSystemRole;
 use Modules\User\Models\UserModel;
+use Tests\Support\CurrencyFixture;
 use Tests\Support\FinancePostingFixture;
 use Tests\Support\OrganizationUnitFixture;
 use Tests\Support\TenantUserFixture;
@@ -286,6 +287,60 @@ final class CoreModulesApiTest extends TestCase
             fn (): string => (string) $invoice->refresh()->balance_due,
         );
         $this->assertSame('20.000000', $balanceDue);
+    }
+
+    public function test_payment_creation_reports_invoice_currency_mismatch_and_accepts_a_corrected_retry(): void
+    {
+        [$tenantId, $organizationUnitId] = $this->scope();
+        $this->actingAsSuperAdministrator($tenantId, $organizationUnitId, [
+            PaymentPermission::PAYMENTS_CREATE,
+        ], 'Payment');
+        $this->paymentFinanceContext($tenantId, $organizationUnitId);
+        $currencyId = CurrencyFixture::create();
+        $invoice = $this->createPostedInvoice($tenantId, $organizationUnitId, [
+            'currency_id' => $currencyId,
+            'exchange_rate' => '2.000000',
+        ]);
+        $payload = [
+            'tenant_id' => $tenantId,
+            'organization_unit_id' => $organizationUnitId,
+            'payment_type' => 'customer_receipt',
+            'direction' => 'inbound',
+            'payment_date' => '2026-06-06',
+            'party_type' => 'customer',
+            'party_id' => $invoice->party_id,
+            'lines' => [[
+                'payment_method_id' => $this->paymentMethod($tenantId),
+                'amount' => '80.000000',
+            ]],
+            'allocations' => [[
+                'invoice_id' => $invoice->getKey(),
+                'allocated_amount' => '80.000000',
+                'allocation_date' => '2026-06-06',
+            ]],
+        ];
+        $headers = [PaymentIdempotency::REQUEST_HEADER => 'payment-'.Str::uuid()->toString()];
+
+        $this->tenantPostJson($tenantId, '/api/v1/payments', $payload, $headers)
+            ->assertUnprocessable()
+            ->assertJsonPath('message', 'Payment invoice currency must match payment currency exactly.');
+        $this->tenantPostJson($tenantId, '/api/v1/payments', [
+            ...$payload,
+            'party_id' => $this->customer($tenantId, $organizationUnitId),
+            'currency_id' => $currencyId,
+            'exchange_rate' => '2.100000',
+        ], $headers)->assertNotFound();
+        $this->assertDatabaseCount('payments', 0);
+        $this->assertDatabaseCount('payment_allocations', 0);
+
+        $this->tenantPostJson($tenantId, '/api/v1/payments', $payload + [
+            'currency_id' => $currencyId,
+            'exchange_rate' => '2.100000',
+        ], $headers)
+            ->assertOk()
+            ->assertJsonPath('data.currency_id', $currencyId)
+            ->assertJsonPath('data.exchange_rate', '2.100000')
+            ->assertJsonPath('data.allocations.0.status', 'pending');
     }
 
     public function test_finance_account_and_journal_posting_api(): void
@@ -610,9 +665,9 @@ final class CoreModulesApiTest extends TestCase
         ];
     }
 
-    private function createPostedInvoice(int $tenantId, int $organizationUnitId): Invoice
+    private function createPostedInvoice(int $tenantId, int $organizationUnitId, array $currency = []): Invoice
     {
-        $payload = $this->invoicePayload($tenantId, $organizationUnitId) + [
+        $payload = $this->invoicePayload($tenantId, $organizationUnitId) + $currency + [
             'idempotency_key' => 'invoice-'.Str::uuid()->toString(),
         ];
         $invoice = $this->tenantPostJson($tenantId, '/api/v1/invoices', $payload)

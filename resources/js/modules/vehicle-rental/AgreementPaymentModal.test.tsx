@@ -55,6 +55,7 @@ it('keeps tender and selected balances when loading other agreements and reuses 
         paid_total: '0.00',
         balance_due: '100.00',
         currency_id: 1,
+        exchange_rate: '300.000000',
     };
     vi.mocked(getPartyOpenRentalDocuments).mockResolvedValue({
         party: { id: 5, name: 'Customer A', code: 'A', kind: 'customer' },

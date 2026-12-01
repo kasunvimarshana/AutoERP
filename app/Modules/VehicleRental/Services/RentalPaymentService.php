@@ -355,6 +355,7 @@ final class RentalPaymentService
                 'due_date' => $inv->due_date?->toDateString(),
                 'currency_id' => $inv->currency_id,
                 'currency_code' => $inv->currency_code_snapshot ?? $inv->currency?->code,
+                'exchange_rate' => (string) $inv->exchange_rate,
                 'total_amount' => (string) $inv->grand_total,
                 'remaining_amount' => $rem,
                 'balance_due' => $rem,

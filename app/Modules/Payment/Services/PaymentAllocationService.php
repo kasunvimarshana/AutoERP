@@ -412,7 +412,8 @@ final class PaymentAllocationService
             organizationUnitId: $payment->organization_unit_id,
             partyType: (string) $payment->party_type,
             partyId: (int) $payment->party_id,
-            currencyId: $payment->currency_id === null ? null : (int) $payment->currency_id,
+            // The allocation validator checks currency after the scoped invoice lookup.
+            inferCurrency: true,
         );
     }
 

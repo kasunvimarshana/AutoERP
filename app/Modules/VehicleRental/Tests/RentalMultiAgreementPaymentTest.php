@@ -128,6 +128,7 @@ final class RentalMultiAgreementPaymentTest extends TestCase
             $openDocs = $paymentService->getPartyOpenDocuments($context, AgreementKind::Customer, $customerId);
             $this->assertCount(2, $openDocs['agreements']);
             $this->assertCount(2, $openDocs['documents']);
+            $this->assertSame('1.000000', $openDocs['documents'][0]['exchange_rate']);
             $this->assertSame('25000.000000', $openDocs['summary']['total_open_balance']);
 
             try {

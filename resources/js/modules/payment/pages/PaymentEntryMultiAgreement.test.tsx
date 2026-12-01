@@ -7,7 +7,7 @@
  */
 
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import PaymentEntryPage from './PaymentEntryPage';
@@ -154,8 +154,8 @@ describe('PaymentEntryPage Multi-Agreement and Draft Edit Flow', () => {
                 { id: 11, reference: 'RNT-AGR-0011', status: 'active' },
             ],
             summary: {
-                total_open_balance: '12000.000000',
-                total_documents_count: 2,
+                total_open_balance: null,
+                total_documents_count: 3,
                 active_agreements_count: 2,
                 party_unapplied_advance: '0.000000',
             },
@@ -164,10 +164,12 @@ describe('PaymentEntryPage Multi-Agreement and Draft Edit Flow', () => {
                     id: 301,
                     invoice_number: 'INV-2026-0301',
                     invoice_type: 'rental',
-                    direction: 'inbound',
+                    direction: 'outbound',
                     status: 'posted',
                     invoice_date: '2026-11-01',
-                    currency_code: 'LKR',
+                    currency_id: 4,
+                    currency_code: 'USD',
+                    exchange_rate: '300.000000',
                     total_amount: '5000.000000',
                     remaining_amount: '5000.000000',
                     balance_due: '5000.000000',
@@ -180,10 +182,12 @@ describe('PaymentEntryPage Multi-Agreement and Draft Edit Flow', () => {
                     id: 302,
                     invoice_number: 'INV-2026-0302',
                     invoice_type: 'rental',
-                    direction: 'inbound',
+                    direction: 'outbound',
                     status: 'posted',
                     invoice_date: '2026-11-05',
-                    currency_code: 'LKR',
+                    currency_id: 4,
+                    currency_code: 'USD',
+                    exchange_rate: '310.000000',
                     total_amount: '7000.000000',
                     remaining_amount: '7000.000000',
                     balance_due: '7000.000000',
@@ -191,6 +195,22 @@ describe('PaymentEntryPage Multi-Agreement and Draft Edit Flow', () => {
                     agreement_reference: 'RNT-AGR-0011',
                     vehicle_registration: 'WP-8888',
                     driver_name: null,
+                },
+                {
+                    id: 303,
+                    invoice_number: 'INV-2026-0303',
+                    invoice_type: 'rental',
+                    direction: 'outbound',
+                    status: 'posted',
+                    invoice_date: '2026-11-06',
+                    currency_id: 5,
+                    currency_code: 'EUR',
+                    exchange_rate: '350.000000',
+                    total_amount: '1000.000000',
+                    remaining_amount: '1000.000000',
+                    balance_due: '1000.000000',
+                    agreement_id: 11,
+                    agreement_reference: 'RNT-AGR-0011',
                 },
             ],
         });
@@ -210,7 +230,7 @@ describe('PaymentEntryPage Multi-Agreement and Draft Edit Flow', () => {
         // Verify open documents are fetched and displayed
         expect(await screen.findByText('Open documents & agreement allocations')).toBeInTheDocument();
         expect(await screen.findByText('RNT-AGR-0010')).toBeInTheDocument();
-        expect(screen.getByText('RNT-AGR-0011')).toBeInTheDocument();
+        expect(screen.getAllByText('RNT-AGR-0011')).toHaveLength(2);
         expect(screen.getByText('INV-2026-0301')).toBeInTheDocument();
         expect(screen.getByText('INV-2026-0302')).toBeInTheDocument();
 
@@ -219,7 +239,7 @@ describe('PaymentEntryPage Multi-Agreement and Draft Edit Flow', () => {
 
         // Click "Pay full" on both open documents (5,000 + 7,000 = 12,000 allocated, 3,000 surplus)
         const payFullButtons = screen.getAllByRole('button', { name: 'Pay full' });
-        expect(payFullButtons).toHaveLength(2);
+        expect(payFullButtons).toHaveLength(3);
         fireEvent.click(payFullButtons[0]);
         fireEvent.click(payFullButtons[1]);
 
@@ -229,6 +249,15 @@ describe('PaymentEntryPage Multi-Agreement and Draft Edit Flow', () => {
 
         // Submit multi-agreement payment
         const submitButton = screen.getByRole('button', { name: 'Create payment' });
+        const otherCurrencyRow = screen.getByRole('row', { name: /INV-2026-0303/ });
+        fireEvent.click(within(otherCurrencyRow).getByRole('button', { name: 'Pay full' }));
+        expect(submitButton).toBeDisabled();
+        expect(screen.getByText('Allocate each payment to documents in a single currency.')).toBeInTheDocument();
+        fireEvent.change(within(otherCurrencyRow).getByRole('textbox'), { target: { value: '' } });
+
+        const rateInput = screen.getByRole('textbox', { name: 'Exchange rate · USD to base' });
+        expect(rateInput).toHaveValue('300.000000');
+        fireEvent.change(rateInput, { target: { value: '305.000000' } });
         expect(submitButton).toBeEnabled();
         await userEvent.click(submitButton);
 
@@ -238,6 +267,8 @@ describe('PaymentEntryPage Multi-Agreement and Draft Edit Flow', () => {
                     payment_type: 'customer_receipt',
                     direction: 'inbound',
                     party_id: 50,
+                    currency_id: 4,
+                    exchange_rate: '305.000000',
                     lines: [expect.objectContaining({
                         payment_method_id: 1,
                         amount: '15000.000000',
