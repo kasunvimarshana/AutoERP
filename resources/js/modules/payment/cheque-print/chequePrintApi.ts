@@ -10,6 +10,7 @@ import { apiClient } from '@/shared/api/apiClient';
 import { endpoints } from '@/shared/api/endpoints';
 import type { ApiCollection, ApiResource } from '@/shared/types/api';
 import type {
+    ChequeLayout,
     ChequePrintLog,
     ChequePrintPayment,
     ChequePrintPreview,
@@ -63,6 +64,10 @@ export const updateChequeTemplate = (id: number, payload: Partial<ChequeTemplate
 
 export const deleteChequeTemplate = (id: number, expectedVersion: number) =>
     apiClient.delete(`${templatesPath}/${id}`, { data: { expected_version: expectedVersion } });
+
+export const previewChequeTemplate = (payload: Partial<ChequeTemplatePayload>, signal?: AbortSignal) =>
+    apiClient.post<ApiResource<ChequeLayout>>(`${templatesPath}/sample`, payload, { signal })
+        .then((response) => response.data.data);
 
 export const getChequeCalibrationUrl = (id: number) => `${templatesPath}/${id}/calibration`;
 

@@ -84,18 +84,21 @@ final class ChequeLayout
         ]);
     }
 
-    public function validateTemplate(ChequeTemplate $template): void
+    public function validateTemplate(ChequeTemplate $template, bool $validateLegacyLeafNumber = true): void
     {
         $metadata = $template->metadata ?? [];
         $errors = [];
         foreach ([...self::COORDINATES, ...self::OPTIONAL_COORDINATES] as $name) {
+            if ($name === 'cheque_number' && ! $validateLegacyLeafNumber) {
+                continue;
+            }
             $optional = in_array($name, self::OPTIONAL_COORDINATES, true);
-            $values = $optional ? $metadata : $template->getAttributes();
             foreach (['x' => 'page_width_mm', 'y' => 'page_height_mm'] as $axis => $dimension) {
                 $key = $name.'_'.$axis.'_mm';
-                $value = $values[$key] ?? null;
+                $pairedKey = $name.'_'.($axis === 'x' ? 'y' : 'x').'_mm';
+                $value = $optional ? ($metadata[$key] ?? null) : $template->{$key};
                 $errorKey = ($optional ? 'metadata.' : '').$key;
-                $other = $values[$name.'_'.($axis === 'x' ? 'y' : 'x').'_mm'] ?? null;
+                $other = $optional ? ($metadata[$pairedKey] ?? null) : $template->{$pairedKey};
                 if ($value === null && $other !== null) {
                     $errors[$errorKey] = 'Enter both coordinates for this field.';
                 } elseif ($value !== null && ((float) $value < 0 || (float) $value >= (float) $template->{$dimension})) {
@@ -127,7 +130,7 @@ final class ChequeLayout
         $fields = [];
         $errors = [];
         $regularHeight = $size * 1.2 * self::MM_PER_POINT;
-        $font = $this->fontFamily($template->font_family);
+        $font = self::fontFamily($template->font_family);
 
         $place = function (
             string $key, string $label, string $text, float $x, float $y, float $fieldWidth, float $fieldHeight,
@@ -229,15 +232,19 @@ final class ChequeLayout
             }
         }
 
-        return ['fields' => $fields, 'errors' => array_values(array_unique($errors)), 'font' => $font];
+        return [
+            'fields' => $fields, 'errors' => array_values(array_unique($errors)), 'font' => $font,
+            'width' => $width, 'height' => $height, 'clearing_band' => $reserved,
+        ];
     }
 
-    private function fontFamily(?string $family): string
+    public static function fontFamily(?string $family): string
     {
         return match (strtolower(trim(explode(',', $family ?? '')[0], " \t'\""))) {
             'courier', 'courier new' => 'Courier',
             'times', 'times new roman' => 'Times',
-            'dejavu sans', 'dejavu serif', 'dejavu sans mono' => trim(explode(',', $family)[0], " \t'\""),
+            'dejavu serif' => 'DejaVu Serif',
+            'dejavu sans mono' => 'DejaVu Sans Mono',
             default => 'DejaVu Sans',
         };
     }

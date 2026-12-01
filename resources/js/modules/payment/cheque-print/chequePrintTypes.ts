@@ -62,6 +62,7 @@ export interface ChequeTemplate {
     cheque_number_y_mm?: string | null;
     font_size: string;
     font_family?: string | null;
+    print_font?: string;
     is_default: boolean;
     is_active: boolean;
     is_calibrated?: boolean;
@@ -133,16 +134,20 @@ export interface ChequePrintPayment {
 export interface ChequePrintPreview {
     payment: ChequePrintPayment;
     template: ChequeTemplate;
-    layout?: ChequeLayout;
+    layout: ChequeLayout;
     print_token?: string;
     print_blockers?: string[];
 }
 
 export interface ChequeLayout {
     font: string;
+    width: number;
+    height: number;
+    clearing_band: number;
     errors: string[];
     fields: Array<{
         key: string;
+        label: string;
         text: string;
         x: number;
         y: number;
@@ -170,13 +175,3 @@ export interface ChequePrintLog {
     notes?: string | null;
     created_at?: string;
 }
-
-export const coordinateFields = [
-    ['date_x_mm', 'date_y_mm', 'Date'],
-    ['payee_x_mm', 'payee_y_mm', 'Payee'],
-    ['amount_x_mm', 'amount_y_mm', 'Amount'],
-    ['amount_words_x_mm', 'amount_words_y_mm', 'Amount in words'],
-    ['cheque_number_x_mm', 'cheque_number_y_mm', 'Cheque number'],
-] as const;
-
-export type ChequeCoordinateKey = typeof coordinateFields[number][0] | typeof coordinateFields[number][1];

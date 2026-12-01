@@ -27,6 +27,7 @@ use Modules\Payment\Models\ChequeTemplate;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentLine;
 use Modules\Payment\Models\PaymentMethod;
+use Modules\Payment\Services\ChequeLayout;
 use Modules\User\Constants\UserGuard;
 use Modules\User\Constants\UserSystemRole;
 use Modules\User\Models\UserModel;
@@ -128,6 +129,77 @@ final class ChequeTemplateCrudTest extends TestCase
             'metadata.crossing_x_mm',
             'metadata.amount_words_line_2_y_mm',
         ]);
+    }
+
+    public function test_unsaved_layout_sample_uses_calibration_fields_without_writing_a_template(): void
+    {
+        $tenantId = $this->tenantId();
+        $this->actingAsSuperAdmin($tenantId);
+        $payload = [
+            'tenant_id' => $tenantId,
+            'page_width_mm' => '210',
+            'page_height_mm' => '99',
+            'date_x_mm' => '155',
+            'date_y_mm' => '12',
+            'payee_x_mm' => '0',
+            'payee_y_mm' => '34',
+            'amount_x_mm' => '160',
+            'amount_y_mm' => '45',
+            'amount_words_x_mm' => '25',
+            'amount_words_y_mm' => '55',
+            'font_size' => '12',
+            'font_family' => 'dejavu serif',
+            'metadata' => [
+                'date_format' => 'Ymd',
+                'date_letter_spacing' => 4,
+                'currency_code' => 'JPY',
+                'amount_prefix' => '',
+                'amount_suffix' => '',
+                'not_a_layout_setting' => true,
+                'crossing_type' => 'not_negotiable',
+                'crossing_x_mm' => 0,
+                'crossing_y_mm' => 0,
+                'printer_offset_x_mm' => 2,
+                'printer_offset_y_mm' => 1,
+                'amount_words_width_mm' => 88,
+                'memo_x_mm' => 5,
+                'memo_y_mm' => 78,
+            ],
+        ];
+        $base = '/api/v1/payments/cheque-templates';
+
+        $this->withTenantExecutionContext($tenantId, function () use ($payload, $base): void {
+            $response = $this->postJson("$base/sample", $payload)
+                ->assertOk()
+                ->assertJsonPath('data.font', 'DejaVu Serif')
+                ->assertJsonPath('data.width', 210)
+                ->assertJsonPath('data.errors', []);
+            $fields = collect($response->json('data.fields'))->keyBy('key');
+            $this->assertEquals(2, $fields['payee']['x']);
+            $this->assertEquals(2, $fields['crossing']['x']);
+            $this->assertEquals(1, $fields['crossing']['y']);
+            $this->assertSame('NOT NEGOTIABLE', $fields['crossing']['text']);
+            $this->assertSame('123,457', $fields['amount']['text']);
+            $this->assertSame('20301128', $fields->filter(fn (array $field) => str_starts_with($field['key'], 'date-'))->implode('text', ''));
+            $this->assertEquals(161, $fields['date-1']['x']);
+            $this->assertArrayHasKey('words-1', $fields->all());
+            $this->assertArrayNotHasKey('cheque_number', $fields->all());
+            $this->assertSame('CALIBRATION', $fields['memo']['text']);
+            $this->assertDatabaseCount('cheque_templates', 0);
+
+            $created = $this->postJson($base, [...$payload, 'template_name' => 'Preview parity', 'bank_name' => 'Test Bank'])->assertCreated();
+            $this->assertSame('', $created->json('data.metadata.amount_prefix'));
+            $id = $created->json('data.id');
+            $saved = ChequeTemplate::query()->findOrFail($id);
+            $this->assertEquals($response->json('data'), app(ChequeLayout::class)->calibrationSample($saved));
+            $this->get("$base/$id/calibration?tenant_id={$payload['tenant_id']}&expected_version=2")->assertConflict();
+            $this->get("$base/$id/calibration?tenant_id={$payload['tenant_id']}&expected_version=1")->assertOk()->assertDownload('cheque-calibration.pdf');
+
+            $this->postJson("$base/sample", [...$payload, 'metadata' => ['memo_x_mm' => 0]])
+                ->assertUnprocessable()->assertJsonValidationErrors('metadata.memo_y_mm');
+            $invalidLayout = $this->postJson("$base/sample", [...$payload, 'metadata' => ['clearing_band_mm' => 50]])->assertOk();
+            $this->assertContains('Amount in words does not fit above the reserved clearing band and within the page.', $invalidLayout->json('data.errors'));
+        });
     }
 
     public function test_cheque_template_rejects_invalid_font_family(): void
@@ -395,6 +467,14 @@ final class ChequeTemplateCrudTest extends TestCase
             'expected_version' => 1,
             'page_width_mm' => 150,
         ]))->assertUnprocessable()->assertJsonValidationErrors(['date_x_mm', 'amount_x_mm']);
+
+        $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $template): void {
+            $path = "/api/v1/payments/cheque-templates/{$template->id}";
+            $this->putJson($path, ['tenant_id' => $tenantId, 'expected_version' => 1, 'cheque_number_x_mm' => 205])
+                ->assertOk();
+            $this->putJson($path, ['tenant_id' => $tenantId, 'expected_version' => 2, 'page_width_mm' => 204])
+                ->assertOk()->assertJsonPath('data.cheque_number_x_mm', '205.000');
+        });
     }
 
     public function test_payment_with_printed_cheques_cannot_be_deleted(): void

@@ -1,3 +1,8 @@
+{{--
+    AutoERP Enterprise System
+    @author Kasun Vimarshana <kasunvmail@gmail.com>
+    Phone: +94713525253
+--}}
 <!doctype html>
 <html lang="en">
 <head>
@@ -7,11 +12,11 @@
     <style>
         @page { size: {{ (float) $template['page_width_mm'] }}mm {{ (float) $template['page_height_mm'] }}mm; margin: 0; }
         html, body { margin: 0; padding: 0; color: #000; }
-        .cheque { position: relative; width: {{ (float) $template['page_width_mm'] }}mm; height: {{ (float) $template['page_height_mm'] }}mm; }
+        .cheque { position: relative; overflow: hidden; width: {{ (float) $template['page_width_mm'] }}mm; height: {{ (float) $template['page_height_mm'] }}mm; }
         .field { position: absolute; white-space: nowrap; line-height: 1.2; font-family: '{{ $layout['font'] }}'; }
         .crossing span { position: absolute; left: 1mm; top: 3.5mm; width: 32mm; height: 10mm; box-sizing: border-box; border-top: .4mm solid #000; border-bottom: .4mm solid #000; line-height: 9mm; text-align: center; transform: rotate(-12deg); }
         .strike { background: #000; }
-        .watermark { position: absolute; top: 3mm; left: 3mm; color: #555; font: bold 12pt sans-serif; }
+        .watermark { position: absolute; bottom: 9mm; left: 5mm; color: #555; font: bold 10pt sans-serif; }
         .ruler { position: absolute; bottom: 4mm; left: 5mm; width: 50mm; border-top: .3mm solid #000; text-align: center; font: 8pt sans-serif; }
     </style>
 </head>
