@@ -59,12 +59,14 @@ export function PartyVehicleFormPage<P extends { id: number }, V extends { id: n
     );
     const [startedAt, setStartedAt] = useState(businessDateInputValue());
     const [endedAt, setEndedAt] = useState('');
-    const [isCurrent, setIsCurrent] = useState(true);
+    const [markAsCurrent, setMarkAsCurrent] = useState(true);
     const [notes, setNotes] = useState('');
     const [rowVersion, setRowVersion] = useState<number | null>(null);
     const [loading, setLoading] = useState(relationshipId !== null);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<ApiError | null>(null);
+    const hasEndDate = endedAt !== '';
+    const isCurrent = markAsCurrent && !hasEndDate;
 
     useEffect(() => {
         if (relationshipId === null) return;
@@ -85,7 +87,6 @@ export function PartyVehicleFormPage<P extends { id: number }, V extends { id: n
                 );
                 setStartedAt(relationship.started_at.slice(0, 10));
                 setEndedAt(relationship.ended_at?.slice(0, 10) ?? '');
-                setIsCurrent(relationship.is_current);
                 setNotes(relationship.notes ?? '');
                 setRowVersion(relationship.row_version);
             })
@@ -196,6 +197,7 @@ export function PartyVehicleFormPage<P extends { id: number }, V extends { id: n
                             value={endedAt}
                             onChange={(event) => setEndedAt(event.target.value)}
                             error={fieldError(error, 'ended_at')}
+                            hint={hasEndDate ? 'Relationships with an end date are saved as non-current.' : undefined}
                         />
                     </>
                 ) : (
@@ -210,7 +212,8 @@ export function PartyVehicleFormPage<P extends { id: number }, V extends { id: n
                         <input
                             type="checkbox"
                             checked={isCurrent}
-                            onChange={(event) => setIsCurrent(event.target.checked)}
+                            disabled={hasEndDate}
+                            onChange={(event) => setMarkAsCurrent(event.target.checked)}
                         />
                         Set as current relationship
                     </label>

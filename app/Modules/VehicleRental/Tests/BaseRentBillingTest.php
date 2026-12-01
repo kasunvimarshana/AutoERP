@@ -28,6 +28,7 @@ use Modules\Tax\Services\TaxMasterDataService;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BaseRentPolicy;
+use Modules\VehicleRental\Exceptions\OverlappingBaseRentCharge;
 use Modules\VehicleRental\Models\CustomerBaseCharge;
 use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\BaseRentBilling;
@@ -74,12 +75,14 @@ final class BaseRentBillingTest extends TestCase
         $this->withTenantExecutionContext($context->tenantId, function () use ($context, $input): void {
             $agreement = $this->agreement(AgreementKind::Customer, $context, $input);
             $service = app(BaseRentBilling::class);
-            $service->create(AgreementKind::Customer, $context, $agreement->id, $this->input($agreement));
-            $service->create(AgreementKind::Customer, $context, $agreement->id, array_replace($this->input($agreement), ['from' => '2026-10-07', 'until' => '2026-11-06']));
+            $first = $service->create(AgreementKind::Customer, $context, $agreement->id, $this->input($agreement));
+            $second = $service->create(AgreementKind::Customer, $context, $agreement->id, array_replace($this->input($agreement), ['from' => '2026-10-07', 'until' => '2026-11-06']));
             try {
                 $service->create(AgreementKind::Customer, $context, $agreement->id, array_replace($this->input($agreement), ['from' => '2026-10-06', 'until' => '2026-10-10']));
                 $this->fail('Overlapping charge accepted.');
-            } catch (ConflictHttpException) {
+            } catch (OverlappingBaseRentCharge $exception) {
+                $this->assertSame(['2026-09-07', '2026-10-07'], array_column($exception->charges, 'from'));
+                $this->assertSame([$first->id, $second->id], array_map(fn (array $charge): int => $charge['invoices'][0]['id'], $exception->charges));
                 $this->assertDatabaseCount('vehicle_rental_customer_base_charges', 2);
                 $this->assertDatabaseCount('invoices', 2);
             }

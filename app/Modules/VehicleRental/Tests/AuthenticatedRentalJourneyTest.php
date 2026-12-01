@@ -55,9 +55,17 @@ final class AuthenticatedRentalJourneyTest extends TestCase
         $url = self::ROOT.'/customer/agreements/'.$customer['id'].'/base-charges';
         $input = ['policy' => BaseRentPolicy::ActualCalendarDays->value, 'expected_version' => $customer['row_version'],
             'from' => '2026-09-07', 'until' => '2026-10-06', 'invoice_date' => '2026-09-12', 'exchange_rate' => '1'];
-        $this->postJson($url, $input)->assertCreated()->assertJsonPath('data.grand_total', '3000.000000');
-        $this->getJson($url)->assertOk()->assertJsonPath('data.0.invoices.0.status', 'draft')->assertJsonMissingPath('data.0.tenant_id');
-        $this->postJson($url, $input)->assertConflict();
+        $invoice = $this->postJson($url, $input)->assertCreated()->assertJsonPath('data.grand_total', '3000.000000')->json('data');
+        $charge = $this->getJson($url)->assertOk()->assertJsonPath('data.0.invoices.0.status', 'draft')->assertJsonMissingPath('data.0.tenant_id')->json('data.0');
+        $this->postJson($url, $input)->assertConflict()
+            ->assertJsonPath('error.code', 'CONFLICT')
+            ->assertJsonCount(1, 'error.details.overlapping_charges')
+            ->assertJsonPath('error.details.overlapping_charges.0.id', $charge['id'])
+            ->assertJsonPath('error.details.overlapping_charges.0.from', $input['from'])
+            ->assertJsonPath('error.details.overlapping_charges.0.until', $input['until'])
+            ->assertJsonPath('error.details.overlapping_charges.0.invoices.0.id', $invoice['id'])
+            ->assertJsonPath('error.details.overlapping_charges.0.invoices.0.number', $invoice['invoice_number'])
+            ->assertJsonPath('error.details.overlapping_charges.0.invoices.0.status', 'draft');
         $this->postJson($url, array_replace($input, ['expected_version' => 1]))->assertConflict();
         $this->loginFixture(permissions: [RentalAuthorization::CUSTOMER_VIEW], modules: [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE]);
         $this->postJson($url, $input)->assertForbidden();

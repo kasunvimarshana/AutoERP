@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError } from '@/shared/api/apiError';
@@ -65,6 +65,44 @@ it('surfaces conflicting billing without a success message', async () => {
     expect(await screen.findByText('Period already charged.')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'INV-21' })).not.toBeInTheDocument();
 });
+
+it('shows the blocking invoice from outside the current charge history page', async () => {
+    const currentPageCharge = { ...charge, id: 19, from: '2026-04-01', until: '2026-04-30', invoices: [{ id: 30, number: 'INV-30', status: 'draft' }] };
+    const overlappingCharge = { ...charge, invoices: [{ ...charge.invoices[0], status: 'posted' }] };
+    vi.mocked(loadBaseCharges).mockResolvedValue({ ...chargePage([currentPageCharge]), last_page: 2, total: 16 });
+    vi.mocked(billBaseRent).mockRejectedValueOnce(new ApiError('The selected dates overlap recorded base rent.', 409, 'CONFLICT', 'conflict', {}, { overlapping_charges: [overlappingCharge] }));
+    await setup();
+    expect(screen.getByRole('link', { name: 'INV-30' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Charge through'), { target: { value: '2026-02-27' } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Create customer invoice draft' }));
+    const matches = within(await screen.findByRole('region', { name: 'Overlapping base charges' }));
+    expect(matches.getByRole('link', { name: 'INV-20' })).toHaveAttribute('href', '/invoices/20');
+    expect(matches.getByText('Posted')).toBeInTheDocument();
+    expect(matches.queryByRole('button', { name: 'Reissue charge' })).not.toBeInTheDocument();
+    expect(matches.queryByRole('button', { name: 'Void charge' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Charge from'), { target: { value: '2026-02-28' } });
+    expect(screen.queryByRole('region', { name: 'Overlapping base charges' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'INV-30' })).toBeInTheDocument();
+});
+
+it('can reissue the original charge directly from a released overlap', async () => {
+    vi.mocked(billBaseRent).mockRejectedValueOnce(new ApiError('The selected dates overlap recorded base rent.', 409, 'CONFLICT', 'conflict', {}, { overlapping_charges: [charge] }));
+    vi.mocked(reissueBaseRent).mockResolvedValue({ id: 22, invoice_number: 'INV-22', grand_total: '3100.000000' });
+    await setup(); documentFields();
+    fireEvent.change(screen.getByLabelText('Charge through'), { target: { value: '2026-02-27' } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Create customer invoice draft' }));
+    const matches = within(await screen.findByRole('region', { name: 'Overlapping base charges' }));
+    expect(matches.getByRole('button', { name: 'Void charge' })).toBeEnabled();
+    fireEvent.click(matches.getByRole('button', { name: 'Reissue charge' }));
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Create customer invoice draft' }));
+    expect(await screen.findByRole('link', { name: 'INV-22' })).toBeInTheDocument();
+    expect(reissueBaseRent).toHaveBeenCalledWith(AgreementKind.Customer, agreement, charge, { invoice_date: '2026-02-27', due_date: null, exchange_rate: '1' });
+    expect(billBaseRent).toHaveBeenCalledTimes(1);
+});
+
 it('reissues a released charge without sending replacement amounts or periods', async () => {
     vi.mocked(loadBaseCharges).mockResolvedValue(chargePage([charge]));
     vi.mocked(reissueBaseRent).mockResolvedValue({ id: 22, invoice_number: 'INV-22', grand_total: '3100.000000' });

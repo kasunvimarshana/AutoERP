@@ -21,6 +21,7 @@ use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BaseChargeSource;
+use Modules\VehicleRental\Exceptions\OverlappingBaseRentCharge;
 use Modules\VehicleRental\Models\CustomerBaseCharge;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
 use Modules\VehicleRental\Models\RentalCharge;
@@ -48,9 +49,13 @@ final class BaseRentBilling
                 throw ValidationException::withMessages(['amount' => ['This period has zero base rent; there is no base amount to invoice.']]);
             }
             $class = $this->chargeClass($kind);
-            if ($class::query()->forContext($context->tenantId, $context->organizationUnitId)->where('agreement_id', $agreement->id)
-                ->whereNull('voided_at')->where('period_from', '<=', $calculation['until'])->where('period_until', '>=', $calculation['from'])->lockForUpdate()->exists()) {
-                throw new ConflictHttpException('This base-rent period overlaps a recorded charge. Review its invoice; reissue the original charge after cancellation or reversal.');
+            $overlaps = $class::query()->forContext($context->tenantId, $context->organizationUnitId)->where('agreement_id', $agreement->id)
+                ->whereNull('voided_at')->where('period_from', '<=', $calculation['until'])->where('period_until', '>=', $calculation['from'])
+                ->orderBy('period_from')->orderBy('id')->lockForUpdate()->get();
+            if ($overlaps->isNotEmpty()) {
+                $documents = $this->sources->documents($context->tenantId, $context->organizationUnitId, BaseChargeSource::forKind($kind)->value, $overlaps->modelKeys());
+
+                throw new OverlappingBaseRentCharge($overlaps->map(fn (RentalCharge $charge) => $this->summary($charge, $documents[$charge->id] ?? []))->all());
             }
             $charge = new $class;
             $charge->forceFill(['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId, 'agreement_id' => $agreement->id,
@@ -91,9 +96,9 @@ final class BaseRentBilling
             ->where('agreement_id', $agreementId)->orderByDesc('id')->paginate($perPage);
         $documents = $this->sources->documents($context->tenantId, $context->organizationUnitId, BaseChargeSource::forKind($kind)->value, $page->getCollection()->pluck('id')->all());
 
-        return $page->through(static fn (RentalCharge $charge): array => ['id' => $charge->id, 'from' => $charge->period_from, 'until' => $charge->period_until,
-            'amount' => $charge->amount, 'currency' => $charge->calculation['currency'], 'agreement' => $charge->calculation['agreement'],
-            'calculation' => $charge->calculation, 'row_version' => $charge->row_version, 'voided_at' => $charge->voided_at, 'void_reason' => $charge->void_reason, 'invoices' => $documents[$charge->id] ?? []]);
+        return $page->through(fn (RentalCharge $charge): array => $this->summary($charge, $documents[$charge->id] ?? []) + [
+            'agreement' => $charge->calculation['agreement'], 'calculation' => $charge->calculation,
+        ]);
     }
 
     public function void(AgreementKind $kind, AgreementContext $context, int $agreementId, int $chargeId, array $input): void
@@ -112,5 +117,12 @@ final class BaseRentBilling
     private function chargeClass(AgreementKind $kind): string
     {
         return $kind === AgreementKind::Customer ? CustomerBaseCharge::class : OwnerBaseCharge::class;
+    }
+
+    private function summary(RentalCharge $charge, array $invoices): array
+    {
+        return ['id' => $charge->id, 'from' => $charge->period_from, 'until' => $charge->period_until,
+            'amount' => $charge->amount, 'currency' => $charge->calculation['currency'], 'row_version' => $charge->row_version,
+            'voided_at' => $charge->voided_at, 'void_reason' => $charge->void_reason, 'invoices' => $invoices];
     }
 }

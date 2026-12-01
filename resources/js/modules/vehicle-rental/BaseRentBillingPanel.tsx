@@ -19,7 +19,7 @@ import { formatBusinessDate, businessDateInputValue } from '@/shared/utils/busin
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { Textarea } from '@/shared/components/Textarea';
 import { useApi } from '@/shared/hooks/useApi';
-import { toApiError, ApiError } from '@/shared/api/apiError';
+import { toApiError, ApiError, errorDetail } from '@/shared/api/apiError';
 import { AgreementKind, type Agreement } from './agreements';
 import { rentalBillingPresentation } from './billingPresentation';
 import { billBaseRent, loadBaseCharges, reissueBaseRent, voidBaseCharge, type BaseCharge, type CreatedRentalInvoice } from './baseRentBillingApi';
@@ -44,7 +44,19 @@ export function BaseRentBillingPanel({ kind, agreement }: { kind: AgreementKind;
     const [revision, setRevision] = useState(0);
     const inFlight = useRef(false);
     const chargeRequest = useApi(signal => loadBaseCharges(kind, agreement, page, signal), [kind, agreement.id, agreement.row_version, page, revision]);
-    const charges = chargeRequest.data?.data ?? [];
+    const overlappingCharges = errorDetail<BaseCharge[]>(error, 'overlapping_charges');
+    const charges = overlappingCharges ?? chargeRequest.data?.data ?? [];
+    const chargeHeading = overlappingCharges ? 'Overlapping base charges' : 'Recorded base charges';
+
+    function selectCharge(charge: BaseCharge, nextAction: ChargeAction) {
+        setSelected(charge);
+        setAction(nextAction);
+        setReason('');
+        setAccepted(false);
+        setCreated(null);
+        setError(null);
+    }
+
     async function submit(event: FormEvent) {
         event.preventDefault();
         if (inFlight.current || !accepted) return;
@@ -58,7 +70,7 @@ export function BaseRentBillingPanel({ kind, agreement }: { kind: AgreementKind;
             ));
             return;
         }
-        if (dueDate && invoiceDate && dueDate < invoiceDate) {
+        if (!(selected && action === ChargeAction.Void) && dueDate && invoiceDate && dueDate < invoiceDate) {
             setError(new ApiError(
                 'Due date cannot precede document date.',
                 422,
@@ -84,8 +96,16 @@ export function BaseRentBillingPanel({ kind, agreement }: { kind: AgreementKind;
         <p className="my-3 text-sm">{billing.createDraftDescription} from the recorded base rate and actual-calendar policy. Monthly partial periods use actual anniversary-cycle days. This bills base rent only; mileage, extras and deductions are separate. Tax uses the configured Tax rules. {billing.reviewDraftText}</p>
         <form onSubmit={submit} className="space-y-3">
             {selected ? <p>{action === ChargeAction.Void ? 'Void original charge:' : 'Reissue original charge:'} {formatBusinessDate(selected.from)} – {formatBusinessDate(selected.until)} · <MoneyDisplay value={selected.amount} currency={selected.currency} /> <Button type="button" variant="secondary" disabled={busy} onClick={() => { setSelected(null); setAccepted(false); }}>Cancel selection</Button></p> : <>
-                <Input label="Charge from" type="date" required value={from} disabled={busy} onChange={e => { setFrom(e.target.value); setAccepted(false); }} error={error?.fields.from?.[0]} />
-                <Input label="Charge through" type="date" required value={until} disabled={busy} onChange={e => { setUntil(e.target.value); setAccepted(false); }} error={error?.fields.until?.[0]} />
+                <Input label="Charge from" type="date" required value={from} disabled={busy} onChange={e => {
+                    setFrom(e.target.value);
+                    setAccepted(false);
+                    if (overlappingCharges) setError(null);
+                }} error={error?.fields.from?.[0]} />
+                <Input label="Charge through" type="date" required value={until} disabled={busy} onChange={e => {
+                    setUntil(e.target.value);
+                    setAccepted(false);
+                    if (overlappingCharges) setError(null);
+                }} error={error?.fields.until?.[0]} />
             </>}
             {selected && action === ChargeAction.Void ? <Textarea label="Void reason" required value={reason} disabled={busy} onChange={e => setReason(e.target.value)} error={error?.fields.reason?.[0]} /> : <>
             <Input label={billing.documentDateLabel} type="date" required value={invoiceDate} disabled={busy} onChange={e => setInvoiceDate(e.target.value)} error={error?.fields.invoice_date?.[0]} />
@@ -97,13 +117,23 @@ export function BaseRentBillingPanel({ kind, agreement }: { kind: AgreementKind;
             <Button type="submit" variant={selected && action === ChargeAction.Void ? 'danger' : 'primary'} loading={busy} disabled={chargeRequest.loading || !!chargeRequest.error || !accepted || (selected && action === ChargeAction.Void ? !reason.trim() : (!invoiceDate || !exchangeRate || (!selected && (!from || !until))))}>{selected && action === ChargeAction.Void ? 'Void charge' : billing.createDraftLabel}</Button>
         </form>
         {created && <p role="status" className="mt-3">Created {billing.documentName} <Link className="underline" to={`/invoices/${created.id}`}>{created.invoice_number}</Link> · total <MoneyDisplay value={created.grand_total} currency={agreement.currency.code} /></p>}
-        <section aria-label="Recorded base charges" className="mt-4"><h3 className="font-medium">Recorded base charges</h3>
-            {chargeRequest.loading ? <LoadingState label="Loading recorded base charges…" /> : chargeRequest.error ? null : charges.length === 0 ? <p className="mt-2 text-sm text-slate-500">No base-rent charges have been recorded.</p> : charges.map(charge => <div key={charge.id} className="my-2 border-t py-2"><p>{formatBusinessDate(charge.from)} – {formatBusinessDate(charge.until)} · <MoneyDisplay value={charge.amount} currency={charge.currency} /></p>
-                {charge.invoices.map(invoice => <p key={invoice.id} className="flex flex-wrap items-center gap-2"><Link className="underline" to={`/invoices/${invoice.id}`}>{invoice.number}</Link><StatusBadge status={invoice.status} /></p>)}
-                {charge.voided_at && <p>Voided: {charge.void_reason}</p>}
-                {!charge.voided_at && charge.invoices.length > 0 && charge.invoices.every(invoice => RELEASED_INVOICE_STATES.has(invoice.status)) && <div className="flex flex-wrap gap-2"><Button type="button" variant="secondary" disabled={busy} onClick={() => { setSelected(charge); setAction(ChargeAction.Reissue); setAccepted(false); setCreated(null); setError(null); }}>Reissue charge</Button><Button type="button" variant="danger" disabled={busy} onClick={() => { setSelected(charge); setAction(ChargeAction.Void); setReason(''); setAccepted(false); setCreated(null); setError(null); }}>Void charge</Button></div>}
-            </div>)}
-            <Pagination meta={chargeRequest.data ?? undefined} disabled={busy || chargeRequest.loading} onPageChange={setPage} />
+        <section aria-label={chargeHeading} className="mt-4"><h3 className="font-medium">{chargeHeading}</h3>
+            {chargeRequest.loading ? <LoadingState label="Loading recorded base charges…" /> : chargeRequest.error ? null : charges.length === 0 ? <p className="mt-2 text-sm text-slate-500">No base-rent charges have been recorded.</p> : charges.map(charge => {
+                const hasActiveDocument = charge.invoices.some(invoice => !RELEASED_INVOICE_STATES.has(invoice.status));
+                return <div key={charge.id} className="my-2 border-t py-2">
+                    <p>{formatBusinessDate(charge.from)} – {formatBusinessDate(charge.until)} · <MoneyDisplay value={charge.amount} currency={charge.currency} /></p>
+                    {charge.invoices.map(invoice => <p key={invoice.id} className="flex flex-wrap items-center gap-2"><Link className="underline" to={`/invoices/${invoice.id}`}>{invoice.number}</Link><StatusBadge status={invoice.status} /></p>)}
+                    {charge.voided_at && <p>Voided: {charge.void_reason}</p>}
+                    {overlappingCharges && <p className="my-2 text-sm text-slate-600">{hasActiveDocument
+                        ? 'Cancel or reverse active billing documents before reissuing or voiding this charge.'
+                        : 'Reissue for the original dates and amount, or void this charge before billing corrected dates.'}</p>}
+                    {!charge.voided_at && !hasActiveDocument && <div className="flex flex-wrap gap-2">
+                        <Button type="button" variant="secondary" disabled={busy} onClick={() => selectCharge(charge, ChargeAction.Reissue)}>Reissue charge</Button>
+                        <Button type="button" variant="danger" disabled={busy} onClick={() => selectCharge(charge, ChargeAction.Void)}>Void charge</Button>
+                    </div>}
+                </div>;
+            })}
+            {!overlappingCharges && <Pagination meta={chargeRequest.data ?? undefined} disabled={busy || chargeRequest.loading} onPageChange={setPage} />}
         </section>
     </details>;
 }
