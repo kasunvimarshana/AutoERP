@@ -24,6 +24,8 @@ use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
+use Modules\VehicleRental\Enums\AirConditioningMode;
+use Modules\VehicleRental\Enums\BillingCycleMode;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
@@ -31,6 +33,7 @@ use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartAction;
+use Modules\VehicleRental\Enums\UsageChargeSource;
 use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\BillingCycle;
@@ -41,6 +44,7 @@ use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RunningChartService;
+use Modules\VehicleRental\Services\TwoStageInvoicingService;
 use Modules\VehicleRental\Services\UsageChargeBilling;
 use Modules\VehicleRental\Services\VehicleUseService;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -372,7 +376,7 @@ final class OwnerSettlementBillingTest extends TestCase
 
         $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerData): void {
             $ownerData['starts_on'] = '2026-09-01';
-            $ownerData['ends_on'] = '2026-09-30';
+            $ownerData['ends_on'] = '2026-10-31';
             $ownerData['agreed_on'] = '2026-09-01';
             $ownerData['terms'] = ['base_rate' => '40000.000000'];
             $agreements = app(AgreementService::class);
@@ -399,6 +403,27 @@ final class OwnerSettlementBillingTest extends TestCase
             $cycle->save();
 
             $settlementService = app(OwnerSettlementBillingService::class);
+            try {
+                $settlementService->previewOwnerSettlementBill($context, $ownerAg->id, [
+                    'start_date' => '2026-09-01', 'end_date' => '2026-10-31',
+                ]);
+                self::fail('The settlement silently omitted the period outside the billing cycle.');
+            } catch (ValidationException $exception) {
+                $this->assertStringContainsString('Match the dates', $exception->errors()['settlement'][0]);
+            }
+            $cycle->billing_mode = BillingCycleMode::WithRunningChart;
+            $cycle->save();
+            try {
+                $settlementService->previewOwnerSettlementBill($context, $ownerAg->id, [
+                    'start_date' => '2026-09-01', 'end_date' => '2026-09-30',
+                ]);
+                self::fail('The settlement accepted a chart-based cycle without attached charts.');
+            } catch (ValidationException $exception) {
+                $this->assertStringContainsString('Attach finalized running charts', $exception->errors()['settlement'][0]);
+            }
+            $cycle->billing_mode = BillingCycleMode::WithoutRunningChart;
+            $cycle->save();
+
             $bill = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, [
                 'start_date' => '2026-09-01',
                 'end_date' => '2026-09-30',
@@ -413,6 +438,12 @@ final class OwnerSettlementBillingTest extends TestCase
             $cycle->refresh();
             $this->assertSame(BillingCycleStatus::Finalized, $cycle->status);
             $this->assertSame($bill->id, $cycle->final_invoice_id);
+
+            $this->expectException(ValidationException::class);
+            $this->expectExceptionMessageMatches('/active Owner settlement bill already covers/');
+            $settlementService->previewOwnerSettlementBill($context, $ownerAg->id, [
+                'start_date' => '2026-09-01', 'end_date' => '2026-09-30',
+            ]);
         });
     }
 
@@ -681,7 +712,7 @@ final class OwnerSettlementBillingTest extends TestCase
             $owner = $agreements->create(AgreementKind::Owner, $context, array_replace($ownerData, [
                 'starts_on' => '2026-09-01',
                 'agreed_on' => '2026-09-01',
-                'ends_on' => '2026-10-31',
+                'ends_on' => '2026-11-30',
                 'terms' => ['base_rate' => '10000', 'driver_rate' => '3000'],
             ]));
             $owner = $agreements->change(AgreementKind::Owner, $context, $owner->id, $owner->row_version, AgreementAction::Activate);
@@ -709,6 +740,17 @@ final class OwnerSettlementBillingTest extends TestCase
             $this->assertSame(InvoiceStatus::Posted, $posted->status);
             $this->assertNotEmpty($posted->postingPlan()->sole()->finance_posting_reference);
             $this->assertSame('27300.000000', $posted->balance_due);
+
+            $invoicing = app(TwoStageInvoicingService::class);
+            $cycle = $invoicing->createCycle(AgreementKind::Owner, $context, $owner->id, [
+                'period_from' => '2026-11-01', 'period_until' => '2026-11-30',
+            ]);
+            $cycleBill = $invoicing->finalize($context, $cycle->id, ['invoice_date' => '2026-11-30'], $cycle->row_version)->supplementaryInvoice;
+            $cyclePlan = collect($cycleBill->postingPlan->lines)->keyBy('role');
+            $this->assertSame('13650.000000', $cycleBill->grand_total);
+            $this->assertSame($recoverable ? '13000.000000' : '14300.000000', $cyclePlan['rental_expense']['debit']);
+            $this->assertSame($recoverable ? '1300.000000' : null, $cyclePlan['tax_receivable']['debit'] ?? null);
+            $this->assertSame('13650.000000', $cyclePlan['payable']['credit']);
         });
     }
 
@@ -732,6 +774,7 @@ final class OwnerSettlementBillingTest extends TestCase
                 'driver_rate' => '5000.000000',
                 'included_km' => $assessMileage ? '150.000000' : '100.000000',
                 'excess_km_rate' => '50.000000',
+                'front_ac_rate' => '55.000000',
                 'normal_ot_rate' => '300.000000',
                 'night_out_rate' => '1500.000000',
             ];
@@ -767,6 +810,7 @@ final class OwnerSettlementBillingTest extends TestCase
                 'start_odometer' => '10000.000000',
                 'end_odometer' => '10150.000000',
                 'commercial_km' => '150.000000',
+                'ac_mode' => AirConditioningMode::Front->value,
                 'normal_ot_minutes' => 120,
                 'double_ot_minutes' => 0,
                 'triple_ot_minutes' => 0,
@@ -798,9 +842,10 @@ final class OwnerSettlementBillingTest extends TestCase
             ]);
 
             $this->assertNotNull($bill);
-            $this->assertSame($assessMileage ? '57100.000000' : '59600.000000', $bill->subtotal);
-            $this->assertSame($assessMileage ? '5710.000000' : '5960.000000', $bill->discount_total);
-            $this->assertSame($assessMileage ? '51390.000000' : '53640.000000', $bill->grand_total);
+            $this->assertSame($assessMileage ? '57850.000000' : '60350.000000', $bill->subtotal);
+            $this->assertSame($assessMileage ? '5785.000000' : '6035.000000', $bill->discount_total);
+            $this->assertSame($assessMileage ? '52065.000000' : '54315.000000', $bill->grand_total);
+            $this->assertSame($assessMileage, $bill->sources()->where('source_type', UsageChargeSource::Owner->value)->exists());
 
             // Assert itemized lines: Base Rent, Driver Allowance, Excess KM, Normal OT, Night Out
             $lineDescriptions = $bill->lines->pluck('description')->all();
@@ -809,6 +854,7 @@ final class OwnerSettlementBillingTest extends TestCase
             $this->assertSame(! $assessMileage, collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Excess Mileage Charge')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Overtime - Normal')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Night-Out Allowance')));
+            $this->assertSame('750.000000', $bill->lines()->where('description', 'like', 'Air Conditioning Differential%')->sole()->line_total);
         });
     }
 }

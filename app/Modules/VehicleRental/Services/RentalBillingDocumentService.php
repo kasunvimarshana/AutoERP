@@ -21,6 +21,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
+use Modules\Core\Tenancy\TenantFeature;
 use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
@@ -40,6 +41,7 @@ use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Models\PaymentAllocation;
+use Modules\Tenant\Services\TenantEntitlementService;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
@@ -79,6 +81,7 @@ final class RentalBillingDocumentService
         private readonly BaseRentPreview $baseRentPreview,
         private readonly RentalDriverPricing $driverPricing,
         private readonly OwnerSettlementBillingService $ownerSettlementBillingService,
+        private readonly TenantEntitlementService $entitlements,
         private readonly ?TimezoneResolverInterface $timezoneResolver = null,
     ) {}
 
@@ -358,10 +361,12 @@ final class RentalBillingDocumentService
             'generated_amount' => $line->metadata['rental_original_amount'] ?? null,
             'override_reason' => $line->metadata['rental_override_reason'] ?? null,
             'quantity' => (string) $line->quantity,
+            'unit' => $line->uom_code_snapshot ?? $line->uom_name_snapshot ?? $line->metadata['rental_unit'] ?? null,
             'unit_price' => (string) $line->unit_price,
             'discount_amount' => (string) ($line->discount_amount ?? '0.000000'),
             'subtotal' => $this->math->mul($line->quantity, $line->unit_price),
             'tax_total' => $this->financialPresentation->ordinaryTaxForLine($line),
+            'included_tax' => $this->financialPresentation->inclusiveTaxForLine($line),
             'grand_total' => (string) $line->line_total,
             'charge_amount' => (string) $line->charge_amount,
             'deductions' => $line->metadata['rental_line_deductions'] ?? [],
@@ -378,10 +383,13 @@ final class RentalBillingDocumentService
             'rate_snapshot' => $adj->rate_snapshot !== null ? (string) $adj->rate_snapshot : null,
         ])->values()->all();
 
-        $financialBreakdown = $this->documentBreakdown($invoice);
+        $documentTotals = $this->financialPresentation->totals($invoice);
+        $financialBreakdown = $this->documentBreakdown($invoice, $documentTotals);
         $financialBreakdown['balance_due'] = $balanceDue;
 
         $baseItem = $this->formatDocumentItem($invoice, $rentalContext);
+        $canViewInvoice = $this->access->can($context->actorId, $context->tenantId, InvoicePermission::VIEW)
+            && $this->entitlements->featureEnabled($context->tenantId, TenantFeature::INVOICE);
 
         return array_merge($baseItem, [
             'lines' => $lines,
@@ -389,7 +397,7 @@ final class RentalBillingDocumentService
             'payments' => $payments,
             'telematics' => $this->documentTelematics($context, $invoice),
             'financial_breakdown' => $financialBreakdown,
-            'document_totals' => $this->financialPresentation->totals($invoice),
+            'document_totals' => $documentTotals,
             'credits' => $this->financialPresentation->credits($invoice),
             'statement_url' => "/api/v1/vehicle-rental/billing/documents/{$invoice->id}/statement",
             'print_url' => "/api/v1/invoices/{$invoice->id}/print",
@@ -399,8 +407,8 @@ final class RentalBillingDocumentService
             'can_cancel' => $isUnposted && $canBill,
             'can_edit' => $isDraft && $canBill,
             'can_record_payment' => $canRecordPayment,
-            'can_review_invoice' => $this->access->can($context->actorId, $context->tenantId, InvoicePermission::VIEW),
-            'can_print' => true,
+            'can_review_invoice' => $canViewInvoice,
+            'can_print' => $canViewInvoice,
         ]);
     }
 
@@ -435,7 +443,8 @@ final class RentalBillingDocumentService
         $posted = in_array($invoice->status->value, $this->statusService->settlementStatuses(), true);
         $unposted = in_array($invoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
 
-        $breakdown = $this->documentBreakdown($invoice);
+        $documentTotals = $this->financialPresentation->totals($invoice);
+        $breakdown = $this->documentBreakdown($invoice, $documentTotals);
 
         return [
             'header' => [
@@ -466,6 +475,7 @@ final class RentalBillingDocumentService
             ],
             'financials' => [
                 ...$breakdown,
+                'document_totals' => $documentTotals,
                 'total_billed_amount' => (string) $invoice->grand_total,
                 'total_paid_amount' => (string) ($invoice->paid_total ?? $invoice->balance?->paid_amount ?? '0.000000'),
                 'total_credit_amount' => (string) $invoice->credit_total,
@@ -500,6 +510,7 @@ final class RentalBillingDocumentService
                 'quantity' => (string) $l->quantity,
                 'unit_rate' => (string) $l->unit_price,
                 'amount' => $l->line_total,
+                'formula' => $l->metadata['rental_formula'] ?? null,
                 'vehicle_id' => null,
                 'vehicle_number' => null,
                 'driver_employee_id' => null,
@@ -509,7 +520,7 @@ final class RentalBillingDocumentService
         ];
     }
 
-    private function documentBreakdown(Invoice $invoice): array
+    private function documentBreakdown(Invoice $invoice, array $totals): array
     {
         $components = array_fill_keys([
             'base_rent_amount', 'driver_amount', 'excess_km_amount', 'overtime_amount',
@@ -520,15 +531,14 @@ final class RentalBillingDocumentService
             $base = $this->math->mul($line->quantity, $line->unit_price);
             $components[$key] = $this->math->add($components[$key], $base);
         }
-        $totals = $this->financialPresentation->totals($invoice);
         $ownerDeductions = $invoice->direction === InvoiceDirection::Inbound
             ? $invoice->adjustments->filter(fn (InvoiceAdjustment $row): bool => $row->effect === AdjustmentEffect::Decrease
-                && $row->adjustment_type === AdjustmentType::Discount)
+                && $row->source_adjustment_type === OwnerSettlementBillingService::EXPENSE_DEDUCTION_SOURCE)
             : collect();
 
         return [
             ...$components,
-            'deductions_amount' => (string) $invoice->discount_total,
+            'deductions_amount' => $this->math->add($invoice->discount_total, $totals['withholding']),
             'net_subtotal' => $totals['net_before_tax'],
             'tax_amount' => $totals['ordinary_tax'],
             'wht_withheld' => $this->math->abs($totals['withholding']),
@@ -796,9 +806,12 @@ final class RentalBillingDocumentService
         if ($invoice->relationLoaded('adjustments')) {
             foreach ($invoice->adjustments as $adj) {
                 $adjType = $adj->adjustment_type instanceof AdjustmentType ? $adj->adjustment_type->value : (string) $adj->adjustment_type;
-                if ($adjType === AdjustmentType::Withholding->value || $adjType === 'withholding') {
-                    $whtAmount = $this->math->add($whtAmount, (string) $adj->amount);
-                } elseif ($adjType === AdjustmentType::Discount->value || $adjType === 'discount') {
+                if ($adjType === AdjustmentType::Withholding->value) {
+                    $whtAmount = $adj->effect === AdjustmentEffect::Decrease
+                        ? $this->math->add($whtAmount, $adj->amount)
+                        : $this->math->sub($whtAmount, $adj->amount);
+                } elseif ($adj->source_adjustment_type === OwnerSettlementBillingService::EXPENSE_DEDUCTION_SOURCE
+                    && $adj->effect === AdjustmentEffect::Decrease) {
                     $maintenanceAmount = $this->math->add($maintenanceAmount, (string) $adj->amount);
                 }
             }
@@ -832,6 +845,7 @@ final class RentalBillingDocumentService
                 'id' => $invoice->currency_id,
                 'code' => $invoice->currency_code_snapshot ?? $invoice->currency?->code ?? '',
                 'symbol' => $invoice->currency?->symbol ?? '',
+                'decimal_places' => $invoice->currency?->decimal_places,
             ],
             'subtotal' => (string) $invoice->subtotal,
             'tax_total' => (string) $invoice->tax_total,
@@ -843,6 +857,7 @@ final class RentalBillingDocumentService
             'credit_total' => (string) ($invoice->credit_total ?? $invoice->balance?->credit_allocated_amount ?? '0.000000'),
             'balance_due' => $balanceDue,
             'wht_amount' => $whtAmount,
+            'deductions_total' => $this->math->sub($invoice->discount_total, $whtAmount),
             'maintenance_deductions' => $maintenanceAmount,
             'gross_amount' => $grossAmount,
             'notes' => $invoice->notes,

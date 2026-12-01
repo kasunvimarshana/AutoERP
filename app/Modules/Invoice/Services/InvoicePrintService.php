@@ -276,10 +276,12 @@ final class InvoicePrintService
                     'exact_display' => rtrim(rtrim($this->formatDecimal($line->quantity, DecimalMath::SCALE), '0'), '.'),
                 ],
                 'uom' => $this->nullableString($line->uom_code_snapshot)
-                    ?? $this->nullableString($line->uom_name_snapshot),
-                'unit_price' => $this->money($line->unit_price, $currency),
+                    ?? $this->nullableString($line->uom_name_snapshot)
+                    ?? ($showsFinancialDetail ? $this->nullableString($line->metadata['rental_unit'] ?? null) : null),
+                'unit_price' => $this->money($line->unit_price, $currency, $showsFinancialDetail),
                 'discount_amount' => $this->money($line->discount_amount, $currency),
                 'tax_amount' => $this->money($showsFinancialDetail ? $this->financialPresentation->ordinaryTaxForLine($line) : $line->tax_amount, $currency),
+                'included_tax' => $showsFinancialDetail ? $this->money($this->financialPresentation->inclusiveTaxForLine($line), $currency) : null,
                 'charge_amount' => $this->money($line->charge_amount, $currency),
                 'line_total' => $this->money($line->line_total, $currency),
             ])
@@ -430,10 +432,14 @@ final class InvoicePrintService
     }
 
     /** @return array{raw:string, display:string} */
-    private function money(mixed $value, array $currency): array
+    private function money(mixed $value, array $currency, bool $preservePrecision = false): array
     {
         $raw = $this->decimalString($value);
         $scale = (int) ($currency['scale'] ?? self::MONEY_SCALE);
+        if ($preservePrecision) {
+            $fraction = explode('.', $raw, 2)[1] ?? '';
+            $scale = max($scale, strlen(rtrim($fraction, '0')));
+        }
 
         return [
             'raw' => $raw,

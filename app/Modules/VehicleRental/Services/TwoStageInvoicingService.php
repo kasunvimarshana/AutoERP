@@ -54,7 +54,6 @@ use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\AgreementStatus;
-use Modules\VehicleRental\Enums\AirConditioningMode;
 use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
@@ -111,6 +110,7 @@ final class TwoStageInvoicingService
         private readonly BillingCycleNumberService $cycleNumberService,
         private readonly RentalCalendar $calendar,
         private readonly RentalDriverPricing $driverPricing,
+        private readonly RentalAirConditioningPricing $airConditioningPricing,
         private readonly OwnerSettlementBillingService $ownerSettlements,
         private readonly RentalChargeDocuments $chargeDocuments,
         private readonly UserAccessResolver $access,
@@ -492,9 +492,6 @@ final class TwoStageInvoicingService
             $doubleOtRatePerHour = (string) ($terms['double_ot_rate'] ?? '0.000000');
             $tripleOtRatePerHour = (string) ($terms['triple_ot_rate'] ?? '0.000000');
             $nightOutRate = (string) ($terms['night_out_rate'] ?? '0.000000');
-            $nonAcRate = (string) ($terms['non_ac_rate'] ?? '0.000000');
-            $frontAcRate = (string) ($terms['front_ac_rate'] ?? '0.000000');
-            $dualAcRate = (string) ($terms['dual_ac_rate'] ?? '0.000000');
 
             // Replace generated charges when the chart selection changes.
             $cycle->items()
@@ -507,39 +504,24 @@ final class TwoStageInvoicingService
                 ->where('description', 'like', 'Agreed Driver Rate%')
                 ->delete();
 
-            // AC differentials
-            $baselineKmRate = $this->math->compare($nonAcRate, '0.000000') > 0 ? $nonAcRate : $excessKmRate;
             foreach ($charts as $chart) {
-                $acMode = $chart->ac_mode instanceof AirConditioningMode ? $chart->ac_mode->value : (string) $chart->ac_mode;
-                $diffRate = '0.000000';
-                if ($acMode === AirConditioningMode::Front->value) {
-                    if ($this->math->compare($frontAcRate, $baselineKmRate) > 0) {
-                        $diffRate = $this->math->sub($frontAcRate, $baselineKmRate, 6);
-                    }
-                } elseif ($acMode === AirConditioningMode::Dual->value) {
-                    if ($this->math->compare($dualAcRate, $baselineKmRate) > 0) {
-                        $diffRate = $this->math->sub($dualAcRate, $baselineKmRate, 6);
-                    }
+                $ac = $this->airConditioningPricing->forChart($chart, $terms);
+                if ($ac === null) {
+                    continue;
                 }
 
-                if ($this->math->compare($diffRate, '0.000000') > 0) {
-                    $chartKm = (string) ($chart->commercial_km ?? '0.000000');
-                    $chartDiffAmount = $this->math->mul($chartKm, $diffRate, 6);
-                    if ($this->math->compare($chartDiffAmount, '0.000000') > 0) {
-                        $acItem = new BillingCycleItem;
-                        $acItem->tenant_id = $context->tenantId;
-                        $acItem->billing_cycle_id = $cycle->id;
-                        $acItem->item_type = BillingCycleItemType::Addition;
-                        $acItem->category = BillingCycleItemCategory::Other;
-                        $acItem->description = "Air Conditioning Differential ({$acMode}) · {$chartKm} km @ {$diffRate}/km";
-                        $acItem->quantity = $chartKm;
-                        $acItem->unit_rate = $diffRate;
-                        $acItem->amount = $chartDiffAmount;
-                        $acItem->vehicle_id = (int) ($chart->vehicleUse?->vehicle_id ?? 0) ?: null;
-                        $acItem->driver_employee_id = $chart->driver_employee_id;
-                        $acItem->save();
-                    }
-                }
+                $acItem = new BillingCycleItem;
+                $acItem->tenant_id = $context->tenantId;
+                $acItem->billing_cycle_id = $cycle->id;
+                $acItem->item_type = BillingCycleItemType::Addition;
+                $acItem->category = BillingCycleItemCategory::Other;
+                $acItem->description = Str::limit($ac['label'].' · '.$ac['formula'], 255, '');
+                $acItem->quantity = $ac['distance'];
+                $acItem->unit_rate = $ac['rate'];
+                $acItem->amount = $ac['amount'];
+                $acItem->vehicle_id = $chart->vehicleUse?->vehicle_id;
+                $acItem->driver_employee_id = $chart->driver_employee_id;
+                $acItem->save();
             }
 
             $driverIds = $charts->pluck('driver_employee_id')->filter()->unique();
@@ -1380,6 +1362,9 @@ final class TwoStageInvoicingService
 
             // Assert none of the attached charts have already been finalized in another cycle.
             $attachedChartIds = $cycle->charts()->pluck('running_chart_id')->all();
+            if ($cycle->billing_mode === BillingCycleMode::WithRunningChart && $attachedChartIds === []) {
+                throw ValidationException::withMessages(['chart_ids' => ['Attach at least one finalized running chart before finalizing a chart-based billing cycle.']]);
+            }
             if (! empty($attachedChartIds)) {
                 $alreadyFinalized = BillingCycleChart::query()
                     ->where('tenant_id', $context->tenantId)
@@ -1442,7 +1427,8 @@ final class TwoStageInvoicingService
                 // Mode A must bill the full net_subtotal.
                 if ($cycle->initial_invoice_id === null) {
                     $amountToBill = (string) $cycle->net_subtotal;
-                    if ($this->math->compare($amountToBill, '0.000000') > 0) {
+                    if ($this->math->isPositive($amountToBill)
+                        || ($this->math->isZero($amountToBill) && $this->math->isPositive((string) $cycle->deductions_amount))) {
                         $suppInvoice = $this->issueSupplementaryInvoice($kind, $context, $agreement, $cycle, $amountToBill, $data);
                         $cycle->supplementary_invoice_id = $suppInvoice->id;
                         $cycle->tax_amount = (string) $suppInvoice->tax_total;
@@ -1492,6 +1478,9 @@ final class TwoStageInvoicingService
                             }
                         }
                     } else {
+                        if ($this->math->isPositive((string) $cycle->deductions_amount)) {
+                            throw ValidationException::withMessages(['finalization_mode' => ['The new charges and deductions cancel each other out. Use a consolidated invoice to record both.']]);
+                        }
                         $cycle->tax_amount = $cycle->initialInvoice ? (string) $cycle->initialInvoice->tax_total : '0.000000';
                         $cycle->total_billed_amount = $cycle->initialInvoice ? (string) $cycle->initialInvoice->grand_total : '0.000000';
                     }
@@ -2472,6 +2461,7 @@ final class TwoStageInvoicingService
                     lineType: InvoiceLineType::Charge,
                     sourceLineType: $sourceType,
                     sourceLineId: $srcLineId,
+                    metadata: ['rental_category' => 'base', 'rental_formula' => "{$vDays} of {$totalCustodyDays} custody days"],
                 );
 
                 $sourceLines[] = new InvoiceSourceLineData(
@@ -2509,6 +2499,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
+                metadata: ['rental_category' => 'base'],
             );
 
             $sourceLines[] = new InvoiceSourceLineData(
@@ -2584,7 +2575,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                metadata: $review?->metadata('base_rent_amount'),
+                metadata: [...($review?->metadata('base_rent_amount') ?? []), 'rental_category' => 'base'],
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2612,16 +2603,25 @@ final class TwoStageInvoicingService
             }
             $excessKm = $this->math->compare($totalKm, $freeKm) > 0 ? $this->math->sub($totalKm, $freeKm, 6) : '0.000000';
             $srcLineId = ($sourceId * 1000) + $lineNumber;
+            $amount = (string) $cycle->excess_km_amount;
+            $usesAgreedRate = $this->math->compare($this->math->mul($excessKm, $excessKmRate), $amount) === 0;
+            $quantity = $usesAgreedRate ? $excessKm : self::WHOLE_CHARGE;
+            $rate = $usesAgreedRate ? $excessKmRate : $amount;
 
             $lines[] = new InvoiceLineData(
                 lineNumber: $lineNumber,
-                description: "Excess Mileage Charge · {$excessKm} km @ {$excessKmRate}/km (Included: {$freeKm} km)",
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: (string) $cycle->excess_km_amount,
+                description: 'Excess Mileage Charge',
+                quantity: $quantity,
+                unitPrice: $rate,
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                metadata: $review?->metadata('excess_km_amount'),
+                metadata: [
+                    'rental_formula' => "{$totalKm} recorded km − {$freeKm} included km",
+                    ...($review?->metadata('excess_km_amount') ?? []),
+                    'rental_category' => 'mileage',
+                    'rental_unit' => $usesAgreedRate ? 'km' : null,
+                ],
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2630,11 +2630,11 @@ final class TwoStageInvoicingService
                 sourceId: $sourceId,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: (string) $cycle->excess_km_amount,
-                sourceLineTotal: (string) $cycle->excess_km_amount,
-                invoicedLineTotal: (string) $cycle->excess_km_amount,
+                sourceQuantity: $quantity,
+                invoicedQuantity: $quantity,
+                sourceUnitPrice: $rate,
+                sourceLineTotal: $amount,
+                invoicedLineTotal: $amount,
             );
             $lineNumber++;
         }
@@ -2655,7 +2655,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                metadata: $review?->metadata($key, $charge['formula']) ?? ['rental_formula' => $charge['formula']],
+                metadata: [...($review?->metadata($key, $charge['formula']) ?? ['rental_formula' => $charge['formula']]), 'rental_category' => BillingCycleItemCategory::Overtime->value],
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2678,16 +2678,25 @@ final class TwoStageInvoicingService
             $nightOuts = (int) $cycle->charts->sum('night_outs');
             $nightOutRate = (string) ($terms['night_out_rate'] ?? '0.000000');
             $srcLineId = ($sourceId * 1000) + $lineNumber;
+            $amount = (string) $cycle->night_out_amount;
+            $usesAgreedRate = $this->math->compare($this->math->mul($nightOuts, $nightOutRate), $amount) === 0;
+            $quantity = $usesAgreedRate ? (string) $nightOuts : self::WHOLE_CHARGE;
+            $rate = $usesAgreedRate ? $nightOutRate : $amount;
 
             $lines[] = new InvoiceLineData(
                 lineNumber: $lineNumber,
-                description: "Driver Night-Out Allowance · {$nightOuts} Nights @ {$nightOutRate}",
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: (string) $cycle->night_out_amount,
+                description: 'Driver Night-Out Allowance',
+                quantity: $quantity,
+                unitPrice: $rate,
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                metadata: $review?->metadata('night_out_amount'),
+                metadata: [
+                    'rental_formula' => "{$nightOuts} recorded nights × {$nightOutRate}/night",
+                    ...($review?->metadata('night_out_amount') ?? []),
+                    'rental_category' => 'night',
+                    'rental_unit' => $usesAgreedRate ? 'nights' : null,
+                ],
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -2696,11 +2705,11 @@ final class TwoStageInvoicingService
                 sourceId: $sourceId,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: (string) $cycle->night_out_amount,
-                sourceLineTotal: (string) $cycle->night_out_amount,
-                invoicedLineTotal: (string) $cycle->night_out_amount,
+                sourceQuantity: $quantity,
+                invoicedQuantity: $quantity,
+                sourceUnitPrice: $rate,
+                sourceLineTotal: $amount,
+                invoicedLineTotal: $amount,
             );
             $lineNumber++;
         }
@@ -2827,6 +2836,12 @@ final class TwoStageInvoicingService
         ];
         if ($consolidated) {
             $referenceFields[] = ['label' => 'Invoice Mode', 'value' => 'Consolidated Final Revision'];
+        }
+        if ($cycle->initialInvoice !== null) {
+            $referenceFields[] = [
+                'label' => $consolidated ? 'Replaces provisional document' : 'Provisional document',
+                'value' => $cycle->initialInvoice->invoice_number,
+            ];
         }
         if (! empty($vehicleNumbers)) {
             $referenceFields[] = ['label' => 'Assigned Vehicle(s)', 'value' => implode(', ', array_unique($vehicleNumbers))];
@@ -3002,6 +3017,9 @@ final class TwoStageInvoicingService
             ['label' => 'Credit Reason', 'value' => $notes ?: 'Billing Cycle Adjustment / Downtime Rebate'],
             ['label' => 'Period', 'value' => $periodLabel],
         ];
+        if ($cycle->initialInvoice !== null) {
+            $referenceFields[] = ['label' => 'Provisional document', 'value' => $cycle->initialInvoice->invoice_number];
+        }
 
         return [
             'lines' => $lines,

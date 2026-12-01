@@ -24,10 +24,12 @@ export interface RentalBillingDocument {
         id: number | null;
         code: string;
         symbol: string;
+        decimal_places?: number | null;
     };
     subtotal: string;
     tax_total: string;
     discount_total: string;
+    deductions_total?: string;
     charge_total?: string;
     adjustment_total?: string;
     grand_total: string;
@@ -68,10 +70,12 @@ export interface RentalBillingLine {
     line_number: number;
     description: string;
     quantity: string;
+    unit?: string | null;
     unit_price: string;
     discount_amount: string;
     subtotal: string;
     tax_total: string;
+    included_tax?: string;
     grand_total: string;
     line_type: string;
     charge_amount?: string;
@@ -141,6 +145,7 @@ export interface RentalBillingDetail extends RentalBillingDocument {
     payments: RentalBillingPayment[];
     credits?: Array<{ label: string; amount: string }>;
     document_totals?: {
+        price_subtotal?: string;
         line_discounts: string;
         line_charges: string;
         included_tax: string;

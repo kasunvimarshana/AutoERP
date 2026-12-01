@@ -39,7 +39,6 @@ use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceCreationService;
 use Modules\Invoice\Services\TaxedSourceInvoiceFactory;
-use Modules\Tax\DTOs\TaxAmountData;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
@@ -49,6 +48,7 @@ use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleItemType;
+use Modules\VehicleRental\Enums\BillingCycleMode;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\MileagePolicy;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
@@ -64,6 +64,7 @@ use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
 use Modules\VehicleRental\Models\OwnerUsageCharge;
+use Modules\VehicleRental\Models\RentalCharge;
 use Modules\VehicleRental\Models\RentalExpenseAllocation;
 use Modules\VehicleRental\Models\RunningChart;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
@@ -76,6 +77,8 @@ final class OwnerSettlementBillingService
 
     public const CHART_SOURCE_TYPE = 'vehicle_rental_owner_settlement_chart';
 
+    public const EXPENSE_DEDUCTION_SOURCE = 'vehicle_rental_owner_expense_deduction';
+
     public function __construct(
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
@@ -84,6 +87,7 @@ final class OwnerSettlementBillingService
         private readonly RentalCalendar $calendar,
         private readonly BaseRentPreview $baseRentPreview,
         private readonly RentalDriverPricing $driverPricing,
+        private readonly RentalAirConditioningPricing $airConditioningPricing,
     ) {}
 
     public function generateOwnerSettlementBill(
@@ -106,7 +110,7 @@ final class OwnerSettlementBillingService
             throw ValidationException::withMessages(['end_date' => ['End date must be on or after start date.']]);
         }
 
-        return DB::transaction(function () use ($context, $ownerAgreementId, $input, $startDate, $start, $end): Invoice {
+        return DB::transaction(function () use ($context, $ownerAgreementId, $input, $start, $end): Invoice {
             $agreement = OwnerAgreement::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->with(['party', 'vehicle.make', 'vehicle.model', 'currency'])
@@ -117,63 +121,12 @@ final class OwnerSettlementBillingService
                 throw new ConflictHttpException('Owner agreement was modified by another request. Reload before generating settlement bill.');
             }
 
-            // Guard against duplicate overlapping owner settlements
-            $existingSettlements = Invoice::query()
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
-                ->whereNotIn('status', [InvoiceStatus::Cancelled->value, InvoiceStatus::Void->value, InvoiceStatus::Reversed->value])
-                ->whereHas('sources', fn ($sq) => $sq
-                    ->where('source_type', self::SOURCE_TYPE)
-                    ->where('source_id', $agreement->id)
-                )
-                ->with(['sources', 'lines', 'documentSnapshot'])
-                ->get();
-
-            $targetSettleKey = $agreement->reference.'-SETTLE-'.CarbonImmutable::parse($startDate)->format('Ym');
-            foreach ($existingSettlements as $existingInv) {
-                foreach ($existingInv->sources as $src) {
-                    if ($src->source_document_number === $targetSettleKey) {
-                        throw ValidationException::withMessages(['settlement' => ['An active owner settlement bill already exists for this settlement month ('.$existingInv->invoice_number.').']]);
-                    }
-                }
-
-                $snapStart = $existingInv->documentSnapshot?->supply_period_start;
-                $snapEnd = $existingInv->documentSnapshot?->supply_period_end;
-                if ($snapStart !== null && $snapEnd !== null) {
-                    $exStart = CarbonImmutable::parse((string) $snapStart)->startOfDay();
-                    $exEnd = CarbonImmutable::parse((string) $snapEnd)->endOfDay();
-                    if ($exStart->lessThanOrEqualTo($end) && $exEnd->greaterThanOrEqualTo($start)) {
-                        throw ValidationException::withMessages(['settlement' => ['An active owner settlement bill already covers an overlapping period ('.$exStart->toDateString().' to '.$exEnd->toDateString().' on invoice '.$existingInv->invoice_number.').']]);
-                    }
-                }
-
-                foreach ($existingInv->lines as $line) {
-                    if (preg_match('/(\d{4}-\d{2}-\d{2}|\d{2}[\/\-]\d{2}[\/\-]\d{4})\s*(?:To|-)\s*(\d{4}-\d{2}-\d{2}|\d{2}[\/\-]\d{2}[\/\-]\d{4})/i', $line->description ?? '', $m)) {
-                        $parseDate = static function (string $d): CarbonImmutable {
-                            if (str_contains($d, '/')) {
-                                return CarbonImmutable::createFromFormat('d/m/Y', $d);
-                            }
-                            if (preg_match('/^\d{2}-\d{2}-\d{4}$/', $d)) {
-                                return CarbonImmutable::createFromFormat('d-m-Y', $d);
-                            }
-
-                            return CarbonImmutable::parse($d);
-                        };
-                        $exStart = $parseDate($m[1])->startOfDay();
-                        $exEnd = $parseDate($m[2])->endOfDay();
-                        if ($exStart->lessThanOrEqualTo($end) && $exEnd->greaterThanOrEqualTo($start)) {
-                            throw ValidationException::withMessages(['settlement' => ['An active owner settlement bill already covers an overlapping period ('.$m[1].' to '.$m[2].' on invoice '.$existingInv->invoice_number.').']]);
-                        }
-                    }
-                }
-            }
-
             $invoiceDate = (string) ($input['invoice_date'] ?? $this->calendar->today($context)->toDateString());
             $whtRate = $this->math->normalize((string) ($input['wht_rate'] ?? '0'));
 
             $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $invoiceDate, $context, lockExpenseAllocations: true, lineOverrides: $input['line_overrides'] ?? [], lineChoices: $input['line_choices'] ?? []);
 
-            if (isset($input['preview_token']) && ! hash_equals($this->previewToken($agreement, $start, $end, $facts), $input['preview_token'])) {
+            if (isset($input['preview_token']) && ! hash_equals($this->previewToken($agreement, $start, $end, $invoiceDate, $facts), $input['preview_token'])) {
                 throw new ConflictHttpException('The settlement calculation changed. Refresh the preview before creating a bill.');
             }
             if ($this->math->isPositive($facts['tolls_amount'])) {
@@ -311,11 +264,13 @@ final class OwnerSettlementBillingService
                         organizationUnitId: $context->organizationUnitId,
                         sourceType: $sourceType,
                         sourceId: $sourceId,
-                        sourceDocumentNumber: $agreement->reference.'-SETTLE-'.CarbonImmutable::parse($startDate)->format('Ym'),
+                        sourceDocumentNumber: $this->settlementReference($agreement, $start),
                         sourceDocumentDate: $invoiceDate,
                         sourceSubtotal: $facts['charge_subtotal'],
                         sourceGrandTotal: $netPayable,
                     ),
+                    ...$facts['base_charges']->map(fn (RentalCharge $charge): InvoiceSourceData => $this->assessedSource($context, $charge, BaseChargeSource::Owner->value))->all(),
+                    ...$facts['usage_charges']->map(fn (RentalCharge $charge): InvoiceSourceData => $this->assessedSource($context, $charge, UsageChargeSource::Owner->value))->all(),
                     ...$facts['charts']->map(fn (RunningChart $chart): InvoiceSourceData => new InvoiceSourceData(
                         tenantId: $context->tenantId,
                         organizationUnitId: $context->organizationUnitId,
@@ -335,6 +290,8 @@ final class OwnerSettlementBillingService
             foreach ($facts['unbilled_owner_cycles'] as $cycle) {
                 $cycle->final_invoice_id = $invoice->id;
                 $cycle->status = BillingCycleStatus::Finalized;
+                $cycle->tax_amount = $facts['tax_amount'];
+                $cycle->total_billed_amount = (string) $invoice->grand_total;
                 $cycle->finalized_at = now();
                 $cycle->finalized_by = $context->actorId;
                 $cycle->row_version += 1;
@@ -391,6 +348,7 @@ final class OwnerSettlementBillingService
             || ($coverageEnd !== null && $endDate > $coverageEnd)) {
             throw ValidationException::withMessages(['start_date' => ['Select a settlement period fully covered by an active or closed owner agreement.']]);
         }
+        $this->assertSettlementAvailable($context, $agreement, $start, $end);
         $review = new RentalLineReview($this->math, self::SOURCE_TYPE.':'.$agreement->tenant_id.':'.$agreement->id.':'.$startDate.':'.$endDate, $lineChoices);
         if ($lineOverrides !== [] && $lineChoices !== []) {
             throw ValidationException::withMessages(['line_choices' => ['Use one line-edit format per review.']]);
@@ -415,6 +373,18 @@ final class OwnerSettlementBillingService
         $basePayable = '0.000000';
         foreach ($baseCharges as $charge) {
             $basePayable = $this->math->add($basePayable, (string) $charge->amount, 6);
+        }
+        if ($baseCharges->isNotEmpty()) {
+            $nextUncovered = $startDate;
+            foreach ($baseCharges->sortBy('period_from') as $charge) {
+                if ($charge->period_from !== $nextUncovered || $charge->period_until > $endDate) {
+                    throw ValidationException::withMessages(['settlement' => ['Assessed base charges must cover the settlement period exactly without gaps or overlaps. Review the assessed periods first.']]);
+                }
+                $nextUncovered = CarbonImmutable::parse($charge->period_until, $start->getTimezone())->addDay()->toDateString();
+            }
+            if ($nextUncovered <= $endDate) {
+                throw ValidationException::withMessages(['settlement' => ['Assessed base charges do not cover the full settlement period. Complete the assessments or select the covered dates.']]);
+            }
         }
 
         // 2. Fetch usage charges for period (OT, mileage)
@@ -445,7 +415,7 @@ final class OwnerSettlementBillingService
             ->where('period_from', '<=', $endDate)
             ->where('period_until', '>=', $startDate)
             ->where('status', '!=', BillingCycleStatus::Cancelled)
-            ->with('items')
+            ->with(['items', 'charts.runningChart'])
             ->orderBy('id')
             ->when($lockExpenseAllocations, fn (Builder $query) => $query->lockForUpdate())
             ->get();
@@ -454,9 +424,13 @@ final class OwnerSettlementBillingService
             || $cycle->status === BillingCycleStatus::Finalized)) {
             throw ValidationException::withMessages(['settlement' => ['An Owner billing cycle has already recorded billing for this period. Review its documents first.']]);
         }
-        if ($overlappingCycles->contains(fn (BillingCycle $cycle): bool => $cycle->period_from->toDateString() < $startDate
-            || $cycle->period_until->toDateString() > $endDate)) {
-            throw ValidationException::withMessages(['settlement' => ['Select a settlement period that covers the complete Owner billing cycle.']]);
+        if ($overlappingCycles->isNotEmpty() && ($overlappingCycles->count() !== 1
+            || $overlappingCycles->first()->period_from->toDateString() !== $startDate
+            || $overlappingCycles->first()->period_until->toDateString() !== $endDate)) {
+            throw ValidationException::withMessages(['settlement' => ['Match the dates of one existing Owner billing cycle exactly, or finalize the cycles separately.']]);
+        }
+        if ($overlappingCycles->contains(fn (BillingCycle $cycle): bool => $cycle->billing_mode === BillingCycleMode::WithRunningChart && $cycle->charts->isEmpty())) {
+            throw ValidationException::withMessages(['settlement' => ['Attach finalized running charts to the Owner billing cycle before creating a settlement.']]);
         }
         if ($overlappingCycles->isNotEmpty() && ($baseCharges->isNotEmpty() || $usageCharges->isNotEmpty())) {
             throw ValidationException::withMessages(['settlement' => ['This period has both a billing cycle and assessed charges. Reconcile the overlapping sources before creating one bill.']]);
@@ -478,7 +452,12 @@ final class OwnerSettlementBillingService
                             'key' => 'cycle:'.$oCycle->id.':'.$label,
                             'label' => $label.' ('.$oCycle->cycle_number.')',
                             'amount' => $amount,
-                            'component' => $label === 'Tolls' ? 'pooled_toll' : 'usage',
+                            'component' => match ($label) {
+                                'Excess mileage' => 'mileage',
+                                'Driver overtime' => 'overtime',
+                                'Night-out allowance' => 'night',
+                                default => 'pooled_toll',
+                            },
                             'formula' => $label === 'Tolls' ? 'Previously pooled tolls. Exclude this line and record any authorized recovery separately.' : null,
                             'can_override' => $label !== 'Tolls',
                         ];
@@ -536,8 +515,12 @@ final class OwnerSettlementBillingService
         $nightOutsCount = 0;
         $nightOutAmount = '0.000000';
         $nightOutRate = (string) ($agreement->terms['night_out_rate'] ?? '0.000000');
+        $acCharges = [];
         $telematics = null;
-        $charts = new Collection;
+        $charts = new Collection($unbilledOwnerCycles->flatMap(fn (BillingCycle $cycle) => $cycle->charts->pluck('runningChart'))->all());
+        if ($charts->contains(fn (?RunningChart $chart): bool => $chart?->status !== RunningChartStatus::Finalized)) {
+            throw ValidationException::withMessages(['settlement' => ['Refresh the Owner billing cycle. An attached running chart is no longer finalized.']]);
+        }
 
         if ($unbilledOwnerCycles->isEmpty()) {
             $periodStart = OperationalTime::database($start);
@@ -579,6 +562,16 @@ final class OwnerSettlementBillingService
                 $assignedDrivers = [];
 
                 foreach ($charts as $c) {
+                    $ac = $this->airConditioningPricing->forChart($c, $agreement->terms ?? []);
+                    if ($ac !== null) {
+                        $acCharges[] = [
+                            'key' => 'ac:'.$c->id,
+                            'component' => 'additional',
+                            'label' => $ac['label'],
+                            'amount' => $ac['amount'],
+                            'formula' => $ac['formula'],
+                        ];
+                    }
                     $commercialKm = $this->math->add($commercialKm, (string) ($c->commercial_km ?? 0), 6);
                     $normalOt += (int) ($c->normal_ot_minutes ?? 0);
                     $doubleOt += (int) ($c->double_ot_minutes ?? 0);
@@ -674,7 +667,8 @@ final class OwnerSettlementBillingService
             }
 
             $maintenanceDeductions = $this->math->add($maintenanceDeductions, $amount);
-            $deductionLines[] = ['label' => $label, 'amount' => $amount];
+            $deductionLines[] = ['label' => $label, 'amount' => $amount,
+                'source_type' => self::EXPENSE_DEDUCTION_SOURCE, 'source_id' => $allocation->id];
 
             return true;
         });
@@ -731,12 +725,13 @@ final class OwnerSettlementBillingService
             ['key' => 'ot:double', 'component' => 'double', 'label' => 'Driver Overtime - Double', 'amount' => $doubleAmt, 'formula' => ($unassessedDouble ?? 0).' minutes × '.$doubleOtRate.'/hour ÷ 60'],
             ['key' => 'ot:triple', 'component' => 'triple', 'label' => 'Driver Overtime - Triple', 'amount' => $tripleAmt, 'formula' => ($unassessedTriple ?? 0).' minutes × '.$tripleOtRate.'/hour ÷ 60'],
             ['key' => 'night-out', 'component' => 'night', 'label' => 'Driver Night-Out Allowance', 'amount' => $nightOutAmount, 'formula' => ($unassessedNights ?? 0).' nights × '.$nightOutRate.'/night'],
+            ...$acCharges,
             ...$cycleCharges,
         );
         $adjustmentAdditions = '0.000000';
         $adjustmentDeductions = '0.000000';
         $agreementAdjustments = $agreementAdjustments->filter(function (AgreementAdjustment $adjustment) use ($review, &$charges, &$deductionLines, &$adjustmentDeductions): bool {
-            $label = $adjustment->reference.' - '.$adjustment->reason;
+            $label = $adjustment->reference.' · '.$adjustment->category->label().' · '.$adjustment->reason;
             if ($adjustment->adjustment_type === AgreementAdjustmentType::DebitNote) {
                 $charges[] = [
                     'key' => 'adjustment:'.$adjustment->id,
@@ -757,7 +752,8 @@ final class OwnerSettlementBillingService
             }
 
             $adjustmentDeductions = $this->math->add($adjustmentDeductions, $amount);
-            $deductionLines[] = ['label' => $label, 'amount' => $amount];
+            $deductionLines[] = ['label' => $label, 'amount' => $amount,
+                'source_type' => RentalInvoiceQuery::ADJUSTMENT, 'source_id' => $adjustment->id];
 
             return true;
         });
@@ -864,10 +860,7 @@ final class OwnerSettlementBillingService
             $taxCalculation = $prepared->taxCalculation;
             $configuredWithholding = $taxCalculation->withholdingAmount;
             $taxAmount = $this->math->sub($taxCalculation->taxAmount, $configuredWithholding);
-            $recoverableTax = $this->math->sum(collect($taxCalculation->lineResults)
-                ->flatMap(fn ($result): array => $result->taxes)
-                ->filter(fn (TaxAmountData $tax): bool => $tax->recoverable && ! $tax->isWithholding)
-                ->map(fn (TaxAmountData $tax): string => $tax->taxAmount));
+            $recoverableTax = $this->invoiceFactory->recoverableTax($taxCalculation);
             $lines = $prepared->lines;
             foreach ($lines as $index => $line) {
                 $previewLines[$index]['tax_amount'] = $this->math->sub(
@@ -955,6 +948,10 @@ final class OwnerSettlementBillingService
                 adjustmentType: AdjustmentType::Discount,
                 effect: AdjustmentEffect::Decrease,
                 amount: $deduction['amount'],
+                sourceAdjustmentType: $deduction['source_type'] ?? null,
+                sourceAdjustmentId: $deduction['source_id'] ?? null,
+                sourceType: isset($deduction['source_id']) ? $sourceType : null,
+                sourceId: isset($deduction['source_id']) ? $sourceId : null,
                 isSystemGenerated: true,
                 description: isset($deduction['decision'])
                     ? 'Original amount '.$deduction['decision']['original'].' · '.$deduction['decision']['reason']
@@ -1094,8 +1091,8 @@ final class OwnerSettlementBillingService
             'direction' => 'inbound',
             'is_preview' => true,
             'persisted' => false,
-            'document_date' => $this->calendar->today($context)->toDateString(),
-            'preview_token' => $this->previewToken($agreement, $start, $end, $facts),
+            'document_date' => $invoiceDate,
+            'preview_token' => $this->previewToken($agreement, $start, $end, $invoiceDate, $facts),
             'currency_code' => $agreement->currency_code_snapshot,
             'party' => [
                 'id' => $agreement->party?->id,
@@ -1202,13 +1199,14 @@ final class OwnerSettlementBillingService
         return $variance;
     }
 
-    private function previewToken(OwnerAgreement $agreement, CarbonImmutable $start, CarbonImmutable $end, array $facts): string
+    private function previewToken(OwnerAgreement $agreement, CarbonImmutable $start, CarbonImmutable $end, string $invoiceDate, array $facts): string
     {
         return hash('sha256', json_encode([
             $agreement->id,
             $agreement->row_version,
             $start->toDateString(),
             $end->toDateString(),
+            $invoiceDate,
             $facts['wht_rate'],
             $facts['tax_calculation'],
             $facts['preview_lines'],
@@ -1217,23 +1215,95 @@ final class OwnerSettlementBillingService
             $facts['unapplied_deductions'],
             $facts['expense_allocations']->modelKeys(),
             $facts['agreement_adjustments']->modelKeys(),
+            $facts['base_charges']->modelKeys(),
+            $facts['usage_charges']->modelKeys(),
+            $facts['unbilled_owner_cycles']->modelKeys(),
             $facts['charts']->modelKeys(),
         ], JSON_THROW_ON_ERROR));
     }
 
+    private function settlementReference(OwnerAgreement $agreement, CarbonImmutable $start): string
+    {
+        return $agreement->reference.'-SETTLE-'.$start->format('Ym');
+    }
+
+    private function assessedSource(AgreementContext $context, RentalCharge $charge, string $type): InvoiceSourceData
+    {
+        return new InvoiceSourceData(
+            tenantId: $context->tenantId,
+            organizationUnitId: $context->organizationUnitId,
+            sourceType: $type,
+            sourceId: $charge->id,
+            sourceDocumentNumber: $charge->calculation['chart']['reference'] ?? null,
+            sourceDocumentDate: $charge->period_from,
+            sourceSubtotal: $charge->amount,
+            sourceGrandTotal: $charge->amount,
+        );
+    }
+
+    private function assertSettlementAvailable(AgreementContext $context, OwnerAgreement $agreement, CarbonImmutable $start, CarbonImmutable $end): void
+    {
+        $collision = $this->settlements($context, $agreement->id)
+            ->whereHas('sources', fn (Builder $source) => $source->where('source_type', self::SOURCE_TYPE)
+                ->where('source_document_number', $this->settlementReference($agreement, $start)))
+            ->first(['id', 'invoice_number'])
+            ?? $this->overlappingSettlement($context, $agreement->id, $start->toDateString(), $end->toDateString());
+        if ($collision !== null) {
+            throw ValidationException::withMessages(['settlement' => ['An active Owner settlement bill already covers this settlement month or an overlapping period ('.$collision->invoice_number.').']]);
+        }
+    }
+
     public function assertNoLiveSettlement(AgreementContext $context, int $agreementId, string $from, string $until): void
     {
-        $alreadySettled = $this->liveInvoices($context)
-            ->whereHas('sources', fn (Builder $source) => $source->where('source_type', self::SOURCE_TYPE)->where('source_id', $agreementId))
+        if ($this->overlappingSettlement($context, $agreementId, $from, $until) !== null) {
+            throw new ConflictHttpException('An active Owner settlement bill already covers this period.');
+        }
+    }
+
+    private function overlappingSettlement(AgreementContext $context, int $agreementId, string $from, string $until): ?Invoice
+    {
+        $settlements = $this->settlements($context, $agreementId);
+        $match = (clone $settlements)
             ->whereHas('documentSnapshot', fn (Builder $snapshot) => $snapshot
                 ->where('supply_period_start', '<=', $until)
                 ->where('supply_period_end', '>=', $from))
-            ->lockForUpdate()
-            ->first(['id']) !== null;
-
-        if ($alreadySettled) {
-            throw new ConflictHttpException('An active Owner settlement bill already covers this period.');
+            ->first(['id', 'invoice_number']);
+        if ($match !== null) {
+            return $match;
         }
+
+        // Older bills recorded their period only in the line descriptions.
+        $legacy = $settlements->whereDoesntHave('documentSnapshot', fn (Builder $snapshot) => $snapshot
+            ->whereNotNull('supply_period_start')->whereNotNull('supply_period_end'))->with('lines')->get(['id', 'tenant_id', 'invoice_number']);
+        foreach ($legacy as $invoice) {
+            foreach ($invoice->lines as $line) {
+                if (preg_match('~(\d{4}-\d{2}-\d{2}|\d{2}[/\-]\d{2}[/\-]\d{4})\s*(?:to|-)\s*(\d{4}-\d{2}-\d{2}|\d{2}[/\-]\d{2}[/\-]\d{4})~i', $line->description, $dates) !== 1) {
+                    continue;
+                }
+                $start = $this->legacyCivilDate($dates[1]);
+                $end = $this->legacyCivilDate($dates[2]);
+                if ($start !== null && $end !== null && $start <= $until && $end >= $from) {
+                    return $invoice;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function legacyCivilDate(string $date): ?string
+    {
+        $parts = explode('-', str_replace('/', '-', $date));
+        [$year, $month, $day] = strlen($parts[0]) === 4 ? $parts : array_reverse($parts);
+
+        return checkdate((int) $month, (int) $day, (int) $year) ? implode('-', [$year, $month, $day]) : null;
+    }
+
+    private function settlements(AgreementContext $context, int $agreementId): Builder
+    {
+        return $this->liveInvoices($context)->where('direction', InvoiceDirection::Inbound)
+            ->where('party_type', InvoicePartyType::Supplier)
+            ->whereHas('sources', fn (Builder $source) => $source->where('source_type', self::SOURCE_TYPE)->where('source_id', $agreementId));
     }
 
     public function assertChartCanReverse(AgreementContext $context, RunningChart $chart): void

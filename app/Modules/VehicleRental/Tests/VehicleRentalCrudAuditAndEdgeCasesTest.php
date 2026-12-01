@@ -1423,6 +1423,12 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
                 'billing_mode' => 'with_running_chart',
             ]);
 
+            try {
+                $twoStage->finalize($context, $cycle->id, ['invoice_date' => '2026-09-30'], $cycle->row_version);
+                self::fail('An incomplete chart-based billing cycle was finalized.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('chart_ids', $exception->errors());
+            }
             $twoStage->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
 
             // Force update the attached chart directly in DB to simulate non-finalized state

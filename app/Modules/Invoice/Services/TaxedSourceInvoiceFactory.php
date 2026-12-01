@@ -29,6 +29,7 @@ use Modules\Invoice\Enums\InvoiceType;
 use Modules\Tax\DTOs\TaxAmountData;
 use Modules\Tax\DTOs\TaxCalculationData;
 use Modules\Tax\DTOs\TaxCalculationLineData;
+use Modules\Tax\DTOs\TaxCalculationResult;
 use Modules\Tax\Services\TaxCalculationService;
 
 /** Prepares untaxed source lines for Invoice's existing draft and posting lifecycle. */
@@ -42,9 +43,12 @@ final class TaxedSourceInvoiceFactory
         // Component summaries include withholding; withholding is not output/input tax.
         $ordinaryTax = $this->math->sub($source->taxCalculation->taxAmount, $source->taxCalculation->withholdingAmount);
         $base = $this->math->sub($this->math->add($source->taxCalculation->totalAmount, $source->taxCalculation->withholdingAmount), $ordinaryTax);
+        $recoverableTax = $this->recoverableTax($source->taxCalculation);
         $plan = $source->direction === InvoiceDirection::Outbound
             ? $this->plans->outbound($profile, $source->invoiceDate, $role, $base, $ordinaryTax, $source->taxCalculation->withholdingAmount)
-            : $this->plans->inbound($profile, $source->invoiceDate, $role, $base, $ordinaryTax, $source->taxCalculation->withholdingAmount);
+            : $this->plans->inbound($profile, $source->invoiceDate, $role,
+                $this->math->add($base, $this->math->sub($ordinaryTax, $recoverableTax)),
+                $recoverableTax, $source->taxCalculation->withholdingAmount);
         if ($source->invoiceType === InvoiceType::Credit) {
             $plan = new InvoicePostingPlanData($plan->profile, $plan->postingDate, array_map(
                 static fn (InvoicePostingLineData $line) => new InvoicePostingLineData(...array_replace(
@@ -56,6 +60,16 @@ final class TaxedSourceInvoiceFactory
         }
 
         return new CreateInvoiceData(...array_replace(get_object_vars($source), ['postingPlan' => $plan]));
+    }
+
+    public function recoverableTax(TaxCalculationResult $calculation): string
+    {
+        $taxes = collect($calculation->lineResults)->flatMap(fn ($line): array => $line->taxes)
+            ->concat($calculation->headerTaxes);
+
+        return $this->math->sum($taxes
+            ->filter(fn (TaxAmountData $tax): bool => $tax->recoverable && ! $tax->isWithholding)
+            ->map(fn (TaxAmountData $tax): string => $tax->taxAmount));
     }
 
     public function prepareTax(CreateInvoiceData $source): CreateInvoiceData

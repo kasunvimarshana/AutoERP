@@ -127,7 +127,7 @@ final class RentalBillingDocumentTest extends TestCase
                     'issue_initial_invoice' => false,
                 ]);
                 foreach ([
-                    ['item_type' => 'addition', 'category' => 'driver_allowance', 'description' => 'Customer driver service', 'unit_rate' => '600'],
+                    ['item_type' => 'addition', 'category' => 'driver_allowance', 'description' => 'Customer driver service', 'quantity' => '64', 'unit_rate' => '9.375'],
                     ['item_type' => 'deduction', 'category' => 'goodwill_discount', 'description' => 'Customer service discount', 'unit_rate' => '200'],
                 ] as $item) {
                     $invoicing->addItem($context, $cycle->id, $item, $cycle->row_version);
@@ -187,16 +187,25 @@ final class RentalBillingDocumentTest extends TestCase
         $customerLinks = $this->postJson("/api/v1/invoices/{$customerInvoice->id}/signed-print")->assertOk()->json('data');
         $ownerLinks = $this->postJson("/api/v1/invoices/{$ownerBill->id}/signed-print")->assertOk()->json('data');
         $creditLinks = $this->postJson("/api/v1/invoices/{$credit->id}/signed-print")->assertOk()->json('data');
-        $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Credit remaining', 'Credit applied to documents', $customerInvoice->invoice_number]);
+        $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Adjusted invoice', 'Credit remaining', 'Credit applied to documents', $customerInvoice->invoice_number]);
         $this->get($customerLinks['print_url'])->assertOk()
-            ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', 'Customer service discount', $receipt->payment_number, $credit->invoice_number, '20,300.00'])
+            ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', 'Customer service discount', '9.375', $receipt->payment_number, $credit->invoice_number, '20,300.00'])
             ->assertDontSee(['PRINT-OWNER-AGREEMENT', $disbursement->payment_number, 'Statutory Withholding Tax Deduction']);
         $this->get($ownerLinks['print_url'])->assertOk()
             ->assertSee(['Vehicle Owner Bill', 'PRINT-OWNER-AGREEMENT', 'Statutory Withholding Tax Deduction (5%)', $disbursement->payment_number, '14,000.00'])
             ->assertDontSee(['PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', $receipt->payment_number, $credit->invoice_number]);
+        $this->getJson("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}")->assertOk()
+            ->assertJsonPath('data.wht_amount', '1000.000000')
+            ->assertJsonPath('data.deductions_total', '0.000000')
+            ->assertJsonPath('data.financial_breakdown.deductions_amount', '0.000000');
+        $this->get("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}/statement?format=print")
+            ->assertOk()->assertSee(['Withholding deducted', '-1000.00', 'Posted amount payable to owner']);
+        $this->get("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}/statement?format=print")
+            ->assertOk()->assertSee(['9.375', 'Posted amount due from customer'])->assertDontSee('Withholding deducted');
         foreach ([$customerLinks, $ownerLinks] as $links) {
             $pdf = $this->get($links['pdf_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
             $this->assertStringStartsWith('%PDF', $pdf->getContent());
+            $this->assertSame(1, preg_match_all('~/Type\s*/Page\b~', $pdf->getContent()));
         }
         $lines = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}")->assertOk()
             ->assertJsonPath('data.balance_due', '20300.000000')
@@ -207,6 +216,7 @@ final class RentalBillingDocumentTest extends TestCase
             ->json('data.lines');
         $this->assertSame('29800.000000', $lines[0]['grand_total']);
         $this->assertSame('600.000000', $lines[1]['grand_total']);
+        $this->assertSame('9.375000', $lines[1]['unit_price']);
     }
 
     public function test_billing_review_routes_apply_only_selected_lines_and_hide_unused_sections(): void
@@ -261,16 +271,20 @@ final class RentalBillingDocumentTest extends TestCase
             'expected_version' => $cycle->row_version, 'preview_token' => $customerReview['preview_token'], 'invoice_date' => '2026-09-30',
         ])->assertOk()->json('data.supplementary_invoice_id');
 
-        $ownerInput = ['owner_agreement_id' => $owner->id, 'start_date' => '2026-09-01', 'end_date' => '2026-09-30', 'wht_rate' => '5'];
+        $ownerInput = ['owner_agreement_id' => $owner->id, 'start_date' => '2026-09-01', 'end_date' => '2026-09-30', 'wht_rate' => '5', 'invoice_date' => '2026-09-30'];
         $ownerPreviewUrl = $this->rentalRoot.'/billing/owner-bill-preview';
         $this->postJson($ownerPreviewUrl, $ownerInput + $changed)->assertConflict();
         $ownerReview = $this->postJson($ownerPreviewUrl, $ownerInput)->assertOk()->json('data');
         $ownerChoice = ['key' => $ownerReview['review_lines'][1]['key'], 'amount' => '600', 'reason' => 'Approved lessor driver fee'];
         $ownerChanges = ['line_choices' => [$ownerChoice]];
         $ownerReview = $this->postJson($ownerPreviewUrl, $ownerInput + $ownerChanges)->assertOk()
+            ->assertJsonPath('data.document_date', '2026-09-30')
             ->assertJsonPath('data.financial_breakdown.wht_amount', '1030.000000')
             ->assertJsonPath('data.financial_breakdown.net_payable', '19570.000000')
             ->json('data');
+        $this->postJson($this->rentalRoot.'/owner-settlement-bill', array_replace($ownerInput, ['invoice_date' => '2026-10-01']) + $ownerChanges + [
+            'expected_version' => $owner->row_version, 'preview_token' => $ownerReview['preview_token'],
+        ])->assertConflict();
         $ownerInvoiceId = $this->postJson($this->rentalRoot.'/owner-settlement-bill', $ownerInput + $ownerChanges + [
             'expected_version' => $owner->row_version, 'preview_token' => $ownerReview['preview_token'], 'invoice_date' => '2026-09-30',
         ])->assertCreated()->json('data.id');
@@ -1100,6 +1114,7 @@ final class RentalBillingDocumentTest extends TestCase
         $detailRes->assertOk();
         $this->assertFalse($detailRes->json('data.can_cancel'));
         $this->assertFalse($detailRes->json('data.can_edit'));
+        $this->assertFalse($detailRes->json('data.can_print'));
 
         // Attempt to cancel fails with 403 Forbidden
         $cancelRes = $this->postJson("/api/v1/vehicle-rental/billing/documents/{$invoiceId}/cancel", [

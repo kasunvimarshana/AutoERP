@@ -16,6 +16,7 @@ import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { StatusBadge } from '@/shared/components/StatusBadge';
+import { resolveCurrencyDecimalPlaces } from '@/shared/utils/currency';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { getInvoiceSignedPrintLink } from '@/modules/invoice/invoiceApi';
 import { AgreementKind, type Agreement } from './agreements';
@@ -161,19 +162,12 @@ export function RentalBillingDocumentDetailModal({
     }
 
     async function handlePrint(format: 'print' | 'pdf' = 'print') {
-        if (!detail) return;
+        if (!detail?.can_print) return;
+        setError(null);
         setPrinting(true);
         try {
             const res = await getInvoiceSignedPrintLink(detail.id);
-            if (format === 'pdf' && res.pdf_url) {
-                window.open(res.pdf_url, '_blank', 'noopener');
-                return;
-            }
-            if (res.print_url) {
-                window.open(res.print_url, '_blank', 'noopener');
-                return;
-            }
-            window.open(format === 'pdf' ? `/invoices/${detail.id}/pdf` : `/invoices/${detail.id}/print`, '_blank', 'noopener');
+            window.open(format === 'pdf' ? res.pdf_url : res.print_url, '_blank', 'noopener');
         } catch (err) {
             setError(toApiError(err));
         } finally {
@@ -207,6 +201,9 @@ export function RentalBillingDocumentDetailModal({
     const title = detail
         ? `${detail.direction === 'outbound' ? 'Customer Invoice' : 'Vehicle Owner Bill'} · ${detail.invoice_number}`
         : 'Billing Document Details';
+    const hasLineDiscounts = detail?.lines.some(line => Number(line.discount_amount) !== 0);
+    const hasInclusiveTax = detail?.lines.some(line => Number(line.included_tax ?? 0) !== 0);
+    const currency = detail ? { ...detail.currency, id: detail.currency.id ?? detail.currency.code } : undefined;
 
     return (
         <>
@@ -234,7 +231,8 @@ export function RentalBillingDocumentDetailModal({
                                 </span>
                             </div>
                             <div className="text-xs text-slate-500">
-                                Issued: <span className="font-medium text-slate-700">{detail.invoice_date ?? '-'}</span>
+                                {detail.balance_status === 'unposted' ? 'Document date' : 'Issued'}{' '}
+                                <span className="font-medium text-slate-700">{detail.invoice_date ?? '-'}</span>
                                 {detail.due_date && (
                                     <> &bull; Due: <span className="font-medium text-slate-700">{detail.due_date}</span></>
                                 )}
@@ -356,7 +354,10 @@ export function RentalBillingDocumentDetailModal({
 
                     {/* Itemized Lines */}
                     <div className="space-y-2">
-                        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">Itemized Charges</h4>
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                            {detail.invoice_type === 'credit' ? 'Itemized credits' : 'Itemized charges'}
+                        </h4>
+                        {hasInclusiveTax && <p className="text-xs text-slate-600">Tax shown as included is already part of the unit rate.</p>}
                         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-2xs">
                             <table className="min-w-full text-xs text-left">
                                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
@@ -365,7 +366,7 @@ export function RentalBillingDocumentDetailModal({
                                         <th className="py-2.5 px-3">Description</th>
                                         <th className="py-2.5 px-3 text-right">Qty</th>
                                         <th className="py-2.5 px-3 text-right">Unit Price</th>
-                                        {detail.lines.some(l => Number(l.discount_amount) > 0) && (
+                                        {hasLineDiscounts && (
                                             <th className="py-2.5 px-3 text-right">Discount</th>
                                         )}
                                         <th className="py-2.5 px-3 text-right">Other charge</th>
@@ -375,7 +376,7 @@ export function RentalBillingDocumentDetailModal({
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 text-slate-800">
                                     {detail.lines.map((line, idx) => {
-                                        const hasLineDiscounts = detail.lines.some(l => Number(l.discount_amount) > 0);
+                                        const ratePrecision = (line.unit_price.split('.')[1] ?? '').replace(/0+$/, '').length;
                                         return (
                                             <tr key={line.id || idx} className="hover:bg-slate-50/50">
                                                 <td className="py-2 px-3 text-center text-slate-400">{line.line_number}</td>
@@ -383,7 +384,7 @@ export function RentalBillingDocumentDetailModal({
                                                     {line.description}
                                                     {line.deductions?.map((deduction, index) => (
                                                         <p key={index} className="mt-1 text-xs text-slate-600">
-                                                            Included discount ? {deduction.label} (<MoneyDisplay value={deduction.amount} currency={detail.currency.code} />)
+                                                            Included in discount · {deduction.label} (<MoneyDisplay value={deduction.amount} currency={currency} />)
                                                         </p>
                                                     ))}
                                                     {line.formula && <p className="mt-1 text-xs text-slate-600">{line.formula}</p>}
@@ -393,26 +394,36 @@ export function RentalBillingDocumentDetailModal({
                                                         </p>
                                                     )}
                                                 </td>
-                                                <td className="py-2 px-3 text-right font-mono">{line.quantity}</td>
-                                                <td className="py-2 px-3 text-right font-mono"><MoneyDisplay value={line.unit_price} currency={detail.currency.code} /></td>
+                                                <td className="py-2 px-3 text-right font-mono">
+                                                    {line.quantity.includes('.') ? line.quantity.replace(/\.?0+$/, '') : line.quantity}
+                                                    {line.unit && <> {line.unit}</>}
+                                                </td>
+                                                <td className="py-2 px-3 text-right font-mono">
+                                                    <MoneyDisplay value={line.unit_price} currency={currency} decimalPlaces={Math.max(resolveCurrencyDecimalPlaces(currency), ratePrecision)} />
+                                                </td>
                                                 {hasLineDiscounts && (
                                                     <td className="py-2 px-3 text-right font-mono text-amber-700">
                                                         {Number(line.discount_amount) > 0 ? (
-                                                            <>- <MoneyDisplay value={line.discount_amount} currency={detail.currency.code} /></>
+                                                            <>- <MoneyDisplay value={line.discount_amount} currency={currency} /></>
                                                         ) : (
                                                             '-'
                                                         )}
                                                     </td>
                                                 )}
-                                                <td className="py-2 px-3 text-right font-mono"><MoneyDisplay value={line.charge_amount ?? '0'} currency={detail.currency.code} /></td>
-                                                <td className="py-2 px-3 text-right font-mono text-slate-500"><MoneyDisplay value={line.tax_total} currency={detail.currency.code} /></td>
-                                                <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900"><MoneyDisplay value={line.grand_total} currency={detail.currency.code} /></td>
+                                                <td className="py-2 px-3 text-right font-mono"><MoneyDisplay value={line.charge_amount ?? '0'} currency={currency} /></td>
+                                                <td className="py-2 px-3 text-right font-mono text-slate-500">
+                                                    <MoneyDisplay value={line.tax_total} currency={currency} />
+                                                    {Number(line.included_tax ?? 0) !== 0 && (
+                                                        <div>Included <MoneyDisplay value={line.included_tax} currency={currency} /></div>
+                                                    )}
+                                                </td>
+                                                <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900"><MoneyDisplay value={line.grand_total} currency={currency} /></td>
                                             </tr>
                                         );
                                     })}
                                     {detail.lines.length === 0 && (
                                         <tr>
-                                            <td colSpan={detail.lines.some(l => Number(l.discount_amount) > 0) ? 8 : 7} className="py-4 text-center text-slate-400">
+                                            <td colSpan={hasLineDiscounts ? 8 : 7} className="py-4 text-center text-slate-400">
                                                 No itemized lines recorded.
                                             </td>
                                         </tr>
@@ -455,7 +466,7 @@ export function RentalBillingDocumentDetailModal({
                                                 </td>
                                                 <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">
                                                     {adj.effect === 'decrease' ? '- ' : '+ '}
-                                                    <MoneyDisplay value={adj.amount} currency={detail.currency.code} />
+                                                    <MoneyDisplay value={adj.amount} currency={currency} />
                                                 </td>
                                             </tr>
                                         ))}
@@ -469,7 +480,7 @@ export function RentalBillingDocumentDetailModal({
                         <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">Document totals</h4>
                         <dl className="space-y-1.5 text-sm">
                             {[
-                                { label: 'Charges before discounts and tax', amount: detail.subtotal },
+                                { label: hasInclusiveTax ? 'Charges at stated rates before allowances' : 'Charges before allowances and tax', amount: detail.document_totals?.price_subtotal ?? detail.subtotal },
                                 { label: 'Line allowances', amount: detail.document_totals?.line_discounts, optional: true },
                                 { label: 'Additional line charges', amount: detail.document_totals?.line_charges, optional: true },
                                 { label: 'Tax already included in prices', amount: detail.document_totals?.included_tax, optional: true },
@@ -493,7 +504,7 @@ export function RentalBillingDocumentDetailModal({
                             ].filter(row => !row.optional || Number(row.amount) !== 0 && row.amount !== undefined).map(row => (
                                 <div key={row.label} className="flex justify-between gap-3">
                                     <dt>{row.label}</dt>
-                                    <dd><MoneyDisplay value={row.amount ?? '0'} currency={detail.currency.code} /></dd>
+                                    <dd><MoneyDisplay value={row.amount ?? '0'} currency={currency} /></dd>
                                 </div>
                             ))}
                         </dl>
@@ -508,7 +519,7 @@ export function RentalBillingDocumentDetailModal({
                                 {detail.credits.map((credit, index) => (
                                     <div key={index} className="flex justify-between gap-3 py-2">
                                         <dt>{credit.label}</dt>
-                                        <dd><MoneyDisplay value={credit.amount} currency={detail.currency.code} /></dd>
+                                        <dd><MoneyDisplay value={credit.amount} currency={currency} /></dd>
                                     </div>
                                 ))}
                             </dl>
@@ -555,7 +566,7 @@ export function RentalBillingDocumentDetailModal({
                                             <td className="py-2 px-3 text-slate-500">{p.reference}</td>
                                             <td className="py-2 px-3 capitalize text-slate-600">{p.applied ? 'Applied' : p.status === 'active' ? 'Awaiting posting' : p.status}</td>
                                             <td className="py-2 px-3 text-right font-mono font-semibold">
-                                                <MoneyDisplay value={p.allocated_amount} currency={detail.currency.code} />
+                                                <MoneyDisplay value={p.allocated_amount} currency={currency} />
                                             </td>
                                             <td className="py-2 px-3 text-center">
                                                 {p.receipt_url && (
@@ -639,22 +650,16 @@ export function RentalBillingDocumentDetailModal({
                     {/* Footer Actions */}
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-4 border-t border-slate-200">
                         <div className="flex items-center gap-2">
-                            <Button
-                                type="button"
-                                variant="secondary"
-                                onClick={() => handlePrint('print')}
-                                loading={printing}
-                            >
-                                Print
-                            </Button>
-                            <Button
-                                type="button"
-                                variant="secondary"
-                                onClick={() => handlePrint('pdf')}
-                                loading={printing}
-                            >
-                                PDF
-                            </Button>
+                            {detail.can_print && (
+                                <>
+                                    <Button type="button" variant="secondary" onClick={() => handlePrint('print')} loading={printing}>
+                                        Print
+                                    </Button>
+                                    <Button type="button" variant="secondary" onClick={() => handlePrint('pdf')} loading={printing}>
+                                        PDF
+                                    </Button>
+                                </>
+                            )}
                             {detail.statement_url && (
                                 <Button
                                     type="button"

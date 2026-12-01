@@ -200,6 +200,10 @@ final class RentalChargeDocuments
             partyId: $partyId,
             createdBy: $context->actorId,
             notes: $notes,
+            purchaserReferenceFields: [
+                ['label' => 'Agreement Reference', 'value' => $agreement->reference],
+                ...($targetInvoice === null ? [] : [['label' => 'Adjusted invoice', 'value' => $targetInvoice->invoice_number]]),
+            ],
             lines: [
                 new InvoiceLineData(
                     lineNumber: self::FIRST_LINE,

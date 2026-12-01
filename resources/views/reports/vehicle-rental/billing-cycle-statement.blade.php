@@ -465,9 +465,12 @@ Phone: +94713525253
                     </span>
                 </td>
                 <td class="font-bold">{{ ucwords(str_replace('_', ' ', $item['category'])) }}</td>
-                <td>{{ $item['description'] }}</td>
-                <td class="text-right">{{ number_format((float) $item['quantity'], 2) }}</td>
-                <td class="text-right">{{ $money($item['unit_rate']) }}</td>
+                <td>
+                    {{ $item['description'] }}
+                    @if (!empty($item['formula']))<div>{{ $item['formula'] }}</div>@endif
+                </td>
+                <td class="text-right">{{ rtrim(rtrim($decimalMath->normalize((string) $item['quantity']), '0'), '.') }}</td>
+                <td class="text-right">{{ rtrim(rtrim($decimalMath->normalize((string) $item['unit_rate']), '0'), '.') }}</td>
                 <td class="text-right font-bold" style="{{ $item['item_type'] === 'deduction' ? 'color:#dc2626;' : '' }}">
                     {{ $item['item_type'] === 'deduction' ? '-' : '' }}{{ $money($item['amount']) }}
                 </td>
@@ -608,6 +611,21 @@ Phone: +94713525253
                         <td>Less: Contract Deductions & Rebates:</td>
                         <td class="text-right" style="color: #dc2626;">-{{ $money($financials['deductions_amount']) }}</td>
                     </tr>
+                    @endif
+                    @if (isset($financials['document_totals']))
+                        @foreach ([
+                            'net_before_tax' => 'Net amount before tax',
+                            'ordinary_tax' => 'Tax',
+                            'withholding' => 'Withholding deducted',
+                            'recorded_total_difference' => 'Recorded total variance',
+                        ] as $key => $label)
+                            @if ($key === 'net_before_tax' || !$decimalMath->isZero($financials['document_totals'][$key]))
+                                <tr>
+                                    <td>{{ $label }}</td>
+                                    <td class="text-right">{{ $money($financials['document_totals'][$key]) }}</td>
+                                </tr>
+                            @endif
+                        @endforeach
                     @endif
                     <tr class="total-row">
                         <td>Total Billed Net Amount:</td>

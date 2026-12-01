@@ -27,6 +27,7 @@ final class InvoiceFinancialPresentation
         $ordinaryTax = $this->math->add($lineTax, $this->math->sub($invoice->tax_total, $recordedLineTax));
         $inclusiveTax = $this->math->sum($invoice->lines->map(fn (InvoiceLine $line): string => $this->inclusiveTaxForLine($line)));
         $lineCharges = $this->math->sum($invoice->lines->pluck('charge_amount'));
+        $priceSubtotal = $this->math->sum($invoice->lines->map(fn (InvoiceLine $line): string => $this->math->mul($line->quantity, $line->unit_price)));
         $linesBeforeTax = $this->math->sub($this->math->sum($invoice->lines->pluck('line_total')), $lineTax);
         $adjustmentsBeforeTax = '0.000000';
         $withholding = '0.000000';
@@ -36,20 +37,24 @@ final class InvoiceFinancialPresentation
                 : (string) $adjustment->amount;
             if ($adjustment->adjustment_type === AdjustmentType::Withholding) {
                 $withholding = $this->math->add($withholding, $signed);
-            } elseif ($adjustment->adjustment_type !== AdjustmentType::Tax) {
+            } elseif ($adjustment->adjustment_type === AdjustmentType::Tax) {
+                // The header stores tax adjustment magnitudes. The document uses their signed effect.
+                $ordinaryTax = $this->math->add($ordinaryTax, $this->math->sub($signed, $adjustment->amount));
+            } else {
                 $adjustmentsBeforeTax = $this->math->add($adjustmentsBeforeTax, $signed);
             }
         }
 
         $net = $this->math->add($linesBeforeTax, $adjustmentsBeforeTax);
         $lineDifference = $this->math->sub($linesBeforeTax, $this->math->sum([
-            (string) $invoice->subtotal, $this->math->sub('0', $lineDiscount), $lineCharges, $this->math->sub('0', $inclusiveTax),
+            $priceSubtotal, $this->math->sub('0', $lineDiscount), $lineCharges, $this->math->sub('0', $inclusiveTax),
         ]));
         $documentDifference = $this->math->sub($invoice->grand_total, $this->math->sum([
             $net, $ordinaryTax, $withholding,
         ]));
 
         return [
+            'price_subtotal' => $priceSubtotal,
             'line_discounts' => $this->math->sub('0', $lineDiscount),
             'line_charges' => $lineCharges,
             'included_tax' => $this->math->sub('0', $inclusiveTax),
@@ -73,7 +78,7 @@ final class InvoiceFinancialPresentation
         return $this->math->sub($line->tax_amount, (string) $withholding);
     }
 
-    private function inclusiveTaxForLine(InvoiceLine $line): string
+    public function inclusiveTaxForLine(InvoiceLine $line): string
     {
         $taxes = collect($line->tax_snapshot ?? [])
             ->where(InvoiceTaxMetadata::CALCULATION_METHOD, InvoiceTaxMetadata::CALCULATION_METHOD_INCLUSIVE)

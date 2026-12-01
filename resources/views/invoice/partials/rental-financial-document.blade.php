@@ -10,8 +10,8 @@ Phone: +94713525253
         <tr>
             <td>
                 <h1>{{ $documentTitle }}</h1>
-                @if ($document['kind'] === 'tax_invoice')<div>Tax Invoice</div>@endif
-                <div>{{ $document['number_label'] }} {{ $document['invoice_number'] }}</div>
+                <div class="rental-document-number">{{ $numberLabel }} {{ $document['invoice_number'] }}</div>
+                @if ($document['kind'] === 'tax_invoice')<div class="rental-note">Tax invoice</div>@endif
             </td>
             <td class="rental-status">
                 <strong>{{ $document['status'] }}</strong>
@@ -30,7 +30,7 @@ Phone: +94713525253
 
     <table class="rental-parties">
         <tr>
-            @foreach (['supplier' => $supplierLabel, 'purchaser' => $purchaserLabel] as $role => $partyLabel)
+            @foreach ($partyLabels as $role => $partyLabel)
                 @php
                     $party = $document[$role];
                 @endphp
@@ -68,8 +68,12 @@ Phone: +94713525253
         $showCharge = collect($document['lines'])->contains(fn ($line) => ! $zeroMoney($line['charge_amount']));
         $showTax = collect($document['lines'])->contains(fn ($line) => ! $zeroMoney($line['tax_amount']));
         $columns = 4 + (int) $showDiscount + (int) $showCharge + (int) $showTax;
+        $pricesIncludeTax = ! $zeroMoney($financial_detail['totals']['included_tax']);
     @endphp
-    <h2 class="rental-section">{{ $document['kind'] === 'credit_note' ? 'Itemized credits' : 'Itemized charges' }}</h2>
+    <h2 class="rental-section">{{ $document['kind'] === 'credit_note' ? 'Itemized credits' : $chargeHeading }}</h2>
+    @if ($pricesIncludeTax)
+        <p class="rental-note">Tax shown as included is already part of the unit rate.</p>
+    @endif
     <table class="rental-ledger rental-lines">
         <thead>
             <tr>
@@ -97,7 +101,14 @@ Phone: +94713525253
                     <td class="number">{{ $line['unit_price']['display'] }}</td>
                     @if ($showDiscount)<td class="number">{{ $zeroMoney($line['discount_amount']) ? '—' : $line['discount_amount']['display'] }}</td>@endif
                     @if ($showCharge)<td class="number">{{ $zeroMoney($line['charge_amount']) ? '—' : $line['charge_amount']['display'] }}</td>@endif
-                    @if ($showTax)<td class="number">{{ $zeroMoney($line['tax_amount']) ? '—' : $line['tax_amount']['display'] }}</td>@endif
+                    @if ($showTax)
+                        <td class="number">
+                            {{ $zeroMoney($line['tax_amount']) ? '—' : $line['tax_amount']['display'] }}
+                            @unless ($zeroMoney($line['included_tax']))
+                                <div class="rental-note">Included {{ $line['included_tax']['display'] }}</div>
+                            @endunless
+                        </td>
+                    @endif
                     <td class="number">{{ $line['line_total']['display'] }}</td>
                 </tr>
                 @foreach ($line['line_deductions'] as $deduction)
@@ -129,18 +140,19 @@ Phone: +94713525253
     @endif
 
     @if ($financial_detail['payments'])
-        <h2 class="rental-section">{{ $paymentHeading }}</h2>
+        <h2 class="rental-section">{{ $paymentHeading }}{{ $financial_detail['credits'] ? ' and credits applied' : '' }}</h2>
         <table class="rental-ledger">
-            <thead><tr><th scope="col">Payment reference</th><th scope="col">Applied on</th><th scope="col">Method</th><th scope="col" class="number">Applied amount</th></tr></thead>
+            <thead><tr><th scope="col">{{ $financial_detail['credits'] ? 'Payment or credit reference' : 'Payment reference' }}</th><th scope="col">Applied on</th><th scope="col">Method</th><th scope="col" class="number">Applied amount</th></tr></thead>
             <tbody>
                 @foreach ($financial_detail['payments'] as $payment)
                     <tr><td>{{ $payment['number'] }}</td><td>{{ $payment['date'] }}</td><td>{{ $payment['method'] }}</td><td class="number">{{ $payment['amount']['display'] }}</td></tr>
                 @endforeach
+                @foreach ($financial_detail['credits'] as $credit)
+                    <tr><td>{{ $credit['label'] }}</td><td>—</td><td>Credit</td><td class="number">{{ $credit['amount']['display'] }}</td></tr>
+                @endforeach
             </tbody>
         </table>
-    @endif
-
-    @if ($financial_detail['credits'])
+    @elseif ($financial_detail['credits'])
         <h2 class="rental-section">{{ $document['kind'] === 'credit_note' ? 'Credit applied to documents' : 'Applied credits' }}</h2>
         <table class="rental-ledger">
             <thead><tr><th scope="col">Document reference</th><th scope="col" class="number">Applied amount</th></tr></thead>
@@ -154,7 +166,7 @@ Phone: +94713525253
 
     <table class="rental-summary">
         <tbody>
-            <tr><th scope="row">Charges before line discounts and tax</th><td class="number">{{ $amounts['subtotal']['display'] }}</td></tr>
+            <tr><th scope="row">{{ $pricesIncludeTax ? 'Charges at stated rates before allowances' : 'Charges before line allowances and tax' }}</th><td class="number">{{ $financial_detail['totals']['price_subtotal']['display'] }}</td></tr>
             @foreach ([
                 'line_discounts' => 'Line allowances',
                 'line_charges' => 'Additional line charges',
@@ -165,7 +177,11 @@ Phone: +94713525253
                     <tr><th scope="row">{{ $label }}</th><td class="number">{{ $financial_detail['totals'][$key]['display'] }}</td></tr>
                 @endunless
             @endforeach
-            <tr><th scope="row">Line subtotal before tax</th><td class="number">{{ $financial_detail['totals']['lines_before_tax']['display'] }}</td></tr>
+            @if (!$zeroMoney($financial_detail['totals']['document_adjustments_before_tax'])
+                || !$zeroMoney($financial_detail['totals']['ordinary_tax'])
+                || !$zeroMoney($financial_detail['totals']['withholding']))
+                <tr><th scope="row">Line subtotal before tax</th><td class="number">{{ $financial_detail['totals']['lines_before_tax']['display'] }}</td></tr>
+            @endif
             @unless ($zeroMoney($financial_detail['totals']['document_adjustments_before_tax']))
                 <tr><th scope="row">Net document adjustments before tax</th><td class="number">{{ $financial_detail['totals']['document_adjustments_before_tax']['display'] }}</td></tr>
                 <tr><th scope="row">Net amount before tax</th><td class="number">{{ $financial_detail['totals']['net_before_tax']['display'] }}</td></tr>
@@ -180,10 +196,10 @@ Phone: +94713525253
             @endforeach
             <tr class="rental-total"><th scope="row">{{ $totalLabel }}</th><td class="number">{{ $amounts['grand_total']['display'] }}</td></tr>
             @unless ($zeroMoney($amounts['paid_total']))
-                <tr><th scope="row">Payments applied</th><td class="number">{{ $amounts['paid_total']['display'] }}</td></tr>
+                <tr><th scope="row">Less payments applied</th><td class="number">{{ $amounts['paid_total']['display'] }}</td></tr>
             @endunless
             @unless ($zeroMoney($amounts['credit_total']))
-                <tr><th scope="row">Credits applied</th><td class="number">{{ $amounts['credit_total']['display'] }}</td></tr>
+                <tr><th scope="row">{{ $document['kind'] === 'credit_note' ? 'Less credit used' : 'Less credits applied' }}</th><td class="number">{{ $amounts['credit_total']['display'] }}</td></tr>
             @endunless
             @php
                 $currentBalanceLabel = match (true) {

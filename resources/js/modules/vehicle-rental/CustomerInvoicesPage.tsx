@@ -481,11 +481,11 @@ export default function CustomerInvoicesPage() {
                                             </div>
                                         </td>
                                         <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                            <MoneyDisplay value={doc.grand_total} />
+                                            <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                         </td>
                                         <td className="px-4 py-3 text-right">
                                             <span className={`font-semibold ${Number(doc.balance_due) > 0 ? 'text-rose-600' : 'text-slate-500'}`}>
-                                                <MoneyDisplay value={doc.balance_due} />
+                                                <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                             </span>
                                         </td>
                                         <td className="px-4 py-3 text-right">

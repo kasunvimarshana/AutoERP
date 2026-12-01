@@ -477,28 +477,28 @@ export default function SupplierBillsPage() {
                                             )}
                                         </td>
                                         <td className="px-4 py-3 text-right font-medium text-slate-700">
-                                            <MoneyDisplay value={doc.subtotal || doc.gross_amount} />
+                                            <MoneyDisplay value={doc.subtotal || doc.gross_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                         </td>
                                         <td className="px-4 py-3 text-right text-rose-600 font-medium">
                                             {Number(doc.wht_amount || 0) > 0 ? (
-                                                <span>-<MoneyDisplay value={doc.wht_amount} /></span>
+                                                <span>-<MoneyDisplay value={doc.wht_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} /></span>
                                             ) : (
                                                 <span className="text-slate-400">0.00</span>
                                             )}
                                         </td>
                                         <td className="px-4 py-3 text-right text-amber-700 font-medium">
-                                            {Number(doc.maintenance_deductions || doc.discount_total || 0) > 0 ? (
-                                                <span>-<MoneyDisplay value={doc.maintenance_deductions || doc.discount_total || '0.00'} /></span>
+                                            {Number(doc.deductions_total ?? doc.discount_total) > 0 ? (
+                                                <span>-<MoneyDisplay value={doc.deductions_total ?? doc.discount_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} /></span>
                                             ) : (
                                                 <span className="text-slate-400">0.00</span>
                                             )}
                                         </td>
                                         <td className="px-4 py-3 text-right font-bold text-emerald-700">
-                                            <MoneyDisplay value={doc.grand_total} />
+                                            <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                         </td>
                                         <td className="px-4 py-3 text-right">
                                             <span className={`font-semibold ${Number(doc.balance_due) > 0 ? 'text-rose-600' : 'text-slate-500'}`}>
-                                                <MoneyDisplay value={doc.balance_due} />
+                                                <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                             </span>
                                         </td>
                                         <td className="px-4 py-3">

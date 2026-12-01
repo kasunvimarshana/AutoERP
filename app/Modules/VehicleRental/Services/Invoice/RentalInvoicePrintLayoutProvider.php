@@ -65,7 +65,11 @@ final class RentalInvoicePrintLayoutProvider implements InvoiceDefaultPrintLayou
             'orientation' => InvoiceOrientation::Portrait->value,
             'settings' => [
                 'show_financial_detail' => true,
-                'reference_labels' => ['Agreement Reference', 'Cycle Number', 'Invoice Mode', 'Vehicle Registration', 'Assigned Vehicle(s)', 'Credit Reason'],
+                'reference_labels' => [
+                    'Agreement Reference', 'Cycle Number', 'Invoice Mode', 'Vehicle Registration',
+                    'Assigned Vehicle(s)', 'Credit Reason', 'Provisional document', 'Replaces provisional document',
+                    'Adjusted invoice',
+                ],
             ],
         ]);
     }

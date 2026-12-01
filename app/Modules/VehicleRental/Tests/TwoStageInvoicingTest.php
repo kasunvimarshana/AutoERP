@@ -315,6 +315,60 @@ final class TwoStageInvoicingTest extends TestCase
         });
     }
 
+    public function test_equal_customer_charges_and_deductions_still_produce_an_itemized_document(): void
+    {
+        [$context, $customerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData): void {
+            $agreements = app(AgreementService::class);
+            $customer = $agreements->create(AgreementKind::Customer, $context, array_replace($customerData, [
+                'starts_on' => '2026-09-01',
+                'agreed_on' => '2026-09-01',
+                'terms' => ['base_rate' => '30000'],
+            ]));
+            $customer = $agreements->change(AgreementKind::Customer, $context, $customer->id, $customer->row_version, AgreementAction::Activate);
+            $invoicing = app(TwoStageInvoicingService::class);
+            foreach (['2026-09', '2026-10'] as $month) {
+                $hasInitial = $month === '2026-10';
+                $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $customer->id, [
+                    'period_from' => $month.'-01',
+                    'period_until' => $month.($hasInitial ? '-31' : '-30'),
+                    'issue_initial_invoice' => $hasInitial,
+                    'invoice_date' => $month.'-01',
+                ]);
+                $amount = $hasInitial ? '600.000000' : '30600.000000';
+                $invoicing->addItem($context, $cycle->id, [
+                    'item_type' => 'addition', 'category' => 'driver_allowance', 'description' => 'Driver service',
+                    'quantity' => '64', 'unit_rate' => '9.375',
+                ], $cycle->row_version);
+                $invoicing->addItem($context, $cycle->id, [
+                    'item_type' => 'deduction', 'category' => 'goodwill_discount', 'description' => 'Approved courtesy allowance',
+                    'unit_rate' => $amount,
+                ], $cycle->refresh()->row_version);
+                $cycle->refresh();
+                $input = ['invoice_date' => $month.($hasInitial ? '-31' : '-30')];
+                if ($hasInitial) {
+                    try {
+                        $invoicing->finalize($context, $cycle->id, $input, $cycle->row_version);
+                        self::fail('Finalization dropped the offsetting activity.');
+                    } catch (ValidationException $exception) {
+                        $this->assertArrayHasKey('finalization_mode', $exception->errors());
+                        $this->assertSame(BillingCycleStatus::Stage1Generated, $cycle->fresh()->status);
+                    }
+                    $input['finalization_mode'] = BillingFinalizationMode::ConsolidatedRevision->value;
+                }
+                $finalized = $invoicing->finalize($context, $cycle->id, $input, $cycle->row_version);
+                $invoice = $finalized->finalInvoice ?? $finalized->supplementaryInvoice;
+                $this->assertSame($hasInitial ? '30000.000000' : '0.000000', $invoice->grand_total);
+                $this->assertSame($amount, $invoice->discount_total);
+                $driverLine = $invoice->lines()->where('description', 'Driver service')->sole();
+                $this->assertSame('9.375000', $driverLine->unit_price);
+                $this->assertSame('64.000000', $driverLine->quantity);
+            }
+        });
+    }
+
     public function test_two_stage_invoicing_finalizes_in_mode_b_consolidated_revision(): void
     {
         [$context, $customerData, $ownerData] = $this->fixture();
