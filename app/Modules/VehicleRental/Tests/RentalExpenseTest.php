@@ -184,6 +184,25 @@ final class RentalExpenseTest extends TestCase
             ->assertOk()
             ->assertJsonPath('data.id', $expenseId)
             ->assertJsonPath('data.status', 'draft');
+        $this->getJson($this->rentalRoot.'/expenses?date_from=2026-09-12&date_to=2026-09-12')
+            ->assertOk()->assertJsonCount(1, 'data');
+        $this->getJson($this->rentalRoot.'/expenses?date_to=2026-09-11')
+            ->assertOk()->assertJsonCount(0, 'data');
+
+        $edited = $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId, [
+            'expected_version' => $version,
+            'net_amount' => '7500.000000',
+            'tax_amount' => '500.000000',
+            'description' => null,
+        ])->assertOk()
+            ->assertJsonPath('data.gross_amount', '8000.000000')
+            ->assertJsonPath('data.reference_number', 'MAINT-001')
+            ->assertJsonPath('data.description', null);
+        $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId, [
+            'expected_version' => $version,
+            'tax_amount' => '100',
+        ])->assertUnprocessable()->assertJsonValidationErrors('expected_version');
+        $version = $edited->json('data.row_version');
 
         // 4. Transition to submitted
         $submittedResponse = $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId.'/transition', [
@@ -201,6 +220,19 @@ final class RentalExpenseTest extends TestCase
 
         $version = $approvedResponse->json('data.row_version');
 
+        $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId, [
+            'expected_version' => $version,
+            'net_amount' => '5.00',
+        ])->assertConflict();
+        $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId.'/transition', [
+            'expected_version' => $version,
+            'status' => RentalExpenseStatus::Allocated->value,
+            'allocations' => [
+                ['allocation_type' => 'unknown', 'net_amount' => '-100'],
+                ['allocation_type' => 'company_cost', 'net_amount' => '8100'],
+            ],
+        ])->assertUnprocessable()->assertJsonValidationErrors(['allocations.0.allocation_type', 'allocations.0.net_amount']);
+
         // 6. Transition to allocated
         $allocatedResponse = $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId.'/transition', [
             'expected_version' => $version,
@@ -208,7 +240,8 @@ final class RentalExpenseTest extends TestCase
             'allocations' => [
                 [
                     'allocation_type' => RentalExpenseAllocationType::CompanyCost->value,
-                    'net_amount' => '8000.000000',
+                    'net_amount' => '7500.000000',
+                    'tax_amount' => '500.000000',
                 ],
             ],
         ])->assertOk();
@@ -430,6 +463,8 @@ final class RentalExpenseTest extends TestCase
         ])->assertCreated();
 
         $this->assertSame('1200.000000', $resp->json('data.grand_total'));
+        $this->getJson($this->rentalRoot.'/expenses/'.$expenseId)->assertOk()
+            ->assertJsonPath('data.allocations.0.invoice.status', InvoiceStatus::Draft->value);
 
         $reversal = ['status' => RentalExpenseStatus::Reversed->value, 'expected_version' => $expenseVersion];
         $this->patchJson($this->rentalRoot.'/expenses/'.$expenseId.'/transition', $reversal)->assertConflict();

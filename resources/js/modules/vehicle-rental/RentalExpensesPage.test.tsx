@@ -166,6 +166,7 @@ describe('RentalExpensesPage', () => {
                 [{
                     allocation_type: 'customer_recovery',
                     net_amount: '15000.00',
+                    tax_amount: '0.00',
                     target_customer_agreement_id: 44,
                 }],
             );
@@ -173,7 +174,7 @@ describe('RentalExpensesPage', () => {
     });
 
     it('allows manager to bill unbilled customer recovery allocation', async () => {
-        session.permissions = ['vehicle-rental.expenses.view', 'vehicle-rental.expenses.manage'];
+        session.permissions = ['vehicle-rental.expenses.view', 'vehicle-rental.expenses.manage', 'vehicle-rental.customer-agreements.bill'];
         const allocatedExpense: RentalExpense = {
             ...mockExpense,
             status: ExpenseStatus.Allocated,
@@ -187,6 +188,7 @@ describe('RentalExpensesPage', () => {
                     net_amount: '15000.00',
                     tax_amount: '0.00',
                     total_amount: '15000.00',
+                    status: 'confirmed',
                     target_customer_agreement: { id: 44, reference: 'CA-2026-0044' },
                     customer: { id: 8, name: 'Metro Logistics' },
                     invoice: null,
@@ -217,7 +219,7 @@ describe('RentalExpensesPage', () => {
         fireEvent.click(billBtn);
 
         expect(screen.getByText(/Bill Customer Recovery:/)).toBeInTheDocument();
-        const generateBtn = screen.getByRole('button', { name: 'Generate & Issue Invoice' });
+        const generateBtn = screen.getByRole('button', { name: 'Create Billing Draft' });
         fireEvent.click(generateBtn);
 
         await waitFor(() => {

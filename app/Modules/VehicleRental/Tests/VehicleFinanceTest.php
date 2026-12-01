@@ -77,8 +77,9 @@ final class VehicleFinanceTest extends TestCase
             $invoice->balance->forceFill(['remaining_amount' => '1.000000'])->save();
             $service->refreshDueStatuses($context->tenantId, $context->organizationUnitId, '2026-01-20');
             $first->refresh();
-            $this->assertSame('1.000000', $first->balance_due);
-            $this->assertSame(VehicleFinanceInstallmentStatus::PartiallyPaid, $first->status);
+            $this->assertSame($first->total_due, $first->balance_due);
+            $this->assertSame('0.000000', $first->paid_amount);
+            $this->assertSame(VehicleFinanceInstallmentStatus::Scheduled, $first->status);
             $this->assertSame(0, $service->refreshDueStatuses($context->tenantId, $context->organizationUnitId, '2026-01-20'));
 
             app(InvoiceStatusService::class)->transition($invoice, InvoiceStatus::Cancelled, $context->actorId, 'Incorrect payable');
@@ -118,7 +119,21 @@ final class VehicleFinanceTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('schedule');
         $this->postJson($this->rentalRoot.'/finance-agreements', array_replace($financeTerms, ['matures_at' => '2026-04-01']))
             ->assertUnprocessable()->assertJsonValidationErrors('matures_at');
+
+        $preview = $this->postJson($this->rentalRoot.'/finance-agreements/schedule-preview', $financeTerms)
+            ->assertOk()
+            ->assertJsonPath('data.source', 'automatic')
+            ->assertJsonPath('data.period_days', 365)
+            ->assertJsonPath('data.totals.principal_due', '500000.000000')
+            ->assertJsonPath('data.totals.interest_due', '50000.000000')
+            ->assertJsonPath('data.totals.total_due', '550000.000000');
+        $this->getJson($this->rentalRoot.'/finance-agreements')->assertOk()->assertJsonCount(0, 'data');
         $createResponse = $this->postJson($this->rentalRoot.'/finance-agreements', $financeTerms)->assertCreated();
+        foreach ($preview->json('data.installments') as $index => $installment) {
+            foreach ($installment as $field => $value) {
+                $createResponse->assertJsonPath("data.installments.$index.$field", $value);
+            }
+        }
 
         $agreementId = $createResponse->json('data.id');
         $version = $createResponse->json('data.row_version');
@@ -140,8 +155,8 @@ final class VehicleFinanceTest extends TestCase
         // 5. Create payable invoice for installment
         $this->postJson($this->rentalRoot.'/finance-agreements/installments/'.$installmentId.'/payable', [
             'expected_version' => $installmentVersion,
-            'invoice_date' => '2026-02-15',
-        ])->assertCreated()->assertJsonPath('data.direction', 'inbound');
+            'invoice_date' => '2026-03-15',
+        ])->assertCreated()->assertJsonPath('data.direction', 'inbound')->assertJsonPath('data.due_date', '2026-03-15');
 
         // 6. Refresh due statuses
         $this->patchJson($this->rentalRoot.'/finance-agreements/installments/refresh-due-statuses')
@@ -149,7 +164,7 @@ final class VehicleFinanceTest extends TestCase
             ->assertJsonStructure(['updated']);
 
         // 7. Test cancelling a draft agreement with custom schedule
-        $customDraft = $this->postJson($this->rentalRoot.'/finance-agreements', [
+        $lenderTerms = [
             'agreement_number' => 'VFA-CUSTOM-001',
             'supplier_id' => $ownerData['party_id'],
             'vehicle_id' => $ownerData['vehicle_id'],
@@ -175,7 +190,20 @@ final class VehicleFinanceTest extends TestCase
                     'interest_due' => '5000.000000',
                 ],
             ],
-        ])->assertCreated()->json('data');
+        ];
+        $invalid = $lenderTerms;
+        $invalid['schedule'][1]['installment_number'] = 1;
+        $this->postJson($this->rentalRoot.'/finance-agreements', $invalid)
+            ->assertUnprocessable()->assertJsonValidationErrors('schedule.1.installment_number');
+        $invalid = $lenderTerms;
+        $invalid['schedule'][1]['due_date'] = '2026-06-01';
+        $this->postJson($this->rentalRoot.'/finance-agreements', $invalid)
+            ->assertUnprocessable()->assertJsonValidationErrors('schedule.1.due_date');
+        $invalid = $lenderTerms;
+        $invalid['schedule'][1]['principal_due'] = '15.00';
+        $this->postJson($this->rentalRoot.'/finance-agreements', $invalid)
+            ->assertUnprocessable()->assertJsonValidationErrors('schedule');
+        $customDraft = $this->postJson($this->rentalRoot.'/finance-agreements', $lenderTerms)->assertCreated()->json('data');
 
         $this->assertCount(2, $customDraft['installments']);
         $this->assertSame('100000.000000', $customDraft['installments'][0]['principal_due']);

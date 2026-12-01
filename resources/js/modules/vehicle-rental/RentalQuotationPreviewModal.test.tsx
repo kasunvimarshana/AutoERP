@@ -125,7 +125,8 @@ describe('RentalQuotationPreviewModal', () => {
 
         await waitFor(() => {
             expect(rentalBillingApi.previewRentalQuotation).toHaveBeenCalledWith(
-                expect.objectContaining({ billing_cycle_id: 1 })
+                expect.objectContaining({ billing_cycle_id: 1 }),
+                expect.any(AbortSignal),
             );
             expect(screen.getByText('QUOT-AGR-CUST-100-C1')).toBeInTheDocument();
             expect(screen.getByText('Alpha Freight Systems')).toBeInTheDocument();
@@ -153,10 +154,14 @@ describe('RentalQuotationPreviewModal', () => {
         fireEvent.click(submitBtn);
 
         await waitFor(() => {
-            expect(screen.getByRole('button', { name: 'Proceed to Issue Invoice' })).toBeInTheDocument();
+            expect(screen.getByRole('button', { name: 'Continue to Invoice Draft' })).toBeInTheDocument();
         });
 
-        fireEvent.click(screen.getByRole('button', { name: 'Proceed to Issue Invoice' }));
+        fireEvent.change(screen.getByLabelText('Period Until'), { target: { value: '2027-02-02' } });
+        expect(screen.queryByRole('button', { name: 'Continue to Invoice Draft' })).not.toBeInTheDocument();
+        expect(screen.getByText(/Inputs changed/)).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Generate Quotation Preview' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Continue to Invoice Draft' }));
 
         expect(onProceed).toHaveBeenCalledWith(100);
         expect(onClose).toHaveBeenCalled();

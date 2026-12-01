@@ -8,10 +8,11 @@
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
+import { businessTimeZone, configureBusinessTimeZone } from '@/shared/utils/businessDate';
 import { RunningChartEditor } from './RunningChartEditor';
 import { RunningChartStatus, type RunningChart } from './runningCharts';
 import { VehicleUseStatus, type VehicleUse } from './vehicleUse';
-import { createChart } from './runningChartApi';
+import { createChart, updateChart } from './runningChartApi';
 
 vi.mock('./runningChartApi', () => ({
     createChart: vi.fn(),
@@ -24,6 +25,31 @@ const use = {
     status: VehicleUseStatus.InCustody,
     vehicle: { id: 6, label: 'CAR-1234' },
 } as VehicleUse;
+
+it('measures elapsed workspace time across a clock change and preserves the offsets of saved times', async () => {
+    const previousZone = businessTimeZone();
+    configureBusinessTimeZone('America/New_York');
+    try {
+        const chart = {
+            id: 42,
+            row_version: 1,
+            reference: 'RC-REPEATED-TIME',
+            status: RunningChartStatus.Draft,
+            starts_at: '2026-11-01T01:30:00-04:00',
+            ends_at: '2026-11-01T01:30:00-05:00',
+        } as RunningChart;
+        render(<RunningChartEditor use={use} chart={chart} onSaved={vi.fn()} onCancel={vi.fn()} />);
+
+        expect(screen.getByText('1 hr')).toBeInTheDocument();
+        fireEvent.submit(screen.getByRole('form', { name: 'Running Chart' }));
+        await waitFor(() => expect(updateChart).toHaveBeenCalledWith(chart, expect.objectContaining({
+            starts_at: chart.starts_at,
+            ends_at: chart.ends_at,
+        })));
+    } finally {
+        configureBusinessTimeZone(previousZone);
+    }
+});
 
 it('uses integer controls for OT minutes and night-outs while keeping distance fields decimal', () => {
     render(<RunningChartEditor use={use} onSaved={() => undefined} onCancel={() => undefined} />);

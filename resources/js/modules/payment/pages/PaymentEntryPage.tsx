@@ -159,6 +159,7 @@ export default function PaymentEntryPage() {
         isEditMode,
     );
     const invoiceIssue = settlementInvoice.data ? invoiceSettlementIssue(settlementInvoice.data) : null;
+    const invoiceReady = invoiceId === null || initializedInvoiceId === invoiceId;
     const sellingInvoice = sellingViewRequested && settlementInvoice.data?.invoice_type === SELLING_INVOICE_TYPE
         && settlementInvoice.data.direction === PAYMENT_DIRECTION_OUTBOUND
         ? settlementInvoice.data : null;
@@ -347,6 +348,7 @@ export default function PaymentEntryPage() {
     const canSubmit = !busy
         && completedSellingPayment === null
         && invoiceIssue === null
+        && invoiceReady
         && (!isEditMode || editPayment.data?.document_status === 'draft')
         && !hasAllocationsOverRemaining
         && !allocationsExceedTotal
@@ -487,7 +489,8 @@ export default function PaymentEntryPage() {
         }
     }
 
-    if ((invoiceId !== null && settlementInvoice.loading) || (isEditMode && editPayment.loading)) return <LoadingState />;
+    const initializingInvoice = !invoiceReady && !settlementInvoice.error && !invoiceIssue;
+    if ((invoiceId !== null && settlementInvoice.loading) || initializingInvoice || (isEditMode && editPayment.loading)) return <LoadingState />;
 
     if (sellingInvoice && completedSellingPayment) {
         return <SellingPaymentSuccess

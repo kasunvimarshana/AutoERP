@@ -15,60 +15,69 @@ import { Textarea } from '@/shared/components/Textarea';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { toApiError, ApiError } from '@/shared/api/apiError';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
+import { addDecimal, compareDecimalStrings } from '@/shared/utils/decimal';
 import { lookupApi } from '@/shared/api/lookupApi';
 import { requestLookup } from '@/shared/api/lookupRequest';
 import { endpoints } from '@/shared/api/endpoints';
 import type { NamedResource } from '@/shared/types/common';
 import type { LookupLoadParams } from '@/shared/types/lookup';
-import { createRentalExpense, ExpenseType, type StoreRentalExpensePayload } from './rentalExpenseApi';
+import { createRentalExpense, updateRentalExpense, ExpenseType, type RentalExpense, type StoreRentalExpensePayload } from './rentalExpenseApi';
 
 const currencies = (params: LookupLoadParams) => requestLookup<NamedResource>(endpoints.currencies, params);
 const vehicles = (params: LookupLoadParams) => requestLookup<Record<string, unknown>>(`${endpoints.vehicles}/lookup/active`, params)
     .then(result => ({ ...result, data: result.data.map(row => ({ id: Number(row.id), name: String(row.registration_number ?? row.vehicle_number), code: String(row.vehicle_number) })) }));
 
+const EXPENSE_DECIMAL = /^(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/;
+
 export function RentalExpenseEditor({
+    expense,
     onSaved,
     onCancel,
 }: {
+    expense?: RentalExpense;
     onSaved: () => void;
     onCancel: () => void;
 }) {
-    const [expenseNumber, setExpenseNumber] = useState('');
-    const [vehicle, setVehicle] = useState<NamedResource | null>(null);
-    const [expenseType, setExpenseType] = useState<ExpenseType>(ExpenseType.Fuel);
-    const [expenseDate, setExpenseDate] = useState(businessDateInputValue());
-    const [currency, setCurrency] = useState<NamedResource | null>(null);
-    const [netAmount, setNetAmount] = useState('');
-    const [taxAmount, setTaxAmount] = useState('0.00');
-    const [supplier, setSupplier] = useState<NamedResource | null>(null);
-    const [referenceNumber, setReferenceNumber] = useState('');
-    const [description, setDescription] = useState('');
+    const [expenseNumber, setExpenseNumber] = useState(expense?.expense_number ?? '');
+    const [vehicle, setVehicle] = useState<NamedResource | null>(expense ? { id: expense.vehicle.id, name: expense.vehicle.label } : null);
+    const [expenseType, setExpenseType] = useState<ExpenseType>(expense?.expense_type ?? ExpenseType.Fuel);
+    const [expenseDate, setExpenseDate] = useState(expense?.expense_date ?? businessDateInputValue());
+    const [currency, setCurrency] = useState<NamedResource | null>(expense ? { id: expense.currency.id, name: expense.currency.code } : null);
+    const [netAmount, setNetAmount] = useState(expense?.net_amount ?? '');
+    const [taxAmount, setTaxAmount] = useState(expense?.tax_amount ?? '0.00');
+    const [supplier, setSupplier] = useState<NamedResource | null>(expense?.supplier ?? null);
+    const [referenceNumber, setReferenceNumber] = useState(expense?.reference_number ?? '');
+    const [description, setDescription] = useState(expense?.description ?? '');
 
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<ApiError | null>(null);
+
+    const validNet = EXPENSE_DECIMAL.test(netAmount.trim()) && compareDecimalStrings(netAmount, '0.01') >= 0;
+    const validTax = !taxAmount.trim() || EXPENSE_DECIMAL.test(taxAmount.trim());
+    const gross = validNet && validTax ? addDecimal(netAmount, taxAmount) : null;
 
     async function submit(event: FormEvent) {
         event.preventDefault();
         if (!vehicle || !currency) return;
 
-        if (isNaN(Number(netAmount)) || Number(netAmount) <= 0) {
+        if (!validNet) {
             setError(new ApiError(
-                'Net amount must be a positive decimal.',
+                'Enter a net amount of at least 0.01 with up to six decimal places.',
                 422,
                 'VALIDATION_FAILED',
                 'validation',
-                { net_amount: ['Net amount must be a positive decimal.'] },
+                { net_amount: ['Enter a net amount of at least 0.01 with up to six decimal places.'] },
             ));
             return;
         }
 
-        if (taxAmount && (isNaN(Number(taxAmount)) || Number(taxAmount) < 0)) {
+        if (!validTax || (gross !== null && !EXPENSE_DECIMAL.test(gross))) {
             setError(new ApiError(
-                'Tax amount must be a non-negative decimal.',
+                'Enter a nonnegative tax amount with up to six decimal places and a gross total below 100 trillion.',
                 422,
                 'VALIDATION_FAILED',
                 'validation',
-                { tax_amount: ['Tax amount must be a non-negative decimal.'] },
+                { tax_amount: ['Enter a nonnegative tax amount with up to six decimal places and a gross total below 100 trillion.'] },
             ));
             return;
         }
@@ -90,7 +99,11 @@ export function RentalExpenseEditor({
         };
 
         try {
-            await createRentalExpense(payload);
+            if (expense) {
+                await updateRentalExpense(expense.id, expense.row_version, payload);
+            } else {
+                await createRentalExpense(payload);
+            }
             onSaved();
         } catch (failure) {
             setError(toApiError(failure));
@@ -101,7 +114,7 @@ export function RentalExpenseEditor({
 
     return (
         <form onSubmit={submit} className="mt-4 space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
-            <h3 className="text-lg font-semibold text-slate-900">Record Rental Fleet Expense</h3>
+            <h3 className="text-lg font-semibold text-slate-900">{expense ? `Edit ${expense.expense_number}` : 'Record Rental Fleet Expense'}</h3>
             <ErrorAlert error={error} inline />
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -163,6 +176,11 @@ export function RentalExpenseEditor({
                 />
             </div>
 
+            <p className="text-sm text-slate-600" aria-live="polite">
+                Gross amount is net amount plus tax{gross ? ` = ${currency?.code ?? currency?.name ?? ''} ${gross}` : ''}. Enter the tax shown on the expense receipt.
+            </p>
+            {!expense && <p className="text-sm text-slate-600">Expense date starts at today in this workspace. The system assigns an expense number on save if you leave it blank.</p>}
+
             <details
                 open={Boolean(expenseNumber || supplier || referenceNumber || description || error?.fields.expense_number || error?.fields.supplier_id || error?.fields.reference_number || error?.fields.description)}
                 className="rounded-lg border border-slate-200 bg-slate-50/50 p-4"
@@ -207,7 +225,7 @@ export function RentalExpenseEditor({
             </details>
 
             <div className="flex flex-wrap gap-2 border-t border-slate-200 pt-4">
-                <Button type="submit" loading={saving} disabled={!vehicle || !currency || !expenseDate || !netAmount.trim() || Number(netAmount) <= 0}>Save Expense Record</Button>
+                <Button type="submit" loading={saving} disabled={!vehicle || !currency || !expenseDate || !netAmount.trim() }>{expense ? 'Save Draft Changes' : 'Save Expense Record'}</Button>
                 <Button type="button" variant="secondary" disabled={saving} onClick={onCancel}>Cancel</Button>
             </div>
         </form>

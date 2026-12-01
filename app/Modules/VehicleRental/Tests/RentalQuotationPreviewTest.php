@@ -34,13 +34,14 @@ class RentalQuotationPreviewTest extends TestCase
         );
 
         $agreementId = null;
+        $currencyCode = null;
         $invoicesBefore = 0;
         $invoiceLinesBefore = 0;
         $cyclesBefore = 0;
         $cycleItemsBefore = 0;
         $cycleChartsBefore = 0;
 
-        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, &$agreementId, &$invoicesBefore, &$invoiceLinesBefore, &$cyclesBefore, &$cycleItemsBefore, &$cycleChartsBefore): void {
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, &$agreementId, &$currencyCode, &$invoicesBefore, &$invoiceLinesBefore, &$cyclesBefore, &$cycleItemsBefore, &$cycleChartsBefore): void {
             $customerData['starts_on'] = '2026-09-01';
             $customerData['agreed_on'] = '2026-09-01';
             $customerData['terms'] = [
@@ -57,6 +58,7 @@ class RentalQuotationPreviewTest extends TestCase
             $agreement = $agreements->create(AgreementKind::Customer, $context, $customerData);
             $agreements->change(AgreementKind::Customer, $context, $agreement->id, $agreement->row_version, AgreementAction::Activate);
             $agreementId = $agreement->id;
+            $currencyCode = $agreement->currency_code_snapshot;
 
             $invoicesBefore = DB::table('invoices')->count();
             $invoiceLinesBefore = DB::table('invoice_lines')->count();
@@ -88,7 +90,9 @@ class RentalQuotationPreviewTest extends TestCase
         // Call HTTP endpoint outside withTenantExecutionContext
         $response = $this->postJson('/api/v1/vehicle-rental/billing/quotation-preview', $payload);
 
-        $response->assertOk();
+        $response->assertOk()
+            ->assertJsonPath('data.currency_code', $currencyCode)
+            ->assertJsonPath('data.agreement.billing_basis', $customerData['basis']);
         $data = $response->json('data');
 
         $this->assertNotNull($data);

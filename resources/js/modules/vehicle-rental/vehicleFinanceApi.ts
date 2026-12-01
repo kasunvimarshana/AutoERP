@@ -102,14 +102,23 @@ export interface StoreFinanceAgreementPayload {
     payment_term_days?: number;
     tax_group_id?: number | null;
     remarks?: string | null;
-    schedule?: Array<{
-        installment_number?: number;
-        due_date: string;
-        principal_due: string;
-        interest_due: string;
-        fee_due?: string;
-        tax_due?: string;
-    }>;
+    schedule?: LenderInstallment[];
+}
+
+export type LenderInstallment = Pick<FinanceInstallment, 'due_date' | 'principal_due' | 'interest_due' | 'fee_due' | 'tax_due'> & {
+    installment_number?: number;
+};
+
+type ScheduleAmounts = Pick<FinanceInstallment, 'principal_due' | 'interest_due' | 'fee_due' | 'tax_due' | 'total_due'>;
+
+export interface FinanceSchedulePreview {
+    source: 'automatic' | 'lender';
+    period_days: number;
+    currency_precision: number;
+    currency_code: string;
+    financed_principal: string;
+    installments: Array<ScheduleAmounts & Pick<FinanceInstallment, 'installment_number' | 'due_date'>>;
+    totals: ScheduleAmounts;
 }
 
 export const FINANCE_PERMISSION = {
@@ -124,7 +133,7 @@ export async function listFinanceAgreements(
     signal?: AbortSignal,
     filters?: Record<string, string | number>,
 ): Promise<PaginatedResponse<VehicleFinanceAgreement>> {
-    const params = new URLSearchParams({ page: String(page) });
+    const params = new URLSearchParams({ page: String(page), summary_only: '1' });
     if (filters) {
         Object.entries(filters).forEach(([key, value]) => {
             if (value !== undefined && value !== '') params.append(key, String(value));
@@ -141,6 +150,11 @@ export async function getFinanceAgreement(id: number, signal?: AbortSignal): Pro
 
 export async function createFinanceAgreement(payload: StoreFinanceAgreementPayload): Promise<VehicleFinanceAgreement> {
     const response = await apiClient.post<{ data: VehicleFinanceAgreement }>('/api/v1/vehicle-rental/finance-agreements', payload);
+    return response.data.data;
+}
+
+export async function previewFinanceSchedule(payload: StoreFinanceAgreementPayload): Promise<FinanceSchedulePreview> {
+    const response = await apiClient.post<{ data: FinanceSchedulePreview }>('/api/v1/vehicle-rental/finance-agreements/schedule-preview', payload);
     return response.data.data;
 }
 

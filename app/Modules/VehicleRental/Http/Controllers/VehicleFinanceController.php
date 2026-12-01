@@ -44,7 +44,7 @@ final class VehicleFinanceController extends Controller
         $agreements = $this->service->paginate(
             $context->tenantId,
             $context->organizationUnitId,
-            $request->query(),
+            $request->validated(),
             (int) $request->query('per_page', 15),
         );
 
@@ -64,6 +64,13 @@ final class VehicleFinanceController extends Controller
         );
 
         return (new VehicleFinanceAgreementResource($agreement))->response()->setStatusCode(201);
+    }
+
+    public function preview(StoreVehicleFinanceAgreementRequest $request): JsonResponse
+    {
+        $this->auth->assertFinance($request->context(), write: true);
+
+        return response()->json(['data' => $this->service->preview($request->validated())]);
     }
 
     public function show(VehicleFinanceQueryRequest $request, VehicleFinanceAgreement $agreement): VehicleFinanceAgreementResource

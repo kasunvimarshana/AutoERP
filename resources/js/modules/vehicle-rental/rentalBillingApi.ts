@@ -281,6 +281,7 @@ export interface RentalQuotationPreviewRequest {
 export interface RentalQuotationPreview {
     quotation_number: string;
     quotation_date: string;
+    currency_code?: string | null;
     direction: 'outbound' | 'inbound';
     customer: {
         id: number;

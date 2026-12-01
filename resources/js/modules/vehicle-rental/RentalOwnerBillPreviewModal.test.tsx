@@ -111,7 +111,8 @@ describe('RentalOwnerBillPreviewModal', () => {
                 expect.objectContaining({
                     owner_agreement_id: 200,
                     wht_rate: '0',
-                })
+                }),
+                expect.any(AbortSignal),
             );
             expect(screen.getByText('PROFORMA-SETTLE-AGR-OWN-200')).toBeInTheDocument();
             expect(screen.getByText('Sunil Weerasinghe')).toBeInTheDocument();
@@ -144,7 +145,7 @@ describe('RentalOwnerBillPreviewModal', () => {
 
         fireEvent.click(screen.getByRole('button', { name: 'Proceed to Generate Bill' }));
 
-        expect(onProceed).toHaveBeenCalledWith(200, expect.any(String), expect.any(String), '0');
+        expect(onProceed).toHaveBeenCalledWith(200, '2026-09-01', '2026-09-30', '10.0');
         expect(onClose).toHaveBeenCalled();
     });
 });

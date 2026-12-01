@@ -82,7 +82,7 @@ final class RentalExpenseResource extends JsonResource
                 'invoice' => $a->invoice ? [
                     'id' => $a->invoice->id,
                     'invoice_number' => $a->invoice->invoice_number,
-                    'status' => (string) $a->invoice->status,
+                    'status' => $a->invoice->status->value,
                 ] : null,
                 'customer' => $a->customer ? ['id' => $a->customer->id, 'name' => $a->customer->name] : null,
                 'supplier' => $a->supplier ? ['id' => $a->supplier->id, 'name' => $a->supplier->name] : null,

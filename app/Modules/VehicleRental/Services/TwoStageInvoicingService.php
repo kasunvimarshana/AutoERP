@@ -1331,7 +1331,8 @@ final class TwoStageInvoicingService
 
         return [
             'quotation_number' => 'QUOT-'.($agreement?->reference ?? 'DRAFT')."-C{$cycle->cycle_number}",
-            'quotation_date' => now()->toDateString(),
+            'quotation_date' => $this->calendar->today($context)->toDateString(),
+            'currency_code' => $agreement?->currency_code_snapshot,
             'direction' => $kind === AgreementKind::Customer ? 'outbound' : 'inbound',
             'customer' => $party ? [
                 'id' => $party->id,
@@ -1342,7 +1343,7 @@ final class TwoStageInvoicingService
             'agreement' => [
                 'id' => $agreement?->id,
                 'reference' => $agreement?->reference,
-                'billing_basis' => $agreement?->billing_basis?->value ?? 'monthly',
+                'billing_basis' => $agreement?->basis?->value ?? RentalBasis::Monthly->value,
                 'starts_on' => $agreement?->starts_on?->toDateString(),
                 'ends_on' => $agreement?->ends_on?->toDateString(),
             ],

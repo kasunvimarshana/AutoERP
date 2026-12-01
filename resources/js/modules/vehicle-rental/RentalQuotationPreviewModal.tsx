@@ -13,6 +13,7 @@ import { Input } from '@/shared/components/Input';
 import { LookupSelect } from '@/shared/components/LookupSelect';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
+import { useAbortableRequest } from '@/shared/hooks/useAbortableRequest';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import type { NamedResource } from '@/shared/types/common';
@@ -48,7 +49,7 @@ export function RentalQuotationPreviewModal({
 
     const [selectedAgreement, setSelectedAgreement] = useState<NamedResource | null>(
         initialAgreementId
-            ? { id: initialAgreementId, name: initialAgreementReference || `Agreement #${initialAgreementId}` }
+            ? { id: initialAgreementId, name: initialAgreementReference || 'Selected customer agreement' }
             : null
     );
     const [periodFrom, setPeriodFrom] = useState(startOfMonth);
@@ -63,7 +64,7 @@ export function RentalQuotationPreviewModal({
     const [tripleOtHours, setTripleOtHours] = useState<string>('');
     const [nightOuts, setNightOuts] = useState<string>('');
     const [tollsAmount, setTollsAmount] = useState<string>('');
-    const [taxRate, setTaxRate] = useState<string>('0');
+    const [taxRate, setTaxRate] = useState<string>('');
     const [additionDesc, setAdditionDesc] = useState<string>('');
     const [additionAmount, setAdditionAmount] = useState<string>('');
     const [discountDesc, setDiscountDesc] = useState<string>('');
@@ -71,7 +72,8 @@ export function RentalQuotationPreviewModal({
 
     // Quotation Result State
     const [loading, setLoading] = useState(false);
-    const [preview, setPreview] = useState<RentalQuotationPreview | null>(null);
+    const [review, setReview] = useState<{ inputs: string; result: RentalQuotationPreview } | null>(null);
+    const { nextSignal, abort } = useAbortableRequest();
     const [error, setError] = useState<ApiError | null>(null);
 
     const activeAgreementId = initialAgreementId ?? selectedAgreement?.id;
@@ -79,7 +81,8 @@ export function RentalQuotationPreviewModal({
     useEffect(() => {
         queueMicrotask(() => {
             if (!open) {
-                setPreview(null);
+                abort();
+                setReview(null);
                 setError(null);
                 setLoading(false);
                 return;
@@ -88,57 +91,65 @@ export function RentalQuotationPreviewModal({
             if (initialAgreementId) {
                 setSelectedAgreement({
                     id: initialAgreementId,
-                    name: initialAgreementReference || `Agreement #${initialAgreementId}`,
+                    name: initialAgreementReference || 'Selected customer agreement',
                 });
             }
         });
-    }, [open, initialAgreementId, initialAgreementReference]);
+    }, [abort, open, initialAgreementId, initialAgreementReference]);
+
+    const payload: RentalQuotationPreviewRequest = {};
+
+    if (initialCycleId) {
+        payload.billing_cycle_id = initialCycleId;
+    }
+    if (activeAgreementId) {
+        payload.agreement_id = activeAgreementId;
+        payload.customer_agreement_id = activeAgreementId;
+    }
+    if (periodFrom) payload.period_from = periodFrom;
+    if (periodUntil) payload.period_until = periodUntil;
+
+    if (custodyDays && !isNaN(Number(custodyDays))) payload.custody_days = Number(custodyDays);
+    if (excessKm) payload.excess_km = excessKm;
+    if (normalOtHours) payload.normal_ot_hours = normalOtHours;
+    if (doubleOtHours) payload.double_ot_hours = doubleOtHours;
+    if (tripleOtHours) payload.triple_ot_hours = tripleOtHours;
+    if (nightOuts && !isNaN(Number(nightOuts))) payload.night_outs = Number(nightOuts);
+    if (tollsAmount) payload.tolls_amount = tollsAmount;
+    if (taxRate) payload.tax_rate = taxRate;
+
+    if (additionDesc && additionAmount) {
+        payload.additions = [{ description: additionDesc, amount: additionAmount }];
+    }
+    if (discountDesc && discountAmount) {
+        payload.deductions = [{ description: discountDesc, amount: discountAmount }];
+    }
+
+    const inputs = JSON.stringify({ payload, additionDesc, additionAmount, discountDesc, discountAmount });
+    const preview = open && review?.inputs === inputs ? review.result : null;
 
     async function handleGeneratePreview(e?: React.FormEvent) {
-        if (e) e.preventDefault();
+        e?.preventDefault();
         if (!activeAgreementId && !initialCycleId) {
-            setError(toApiError(new Error('Please select a customer agreement or billing cycle to generate a quotation preview.')));
+            setError(toApiError(new Error('Select a customer agreement or billing cycle for the quotation.')));
+            return;
+        }
+        if (Boolean(additionDesc) !== Boolean(additionAmount) || Boolean(discountDesc) !== Boolean(discountAmount)) {
+            setError(toApiError(new Error('Enter both the description and amount for each adjustment.')));
             return;
         }
 
+        const signal = nextSignal();
         setLoading(true);
+        setReview(null);
         setError(null);
-
-        const payload: RentalQuotationPreviewRequest = {};
-
-        if (initialCycleId) {
-            payload.billing_cycle_id = initialCycleId;
-        }
-        if (activeAgreementId) {
-            payload.agreement_id = activeAgreementId;
-            payload.customer_agreement_id = activeAgreementId;
-        }
-        if (periodFrom) payload.period_from = periodFrom;
-        if (periodUntil) payload.period_until = periodUntil;
-
-        if (custodyDays && !isNaN(Number(custodyDays))) payload.custody_days = Number(custodyDays);
-        if (excessKm) payload.excess_km = excessKm;
-        if (normalOtHours) payload.normal_ot_hours = normalOtHours;
-        if (doubleOtHours) payload.double_ot_hours = doubleOtHours;
-        if (tripleOtHours) payload.triple_ot_hours = tripleOtHours;
-        if (nightOuts && !isNaN(Number(nightOuts))) payload.night_outs = Number(nightOuts);
-        if (tollsAmount) payload.tolls_amount = tollsAmount;
-        if (taxRate) payload.tax_rate = taxRate;
-
-        if (additionDesc && additionAmount) {
-            payload.additions = [{ description: additionDesc, amount: additionAmount }];
-        }
-        if (discountDesc && discountAmount) {
-            payload.deductions = [{ description: discountDesc, amount: discountAmount }];
-        }
-
         try {
-            const data = await previewRentalQuotation(payload);
-            setPreview(data);
+            const data = await previewRentalQuotation(payload, signal);
+            if (!signal.aborted) setReview({ inputs, result: data });
         } catch (err) {
-            setError(toApiError(err));
+            if (!signal.aborted) setError(toApiError(err));
         } finally {
-            setLoading(false);
+            if (!signal.aborted) setLoading(false);
         }
     }
 
@@ -158,10 +169,10 @@ export function RentalQuotationPreviewModal({
                             </svg>
                         </div>
                         <div className="flex-1">
-                            <p className="font-semibold text-blue-950">Pre-Billing Quotation Simulation</p>
+                            <p className="font-semibold text-blue-950">Quotation estimate</p>
                             <p className="mt-1 text-xs text-blue-800">
                                 This quotation simulates prorated custody days, multi-tier overtime (1.5x / 2.0x / 3.0x), excess mileage, tolls, additions, and statutory taxes.
-                                You can review and adjust variables before committing to an actual invoice.
+                                Review and adjust the estimate here. The invoice workflow calculates the draft from the agreement and its billing inputs.
                             </p>
                         </div>
                     </div>
@@ -179,7 +190,7 @@ export function RentalQuotationPreviewModal({
                                 onChange={setSelectedAgreement}
                                 search={searchCustomerAgreements}
                                 placeholder="Search customer agreement..."
-                                disabled={Boolean(initialAgreementId)}
+                                disabled={Boolean(initialAgreementId || initialCycleId)}
                             />
                         </div>
 
@@ -189,6 +200,7 @@ export function RentalQuotationPreviewModal({
                                 type="date"
                                 value={periodFrom}
                                 onChange={e => setPeriodFrom(e.target.value)}
+                                disabled={Boolean(initialCycleId)}
                                 required
                             />
                         </div>
@@ -199,19 +211,20 @@ export function RentalQuotationPreviewModal({
                                 type="date"
                                 value={periodUntil}
                                 onChange={e => setPeriodUntil(e.target.value)}
+                                disabled={Boolean(initialCycleId)}
                                 required
                             />
                         </div>
                     </div>
 
                     <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-3">
-                        <button
+                        {initialCycleId ? <p className="text-sm text-slate-600">This estimate uses the saved billing cycle period and amounts.</p> : <button
                             type="button"
                             className="text-xs font-medium text-blue-600 hover:text-blue-800"
                             onClick={() => setShowOverrides(!showOverrides)}
                         >
                             {showOverrides ? '▲ Hide Advanced Telematics & Adjustments' : '▼ Customize Overtime, Mileage & Discounts'}
-                        </button>
+                        </button>}
                         <Button
                             type="submit"
                             variant="primary"
@@ -223,7 +236,7 @@ export function RentalQuotationPreviewModal({
                         </Button>
                     </div>
 
-                    {showOverrides && (
+                    {showOverrides && !initialCycleId && (
                         <div className="mt-4 border-t border-slate-100 pt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
                             <Input
                                 label="Custody Days (Proration)"
@@ -292,7 +305,7 @@ export function RentalQuotationPreviewModal({
                                 step="0.01"
                                 min="0"
                                 max="100"
-                                placeholder="Tax %"
+                                placeholder="Use agreement rate"
                                 value={taxRate}
                                 onChange={e => setTaxRate(e.target.value)}
                             />
@@ -344,6 +357,7 @@ export function RentalQuotationPreviewModal({
                 {loading && <LoadingState label="Calculating simulated quotation metrics & telematics breakdown..." />}
 
                 {/* Quotation Document View */}
+                {review && !preview && <p role="status" className="text-sm text-slate-600">Inputs changed. Generate a new quotation to review the updated amounts.</p>}
                 {!loading && preview && (
                     <div className="rounded-xl border border-slate-300 bg-white p-6 shadow-sm font-sans space-y-6">
                         {/* Quotation Document Header */}
@@ -362,7 +376,7 @@ export function RentalQuotationPreviewModal({
                             <div className="mt-4 md:mt-0 text-right">
                                 <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider block">Quoted Amount</span>
                                 <span className="text-3xl font-extrabold text-blue-700">
-                                    <MoneyDisplay value={preview.financial_breakdown.grand_total} />
+                                    <MoneyDisplay currency={preview.currency_code ?? undefined} value={preview.financial_breakdown.grand_total} />
                                 </span>
                             </div>
                         </div>
@@ -418,10 +432,10 @@ export function RentalQuotationPreviewModal({
                                                 <td className="px-4 py-2.5 font-medium text-slate-900">{line.description}</td>
                                                 <td className="px-4 py-2.5 text-right text-slate-600">{Number(line.quantity).toFixed(2)}</td>
                                                 <td className="px-4 py-2.5 text-right text-slate-600">
-                                                    <MoneyDisplay value={line.unit_price} />
+                                                    <MoneyDisplay currency={preview.currency_code ?? undefined} value={line.unit_price} />
                                                 </td>
                                                 <td className="px-4 py-2.5 text-right font-semibold text-slate-900">
-                                                    <MoneyDisplay value={line.line_total} />
+                                                    <MoneyDisplay currency={preview.currency_code ?? undefined} value={line.line_total} />
                                                 </td>
                                             </tr>
                                         ))
@@ -448,28 +462,28 @@ export function RentalQuotationPreviewModal({
                             <div className="w-full md:w-72 space-y-2 text-xs">
                                 <div className="flex justify-between py-1 text-slate-600">
                                     <span>Gross Subtotal:</span>
-                                    <MoneyDisplay value={preview.financial_breakdown.gross_subtotal} />
+                                    <MoneyDisplay currency={preview.currency_code ?? undefined} value={preview.financial_breakdown.gross_subtotal} />
                                 </div>
                                 {Number(preview.financial_breakdown.discount_total || 0) > 0 && (
                                     <div className="flex justify-between py-1 text-rose-600 font-medium">
                                         <span>Deductions / Discount:</span>
-                                        <span>-<MoneyDisplay value={preview.financial_breakdown.discount_total} /></span>
+                                        <span>-<MoneyDisplay currency={preview.currency_code ?? undefined} value={preview.financial_breakdown.discount_total} /></span>
                                     </div>
                                 )}
                                 <div className="flex justify-between py-1 font-semibold text-slate-800 border-t border-slate-100">
                                     <span>Net Subtotal:</span>
-                                    <MoneyDisplay value={preview.financial_breakdown.net_subtotal} />
+                                    <MoneyDisplay currency={preview.currency_code ?? undefined} value={preview.financial_breakdown.net_subtotal} />
                                 </div>
                                 {Number(preview.financial_breakdown.tax_amount || 0) > 0 && (
                                     <div className="flex justify-between py-1 text-slate-600">
                                         <span>Applicable Tax ({taxRate}%):</span>
-                                        <MoneyDisplay value={preview.financial_breakdown.tax_amount} />
+                                        <MoneyDisplay currency={preview.currency_code ?? undefined} value={preview.financial_breakdown.tax_amount} />
                                     </div>
                                 )}
                                 <div className="flex justify-between py-2 text-sm font-bold text-slate-900 border-t-2 border-slate-300">
                                     <span>Estimated Grand Total:</span>
                                     <span className="text-blue-700">
-                                        <MoneyDisplay value={preview.financial_breakdown.grand_total} />
+                                        <MoneyDisplay currency={preview.currency_code ?? undefined} value={preview.financial_breakdown.grand_total} />
                                     </span>
                                 </div>
                             </div>
@@ -486,11 +500,11 @@ export function RentalQuotationPreviewModal({
                         <Button variant="secondary" onClick={onClose}>
                             Close
                         </Button>
-                        {preview && (onProceedToCreateInvoice || onCreateInvoice) && (activeAgreementId || preview.agreement?.id) && (
+                        {preview && (onProceedToCreateInvoice || onCreateInvoice) && preview.agreement?.id && !loading && (
                             <Button
                                 variant="primary"
                                 onClick={() => {
-                                    const agrId = activeAgreementId ?? preview.agreement.id;
+                                    const agrId = preview.agreement.id;
                                     if (onProceedToCreateInvoice) {
                                         onProceedToCreateInvoice(agrId);
                                     } else if (onCreateInvoice) {
@@ -499,7 +513,7 @@ export function RentalQuotationPreviewModal({
                                     onClose();
                                 }}
                             >
-                                Proceed to Issue Invoice
+                                Continue to Invoice Draft
                             </Button>
                         )}
                     </div>

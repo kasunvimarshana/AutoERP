@@ -429,15 +429,16 @@ final class RentalBillingDocumentService
         if ($telematics === null && $rentalContext && ! empty($rentalContext['agreement']['id'])) {
             $agrId = (int) $rentalContext['agreement']['id'];
             $isCust = ($rentalContext['agreement']['kind'] ?? '') === 'customer';
-            $pStart = ($invoice->supply_period_start ?? $invoice->invoice_date)->startOfDay()->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT);
-            $pEnd = ($invoice->supply_period_end ?? $invoice->invoice_date)->endOfDay()->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT);
+            $timezone = $this->calendar->timezone($context);
+            $pStart = OperationalTime::database(CarbonImmutable::parse(($invoice->supply_period_start ?? $invoice->invoice_date)->toDateString(), $timezone));
+            $pEnd = OperationalTime::database(CarbonImmutable::parse(($invoice->supply_period_end ?? $invoice->invoice_date)->toDateString(), $timezone)->addDay());
 
             $chartsQuery = RunningChart::query()
                 ->where('tenant_id', $context->tenantId)
                 ->where('organization_unit_id', $context->organizationUnitId)
                 ->where('status', RunningChartStatus::Finalized)
-                ->where('starts_at', '<=', $pEnd)
-                ->where('ends_at', '>=', $pStart);
+                ->where('starts_at', '<', $pEnd)
+                ->where('ends_at', '>', $pStart);
 
             if ($isCust) {
                 $chartsQuery->whereHas('vehicleUse', fn ($q) => $q->where('customer_agreement_id', $agrId))
@@ -511,7 +512,7 @@ final class RentalBillingDocumentService
         if ($cycle === null) {
             foreach ($invoice->lines as $line) {
                 $desc = strtolower((string) ($line->description ?? ''));
-                $lineAmt = (string) ($line->subtotal ?? $line->grand_total ?? '0.000000');
+                $lineAmt = $this->math->sub($line->line_total, $line->tax_amount);
                 if (str_contains($desc, 'base') || str_contains($desc, 'lease rent')) {
                     $lineBaseRent = $this->math->add($lineBaseRent, $lineAmt, 6);
                     $hasCategorizedLines = true;
@@ -542,12 +543,12 @@ final class RentalBillingDocumentService
 
         $baseRentAmount = $cycle !== null
             ? (string) $cycle->base_rent_amount
-            : ($hasCategorizedLines && $this->math->compare($lineBaseRent, '0.000000') > 0 ? $lineBaseRent : (string) $invoice->subtotal);
+            : ($hasCategorizedLines ? $lineBaseRent : (string) $invoice->subtotal);
 
         $driverAmount = $cycle !== null
-            ? (string) $cycle->items
+            ? $this->math->sum($cycle->items
                 ->filter(fn ($it) => in_array($it->category, [BillingCycleItemCategory::DriverSalary, BillingCycleItemCategory::DriverAllowance], true))
-                ->sum('amount')
+                ->pluck('amount'))
             : $lineDriver;
 
         $excessKmAmount = $cycle !== null ? (string) $cycle->excess_km_amount : $lineExcessKm;
@@ -1653,6 +1654,7 @@ final class RentalBillingDocumentService
         return [
             'quotation_number' => 'QUOT-'.$agreement->reference.'-ESTIMATE',
             'quotation_date' => $today->toDateString(),
+            'currency_code' => $agreement->currency_code_snapshot,
             'direction' => 'outbound',
             'is_preview' => true,
             'persisted' => false,
@@ -1678,7 +1680,7 @@ final class RentalBillingDocumentService
             'agreement' => [
                 'id' => $agreement->id,
                 'reference' => $agreement->reference,
-                'billing_basis' => $agreement->billing_basis?->value ?? 'monthly',
+                'billing_basis' => $agreement->basis->value,
                 'starts_on' => $agreement->starts_on?->toDateString(),
                 'ends_on' => $agreement->ends_on?->toDateString(),
             ],

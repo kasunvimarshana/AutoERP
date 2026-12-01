@@ -78,6 +78,8 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
             ->middleware('tenant.permission:'.RentalAuthorization::FINANCE_VIEW);
         Route::post('/', [VehicleFinanceController::class, 'store'])
             ->middleware('tenant.permission:'.RentalAuthorization::FINANCE_MANAGE);
+        Route::post('schedule-preview', [VehicleFinanceController::class, 'preview'])
+            ->middleware('tenant.permission:'.RentalAuthorization::FINANCE_MANAGE);
         Route::get('{agreement}', [VehicleFinanceController::class, 'show'])
             ->middleware('tenant.permission:'.RentalAuthorization::FINANCE_VIEW)
             ->whereNumber('agreement');
@@ -105,6 +107,9 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
             ->middleware('tenant.permission:'.RentalAuthorization::EXPENSE_MANAGE);
         Route::get('{expense}', [RentalExpenseController::class, 'show'])
             ->middleware('tenant.permission:'.RentalAuthorization::EXPENSE_VIEW)
+            ->whereNumber('expense');
+        Route::patch('{expense}', [RentalExpenseController::class, 'update'])
+            ->middleware('tenant.permission:'.RentalAuthorization::EXPENSE_MANAGE)
             ->whereNumber('expense');
         Route::delete('{expense}', [RentalExpenseController::class, 'destroy'])
             ->middleware('tenant.permission:'.RentalAuthorization::EXPENSE_MANAGE)

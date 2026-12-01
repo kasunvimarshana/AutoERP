@@ -141,6 +141,14 @@ export async function createRentalExpense(payload: StoreRentalExpensePayload): P
     return response.data.data;
 }
 
+export async function updateRentalExpense(id: number, version: number, payload: Partial<StoreRentalExpensePayload>): Promise<RentalExpense> {
+    const response = await apiClient.patch<{ data: RentalExpense }>(`/api/v1/vehicle-rental/expenses/${id}`, {
+        ...payload,
+        expected_version: version,
+    });
+    return response.data.data;
+}
+
 export async function transitionRentalExpense(
     id: number,
     version: number,
@@ -188,9 +196,11 @@ export async function billRentalExpenseAllocation(
 
 export async function unlinkRentalExpenseAllocationInvoice(
     allocationId: number,
+    version: number,
 ): Promise<ExpenseAllocation> {
     const response = await apiClient.post<{ data: ExpenseAllocation }>(
         `/api/v1/vehicle-rental/expenses/allocations/${allocationId}/unlink-invoice`,
+        { expected_allocation_version: version },
     );
     return response.data.data;
 }

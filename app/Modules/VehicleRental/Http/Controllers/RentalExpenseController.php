@@ -22,6 +22,7 @@ use Modules\VehicleRental\Http\Requests\RentalExpenseBillAllocationRequest;
 use Modules\VehicleRental\Http\Requests\RentalExpenseQueryRequest;
 use Modules\VehicleRental\Http\Requests\RentalExpenseTransitionRequest;
 use Modules\VehicleRental\Http\Requests\StoreRentalExpenseRequest;
+use Modules\VehicleRental\Http\Requests\UpdateRentalExpenseRequest;
 use Modules\VehicleRental\Http\Resources\RentalExpenseResource;
 use Modules\VehicleRental\Models\RentalExpense;
 use Modules\VehicleRental\Models\RentalExpenseAllocation;
@@ -44,7 +45,7 @@ final class RentalExpenseController extends Controller
         $expenses = $this->service->paginate(
             $context->tenantId,
             $context->organizationUnitId,
-            $request->query(),
+            $request->validated(),
             (int) $request->query('per_page', 15),
         );
 
@@ -77,6 +78,21 @@ final class RentalExpenseController extends Controller
             ->findOrFail($expense->getKey());
 
         return new RentalExpenseResource($expense);
+    }
+
+    public function update(UpdateRentalExpenseRequest $request, RentalExpense $expense): RentalExpenseResource
+    {
+        $context = $request->context();
+        $this->auth->assertExpense($context, write: true);
+        $expense = RentalExpense::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->findOrFail($expense->getKey());
+
+        return new RentalExpenseResource($this->service->update(
+            $expense,
+            $request->safe()->except('expected_version'),
+            (int) $request->validated('expected_version'),
+            $context->actorId,
+        ));
     }
 
     public function transition(RentalExpenseTransitionRequest $request, RentalExpense $expense): RentalExpenseResource
@@ -118,13 +134,14 @@ final class RentalExpenseController extends Controller
     {
         $context = $request->context();
         $this->auth->assertBilling($context, AgreementKind::Customer);
+        $version = (int) $request->validate(['expected_allocation_version' => ['required', 'integer', 'min:1']])['expected_allocation_version'];
 
         $alloc = RentalExpenseAllocation::query()
             ->forTenant($context->tenantId)
             ->where('organization_unit_id', $context->organizationUnitId)
             ->findOrFail($allocation);
 
-        $updated = $this->service->unlinkCancelledInvoice($alloc, $context);
+        $updated = $this->service->unlinkCancelledInvoice($alloc, $context, $version);
         $updated->load(['invoice', 'customer', 'supplier', 'targetCustomerAgreement', 'targetOwnerAgreement']);
 
         $payload = [

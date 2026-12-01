@@ -12,9 +12,11 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Requests;
 
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\VehicleFinanceAgreementStatus;
 
 final class VehicleFinanceQueryRequest extends TenantScopedRequest
 {
@@ -37,12 +39,13 @@ final class VehicleFinanceQueryRequest extends TenantScopedRequest
     public function rules(): array
     {
         return [
-            'status' => ['nullable', 'string', 'max:50'],
+            'status' => ['nullable', Rule::enum(VehicleFinanceAgreementStatus::class)],
             'supplier_id' => ['nullable', 'integer', 'min:1'],
             'vehicle_id' => ['nullable', 'integer', 'min:1'],
             'search' => ['nullable', 'string', 'max:100'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
             'page' => ['nullable', 'integer', 'min:1'],
+            'summary_only' => ['sometimes', 'boolean'],
         ];
     }
 

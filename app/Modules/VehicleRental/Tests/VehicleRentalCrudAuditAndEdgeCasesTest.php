@@ -459,7 +459,7 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
             app(InvoiceBalanceService::class)->cancel($cancelled);
 
             // Unlink invoice -> status restored to Confirmed, invoice_id cleared
-            $unlinked = $service->unlinkCancelledInvoice($alloc, $context);
+            $unlinked = $service->unlinkCancelledInvoice($alloc->refresh(), $context);
             $this->assertSame(RentalExpenseAllocationStatus::Confirmed, $unlinked->status);
             $this->assertNull($unlinked->invoice_id);
         });

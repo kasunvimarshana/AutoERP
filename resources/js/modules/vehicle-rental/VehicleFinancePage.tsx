@@ -19,6 +19,7 @@ import { LoadingState } from '@/shared/components/LoadingState';
 import { Pagination } from '@/shared/components/Pagination';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
+import { compareDecimalStrings } from '@/shared/utils/decimal';
 import { formatBusinessDate, businessDateInputValue } from '@/shared/utils/businessDate';
 import type { PaginationMeta } from '@/shared/types/pagination';
 import {
@@ -29,6 +30,7 @@ import {
     createInstallmentPayable,
     refreshFinanceDueStatuses,
     FinanceStatus,
+    InstallmentStatus,
     FINANCE_PERMISSION,
     type VehicleFinanceAgreement,
     type FinanceInstallment,
@@ -159,9 +161,11 @@ export default function VehicleFinancePage() {
                 description="Manage fleet lease and hire-purchase financing schedules, installment payments, and supplier payable invoices."
                 actions={
                     <>
-                        <Button variant="secondary" onClick={handleRefreshStatuses} disabled={loading || actionLoading}>
-                            Refresh Due Statuses
-                        </Button>
+                        {canManage && (
+                            <Button variant="secondary" onClick={handleRefreshStatuses} disabled={loading || actionLoading || creating}>
+                                Refresh Due Statuses
+                            </Button>
+                        )}
                         <Button variant="secondary" onClick={reload} disabled={loading || actionLoading || creating}>
                             Reload
                         </Button>
@@ -219,7 +223,7 @@ export default function VehicleFinancePage() {
 
             {loading ? (
                 <LoadingState label="Loading vehicle finance agreements…" />
-            ) : error ? null : (
+            ) : (
                 <div className="mt-5 overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
                     <table className="w-full text-left text-sm">
                         <caption className="sr-only">Vehicle finance agreements list</caption>
@@ -236,7 +240,7 @@ export default function VehicleFinancePage() {
                                     <td className="px-4 py-3 font-medium text-slate-900">{row.agreement_number}</td>
                                     <td className="px-4 py-3 text-slate-700">{row.supplier.name}</td>
                                     <td className="px-4 py-3 text-slate-600">{row.vehicle.label}</td>
-                                    <td className="px-4 py-3 text-slate-600">{formatBusinessDate(row.matures_at)}</td>
+                                    <td className="px-4 py-3 text-slate-600">{formatBusinessDate(row.matures_at.slice(0, 10))}</td>
                                     <td className="px-4 py-3 font-medium text-slate-900">
                                         <MoneyDisplay value={row.principal_amount} currency={row.currency.code} />
                                     </td>
@@ -289,11 +293,12 @@ export default function VehicleFinancePage() {
                     </div>
 
                     <h3 className="text-base font-semibold text-slate-900">Amortization Schedule</h3>
+                    <p className="text-sm text-slate-600">Each total combines principal, interest, fee and tax. Generate Invoice creates a supplier draft dated today in the workspace. Its due date is the later of the scheduled date and the invoice date. Refresh Due Statuses updates balances from posted supplier bills.</p>
                     <div className="overflow-x-auto rounded-lg border border-slate-200">
                         <table className="w-full text-left text-xs">
                             <thead>
                                 <tr className="border-b border-slate-200 bg-slate-50 font-semibold uppercase tracking-wider text-slate-500">
-                                    {['#', 'Due Date', 'Principal', 'Interest', 'Total Due', 'Paid', 'Balance', 'Status', 'Payable Invoice'].map(l => (
+                                    {['#', 'Due Date', 'Principal', 'Interest', 'Fee', 'Tax', 'Total Due', 'Paid', 'Balance', 'Status', 'Payable Invoice'].map(l => (
                                         <th className="px-3 py-2" key={l}>{l}</th>
                                     ))}
                                 </tr>
@@ -305,6 +310,8 @@ export default function VehicleFinancePage() {
                                         <td className="px-3 py-2 text-slate-600">{formatBusinessDate(inst.due_date)}</td>
                                         <td className="px-3 py-2"><MoneyDisplay value={inst.principal_due} currency={selected.currency.code} /></td>
                                         <td className="px-3 py-2"><MoneyDisplay value={inst.interest_due} currency={selected.currency.code} /></td>
+                                        <td className="px-3 py-2"><MoneyDisplay value={inst.fee_due} currency={selected.currency.code} /></td>
+                                        <td className="px-3 py-2"><MoneyDisplay value={inst.tax_due} currency={selected.currency.code} /></td>
                                         <td className="px-3 py-2 font-semibold text-slate-900"><MoneyDisplay value={inst.total_due} currency={selected.currency.code} /></td>
                                         <td className="px-3 py-2 text-slate-600"><MoneyDisplay value={inst.paid_amount} currency={selected.currency.code} /></td>
                                         <td className="px-3 py-2 font-medium text-slate-900"><MoneyDisplay value={inst.balance_due} currency={selected.currency.code} /></td>
@@ -312,12 +319,14 @@ export default function VehicleFinancePage() {
                                         <td className="px-3 py-2">
                                             {inst.invoice ? (
                                                 <Link
-                                                    to={`/invoices/${inst.invoice.id}`}
+                                                    to={`/purchase/invoices/${inst.invoice.id}`}
                                                     className="font-medium text-blue-600 hover:text-blue-800 hover:underline"
                                                 >
                                                     {inst.invoice.invoice_number} ({inst.invoice.status})
                                                 </Link>
-                                            ) : canManage && selected.status === FinanceStatus.Active ? (
+                                            ) : canManage && selected.status === FinanceStatus.Active
+                                                && compareDecimalStrings(inst.balance_due, '0') > 0
+                                                && ![InstallmentStatus.Waived, InstallmentStatus.Reversed].includes(inst.status) ? (
                                                 <Button
                                                     variant="secondary"
                                                     disabled={actionLoading}

@@ -13,6 +13,7 @@ import { Input } from '@/shared/components/Input';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LookupSelect } from '@/shared/components/LookupSelect';
 import { LoadingState } from '@/shared/components/LoadingState';
+import { useAbortableRequest } from '@/shared/hooks/useAbortableRequest';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import type { NamedResource } from '@/shared/types/common';
@@ -41,49 +42,58 @@ export function RentalOwnerBillPreviewModal({
     const startOfMonth = today.slice(0, 7) + '-01';
 
     const [selectedAgreement, setSelectedAgreement] = useState<NamedResource | null>(() => (
-        initialAgreementId ? { id: initialAgreementId, name: `Owner Agreement #${initialAgreementId}` } : null
+        initialAgreementId ? { id: initialAgreementId, name: 'Selected owner agreement' } : null
     ));
     const [startDate, setStartDate] = useState(startOfMonth);
     const [endDate, setEndDate] = useState(today);
     const [whtRate, setWhtRate] = useState('0');
 
-    const [preview, setPreview] = useState<RentalOwnerBillPreview | null>(null);
+    const [review, setReview] = useState<{ inputs: string; result: RentalOwnerBillPreview } | null>(null);
+    const { nextSignal, abort } = useAbortableRequest();
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<ApiError | null>(null);
+
+    const payload = selectedAgreement ? {
+        owner_agreement_id: selectedAgreement.id,
+        start_date: startDate,
+        end_date: endDate,
+        wht_rate: whtRate,
+    } : null;
+    const inputs = JSON.stringify(payload);
+    const preview = open && review?.inputs === inputs ? review.result : null;
 
     useEffect(() => {
         queueMicrotask(() => {
             if (!open) {
-                setPreview(null);
+                abort();
+                setReview(null);
+                setLoading(false);
                 setError(null);
             } else if (initialAgreementId) {
-                setSelectedAgreement({ id: initialAgreementId, name: `Owner Agreement #${initialAgreementId}` });
+                setSelectedAgreement({ id: initialAgreementId, name: 'Selected owner agreement' });
             }
         });
-    }, [open, initialAgreementId]);
+    }, [abort, open, initialAgreementId]);
 
     async function handleCalculatePreview(e?: React.FormEvent) {
         if (e) e.preventDefault();
 
-        if (!selectedAgreement) {
+        if (!payload) {
             setError(toApiError(new Error('Select a vehicle owner agreement to preview settlement.')));
             return;
         }
 
+        const signal = nextSignal();
         setLoading(true);
+        setReview(null);
         setError(null);
         try {
-            const data = await previewRentalOwnerBill({
-                owner_agreement_id: selectedAgreement.id,
-                start_date: startDate,
-                end_date: endDate,
-                wht_rate: whtRate,
-            });
-            setPreview(data);
+            const data = await previewRentalOwnerBill(payload, signal);
+            if (!signal.aborted) setReview({ inputs, result: data });
         } catch (err) {
-            setError(toApiError(err));
+            if (!signal.aborted) setError(toApiError(err));
         } finally {
-            setLoading(false);
+            if (!signal.aborted) setLoading(false);
         }
     }
 
@@ -103,7 +113,7 @@ export function RentalOwnerBillPreviewModal({
                             <LookupSelect
                                 label="Vehicle Owner Agreement"
                                 value={selectedAgreement}
-                                onChange={value => { setSelectedAgreement(value); setPreview(null); }}
+                                onChange={setSelectedAgreement}
                                 search={searchOwnerAgreements}
                                 placeholder="Search by lessor or agreement ref..."
                             />
@@ -114,7 +124,7 @@ export function RentalOwnerBillPreviewModal({
                                 label="Start Date"
                                 type="date"
                                 value={startDate}
-                                onChange={e => { setStartDate(e.target.value); setPreview(null); }}
+                                onChange={e => setStartDate(e.target.value)}
                             />
                         </div>
 
@@ -123,7 +133,7 @@ export function RentalOwnerBillPreviewModal({
                                 label="End Date"
                                 type="date"
                                 value={endDate}
-                                onChange={e => { setEndDate(e.target.value); setPreview(null); }}
+                                onChange={e => setEndDate(e.target.value)}
                             />
                         </div>
 
@@ -135,7 +145,7 @@ export function RentalOwnerBillPreviewModal({
                                 min="0"
                                 max="100"
                                 value={whtRate}
-                                onChange={e => { setWhtRate(e.target.value); setPreview(null); }}
+                                onChange={e => setWhtRate(e.target.value)}
                             />
                         </div>
                     </div>
@@ -150,6 +160,7 @@ export function RentalOwnerBillPreviewModal({
                 {loading && <LoadingState label="Calculating owner base lease, usage charges, and statutory tax deductions..." />}
 
                 {/* Settlement Document View */}
+                {review && !preview && <p role="status" className="text-sm text-slate-600">Inputs changed. Generate a new settlement preview to review the updated amounts.</p>}
                 {preview && !loading && (
                     <div className="border border-purple-200 rounded-xl bg-white shadow-xs overflow-hidden">
                         {/* Status Strip */}
@@ -218,7 +229,7 @@ export function RentalOwnerBillPreviewModal({
                                                 <td className="px-4 py-3 font-medium text-slate-900">{line.description}</td>
                                                 <td className="px-4 py-3 text-right text-slate-600">{line.quantity}</td>
                                                 <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900">
-                                                    <MoneyDisplay value={line.line_total} />
+                                                    <MoneyDisplay currency={preview.currency_code} value={line.line_total} />
                                                 </td>
                                             </tr>
                                         ))}
@@ -248,7 +259,7 @@ export function RentalOwnerBillPreviewModal({
                                                     <td className="px-4 py-2.5 font-medium text-slate-800">{adj.name}</td>
                                                     <td className="px-4 py-2.5 text-xs text-slate-500 capitalize">{adj.type}</td>
                                                     <td className="px-4 py-2.5 text-right font-mono font-semibold text-rose-600">
-                                                        -<MoneyDisplay value={adj.amount} />
+                                                        -<MoneyDisplay currency={preview.currency_code} value={adj.amount} />
                                                     </td>
                                                 </tr>
                                             ))}
@@ -271,29 +282,29 @@ export function RentalOwnerBillPreviewModal({
                                 <div className="w-full md:w-80 space-y-2 text-sm">
                                     <div className="flex justify-between text-slate-600">
                                         <span>Gross Lease Rent & Usage:</span>
-                                        <span className="font-mono"><MoneyDisplay value={preview.financial_breakdown.gross_payable} /></span>
+                                        <span className="font-mono"><MoneyDisplay currency={preview.currency_code} value={preview.financial_breakdown.gross_payable} /></span>
                                     </div>
                                     {isPositiveDecimal(preview.financial_breakdown.wht_amount) && (
                                         <div className="flex justify-between text-rose-600">
                                             <span>Withholding tax ({preview.wht_rate}%)</span>
-                                            <span className="font-mono">-<MoneyDisplay value={preview.financial_breakdown.wht_amount} /></span>
+                                            <span className="font-mono">-<MoneyDisplay currency={preview.currency_code} value={preview.financial_breakdown.wht_amount} /></span>
                                         </div>
                                     )}
                                     {isPositiveDecimal(preview.financial_breakdown.maintenance_deductions) && (
                                         <div className="flex justify-between text-rose-600">
                                             <span>Fleet Maintenance Recoveries:</span>
-                                            <span className="font-mono">-<MoneyDisplay value={preview.financial_breakdown.maintenance_deductions} /></span>
+                                            <span className="font-mono">-<MoneyDisplay currency={preview.currency_code} value={preview.financial_breakdown.maintenance_deductions} /></span>
                                         </div>
                                     )}
                                     {isPositiveDecimal(preview.financial_breakdown.total_deductions) && (
                                         <div className="flex justify-between font-semibold text-slate-700 pt-1 border-t border-slate-200">
                                             <span>Total deductions</span>
-                                            <span className="font-mono text-rose-600">-<MoneyDisplay value={preview.financial_breakdown.total_deductions} /></span>
+                                            <span className="font-mono text-rose-600">-<MoneyDisplay currency={preview.currency_code} value={preview.financial_breakdown.total_deductions} /></span>
                                         </div>
                                     )}
                                     <div className="flex justify-between font-bold text-base text-purple-600 pt-2 border-t-2 border-purple-500">
                                         <span>Net Settlement Payable:</span>
-                                        <span className="font-mono"><MoneyDisplay value={preview.financial_breakdown.net_payable} /></span>
+                                        <span className="font-mono"><MoneyDisplay currency={preview.currency_code} value={preview.financial_breakdown.net_payable} /></span>
                                     </div>
                                 </div>
                             </div>
@@ -307,11 +318,11 @@ export function RentalOwnerBillPreviewModal({
                         The preview uses the selected agreement, period, and withholding rate.
                     </span>
                     <div className="flex gap-2">
-                        {preview && onProceedToGenerateBill && selectedAgreement && (
+                        {preview && onProceedToGenerateBill && !loading && (
                             <Button
                                 variant="primary"
                                 onClick={() => {
-                                    onProceedToGenerateBill(selectedAgreement.id, startDate, endDate, whtRate);
+                                    onProceedToGenerateBill(preview.agreement.id, preview.period.from, preview.period.until, preview.wht_rate);
                                     onClose();
                                 }}
                             >

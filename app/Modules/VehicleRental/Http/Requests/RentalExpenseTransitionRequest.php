@@ -15,7 +15,9 @@ namespace Modules\VehicleRental\Http\Requests;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 
 final class RentalExpenseTransitionRequest extends TenantScopedRequest
@@ -58,12 +60,13 @@ final class RentalExpenseTransitionRequest extends TenantScopedRequest
         return [
             'expected_version' => ['required', 'integer', 'min:1'],
             'status' => ['required', Rule::enum(RentalExpenseStatus::class)],
-            'allocations' => ['nullable', 'array'],
-            'allocations.*.allocation_type' => ['required_with:allocations', 'string'],
-            'allocations.*.net_amount' => ['required_with:allocations', 'numeric'],
-            'allocations.*.tax_amount' => ['nullable', 'numeric'],
-            'allocations.*.markup_amount' => ['nullable', 'numeric'],
-            'allocations.*.withholding_amount' => ['nullable', 'numeric'],
+            'allocations' => ['nullable', 'array', 'list', 'max:100'],
+            'allocations.*' => ['required', 'array'],
+            'allocations.*.allocation_type' => ['required', Rule::enum(RentalExpenseAllocationType::class)],
+            'allocations.*.net_amount' => ['required', 'regex:'.AgreementFields::DECIMAL_PATTERN],
+            'allocations.*.tax_amount' => ['nullable', 'regex:'.AgreementFields::DECIMAL_PATTERN],
+            'allocations.*.markup_amount' => ['nullable', 'regex:'.AgreementFields::DECIMAL_PATTERN],
+            'allocations.*.withholding_amount' => ['nullable', 'regex:'.AgreementFields::DECIMAL_PATTERN],
             'allocations.*.target_customer_agreement_id' => ['nullable', 'integer'],
             'allocations.*.target_owner_agreement_id' => ['nullable', 'integer'],
             'allocations.*.target_vehicle_use_id' => ['nullable', 'integer'],

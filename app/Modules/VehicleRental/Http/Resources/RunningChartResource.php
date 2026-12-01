@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Resources;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Modules\VehicleRental\Constants\RunningChartFields;
@@ -58,8 +59,10 @@ final class RunningChartResource extends JsonResource
             'status' => $this->status->value,
             'entry_type' => $this->entry_type?->value ?? RunningChartEntryType::Combined->value,
             'entry_type_label' => $this->entry_type?->label() ?? RunningChartEntryType::Combined->label(),
-            'starts_at' => $this->starts_at_input,
-            'ends_at' => $this->ends_at_input,
+            'starts_at' => $this->effectiveTimestamp($this->starts_at, $this->starts_at_input),
+            'ends_at' => $this->effectiveTimestamp($this->ends_at, $this->ends_at_input),
+            'starts_at_input' => $this->starts_at_input,
+            'ends_at_input' => $this->ends_at_input,
             'agreed_baseline_hours' => $baselineHours,
             'customer_baseline_hours' => $customerBaseline ?? OvertimeCalculator::DEFAULT_BASELINE_HOURS,
             'owner_baseline_hours' => $ownerBaseline ?? OvertimeCalculator::DEFAULT_BASELINE_HOURS,
@@ -81,5 +84,14 @@ final class RunningChartResource extends JsonResource
             'finalized_at' => $this->finalized_at?->toIso8601String(),
             'reversed_at' => $this->reversed_at?->toIso8601String(),
         ]);
+    }
+
+    private function effectiveTimestamp(CarbonImmutable $recorded, ?string $input): string
+    {
+        if ($input !== null && $recorded->equalTo(CarbonImmutable::parse($input))) {
+            return $input;
+        }
+
+        return $recorded->toIso8601String();
     }
 }

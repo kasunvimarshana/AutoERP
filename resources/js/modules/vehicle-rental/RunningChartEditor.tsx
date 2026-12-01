@@ -16,6 +16,7 @@ import { Textarea } from '@/shared/components/Textarea';
 import { requestLookup } from '@/shared/api/lookupRequest';
 import { toApiError, ApiError } from '@/shared/api/apiError';
 import { formatBusinessDateTimeWithSeconds, businessDateTimeInputValueWithSeconds } from '@/shared/utils/businessDate';
+import { addDecimal, compareDecimalStrings, isDecimalString, subtractDecimal } from '@/shared/utils/decimal';
 import type { NamedResource } from '@/shared/types/common';
 import type { LookupLoadParams } from '@/shared/types/lookup';
 import { createChart, updateChart } from './runningChartApi';
@@ -32,7 +33,7 @@ import {
     type ChartFacts,
     type RunningChart,
 } from './runningCharts';
-import { localTimestampValue, operationalTimeZoneLabel, OPERATIONAL_TIME_STEP_SECONDS, timestampWithOffset, type VehicleUse } from './vehicleUse';
+import { localTimestampValue, operationalTimeZoneLabel, OPERATIONAL_TIME_STEP_SECONDS, timestampWithOffset, VehicleUseStatus, type VehicleUse } from './vehicleUse';
 
 const employees = (params: LookupLoadParams) => requestLookup<Record<string, unknown>>(DRIVER_EMPLOYEE_API, params)
     .then(result => ({ ...result, data: result.data.map(row => ({ id: Number(row.id), name: String(row.display_name ?? row.name ?? row.employee_number ?? ''), code: String(row.employee_number ?? row.code ?? '') })) }));
@@ -57,6 +58,21 @@ function freshLocalNow(): string {
     return businessDateTimeInputValueWithSeconds();
 }
 
+function operationalInput(value: string, original?: string): string {
+    const withSeconds = value.length === 16 ? value + ':00' : value;
+    return original && localTimestampValue(original) === withSeconds
+        ? original
+        : timestampWithOffset(value);
+}
+
+function tryOperationalInput(value: string, original?: string): string | null {
+    try {
+        return value ? operationalInput(value, original) : null;
+    } catch {
+        return null;
+    }
+}
+
 export function RunningChartEditor({
     use,
     chart,
@@ -78,8 +94,9 @@ export function RunningChartEditor({
     onSaved: () => void;
     onCancel: () => void;
 }) {
-    const custodyStart = use.handed_over_at ? localTimestampValue(use.handed_over_at) : (use.starts_at ? localTimestampValue(use.starts_at) : undefined);
-    const custodyEnd = use.returned_at ? localTimestampValue(use.returned_at) : (use.ends_at ? localTimestampValue(use.ends_at) : undefined);
+    const custodyStartAt = use.handed_over_at ?? (use.status === VehicleUseStatus.Planned ? use.starts_at : undefined);
+    const custodyStart = custodyStartAt ? localTimestampValue(custodyStartAt) : undefined;
+    const custodyEnd = use.returned_at ? localTimestampValue(use.returned_at) : undefined;
 
     const hasCustomer = Boolean(use.customer_agreement);
     const hasOwner = Boolean(use.owner_agreement);
@@ -150,28 +167,12 @@ export function RunningChartEditor({
         || use.owner_agreement?.driver_mode === 'with_driver';
 
     const getAgreedHoursForType = (type: RunningChartEntryType): string => {
-        let agreed: string | null = null;
-        if (type === RunningChartEntryType.Owner) {
-            agreed = (use.owner_agreement?.driver_mode === 'with_driver' ? use.owner_agreement.working_hours : null)
-                ?? use.owner_agreement?.working_hours
-                ?? use.owner_agreement?.terms?.working_hours
-                ?? null;
-        } else if (type === RunningChartEntryType.Customer) {
-            agreed = (use.customer_agreement?.driver_mode === 'with_driver' ? use.customer_agreement.working_hours : null)
-                ?? use.customer_agreement?.working_hours
-                ?? use.customer_agreement?.terms?.working_hours
-                ?? null;
-        } else {
-            agreed = (use.customer_agreement?.driver_mode === 'with_driver' ? use.customer_agreement.working_hours : null)
-                ?? (use.owner_agreement?.driver_mode === 'with_driver' ? use.owner_agreement.working_hours : null)
-                ?? use.customer_agreement?.working_hours
-                ?? use.customer_agreement?.terms?.working_hours
-                ?? use.owner_agreement?.working_hours
-                ?? use.owner_agreement?.terms?.working_hours
-                ?? null;
-        }
-        const parsed = agreed ? parseFloat(agreed) : NaN;
-        return !isNaN(parsed) && parsed > 0 ? String(parsed) : String(DEFAULT_WORKING_HOURS_BASELINE);
+        const validHours = (value?: string | null) => value && Number(value) > 0 ? String(Number(value)) : null;
+        const customer = validHours(use.customer_agreement?.working_hours ?? use.customer_agreement?.terms?.working_hours);
+        const owner = validHours(use.owner_agreement?.working_hours ?? use.owner_agreement?.terms?.working_hours);
+        const agreed = type === RunningChartEntryType.Owner ? owner
+            : type === RunningChartEntryType.Customer ? customer : customer ?? owner;
+        return agreed ?? String(DEFAULT_WORKING_HOURS_BASELINE);
     };
 
     const initialBaseline = chart?.agreed_baseline_hours && parseFloat(String(chart.agreed_baseline_hours)) > 0
@@ -187,26 +188,24 @@ export function RunningChartEditor({
         setIsOtManuallyAdjusted(false);
     }
 
-    const tripDurationMinutes = (() => {
-        if (!start || !end) return 0;
-        try {
-            const s = new Date(start).getTime();
-            const e = new Date(end).getTime();
-            if (isNaN(s) || isNaN(e) || e <= s) return 0;
-            return Math.floor((e - s) / 60000);
-        } catch {
-            return 0;
-        }
-    })();
+    const startIso = tryOperationalInput(start, chart?.starts_at ?? (initialStartTime ? undefined : custodyStartAt));
+    const endIso = tryOperationalInput(end, chart?.ends_at ?? use.returned_at ?? undefined);
+    const startMs = startIso ? Date.parse(startIso) : NaN;
+    const endMs = endIso ? Date.parse(endIso) : NaN;
+    const custodyStartMs = Date.parse(custodyStartAt ?? '');
+    const custodyEndMs = Date.parse(use.returned_at ?? '');
+    const startSnaps = startMs < custodyStartMs && startMs >= custodyStartMs - 60_000;
+    const endSnaps = endMs > custodyEndMs && endMs <= custodyEndMs + 60_000;
+    const effectiveStart = startSnaps ? custodyStartMs : startMs;
+    const effectiveEnd = endSnaps ? custodyEndMs : endMs;
+    const tripDurationMinutes = effectiveEnd > effectiveStart ? Math.floor((effectiveEnd - effectiveStart) / 60_000) : 0;
 
-    const parsedBaseline = parseFloat(baselineHours);
-    const calculatedOtMinutes = (!isNaN(parsedBaseline) && parsedBaseline > 0 && tripDurationMinutes > 0)
-        ? Math.max(0, tripDurationMinutes - Math.round(parsedBaseline * 60))
-        : 0;
+    const parsedBaseline = Number(baselineHours);
+    const calculatedOtMinutes = parsedBaseline > 0 ? Math.max(0, tripDurationMinutes - Math.round(parsedBaseline * 60)) : 0;
 
     const initialCalculatedOt = calculateOtMinutes(
-        chart?.starts_at_input ?? chart?.starts_at ?? '',
-        chart?.ends_at_input ?? chart?.ends_at ?? '',
+        chart?.starts_at ?? '',
+        chart?.ends_at ?? '',
         initialBaseline
     );
 
@@ -276,107 +275,37 @@ export function RunningChartEditor({
 
     const isReferenceRequired = Boolean(chart && !correction);
     const isReferenceValid = isReferenceRequired ? Boolean(reference.trim()) : true;
-    const [mountTime] = useState(() => freshLocalNow());
-    const isFutureTrip = Boolean(end && end > mountTime);
+    const [openedAt] = useState(Date.now);
+    const isFutureTrip = endMs > openedAt;
 
     async function submit(event: FormEvent) {
         event.preventDefault(); setSaving(true); setError(null);
         try {
-            if (start && end && end <= start) {
-                setError(new ApiError(
-                    'Usage end must follow usage start.',
-                    422,
-                    'VALIDATION_FAILED',
-                    'validation_error',
-                    { ends_at: ['Usage end must follow usage start.'] },
-                ));
-                setSaving(false);
+            if (!startIso || !endIso) {
+                const field = !startIso ? 'starts_at' : 'ends_at';
+                const message = 'Choose a valid, unambiguous time in the workspace timezone.';
+                setError(new ApiError(message, 422, 'VALIDATION_FAILED', 'validation_error', { [field]: [message] }));
                 return;
             }
 
-            if (values.start_odometer && values.end_odometer) {
-                const startOdo = parseFloat(values.start_odometer);
-                const endOdo = parseFloat(values.end_odometer);
-                if (!isNaN(startOdo) && !isNaN(endOdo) && endOdo < startOdo) {
-                    setError(new ApiError(
-                        'End odometer cannot be lower than start odometer.',
-                        422,
-                        'VALIDATION_FAILED',
-                        'validation_error',
-                        { end_odometer: ['End odometer cannot be lower than start odometer.'] },
-                    ));
-                    setSaving(false);
-                    return;
-                }
+            let issue: { field: string; message: string; custody?: boolean } | undefined;
+            if (effectiveEnd <= effectiveStart) {
+                issue = { field: 'ends_at', message: 'Usage end must follow usage start.' };
+            } else if (values.start_odometer && values.end_odometer && isDecimalString(values.start_odometer)
+                && isDecimalString(values.end_odometer) && compareDecimalStrings(values.end_odometer, values.start_odometer) < 0) {
+                issue = { field: 'end_odometer', message: 'End odometer cannot be lower than start odometer.' };
+            } else if (startMs < custodyStartMs - 60_000) {
+                issue = { field: 'starts_at', message: `Usage cannot start before ${use.handed_over_at ? 'vehicle handover' : 'planned start'} (${formatBusinessDateTimeWithSeconds(new Date(custodyStartMs))}).`, custody: true };
+            } else if (startMs >= custodyEndMs) {
+                issue = { field: 'starts_at', message: `Usage must start before ${use.returned_at ? 'vehicle return' : 'planned end'} (${formatBusinessDateTimeWithSeconds(new Date(custodyEndMs))}).`, custody: true };
+            } else if (endMs > custodyEndMs + 60_000) {
+                issue = { field: 'ends_at', message: `Usage cannot end after ${use.returned_at ? 'vehicle return' : 'planned end'} (${formatBusinessDateTimeWithSeconds(new Date(custodyEndMs))}).`, custody: true };
             }
 
-            let startIso = '';
-            let endIso = '';
-            try {
-                if (start) startIso = timestampWithOffset(start);
-                if (end) endIso = timestampWithOffset(end);
-            } catch {
-                // fall through to backend
-            }
-
-            if (custodyStart && startIso) {
-                let custodyStartIso = '';
-                try {
-                    custodyStartIso = timestampWithOffset(custodyStart);
-                } catch {
-                    // fall through
-                }
-                if (custodyStartIso && new Date(startIso).getTime() < new Date(custodyStartIso).getTime() - 60_000) {
-                    setError(new ApiError(
-                        'Usage must fall within actual customer custody.',
-                        422,
-                        'VALIDATION_FAILED',
-                        'validation_error',
-                        {
-                            period: ['Usage must fall within actual customer custody.'],
-                            starts_at: [use.handed_over_at ? `Usage cannot start before vehicle handover (${formatBusinessDateTimeWithSeconds(use.handed_over_at)}).` : 'Usage must fall within actual customer custody.'],
-                        },
-                    ));
-                    setSaving(false);
-                    return;
-                }
-            }
-
-            if (custodyEnd && endIso) {
-                let custodyEndIso = '';
-                try {
-                    custodyEndIso = timestampWithOffset(custodyEnd);
-                } catch {
-                    // fall through
-                }
-                if (custodyEndIso && new Date(startIso).getTime() >= new Date(custodyEndIso).getTime()) {
-                    setError(new ApiError(
-                        'Usage must fall within actual customer custody.',
-                        422,
-                        'VALIDATION_FAILED',
-                        'validation_error',
-                        {
-                            period: ['Usage must fall within actual customer custody.'],
-                            starts_at: [use.returned_at ? `Usage cannot start after vehicle return (${formatBusinessDateTimeWithSeconds(use.returned_at)}).` : 'Usage must fall within actual customer custody.'],
-                        },
-                    ));
-                    setSaving(false);
-                    return;
-                }
-                if (custodyEndIso && new Date(endIso).getTime() > new Date(custodyEndIso).getTime() + 60_000) {
-                    setError(new ApiError(
-                        'Usage must fall within actual customer custody.',
-                        422,
-                        'VALIDATION_FAILED',
-                        'validation_error',
-                        {
-                            period: ['Usage must fall within actual customer custody.'],
-                            ends_at: [use.returned_at ? `Usage cannot end after vehicle return (${formatBusinessDateTimeWithSeconds(use.returned_at)}).` : 'Usage must fall within actual customer custody.'],
-                        },
-                    ));
-                    setSaving(false);
-                    return;
-                }
+            if (issue) {
+                const message = issue.custody ? 'Usage must fall within actual customer custody.' : issue.message;
+                setError(new ApiError(message, 422, 'VALIDATION_FAILED', 'validation_error', { [issue.field]: [issue.message] }));
+                return;
             }
 
             const trimmedReference = reference.trim();
@@ -391,8 +320,8 @@ export function RunningChartEditor({
             const facts: ChartFacts = {
                 ...(trimmedReference ? { reference: trimmedReference } : (isReferenceRequired ? { reference: '' } : {})),
                 entry_type: entryType,
-                starts_at: timestampWithOffset(start),
-                ends_at: timestampWithOffset(end),
+                starts_at: startIso,
+                ends_at: endIso,
                 start_odometer: parseDistance(values.start_odometer),
                 end_odometer: parseDistance(values.end_odometer),
                 garage_km: parseDistance(values.garage_km),
@@ -414,10 +343,12 @@ export function RunningChartEditor({
         } catch (failure) { setError(toApiError(failure)); } finally { setSaving(false); }
     }
 
-    const startOdo = parseFloat(values.start_odometer);
-    const endOdo = parseFloat(values.end_odometer);
-    const hasValidOdo = !isNaN(startOdo) && !isNaN(endOdo);
-    const calculatedTripDistance = hasValidOdo && endOdo >= startOdo ? (endOdo - startOdo).toFixed(2) : null;
+    const hasValidOdo = Boolean(values.start_odometer && values.end_odometer
+        && isDecimalString(values.start_odometer) && isDecimalString(values.end_odometer));
+    const exactTripDistance = hasValidOdo ? subtractDecimal(values.end_odometer, values.start_odometer) : null;
+    const calculatedTripDistance = exactTripDistance !== null && compareDecimalStrings(exactTripDistance, '0') >= 0
+        ? exactTripDistance.replace(/(\.\d{2}.*?)0+$/, '$1')
+        : null;
 
     const decimal = (key: string, label: string, hint?: string) => (
         <Input
@@ -667,6 +598,8 @@ export function RunningChartEditor({
                     </div>
                 </div>
 
+                <p className="text-xs text-indigo-900">The baseline starts with the working hours in the applicable agreement. If none are set, it starts at {DEFAULT_WORKING_HOURS_BASELINE} hours. Changing it here affects the suggested minutes. The chart saves the overtime minutes you enter.</p>
+                {(startSnaps || endSnaps) && <p className="text-xs text-indigo-900">The system aligns times entered up to one minute outside the assignment to the recorded boundary. The duration uses those adjusted times.</p>}
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-xs">
                     <div className="rounded-lg bg-white p-2.5 shadow-sm border border-indigo-100">
                         <span className="text-slate-500 block">Trip duration</span>
@@ -774,9 +707,9 @@ export function RunningChartEditor({
                     {decimal('start_odometer', DISTANCE_LABELS.start_odometer, initialOdometer ? 'Prefilled from previous odometer reading (verify physical meter)' : 'Physical vehicle meter at departure')}
                     {decimal('end_odometer', DISTANCE_LABELS.end_odometer, 'Physical vehicle meter at return')}
                 </div>
-                {hasValidOdo && endOdo < startOdo && (
+                {hasValidOdo && calculatedTripDistance === null && (
                     <p className="text-xs text-rose-600 font-medium px-1">
-                        End odometer ({endOdo}) cannot be lower than start odometer ({startOdo}).
+                        End odometer ({values.end_odometer}) cannot be lower than start odometer ({values.start_odometer}).
                     </p>
                 )}
                 {calculatedTripDistance !== null && (
@@ -797,13 +730,13 @@ export function RunningChartEditor({
                     </div>
                 )}
                 {calculatedTripDistance !== null && (() => {
-                    const garage = parseFloat(values.garage_km || '0');
-                    const comm = parseFloat(values.commercial_km || '0');
-                    const tot = parseFloat(calculatedTripDistance);
-                    if (!isNaN(garage) && !isNaN(comm) && (garage + comm) > tot + 0.0001) {
+                    const garage = values.garage_km || '0';
+                    const comm = values.commercial_km || '0';
+                    if (isDecimalString(garage) && isDecimalString(comm)
+                        && compareDecimalStrings(addDecimal(garage, comm), calculatedTripDistance) > 0) {
                         return (
                             <p className="text-xs text-rose-600 font-medium px-1">
-                                Combined garage ({garage} km) and commercial ({comm} km) distance exceeds total physical distance ({tot} km).
+                                Combined garage ({garage} km) and commercial ({comm} km) distance exceeds total physical distance ({calculatedTripDistance} km).
                             </p>
                         );
                     }

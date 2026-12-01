@@ -12,9 +12,12 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Requests;
 
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\RentalExpenseStatus;
+use Modules\VehicleRental\Enums\RentalExpenseType;
 
 final class RentalExpenseQueryRequest extends TenantScopedRequest
 {
@@ -23,7 +26,7 @@ final class RentalExpenseQueryRequest extends TenantScopedRequest
         parent::prepareForValidation();
 
         $merges = [];
-        foreach (['expense_type', 'status', 'vehicle_id', 'customer_agreement_id', 'search', 'per_page', 'page'] as $field) {
+        foreach (['expense_type', 'status', 'vehicle_id', 'customer_agreement_id', 'date_from', 'date_to', 'search', 'per_page', 'page'] as $field) {
             if ($this->has($field) && is_string($this->input($field)) && trim($this->input($field)) === '') {
                 $merges[$field] = null;
             }
@@ -37,10 +40,12 @@ final class RentalExpenseQueryRequest extends TenantScopedRequest
     public function rules(): array
     {
         return [
-            'expense_type' => ['nullable', 'string', 'max:50'],
-            'status' => ['nullable', 'string', 'max:50'],
+            'expense_type' => ['nullable', Rule::enum(RentalExpenseType::class)],
+            'status' => ['nullable', Rule::enum(RentalExpenseStatus::class)],
             'vehicle_id' => ['nullable', 'integer', 'min:1'],
             'customer_agreement_id' => ['nullable', 'integer', 'min:1'],
+            'date_from' => ['nullable', 'date_format:Y-m-d'],
+            'date_to' => ['nullable', 'date_format:Y-m-d', Rule::when($this->filled('date_from'), 'after_or_equal:date_from')],
             'search' => ['nullable', 'string', 'max:100'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
             'page' => ['nullable', 'integer', 'min:1'],

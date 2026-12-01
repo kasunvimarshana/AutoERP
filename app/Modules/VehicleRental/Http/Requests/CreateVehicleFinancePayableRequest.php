@@ -22,7 +22,7 @@ final class CreateVehicleFinancePayableRequest extends TenantScopedRequest
     {
         return [
             'expected_version' => ['required', 'integer', 'min:1'],
-            'invoice_date' => ['required', 'date'],
+            'invoice_date' => ['required', 'date_format:Y-m-d'],
         ];
     }
 

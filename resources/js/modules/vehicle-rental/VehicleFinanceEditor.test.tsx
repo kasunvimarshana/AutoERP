@@ -11,7 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { requestLookup } from '@/shared/api/lookupRequest';
 import { lookupApi } from '@/shared/api/lookupApi';
 import { VehicleFinanceEditor } from './VehicleFinanceEditor';
-import { createFinanceAgreement, FinanceStatus, type VehicleFinanceAgreement } from './vehicleFinanceApi';
+import { createFinanceAgreement, FinanceStatus, previewFinanceSchedule, type VehicleFinanceAgreement } from './vehicleFinanceApi';
 
 vi.mock('@/shared/api/lookupRequest', () => ({ requestLookup: vi.fn() }));
 vi.mock('@/shared/api/lookupApi', () => ({
@@ -24,6 +24,7 @@ vi.mock('./vehicleFinanceApi', async (importOriginal) => {
     return {
         ...actual,
         createFinanceAgreement: vi.fn(),
+        previewFinanceSchedule: vi.fn(),
     };
 });
 
@@ -73,12 +74,28 @@ describe('VehicleFinanceEditor', () => {
 
         fireEvent.change(screen.getByLabelText('Installment Frequency'), { target: { value: 'weekly' } });
         expect(screen.getByLabelText('Maturity Date')).toHaveValue('2026-02-07T00:00');
+
+        fireEvent.change(screen.getByLabelText('Maturity Date'), { target: { value: '2026-03-15T00:00' } });
+        fireEvent.change(screen.getByLabelText('Installment Count'), { target: { value: '2' } });
+        expect(screen.getByLabelText('Maturity Date')).toHaveValue('2026-03-15T00:00');
+        fireEvent.click(screen.getByRole('button', { name: 'Use suggested maturity' }));
+        expect(screen.getByLabelText('Maturity Date')).toHaveValue('2026-02-14T00:00');
     });
 
     it('creates a vehicle finance agreement with controlled lookups', async () => {
         const onSaved = vi.fn();
         const onCancel = vi.fn();
         vi.mocked(createFinanceAgreement).mockResolvedValue(mockAgreement);
+        const total = { principal_due: '1000000.000000', interest_due: '120000.000000', fee_due: '0.000000', tax_due: '0.000000', total_due: '1120000.000000' };
+        vi.mocked(previewFinanceSchedule).mockResolvedValue({
+            source: 'automatic',
+            period_days: 365,
+            currency_precision: 2,
+            currency_code: 'LKR',
+            financed_principal: total.principal_due,
+            installments: [{ installment_number: 1, due_date: '2027-01-01', ...total }],
+            totals: total,
+        });
 
         render(<VehicleFinanceEditor onSaved={onSaved} onCancel={onCancel} />);
 
@@ -98,6 +115,13 @@ describe('VehicleFinanceEditor', () => {
         fireEvent.change(screen.getByLabelText(/Principal Financed Amount/i), { target: { value: '1000000.00' } });
         fireEvent.change(screen.getByLabelText(/Annual Flat Interest Rate/i), { target: { value: '12.00' } });
 
+        fireEvent.click(screen.getByRole('button', { name: 'Preview Schedule' }));
+        expect(await screen.findByRole('region', { name: 'Schedule preview' })).toBeInTheDocument();
+        expect(createFinanceAgreement).not.toHaveBeenCalled();
+        fireEvent.change(screen.getByLabelText(/Annual Flat Interest Rate/i), { target: { value: '13.00' } });
+        expect(screen.queryByRole('region', { name: 'Schedule preview' })).not.toBeInTheDocument();
+        expect(screen.getByText(/Terms changed/)).toBeInTheDocument();
+
         // Submit form
         const submitBtn = screen.getByRole('button', { name: 'Generate Schedule & Create Agreement' });
         expect(submitBtn).toBeEnabled();
@@ -109,6 +133,7 @@ describe('VehicleFinanceEditor', () => {
                 vehicle_id: 30,
                 currency_id: 1,
                 principal_amount: '1000000.00',
+                annual_interest_rate: '13.00',
             }));
             expect(onSaved).toHaveBeenCalled();
         });

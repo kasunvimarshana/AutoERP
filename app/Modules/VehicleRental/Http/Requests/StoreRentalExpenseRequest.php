@@ -19,7 +19,7 @@ use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\RentalExpenseType;
 
-final class StoreRentalExpenseRequest extends TenantScopedRequest
+class StoreRentalExpenseRequest extends TenantScopedRequest
 {
     protected function prepareForValidation(): void
     {

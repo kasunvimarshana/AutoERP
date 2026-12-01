@@ -242,7 +242,7 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
         });
 
         // 1. Try to unlink while invoice is active - should fail with 409
-        $this->postJson(self::ROOT.'/expenses/allocations/'.$allocId.'/unlink-invoice')
+        $this->postJson(self::ROOT.'/expenses/allocations/'.$allocId.'/unlink-invoice', ['expected_allocation_version' => 2])
             ->assertStatus(409);
 
         // 2. Cancel invoice in invoice module
@@ -259,7 +259,9 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
         });
 
         // 3. Now unlink succeeds
-        $unlinkResp = $this->postJson(self::ROOT.'/expenses/allocations/'.$allocId.'/unlink-invoice')
+        $this->postJson(self::ROOT.'/expenses/allocations/'.$allocId.'/unlink-invoice', ['expected_allocation_version' => 2])
+            ->assertConflict();
+        $unlinkResp = $this->postJson(self::ROOT.'/expenses/allocations/'.$allocId.'/unlink-invoice', ['expected_allocation_version' => 3])
             ->assertOk();
 
         $this->assertNull($unlinkResp->json('invoice_id'));

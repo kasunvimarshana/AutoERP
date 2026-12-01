@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
@@ -74,72 +75,103 @@ final class RentalExpenseService
     public function create(array $data, int $tenantId, ?int $organizationUnitId, ?int $userId): RentalExpense
     {
         return DB::transaction(function () use ($data, $tenantId, $organizationUnitId, $userId): RentalExpense {
-            $vehicle = Vehicle::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['vehicle_id']);
-            $organizationUnitId ??= $vehicle->organization_unit_id;
-            $this->validateReferences($data, $tenantId, $organizationUnitId);
-
-            $net = $this->math->normalize((string) $data['net_amount']);
-            $taxInput = isset($data['tax_amount']) && trim((string) $data['tax_amount']) !== '' ? (string) $data['tax_amount'] : '0.000000';
-            $tax = $this->math->normalize($taxInput);
-            $gross = $this->math->add($net, $tax);
-
-            if (! preg_match(AgreementFields::DECIMAL_PATTERN, $gross)) {
-                throw ValidationException::withMessages(['tax_amount' => ['Net amount plus tax exceeds the supported expense total.']]);
-            }
-
-            $type = $data['expense_type'] instanceof RentalExpenseType
-                ? $data['expense_type']
-                : RentalExpenseType::from((string) $data['expense_type']);
-            $currency = CurrencyModel::query()->findOrFail((int) $data['currency_id']);
-
-            $fingerprint = hash('sha256', implode('|', [
-                $tenantId,
-                $organizationUnitId ?? '',
-                $data['vehicle_id'],
-                $type->value,
-                $data['expense_date'],
-                $data['reference_number'] ?? '',
-                $gross,
-            ]));
-
-            if (RentalExpense::query()->forTenant($tenantId)->where('fingerprint', $fingerprint)->exists()) {
-                throw new InvalidArgumentException('A matching rental expense already exists for this vehicle, date and reference.');
-            }
-
-            $expenseNumber = (isset($data['expense_number']) && trim((string) $data['expense_number']) !== '')
-                ? trim((string) $data['expense_number'])
-                : 'REX-'.strtoupper(bin2hex(random_bytes(4)));
-
-            $expense = RentalExpense::query()->create([
+            $expense = RentalExpense::query()->create($this->draftAttributes($data, $tenantId, $organizationUnitId) + [
                 'tenant_id' => $tenantId,
-                'organization_unit_id' => $organizationUnitId ?? $vehicle->organization_unit_id,
                 'row_version' => 1,
-                'expense_number' => $expenseNumber,
-                'customer_agreement_id' => ! empty($data['customer_agreement_id']) ? (int) $data['customer_agreement_id'] : null,
-                'vehicle_use_id' => ! empty($data['vehicle_use_id']) ? (int) $data['vehicle_use_id'] : null,
-                'running_chart_id' => ! empty($data['running_chart_id']) ? (int) $data['running_chart_id'] : null,
-                'vehicle_id' => $vehicle->id,
-                'vehicle_label_snapshot' => $vehicle->registration_number ?? $vehicle->vehicle_number,
-                'supplier_id' => ! empty($data['supplier_id']) ? (int) $data['supplier_id'] : null,
-                'employee_id' => ! empty($data['employee_id']) ? (int) $data['employee_id'] : null,
-                'expense_type' => $type,
-                'expense_date' => $data['expense_date'],
-                'currency_id' => $currency->id,
-                'currency_code_snapshot' => $currency->code,
-                'net_amount' => $net,
-                'tax_group_id' => ! empty($data['tax_group_id']) ? (int) $data['tax_group_id'] : null,
-                'tax_amount' => $tax,
-                'gross_amount' => $gross,
-                'reference_number' => (isset($data['reference_number']) && trim((string) $data['reference_number']) !== '') ? trim((string) $data['reference_number']) : null,
-                'description' => (isset($data['description']) && trim((string) $data['description']) !== '') ? trim((string) $data['description']) : null,
                 'status' => RentalExpenseStatus::Draft,
-                'fingerprint' => $fingerprint,
                 'created_by' => $userId,
                 'updated_by' => $userId,
             ]);
 
             return $expense->load($this->relations());
         });
+    }
+
+    public function update(RentalExpense $expense, array $data, int $expectedVersion, int $userId): RentalExpense
+    {
+        return DB::transaction(function () use ($expense, $data, $expectedVersion, $userId): RentalExpense {
+            $expense = RentalExpense::query()->forContext($expense->tenant_id, $expense->organization_unit_id)
+                ->lockForUpdate()->findOrFail($expense->getKey());
+            $this->assertVersion($expense, $expectedVersion);
+
+            if ($expense->status !== RentalExpenseStatus::Draft) {
+                throw new ConflictHttpException('Only draft expenses can be edited. Reopen a rejected expense before editing.');
+            }
+
+            $input = $data + $expense->only([
+                'customer_agreement_id', 'vehicle_use_id', 'running_chart_id', 'supplier_id', 'employee_id',
+                'expense_type', 'currency_id', 'tax_group_id', 'tax_amount', 'reference_number', 'description',
+                'expense_number', 'vehicle_id', 'net_amount',
+            ]) + ['expense_date' => $expense->expense_date->toDateString()];
+            $expense->fill($this->draftAttributes($input, $expense->tenant_id, $expense->organization_unit_id, $expense));
+            $expense->row_version = $expectedVersion + 1;
+            $expense->updated_by = $userId;
+            $expense->save();
+
+            return $expense->load($this->relations());
+        });
+    }
+
+    private function draftAttributes(array $data, int $tenantId, ?int $organizationUnitId, ?RentalExpense $existing = null): array
+    {
+        $vehicle = $existing !== null && $existing->vehicle_id === (int) $data['vehicle_id']
+            ? $existing->vehicle
+            : Vehicle::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['vehicle_id']);
+        $organizationUnitId ??= $vehicle->organization_unit_id;
+        $this->validateReferences($data, $tenantId, $organizationUnitId, $existing);
+
+        $net = $this->math->normalize((string) $data['net_amount']);
+        $tax = $this->math->normalize((string) (($data['tax_amount'] ?? null) ?: '0'));
+        $gross = $this->math->add($net, $tax);
+        if (! preg_match(AgreementFields::DECIMAL_PATTERN, $gross)) {
+            throw ValidationException::withMessages(['tax_amount' => ['Net amount plus tax exceeds the supported expense total.']]);
+        }
+
+        $type = $data['expense_type'] instanceof RentalExpenseType
+            ? $data['expense_type']
+            : RentalExpenseType::from((string) $data['expense_type']);
+        $currency = CurrencyModel::query()->findOrFail((int) $data['currency_id']);
+        $reference = trim((string) ($data['reference_number'] ?? ''));
+        $description = trim((string) ($data['description'] ?? ''));
+        $fingerprint = hash('sha256', implode('|', [
+            $tenantId, $organizationUnitId, $vehicle->id, $type->value, $data['expense_date'], $reference, $gross,
+        ]));
+
+        $otherExpenses = RentalExpense::query()->forTenant($tenantId)
+            ->when($existing !== null, fn (Builder $q) => $q->whereKeyNot($existing->getKey()));
+        if ((clone $otherExpenses)->where('fingerprint', $fingerprint)->exists()) {
+            throw new InvalidArgumentException('A matching rental expense already exists for this vehicle, date and reference.');
+        }
+        $number = trim((string) ($data['expense_number'] ?? ''));
+        $number = $number !== '' ? $number : ($existing?->expense_number ?? 'REX-'.strtoupper(bin2hex(random_bytes(4))));
+        if ((clone $otherExpenses)->where('expense_number', $number)->exists()) {
+            throw ValidationException::withMessages(['expense_number' => ['This expense number is already in use.']]);
+        }
+
+        return [
+            'organization_unit_id' => $organizationUnitId,
+            'expense_number' => $number,
+            'customer_agreement_id' => $data['customer_agreement_id'] ?? null,
+            'vehicle_use_id' => $data['vehicle_use_id'] ?? null,
+            'running_chart_id' => $data['running_chart_id'] ?? null,
+            'vehicle_id' => $vehicle->id,
+            'vehicle_label_snapshot' => $vehicle->id === $existing?->vehicle_id
+                ? $existing->vehicle_label_snapshot
+                : ($vehicle->registration_number ?? $vehicle->vehicle_number),
+            'supplier_id' => $data['supplier_id'] ?? null,
+            'employee_id' => $data['employee_id'] ?? null,
+            'expense_type' => $type,
+            'expense_date' => $data['expense_date'],
+            'currency_id' => $currency->id,
+            'currency_code_snapshot' => $currency->id === $existing?->currency_id ? $existing->currency_code_snapshot : $currency->code,
+            'net_amount' => $net,
+            'tax_group_id' => $data['tax_group_id'] ?? null,
+            'tax_amount' => $tax,
+            'gross_amount' => $gross,
+            'reference_number' => $reference !== '' ? $reference : null,
+            'description' => $description !== '' ? $description : null,
+            'fingerprint' => $fingerprint,
+        ];
     }
 
     public function transition(
@@ -150,7 +182,7 @@ final class RentalExpenseService
         array $allocations = [],
     ): RentalExpense {
         return DB::transaction(function () use ($expense, $to, $expectedVersion, $userId, $allocations): RentalExpense {
-            $expense = RentalExpense::query()->lockForUpdate()->findOrFail($expense->getKey());
+            $expense = RentalExpense::query()->forContext($expense->tenant_id, $expense->organization_unit_id)->lockForUpdate()->findOrFail($expense->getKey());
             $this->assertVersion($expense, $expectedVersion);
 
             $from = $expense->status;
@@ -209,7 +241,8 @@ final class RentalExpenseService
                 ->where('expense_number', 'like', "%{$search}%")
                 ->orWhere('reference_number', 'like', "%{$search}%")
                 ->orWhere('vehicle_label_snapshot', 'like', "%{$search}%")
-                ->orWhereHas('vehicle', fn (Builder $v) => $v->where('vehicle_number', 'like', "%{$search}%")->orWhere('registration_number', 'like', "%{$search}%")));
+                ->orWhereHas('vehicle', fn (Builder $v) => $v->where(fn (Builder $vehicle) => $vehicle
+                    ->where('vehicle_number', 'like', "%{$search}%")->orWhere('registration_number', 'like', "%{$search}%"))));
         }
 
         foreach (['expense_type', 'status', 'vehicle_id', 'customer_agreement_id'] as $key) {
@@ -219,10 +252,10 @@ final class RentalExpenseService
         }
 
         if (! empty($filters['date_from'])) {
-            $query->whereDate('expense_date', '>=', $filters['date_from']);
+            $query->where('expense_date', '>=', $filters['date_from']);
         }
         if (! empty($filters['date_to'])) {
-            $query->whereDate('expense_date', '<=', $filters['date_to']);
+            $query->where('expense_date', '<', CarbonImmutable::parse($filters['date_to'])->addDay()->toDateString());
         }
 
         return $query->latest('expense_date')->latest('id')->paginate($perPage);
@@ -306,6 +339,9 @@ final class RentalExpenseService
             if ((int) $expense->currency_id !== (int) $agreement->currency_id) {
                 throw ValidationException::withMessages(['allocation' => ['The expense and customer agreement must use the same currency to bill this recovery.']]);
             }
+            if (! $this->math->isZero($lockedAlloc->markup_amount) || ! $this->math->isZero($lockedAlloc->withholding_amount)) {
+                throw ValidationException::withMessages(['allocation' => ['This billing flow requires an allocation without markup or withholding. Review the allocation before creating a draft.']]);
+            }
 
             $isDebitNote = ! empty($input['is_debit_note']);
             $invoiceType = $isDebitNote ? InvoiceType::Debit : InvoiceType::Sales;
@@ -387,15 +423,20 @@ final class RentalExpenseService
         });
     }
 
-    public function unlinkCancelledInvoice(RentalExpenseAllocation $allocation, AgreementContext $context): RentalExpenseAllocation
+    public function unlinkCancelledInvoice(RentalExpenseAllocation $allocation, AgreementContext $context, ?int $expectedVersion = null): RentalExpenseAllocation
     {
-        return DB::transaction(function () use ($allocation, $context): RentalExpenseAllocation {
+        $expectedVersion ??= $allocation->row_version;
+
+        return DB::transaction(function () use ($allocation, $context, $expectedVersion): RentalExpenseAllocation {
             $lockedAlloc = RentalExpenseAllocation::query()
                 ->forTenant($context->tenantId)
                 ->where('organization_unit_id', $context->organizationUnitId)
                 ->lockForUpdate()
                 ->findOrFail($allocation->getKey());
 
+            if ($lockedAlloc->row_version !== $expectedVersion) {
+                throw new ConflictHttpException('This expense allocation changed. Reload before unlinking its bill.');
+            }
             if ($lockedAlloc->invoice_id === null) {
                 return $lockedAlloc;
             }
@@ -408,6 +449,7 @@ final class RentalExpenseService
             $lockedAlloc->invoice_id = null;
             $lockedAlloc->status = RentalExpenseAllocationStatus::Confirmed;
             $lockedAlloc->row_version = $lockedAlloc->row_version + 1;
+            $lockedAlloc->updated_by = $context->actorId;
             $lockedAlloc->save();
 
             return $lockedAlloc;
@@ -416,14 +458,17 @@ final class RentalExpenseService
 
     private function createAllocations(RentalExpense $expense, array $allocations, ?int $userId): void
     {
-        if (empty($allocations)) {
-            throw new InvalidArgumentException('Allocating an expense requires at least one allocation split.');
+        if ($allocations === []) {
+            throw ValidationException::withMessages(['allocations' => ['Allocating an expense requires at least one allocation split.']]);
         }
 
         $allocatedTotal = '0.000000';
         $sequence = 1;
 
         foreach ($allocations as $row) {
+            $type = $row['allocation_type'] instanceof RentalExpenseAllocationType
+                ? $row['allocation_type']
+                : RentalExpenseAllocationType::from((string) $row['allocation_type']);
             $customerId = ! empty($row['customer_id']) ? (int) $row['customer_id'] : null;
             $supplierId = ! empty($row['supplier_id']) ? (int) $row['supplier_id'] : null;
 
@@ -452,21 +497,37 @@ final class RentalExpenseService
                 Supplier::query()->forTenant((int) $expense->tenant_id)->findOrFail($supplierId);
             }
             if (! empty($row['employee_id'])) {
-                HrEmployee::query()->forTenant((int) $expense->tenant_id)->findOrFail((int) $row['employee_id']);
+                HrEmployee::query()->forTenant((int) $expense->tenant_id, $expense->organization_unit_id)->findOrFail((int) $row['employee_id']);
+            }
+
+            $hasValidTarget = match ($type) {
+                RentalExpenseAllocationType::CompanyCost => $customerId === null && $supplierId === null && empty($row['employee_id']),
+                RentalExpenseAllocationType::CustomerRecovery => $customerId !== null && $supplierId === null && empty($row['employee_id']),
+                RentalExpenseAllocationType::OwnerDeduction => $supplierId !== null && $customerId === null && empty($row['employee_id']),
+                RentalExpenseAllocationType::EmployeeReimbursement => ! empty($row['employee_id']) && $customerId === null && $supplierId === null,
+            };
+            if (! $hasValidTarget) {
+                throw ValidationException::withMessages(['allocations' => ['Select the applicable party for each allocation type.']]);
             }
 
             $net = (string) $row['net_amount'];
             $tax = (isset($row['tax_amount']) && trim((string) $row['tax_amount']) !== '') ? (string) $row['tax_amount'] : '0.000000';
             $markup = (isset($row['markup_amount']) && trim((string) $row['markup_amount']) !== '') ? (string) $row['markup_amount'] : '0.000000';
             $withholding = (isset($row['withholding_amount']) && trim((string) $row['withholding_amount']) !== '') ? (string) $row['withholding_amount'] : '0.000000';
-            $total = $this->math->sub($this->math->add($this->math->add($net, $tax), $markup), $withholding);
+            $total = $this->math->sub($this->math->sum([$net, $tax, $markup]), $withholding);
+            if (! $this->math->isPositive($total) || ! preg_match(AgreementFields::DECIMAL_PATTERN, $total)) {
+                throw ValidationException::withMessages(['allocations' => ['Each allocation must have a positive total within the supported amount.']]);
+            }
+            if (! empty($row['tax_group_id'])) {
+                TaxGroup::query()->forTenant($expense->tenant_id)->findOrFail((int) $row['tax_group_id']);
+            }
 
             $expense->allocations()->create([
                 'tenant_id' => $expense->tenant_id,
                 'organization_unit_id' => $expense->organization_unit_id,
                 'row_version' => 1,
                 'sequence' => $sequence++,
-                'allocation_type' => $row['allocation_type'] instanceof RentalExpenseAllocationType ? $row['allocation_type'] : RentalExpenseAllocationType::from((string) $row['allocation_type']),
+                'allocation_type' => $type,
                 'target_customer_agreement_id' => ! empty($row['target_customer_agreement_id']) ? (int) $row['target_customer_agreement_id'] : null,
                 'target_owner_agreement_id' => ! empty($row['target_owner_agreement_id']) ? (int) $row['target_owner_agreement_id'] : null,
                 'target_vehicle_use_id' => ! empty($row['target_vehicle_use_id']) ? (int) $row['target_vehicle_use_id'] : null,
@@ -492,10 +553,8 @@ final class RentalExpenseService
         }
     }
 
-    private function validateReferences(array $data, int $tenantId, ?int $organizationUnitId): void
+    private function validateReferences(array $data, int $tenantId, ?int $organizationUnitId, ?RentalExpense $existing): void
     {
-        CurrencyModel::query()->findOrFail((int) $data['currency_id']);
-
         if (! empty($data['customer_agreement_id'])) {
             CustomerAgreement::query()->where('tenant_id', $tenantId)
                 ->where('organization_unit_id', $organizationUnitId)->findOrFail((int) $data['customer_agreement_id']);
@@ -513,11 +572,11 @@ final class RentalExpenseService
                     ->when(! empty($data['customer_agreement_id']), fn (Builder $query) => $query->where('customer_agreement_id', $data['customer_agreement_id'])))
                 ->findOrFail((int) $data['running_chart_id']);
         }
-        if (! empty($data['supplier_id'])) {
-            Supplier::query()->forTenant($tenantId)->findOrFail((int) $data['supplier_id']);
+        if (! empty($data['supplier_id']) && (int) $data['supplier_id'] !== $existing?->supplier_id) {
+            Supplier::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['supplier_id']);
         }
-        if (! empty($data['employee_id'])) {
-            HrEmployee::query()->forTenant($tenantId)->findOrFail((int) $data['employee_id']);
+        if (! empty($data['employee_id']) && (int) $data['employee_id'] !== $existing?->employee_id) {
+            HrEmployee::query()->forTenant($tenantId, $organizationUnitId)->findOrFail((int) $data['employee_id']);
         }
         if (! empty($data['tax_group_id'])) {
             TaxGroup::query()->forTenant($tenantId)->findOrFail((int) $data['tax_group_id']);

@@ -35,11 +35,13 @@ import {
 } from './rentalExpenseApi';
 import { searchCustomerAgreements, searchOwnerAgreements, getAgreement } from './agreementApi';
 import { AgreementKind } from './agreements';
+import { BILLING_PERMISSION } from './baseRentBillingApi';
 import { RentalExpenseEditor } from './RentalExpenseEditor';
 
 export default function RentalExpensesPage() {
     const auth = useAuth();
     const canManage = hasPermission(auth, EXPENSE_PERMISSION.manage);
+    const canBillCustomer = canManage && hasPermission(auth, BILLING_PERMISSION[AgreementKind.Customer]);
 
     const [rows, setRows] = useState<RentalExpense[]>([]);
     const [meta, setMeta] = useState<PaginationMeta>();
@@ -49,6 +51,7 @@ export default function RentalExpensesPage() {
     const [error, setError] = useState<ApiError | null>(null);
 
     const [creating, setCreating] = useState(false);
+    const [editing, setEditing] = useState<RentalExpense | null>(null);
     const [selected, setSelected] = useState<RentalExpense | null>(null);
     const [actionLoading, setActionLoading] = useState(false);
 
@@ -92,6 +95,8 @@ export default function RentalExpensesPage() {
 
     function reload() {
         setCreating(false);
+        setEditing(null);
+        setBillingAllocation(null);
         setSelected(null);
         setAllocating(false);
         setAllocCustomerAgreement(null);
@@ -103,6 +108,7 @@ export default function RentalExpensesPage() {
     async function handleTransition(expense: RentalExpense, next: ExpenseStatus, allocations?: Array<{
         allocation_type: string;
         net_amount: string;
+        tax_amount?: string;
         target_customer_agreement_id?: number | null;
         target_owner_agreement_id?: number | null;
     }>) {
@@ -147,7 +153,7 @@ export default function RentalExpensesPage() {
         setActionLoading(true);
         setError(null);
         try {
-            await unlinkRentalExpenseAllocationInvoice(allocation.id);
+            await unlinkRentalExpenseAllocationInvoice(allocation.id, allocation.row_version ?? 1);
             reload();
         } catch (failure) {
             setError(toApiError(failure));
@@ -163,11 +169,11 @@ export default function RentalExpensesPage() {
                 description="Record operational fleet costs (fuel, highway tolls, traffic fines, maintenance) and allocate them to customers or owner payable deductions."
                 actions={
                     <>
-                        <Button variant="secondary" onClick={reload} disabled={loading || actionLoading || creating}>
+                        <Button variant="secondary" onClick={reload} disabled={loading || actionLoading || creating || Boolean(editing)}>
                             Reload
                         </Button>
                         {canManage && (
-                            <Button onClick={() => { setCreating(true); setSelected(null); }} disabled={loading || actionLoading || creating}>
+                            <Button onClick={() => { setCreating(true); setSelected(null); }} disabled={loading || actionLoading || creating || Boolean(editing)}>
                                 Record Expense
                             </Button>
                         )}
@@ -177,10 +183,12 @@ export default function RentalExpensesPage() {
 
             <ErrorAlert error={error} inline />
 
-            {creating && (
+            {(creating || editing) && (
                 <RentalExpenseEditor
+                    key={editing?.id ?? 'new'}
+                    expense={editing ?? undefined}
                     onSaved={reload}
-                    onCancel={() => setCreating(false)}
+                    onCancel={() => { setCreating(false); setEditing(null); }}
                 />
             )}
 
@@ -220,7 +228,7 @@ export default function RentalExpensesPage() {
 
             {loading ? (
                 <LoadingState label="Loading rental fleet expenses…" />
-            ) : error ? null : (
+            ) : (
                 <div className="mt-5 overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
                     <table className="w-full text-left text-sm">
                         <caption className="sr-only">Rental fleet expenses list</caption>
@@ -248,8 +256,8 @@ export default function RentalExpensesPage() {
                                     <td className="px-4 py-3">
                                         <Button
                                             variant="secondary"
-                                            disabled={actionLoading || creating}
-                                            onClick={() => { setSelected(selected?.id === row.id ? null : row); setAllocating(false); }}
+                                            disabled={actionLoading || creating || Boolean(editing)}
+                                            onClick={() => { setSelected(selected?.id === row.id ? null : row); setAllocating(false); setBillingAllocation(null); }}
                                         >
                                             {selected?.id === row.id ? 'Close' : 'Review'}
                                         </Button>
@@ -264,7 +272,7 @@ export default function RentalExpensesPage() {
 
             <Pagination meta={meta} disabled={loading || actionLoading} onPageChange={value => { setLoading(true); setPage(value); setSelected(null); }} />
 
-            {selected && (
+            {selected && !editing && (
                 <section className="mt-5 space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-sm" aria-label="Expense review">
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                         <div>
@@ -319,7 +327,7 @@ export default function RentalExpensesPage() {
                                                     )}
                                                 </td>
                                                 <td className="px-3 py-2">
-                                                    {canManage && a.allocation_type === 'customer_recovery' && !a.invoice && (
+                                                    {canBillCustomer && a.allocation_type === 'customer_recovery' && a.status === 'confirmed' && a.target_customer_agreement && !a.invoice && (
                                                         <Button
                                                             className="min-h-8 px-2.5 py-1 text-xs"
                                                             variant="primary"
@@ -329,7 +337,7 @@ export default function RentalExpensesPage() {
                                                             Bill Customer
                                                         </Button>
                                                     )}
-                                                    {canManage && a.invoice && ['cancelled', 'void', 'reversed'].includes(a.invoice.status.toLowerCase()) && (
+                                                    {canBillCustomer && a.invoice && ['cancelled', 'void', 'reversed'].includes(a.invoice.status.toLowerCase()) && (
                                                         <Button
                                                             className="min-h-8 px-2.5 py-1 text-xs"
                                                             variant="secondary"
@@ -359,7 +367,7 @@ export default function RentalExpensesPage() {
                                 </Button>
                             </div>
                             <p className="text-xs text-slate-600">
-                                Create an outbound billing document against agreement {billingAllocation.target_customer_agreement?.reference} for this fleet recovery.
+                                Create a draft for agreement {billingAllocation.target_customer_agreement?.reference}. Billing uses the allocated net amount and calculates customer tax using the invoice rules. The draft shows the final amounts before posting.
                             </p>
                             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                                 <Input
@@ -392,7 +400,7 @@ export default function RentalExpensesPage() {
                                     className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                                 />
                                 <label htmlFor="isDebitNote" className="text-xs font-medium text-slate-700">
-                                    Issue as Debit Note adjustment (unchecked issues standard Sales Invoice)
+                                    Create a debit note draft instead of a sales invoice draft
                                 </label>
                             </div>
                             <div className="flex justify-end gap-2 pt-2">
@@ -400,7 +408,7 @@ export default function RentalExpensesPage() {
                                     Cancel
                                 </Button>
                                 <Button type="submit" variant="primary" loading={billingLoading}>
-                                    Generate & Issue Invoice
+                                    Create Billing Draft
                                 </Button>
                             </div>
                         </form>
@@ -410,6 +418,7 @@ export default function RentalExpensesPage() {
                         <div className="flex flex-wrap gap-2 border-t border-slate-200 pt-4">
                             {selected.status === ExpenseStatus.Draft && (
                                 <>
+                                    <Button variant="secondary" onClick={() => setEditing(selected)} disabled={actionLoading}>Edit Draft</Button>
                                     <Button onClick={() => handleTransition(selected, ExpenseStatus.Submitted)} loading={actionLoading}>Submit for Approval</Button>
                                     <Button variant="danger" onClick={() => handleTransition(selected, ExpenseStatus.Reversed)} loading={actionLoading}>Cancel / Reverse</Button>
                                 </>
@@ -433,7 +442,7 @@ export default function RentalExpensesPage() {
                                     <Button
                                         variant="secondary"
                                         onClick={() => handleTransition(selected, ExpenseStatus.Allocated, [
-                                            { allocation_type: 'company_cost', net_amount: selected.gross_amount },
+                                            { allocation_type: 'company_cost', net_amount: selected.net_amount, tax_amount: selected.tax_amount },
                                         ])}
                                         loading={actionLoading}
                                     >
@@ -441,6 +450,9 @@ export default function RentalExpensesPage() {
                                     </Button>
                                     <Button variant="danger" onClick={() => handleTransition(selected, ExpenseStatus.Reversed)} loading={actionLoading}>Reverse</Button>
                                 </>
+                            )}
+                            {selected.status === ExpenseStatus.Allocated && (
+                                <Button variant="danger" onClick={() => handleTransition(selected, ExpenseStatus.Reversed)} loading={actionLoading}>Reverse Expense</Button>
                             )}
                             {selected.status === ExpenseStatus.Rejected && (
                                 <Button variant="secondary" onClick={() => handleTransition(selected, ExpenseStatus.Draft)} loading={actionLoading}>Re-open as Draft</Button>
@@ -451,7 +463,7 @@ export default function RentalExpensesPage() {
                     {allocating && selected.status === ExpenseStatus.Approved && (
                         <div className="mt-4 rounded-lg border border-blue-200 bg-blue-50/50 p-4 space-y-3">
                             <h3 className="text-sm font-semibold text-slate-900">Allocate Expense: <MoneyDisplay value={selected.gross_amount} currency={selected.currency.code} /></h3>
-                            <p className="text-xs text-slate-600">Select how to recover or deduct this fleet expense according to commercial agreements.</p>
+                            <p className="text-xs text-slate-600">The split carries the original net amount and tax separately. Customer recovery billing applies the tax rules for the selected agreement.</p>
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                                 <Select
                                     label="Allocation Treatment"
@@ -496,10 +508,10 @@ export default function RentalExpensesPage() {
                                     }
                                     onClick={() => {
                                         const allocs = allocType === 'customer_recovery'
-                                            ? [{ allocation_type: 'customer_recovery', net_amount: selected.gross_amount, target_customer_agreement_id: allocCustomerAgreement!.id }]
+                                            ? [{ allocation_type: 'customer_recovery', net_amount: selected.net_amount, tax_amount: selected.tax_amount, target_customer_agreement_id: allocCustomerAgreement!.id }]
                                             : allocType === 'owner_deduction'
-                                                ? [{ allocation_type: 'owner_deduction', net_amount: selected.gross_amount, target_owner_agreement_id: allocOwnerAgreement!.id }]
-                                                : [{ allocation_type: 'company_cost', net_amount: selected.gross_amount }];
+                                                ? [{ allocation_type: 'owner_deduction', net_amount: selected.net_amount, tax_amount: selected.tax_amount, target_owner_agreement_id: allocOwnerAgreement!.id }]
+                                                : [{ allocation_type: 'company_cost', net_amount: selected.net_amount, tax_amount: selected.tax_amount }];
                                         handleTransition(selected, ExpenseStatus.Allocated, allocs);
                                     }}
                                 >
