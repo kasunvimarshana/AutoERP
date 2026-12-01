@@ -15,6 +15,9 @@ namespace Modules\VehicleRental\Tests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Validation\ValidationException;
 use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Invoice\Services\InvoiceStatusService;
+use Modules\Tax\Services\TaxMasterDataService;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
@@ -38,8 +41,11 @@ use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RunningChartService;
+use Modules\VehicleRental\Services\UsageChargeBilling;
 use Modules\VehicleRental\Services\VehicleUseService;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+use Tests\Support\FinancePostingFixture;
 use Tests\TestCase;
 
 final class OwnerSettlementBillingTest extends TestCase
@@ -631,19 +637,100 @@ final class OwnerSettlementBillingTest extends TestCase
         });
     }
 
-    public function test_owner_settlement_billing_itemizes_running_charts_when_unbilled_cycles_absent(): void
+    public static function ownerTaxScenarios(): array
+    {
+        return ['recoverable VAT' => [true], 'nonrecoverable VAT' => [false]];
+    }
+
+    #[DataProvider('ownerTaxScenarios')]
+    public function test_owner_tax_preview_saved_bill_and_posting_plan_reconcile(bool $recoverable): void
+    {
+        [$context, , $ownerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerData, $recoverable): void {
+            $taxes = app(TaxMasterDataService::class);
+            $components = [];
+            foreach ([['RENTAL-VAT', 'VAT', false], ['RENTAL-WHT', 'WHT', true]] as $index => [$code, $type, $withholding]) {
+                $tax = $taxes->saveTax([
+                    'tenant_id' => $context->tenantId,
+                    'organization_unit_id' => $context->organizationUnitId,
+                    'code' => $code,
+                    'name' => $code,
+                    'tax_type' => $type,
+                    'calculation_method' => 'exclusive',
+                    'is_withholding' => $withholding,
+                    'recoverable' => $recoverable && ! $withholding,
+                    'payable' => $withholding,
+                    'receivable' => false,
+                    'active' => true,
+                ]);
+                $taxes->saveRate($tax, ['rate' => $withholding ? '5' : '10', 'effective_from' => '2026-09-01', 'effective_to' => null, 'active' => true]);
+                $components[] = ['tax_id' => $tax->id, 'sequence' => $index + 1, 'active' => true];
+            }
+            $taxes->saveGroup([
+                'tenant_id' => $context->tenantId,
+                'organization_unit_id' => $context->organizationUnitId,
+                'code' => 'OWNER-SETTLEMENT-TAX',
+                'name' => 'Owner settlement tax',
+                'is_default' => true,
+                'active' => true,
+            ], $components);
+
+            $agreements = app(AgreementService::class);
+            $owner = $agreements->create(AgreementKind::Owner, $context, array_replace($ownerData, [
+                'starts_on' => '2026-09-01',
+                'agreed_on' => '2026-09-01',
+                'ends_on' => '2026-10-31',
+                'terms' => ['base_rate' => '10000', 'driver_rate' => '3000'],
+            ]));
+            $owner = $agreements->change(AgreementKind::Owner, $context, $owner->id, $owner->row_version, AgreementAction::Activate);
+            $service = app(OwnerSettlementBillingService::class);
+            $input = ['start_date' => '2026-09-01', 'end_date' => '2026-10-31', 'invoice_date' => '2026-10-31'];
+            $preview = $service->previewOwnerSettlementBill($context, $owner->id, $input);
+            $this->assertSame('6000.000000', $preview['financial_breakdown']['driver_amount']);
+            $this->assertSame('2600.000000', $preview['financial_breakdown']['tax_amount']);
+            $this->assertSame('1300.000000', $preview['financial_breakdown']['wht_amount']);
+            $this->assertSame('27300.000000', $preview['financial_breakdown']['net_payable']);
+            $this->assertTrue($preview['uses_configured_withholding']);
+
+            $bill = $service->generateOwnerSettlementBill($context, $owner->id, $input + ['preview_token' => $preview['preview_token']]);
+            $this->assertSame('27300.000000', $bill->grand_total);
+            $plan = collect($bill->postingPlan->lines)->keyBy('role');
+            $this->assertSame($recoverable ? '26000.000000' : '28600.000000', $plan['rental_expense']['debit']);
+            $this->assertSame($recoverable ? '2600.000000' : null, $plan['tax_receivable']['debit'] ?? null);
+            $this->assertSame('1300.000000', $plan['withholding_payable']['credit']);
+            $this->assertSame('27300.000000', $plan['payable']['credit']);
+
+            FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+            $statuses = app(InvoiceStatusService::class);
+            $approved = $statuses->transition($bill, InvoiceStatus::Approved, $context->actorId);
+            $posted = $statuses->transition($approved, InvoiceStatus::Posted, $context->actorId);
+            $this->assertSame(InvoiceStatus::Posted, $posted->status);
+            $this->assertNotEmpty($posted->postingPlan()->sole()->finance_posting_reference);
+            $this->assertSame('27300.000000', $posted->balance_due);
+        });
+    }
+
+    public static function ownerUsageScenarios(): array
+    {
+        return ['all raw chart components' => [false], 'mileage fully covered and assessed separately' => [true]];
+    }
+
+    #[DataProvider('ownerUsageScenarios')]
+    public function test_owner_settlement_billing_itemizes_remaining_running_chart_components(bool $assessMileage): void
     {
         [$context, $customerData, $ownerData] = $this->fixture();
         $this->grant($context, array_keys(RentalAuthorization::descriptions()));
 
-        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): void {
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData, $assessMileage): void {
             $ownerData['starts_on'] = '2026-09-01';
             $ownerData['ends_on'] = '2026-09-30';
             $ownerData['agreed_on'] = '2026-09-01';
             $ownerData['terms'] = [
                 'base_rate' => '50000.000000',
                 'driver_rate' => '5000.000000',
-                'included_km' => '100.000000',
+                'included_km' => $assessMileage ? '150.000000' : '100.000000',
                 'excess_km_rate' => '50.000000',
                 'normal_ot_rate' => '300.000000',
                 'night_out_rate' => '1500.000000',
@@ -687,6 +774,21 @@ final class OwnerSettlementBillingTest extends TestCase
             ]);
             $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize, ['reason' => 'Trip complete']);
 
+            if ($assessMileage) {
+                $usage = app(UsageChargeBilling::class);
+                $quote = $usage->previewMileage(AgreementKind::Owner, $context, $chart->id);
+                $assessment = $usage->assessMileage(AgreementKind::Owner, $context, $chart->id, [
+                    'expected_chart_version' => $chart->row_version,
+                    'expected_version' => $ownerAg->fresh()->row_version,
+                    'policy' => $quote['policy'],
+                    'expected_pool_head' => $quote['pool_head'],
+                    'expected_timezone' => $quote['timezone'],
+                    'invoice_date' => '2026-09-30',
+                    'exchange_rate' => '1.000000',
+                ]);
+                $this->assertNull($assessment['invoice']);
+            }
+
             $settlementService = app(OwnerSettlementBillingService::class);
             $bill = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, [
                 'start_date' => '2026-09-01',
@@ -696,18 +798,15 @@ final class OwnerSettlementBillingTest extends TestCase
             ]);
 
             $this->assertNotNull($bill);
-            // Gross = 50,000 (base) + 5,000 (driver) + 2,500 (excess km) + 600 (OT) + 1,500 (night out) = 59,600
-            // WHT (10%) = 5,960
-            // Net Payable = 59,600 - 5,960 = 53,640
-            $this->assertEqualsWithDelta(59600.0, (float) $bill->subtotal, 0.01);
-            $this->assertEqualsWithDelta(5960.0, (float) $bill->discount_total, 0.01);
-            $this->assertEqualsWithDelta(53640.0, (float) $bill->grand_total, 0.01);
+            $this->assertSame($assessMileage ? '57100.000000' : '59600.000000', $bill->subtotal);
+            $this->assertSame($assessMileage ? '5710.000000' : '5960.000000', $bill->discount_total);
+            $this->assertSame($assessMileage ? '51390.000000' : '53640.000000', $bill->grand_total);
 
             // Assert itemized lines: Base Rent, Driver Allowance, Excess KM, Normal OT, Night Out
             $lineDescriptions = $bill->lines->pluck('description')->all();
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Gross Vehicle Lease Rent')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Lessor Driver Services & Allowance')));
-            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Excess Mileage Charge')));
+            $this->assertSame(! $assessMileage, collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Excess Mileage Charge')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Overtime - Normal')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Night-Out Allowance')));
         });

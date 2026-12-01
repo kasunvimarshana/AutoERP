@@ -21,6 +21,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Finance\Enums\FinanceAccountRoleCode;
 use Modules\Finance\Enums\FinancePostingProfileCode;
+use Modules\Invoice\Constants\InvoiceTaxMetadata;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceAdjustmentData;
 use Modules\Invoice\DTOs\InvoiceLineData;
@@ -37,6 +38,8 @@ use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceCreationService;
+use Modules\Invoice\Services\TaxedSourceInvoiceFactory;
+use Modules\Tax\DTOs\TaxAmountData;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
@@ -44,14 +47,16 @@ use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\BaseRentPolicy;
+use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleItemType;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
-use Modules\VehicleRental\Enums\RentalBasis;
+use Modules\VehicleRental\Enums\MileagePolicy;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
+use Modules\VehicleRental\Enums\UsageChargeComponent;
 use Modules\VehicleRental\Enums\UsageChargeSource;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
@@ -75,8 +80,10 @@ final class OwnerSettlementBillingService
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
         private readonly InvoiceCreationService $invoiceService,
+        private readonly TaxedSourceInvoiceFactory $invoiceFactory,
         private readonly RentalCalendar $calendar,
         private readonly BaseRentPreview $baseRentPreview,
+        private readonly RentalDriverPricing $driverPricing,
     ) {}
 
     public function generateOwnerSettlementBill(
@@ -161,9 +168,10 @@ final class OwnerSettlementBillingService
                 }
             }
 
+            $invoiceDate = (string) ($input['invoice_date'] ?? $this->calendar->today($context)->toDateString());
             $whtRate = $this->math->normalize((string) ($input['wht_rate'] ?? '0'));
 
-            $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $context, lockExpenseAllocations: true, lineOverrides: $input['line_overrides'] ?? [], lineChoices: $input['line_choices'] ?? []);
+            $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $invoiceDate, $context, lockExpenseAllocations: true, lineOverrides: $input['line_overrides'] ?? [], lineChoices: $input['line_choices'] ?? []);
 
             if (isset($input['preview_token']) && ! hash_equals($this->previewToken($agreement, $start, $end, $facts), $input['preview_token'])) {
                 throw new ConflictHttpException('The settlement calculation changed. Refresh the preview before creating a bill.');
@@ -178,7 +186,6 @@ final class OwnerSettlementBillingService
                 throw ValidationException::withMessages(['settlement' => ['No payable rental charges found for the specified settlement period.']]);
             }
 
-            $invoiceDate = (string) ($input['invoice_date'] ?? $this->calendar->today($context)->toDateString());
             $dueDate = ! empty($input['due_date']) ? (string) $input['due_date'] : null;
             if ($dueDate !== null && $dueDate < $invoiceDate) {
                 throw ValidationException::withMessages(['due_date' => ['Due date must be on or after invoice date.']]);
@@ -205,10 +212,18 @@ final class OwnerSettlementBillingService
             $postingLines = [
                 new InvoicePostingLineData(
                     role: FinanceAccountRoleCode::RentalExpense,
-                    debit: $grossPayable,
+                    debit: $this->math->sub($grossPayable, $facts['recoverable_tax']),
                     description: 'Gross vehicle lease rent: '.$agreement->reference,
                 ),
             ];
+
+            if ($this->math->isPositive($facts['recoverable_tax'])) {
+                $postingLines[] = new InvoicePostingLineData(
+                    role: FinanceAccountRoleCode::TaxReceivable,
+                    debit: $facts['recoverable_tax'],
+                    description: 'Input tax receivable',
+                );
+            }
 
             if ($hasWht) {
                 $postingLines[] = new InvoicePostingLineData(
@@ -256,7 +271,7 @@ final class OwnerSettlementBillingService
                 ['label' => 'Gross Lease Payable', 'value' => (string) $grossPayable],
             ];
             if ($hasWht) {
-                $referenceFields[] = ['label' => 'Statutory WHT ('.rtrim(rtrim($whtRate, '0'), '.').'%)', 'value' => '-'.(string) $whtAmount];
+                $referenceFields[] = ['label' => 'Withholding deducted', 'value' => '-'.(string) $whtAmount];
             }
             if ($hasMaintenance) {
                 $referenceFields[] = ['label' => 'Maintenance Chargeback', 'value' => '-'.(string) $applicableMaintenance];
@@ -289,6 +304,7 @@ final class OwnerSettlementBillingService
                 supplyPeriodEnd: $end->toDateString(),
                 lines: $lines,
                 adjustments: $facts['adjustments'],
+                taxCalculation: $facts['tax_calculation'],
                 sources: [
                     new InvoiceSourceData(
                         tenantId: $context->tenantId,
@@ -297,7 +313,7 @@ final class OwnerSettlementBillingService
                         sourceId: $sourceId,
                         sourceDocumentNumber: $agreement->reference.'-SETTLE-'.CarbonImmutable::parse($startDate)->format('Ym'),
                         sourceDocumentDate: $invoiceDate,
-                        sourceSubtotal: $grossPayable,
+                        sourceSubtotal: $facts['charge_subtotal'],
                         sourceGrandTotal: $netPayable,
                     ),
                     ...$facts['charts']->map(fn (RunningChart $chart): InvoiceSourceData => new InvoiceSourceData(
@@ -362,6 +378,7 @@ final class OwnerSettlementBillingService
         CarbonImmutable $start,
         CarbonImmutable $end,
         string $whtRate,
+        string $invoiceDate,
         AgreementContext $context,
         bool $lockExpenseAllocations = false,
         array $lineOverrides = [],
@@ -384,7 +401,6 @@ final class OwnerSettlementBillingService
         // settlement month must have its own set of itemized source lines.
         $periodLineBase = (int) $start->format('Ym') * 1_000_000;
         $vehicleNo = $agreement->vehicle?->registration_number ?? $agreement->vehicle?->vehicle_number ?? 'Fleet Vehicle';
-        $daysInPeriod = (int) $start->startOfDay()->diffInDays($end->startOfDay()) + 1;
 
         // 1. Fetch base charges for period
         $baseCharges = OwnerBaseCharge::query()
@@ -472,7 +488,14 @@ final class OwnerSettlementBillingService
                     if (str_starts_with($item->description, 'Adjustment [ADJ-')) {
                         continue;
                     }
-                    $adjustedItem = ['key' => 'cycle-item:'.$item->id, 'label' => $item->description, 'amount' => (string) $item->amount];
+                    $component = match ($item->category) {
+                        BillingCycleItemCategory::DriverSalary, BillingCycleItemCategory::DriverAllowance => 'driver',
+                        BillingCycleItemCategory::ExcessKm => 'mileage',
+                        BillingCycleItemCategory::Overtime => 'overtime',
+                        BillingCycleItemCategory::NightOut, BillingCycleItemCategory::NightOutAllowance => 'night',
+                        default => 'additional',
+                    };
+                    $adjustedItem = ['key' => 'cycle-item:'.$item->id, 'label' => $item->description, 'amount' => (string) $item->amount, 'component' => $component];
                     if ($item->item_type === BillingCycleItemType::Addition) {
                         $cycleCharges[] = $adjustedItem;
                     } else {
@@ -493,23 +516,9 @@ final class OwnerSettlementBillingService
             $basePayable = $basePreview['base_rent'];
         }
 
-        // Driver services from agreement terms if not already captured in base charge or billing cycle
-        $driverSalaryAmount = '0.000000';
-        if ($unbilledOwnerCycles->isEmpty() && isset($agreement->terms['driver_rate'])) {
-            $driverRate = (string) $agreement->terms['driver_rate'];
-            if ($this->math->compare($driverRate, '0.000000') > 0) {
-                if ($agreement->basis === RentalBasis::Daily || ($agreement->basis?->value ?? '') === 'daily') {
-                    $driverSalaryAmount = $this->math->mul($driverRate, (string) $daysInPeriod, 6);
-                } else {
-                    $daysInMonth = (int) $start->daysInMonth;
-                    if ($daysInPeriod >= $daysInMonth) {
-                        $driverSalaryAmount = $driverRate;
-                    } else {
-                        $driverSalaryAmount = $this->math->div($this->math->mul($driverRate, (string) $daysInPeriod, 6), (string) $daysInMonth, 6);
-                    }
-                }
-            }
-        }
+        $driver = $unbilledOwnerCycles->isEmpty()
+            ? $this->driverPricing->forPeriod($agreement, $start, $end)
+            : ['amount' => '0.000000', 'formula' => ''];
 
         // Telematics / running charts calculation
         $excessKm = '0.000000';
@@ -530,7 +539,7 @@ final class OwnerSettlementBillingService
         $telematics = null;
         $charts = new Collection;
 
-        if ($usageCharges->isEmpty() && $unbilledOwnerCycles->isEmpty()) {
+        if ($unbilledOwnerCycles->isEmpty()) {
             $periodStart = OperationalTime::database($start);
             $periodEnd = OperationalTime::database($end->addDay()->startOfDay());
 
@@ -546,12 +555,26 @@ final class OwnerSettlementBillingService
                 ->when($lockExpenseAllocations, fn (Builder $query) => $query->lockForUpdate())
                 ->get();
 
+            $assessedByChart = $usageCharges->groupBy('running_chart_id')->map->keyBy('component');
+            $mileageCharges = $usageCharges->where('component', MileagePolicy::COMPONENT);
+            foreach ($mileageCharges->groupBy('period_from') as $pool) {
+                $assessment = $pool->first();
+                $coveredCharts = $charts->filter(fn (RunningChart $chart): bool => $chart->starts_at->setTimezone($start->getTimezone())->toDateString() >= $assessment->period_from
+                    && $chart->starts_at->setTimezone($start->getTimezone())->toDateString() <= $assessment->period_until);
+                if ($coveredCharts->contains(fn (RunningChart $chart): bool => $this->math->isPositive((string) ($chart->commercial_km ?? '0'))
+                    && ! isset($assessedByChart[$chart->id][MileagePolicy::COMPONENT]))) {
+                    throw ValidationException::withMessages(['settlement' => ['This period mixes assessed and unassessed mileage in the same allowance cycle. Complete the mileage assessments before creating the bill.']]);
+                }
+            }
+
             if ($charts->isNotEmpty()) {
                 $commercialKm = '0.000000';
                 $normalOt = 0;
                 $doubleOt = 0;
                 $tripleOt = 0;
                 $nightOuts = 0;
+                $unassessedDistance = '0.000000';
+                $unassessedNormal = $unassessedDouble = $unassessedTriple = $unassessedNights = 0;
                 $assignedVehicles = [];
                 $assignedDrivers = [];
 
@@ -561,6 +584,14 @@ final class OwnerSettlementBillingService
                     $doubleOt += (int) ($c->double_ot_minutes ?? 0);
                     $tripleOt += (int) ($c->triple_ot_minutes ?? 0);
                     $nightOuts += (int) ($c->night_outs ?? 0);
+                    $assessed = $assessedByChart[$c->id] ?? [];
+                    if (! isset($assessed[MileagePolicy::COMPONENT])) {
+                        $unassessedDistance = $this->math->add($unassessedDistance, (string) ($c->commercial_km ?? '0'));
+                    }
+                    $unassessedNormal += isset($assessed[UsageChargeComponent::NormalOvertime->value]) ? 0 : (int) $c->normal_ot_minutes;
+                    $unassessedDouble += isset($assessed[UsageChargeComponent::DoubleOvertime->value]) ? 0 : (int) $c->double_ot_minutes;
+                    $unassessedTriple += isset($assessed[UsageChargeComponent::TripleOvertime->value]) ? 0 : (int) $c->triple_ot_minutes;
+                    $unassessedNights += isset($assessed[UsageChargeComponent::NightOut->value]) ? 0 : (int) $c->night_outs;
                     $vReg = $c->vehicleUse?->vehicle?->registration_number ?? $c->vehicleUse?->vehicle?->vehicle_number;
                     if ($vReg) {
                         $assignedVehicles[] = $vReg;
@@ -570,9 +601,12 @@ final class OwnerSettlementBillingService
                     }
                 }
 
-                $freeKm = (string) ($agreement->terms['included_km'] ?? '0.000000');
-                if ($this->math->compare($commercialKm, $freeKm) > 0) {
-                    $excessKm = $this->math->sub($commercialKm, $freeKm, 6);
+                $freeKm = (string) ($agreement->terms['included_km'] ?? $agreement->terms['free_km_allowance'] ?? '0.000000');
+                if ($mileageCharges->isNotEmpty() && $this->math->isPositive($unassessedDistance) && $this->math->isPositive($excessRate)) {
+                    throw ValidationException::withMessages(['settlement' => ['Complete the mileage assessments for the remaining charts before combining them with assessed mileage on one bill.']]);
+                }
+                if ($this->math->compare($unassessedDistance, $freeKm) > 0) {
+                    $excessKm = $this->math->sub($unassessedDistance, $freeKm, 6);
                     $excessKmAmount = $this->math->mul($excessKm, $excessRate, 6);
                 }
 
@@ -580,12 +614,12 @@ final class OwnerSettlementBillingService
                 $doubleOtHours = $this->math->div((string) $doubleOt, '60', 6);
                 $tripleOtHours = $this->math->div((string) $tripleOt, '60', 6);
 
-                $normalAmt = OvertimeCalculator::price($this->math, $normalOt, $normalOtRate);
-                $doubleAmt = OvertimeCalculator::price($this->math, $doubleOt, $doubleOtRate);
-                $tripleAmt = OvertimeCalculator::price($this->math, $tripleOt, $tripleOtRate);
+                $normalAmt = OvertimeCalculator::price($this->math, $unassessedNormal, $normalOtRate);
+                $doubleAmt = OvertimeCalculator::price($this->math, $unassessedDouble, $doubleOtRate);
+                $tripleAmt = OvertimeCalculator::price($this->math, $unassessedTriple, $tripleOtRate);
 
                 $nightOutsCount = $nightOuts;
-                $nightOutAmount = $this->math->mul((string) $nightOutsCount, $nightOutRate, 6);
+                $nightOutAmount = $this->math->mul((string) $unassessedNights, $nightOutRate, 6);
 
                 $telematics = [
                     'trips_count' => $charts->count(),
@@ -671,28 +705,34 @@ final class OwnerSettlementBillingService
             'key' => 'driver',
             'component' => 'driver',
             'label' => 'Lessor Driver Services & Allowance ('.$periodLabel.')',
-            'amount' => $driverSalaryAmount,
-            'formula' => 'Agreed driver rate prorated over the covered calendar days.',
+            'amount' => $driver['amount'],
+            'formula' => $driver['formula'],
         ];
         foreach ($usageCharges as $charge) {
             $charges[] = [
                 'key' => 'usage:'.$charge->id,
+                'component' => match ($charge->component) {
+                    MileagePolicy::COMPONENT => 'mileage',
+                    UsageChargeComponent::NormalOvertime->value => 'normal',
+                    UsageChargeComponent::DoubleOvertime->value => 'double',
+                    UsageChargeComponent::TripleOvertime->value => 'triple',
+                    UsageChargeComponent::NightOut->value => 'night',
+                    default => 'usage',
+                },
                 'label' => $charge->calculation['description'] ?? 'Assessed usage ('.$charge->period_from.' to '.$charge->period_until.')',
                 'amount' => (string) $charge->amount,
                 'formula' => 'Amount recorded on the agreement usage charge.',
                 'can_exclude' => false,
             ];
         }
-        if ($usageCharges->isEmpty()) {
-            array_push($charges,
-                ['key' => 'mileage', 'component' => 'mileage', 'label' => 'Excess Mileage Charge', 'amount' => $excessKmAmount, 'formula' => $excessKm.' km above the included allowance × '.$excessRate.'/km'],
-                ['key' => 'ot:normal', 'component' => 'normal', 'label' => 'Driver Overtime - Normal', 'amount' => $normalAmt, 'formula' => ($normalOt ?? 0).' minutes × '.$normalOtRate.'/hour ÷ 60'],
-                ['key' => 'ot:double', 'component' => 'double', 'label' => 'Driver Overtime - Double', 'amount' => $doubleAmt, 'formula' => ($doubleOt ?? 0).' minutes × '.$doubleOtRate.'/hour ÷ 60'],
-                ['key' => 'ot:triple', 'component' => 'triple', 'label' => 'Driver Overtime - Triple', 'amount' => $tripleAmt, 'formula' => ($tripleOt ?? 0).' minutes × '.$tripleOtRate.'/hour ÷ 60'],
-                ['key' => 'night-out', 'component' => 'night', 'label' => 'Driver Night-Out Allowance', 'amount' => $nightOutAmount, 'formula' => $nightOutsCount.' nights × '.$nightOutRate.'/night'],
-                ...$cycleCharges,
-            );
-        }
+        array_push($charges,
+            ['key' => 'mileage', 'component' => 'mileage', 'label' => 'Excess Mileage Charge', 'amount' => $excessKmAmount, 'formula' => $excessKm.' km above the included allowance × '.$excessRate.'/km'],
+            ['key' => 'ot:normal', 'component' => 'normal', 'label' => 'Driver Overtime - Normal', 'amount' => $normalAmt, 'formula' => ($unassessedNormal ?? 0).' minutes × '.$normalOtRate.'/hour ÷ 60'],
+            ['key' => 'ot:double', 'component' => 'double', 'label' => 'Driver Overtime - Double', 'amount' => $doubleAmt, 'formula' => ($unassessedDouble ?? 0).' minutes × '.$doubleOtRate.'/hour ÷ 60'],
+            ['key' => 'ot:triple', 'component' => 'triple', 'label' => 'Driver Overtime - Triple', 'amount' => $tripleAmt, 'formula' => ($unassessedTriple ?? 0).' minutes × '.$tripleOtRate.'/hour ÷ 60'],
+            ['key' => 'night-out', 'component' => 'night', 'label' => 'Driver Night-Out Allowance', 'amount' => $nightOutAmount, 'formula' => ($unassessedNights ?? 0).' nights × '.$nightOutRate.'/night'],
+            ...$cycleCharges,
+        );
         $adjustmentAdditions = '0.000000';
         $adjustmentDeductions = '0.000000';
         $agreementAdjustments = $agreementAdjustments->filter(function (AgreementAdjustment $adjustment) use ($review, &$charges, &$deductionLines, &$adjustmentDeductions): bool {
@@ -763,7 +803,7 @@ final class OwnerSettlementBillingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $sourceLineId,
-                metadata: $review->metadata($charge['key'], $formula),
+                metadata: [...$review->metadata($charge['key'], $formula), 'rental_category' => $component],
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -805,10 +845,51 @@ final class OwnerSettlementBillingService
         $nightOutAmount = $componentAmounts['night'] ?? '0.000000';
         $usagePayable = $this->math->sub($grossPayable, $this->math->sum([$basePayable, $driverSalaryAmount, $adjustmentAdditions, $manualVariance]));
 
-        // Calculate Withholding Tax
+        $taxAmount = '0.000000';
+        $recoverableTax = '0.000000';
+        $configuredWithholding = '0.000000';
+        $taxCalculation = null;
+        if ($lines !== []) {
+            $prepared = $this->invoiceFactory->prepareTax(new CreateInvoiceData(
+                tenantId: $context->tenantId,
+                invoiceType: InvoiceType::Purchase,
+                direction: InvoiceDirection::Inbound,
+                invoiceDate: $invoiceDate,
+                organizationUnitId: $context->organizationUnitId,
+                partyType: InvoicePartyType::Supplier->value,
+                partyId: $agreement->supplier_id,
+                currencyId: $agreement->currency_id,
+                lines: $lines,
+            ));
+            $taxCalculation = $prepared->taxCalculation;
+            $configuredWithholding = $taxCalculation->withholdingAmount;
+            $taxAmount = $this->math->sub($taxCalculation->taxAmount, $configuredWithholding);
+            $recoverableTax = $this->math->sum(collect($taxCalculation->lineResults)
+                ->flatMap(fn ($result): array => $result->taxes)
+                ->filter(fn (TaxAmountData $tax): bool => $tax->recoverable && ! $tax->isWithholding)
+                ->map(fn (TaxAmountData $tax): string => $tax->taxAmount));
+            $lines = $prepared->lines;
+            foreach ($lines as $index => $line) {
+                $previewLines[$index]['tax_amount'] = $this->math->sub(
+                    $line->taxAmount,
+                    (string) $line->metadata[InvoiceTaxMetadata::WITHHOLDING_AMOUNT],
+                );
+                $previewLines[$index]['line_total'] = $line->lineTotal;
+            }
+        }
+
         $whtBeforeRounding = $this->math->div($this->math->mul($grossPayable, $whtRate, DecimalMath::SCALE * 2), 100, DecimalMath::SCALE + 1);
         $whtAmount = $this->math->normalize($this->math->roundToCurrency($whtBeforeRounding, $agreement->currency->decimal_places));
-        if ($this->math->compare($whtAmount, $grossPayable) > 0) {
+        if ($this->math->isPositive($configuredWithholding)) {
+            if ($this->math->isPositive($whtRate) && $this->math->compare($configuredWithholding, $whtAmount) !== 0) {
+                throw ValidationException::withMessages(['wht_rate' => ['The supplier tax profile already calculates withholding. Leave the manual rate blank or zero to use the configured amount.']]);
+            }
+            $whtAmount = $configuredWithholding;
+        }
+
+        $chargeSubtotal = $grossPayable;
+        $grossPayable = $this->math->sum(array_column($lines, 'lineTotal'));
+        if (! $this->math->isPositive($configuredWithholding) && $this->math->compare($whtAmount, $grossPayable) > 0) {
             $whtAmount = $grossPayable;
         }
 
@@ -842,13 +923,15 @@ final class OwnerSettlementBillingService
         $previewAdjustments = [];
 
         if ($hasWht) {
-            $whtLabel = 'Statutory Withholding Tax Deduction ('.rtrim(rtrim($whtRate, '0'), '.').'%)';
+            $whtLabel = $this->math->isPositive($configuredWithholding)
+                ? 'Withholding from supplier tax profile'
+                : 'Statutory Withholding Tax Deduction ('.rtrim(rtrim($whtRate, '0'), '.').'%)';
             $adjustments[] = new InvoiceAdjustmentData(
                 name: $whtLabel,
                 adjustmentType: AdjustmentType::Withholding,
                 effect: AdjustmentEffect::Decrease,
                 amount: $whtAmount,
-                rate: $whtRate,
+                rate: $this->math->isPositive($configuredWithholding) ? '0.000000' : $whtRate,
                 isSystemGenerated: true,
             );
             $previewAdjustments[] = [
@@ -887,6 +970,10 @@ final class OwnerSettlementBillingService
 
         return [
             'gross_payable' => $grossPayable,
+            'tax_amount' => $taxAmount,
+            'recoverable_tax' => $recoverableTax,
+            'tax_calculation' => $taxCalculation,
+            'charge_subtotal' => $chargeSubtotal,
             'manual_variance' => $manualVariance,
             'base_payable' => $basePayable,
             'driver_amount' => $driverSalaryAmount,
@@ -910,6 +997,7 @@ final class OwnerSettlementBillingService
             'adjustment_additions' => $adjustmentAdditions,
             'wht_rate' => $whtRate,
             'wht_amount' => $whtAmount,
+            'uses_configured_withholding' => $this->math->isPositive($configuredWithholding),
             'maintenance_deductions' => $applicableMaintenance,
             'adjustment_deductions' => $applicableAdjDeductions,
             'unapplied_deductions' => $unappliedDeductions,
@@ -960,7 +1048,8 @@ final class OwnerSettlementBillingService
 
         $whtRate = $this->math->normalize((string) ($input['wht_rate'] ?? '0'));
 
-        $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $context, lineOverrides: $input['line_overrides'] ?? [], lineChoices: $input['line_choices'] ?? []);
+        $invoiceDate = (string) ($input['invoice_date'] ?? $this->calendar->today($context)->toDateString());
+        $facts = $this->calculateOwnerSettlementFacts($agreement, $start, $end, $whtRate, $invoiceDate, $context, lineOverrides: $input['line_overrides'] ?? [], lineChoices: $input['line_choices'] ?? []);
 
         $partyCode = $agreement->party?->code ?? $agreement->party?->supplier_number ?? '-';
         $partyPhone = $agreement->party?->phone ?? $agreement->party?->mobile ?? null;
@@ -968,6 +1057,7 @@ final class OwnerSettlementBillingService
 
         $breakdownData = [
             'gross_payable' => $facts['gross_payable'],
+            'tax_amount' => $facts['tax_amount'],
             'manual_variance' => $facts['manual_variance'],
             'base_payable' => $facts['base_payable'],
             'base_rent_amount' => $facts['base_payable'],
@@ -1041,6 +1131,7 @@ final class OwnerSettlementBillingService
             'period_until' => $endDate,
             'document_type' => 'owner_bill_simulation',
             'wht_rate' => $whtRate,
+            'uses_configured_withholding' => $facts['uses_configured_withholding'],
             'lines' => $facts['preview_lines'],
             'review_lines' => $facts['review_lines'],
             'line_items' => $facts['preview_lines'],
@@ -1119,6 +1210,7 @@ final class OwnerSettlementBillingService
             $start->toDateString(),
             $end->toDateString(),
             $facts['wht_rate'],
+            $facts['tax_calculation'],
             $facts['preview_lines'],
             $facts['review_lines'],
             $facts['preview_adjustments'],

@@ -13,22 +13,26 @@ Phone: +94713525253
     .rental-heading td { padding: 0 0 8pt; vertical-align: top; }
     .rental-heading h1 { margin: 0 0 3pt; font-size: 20pt; }
     .rental-status { text-align: right; font-size: 9pt; }
+    .rental-lifecycle { background: #f7eed9; margin: 0 0 9pt; padding: 6pt 8pt; }
     .rental-parties td { width: 50%; padding: 7pt 10pt; vertical-align: top; background: #f3f6f8; }
     .rental-parties td + td { border-left: 4pt solid #fff; }
     .rental-parties h2 { font-size: 9pt; margin: 0 0 4pt; color: #465967; }
     .rental-references { margin: 9pt 0; font-size: 9pt; overflow-wrap: break-word; }
     .rental-section { font-size: 11pt; margin: 12pt 0 4pt; page-break-after: avoid; }
     .rental-ledger { font-size: 9pt; }
+    .rental-ledger tr { page-break-inside: avoid; }
     .rental-ledger thead { display: table-header-group; }
     .rental-ledger th { background: #e7f0f1; text-align: left; }
     .rental-document--owner .rental-ledger th { background: #f3ede1; }
     .rental-ledger th, .rental-ledger td { padding: 5pt 4pt; border-bottom: 1px solid #d9e0e6; vertical-align: top; }
     .rental-ledger .number { text-align: right; }
-    .rental-lines td:first-child { width: 37%; overflow-wrap: break-word; }
+    .rental-lines th:first-child { width: 39%; }
+    .rental-lines td { overflow-wrap: break-word; }
+    .rental-line-index { color: #4b5d6a; padding-right: 3pt; }
     .rental-note { font-size: 8pt; color: #4b5d6a; margin: 2pt 0 0; }
     .rental-summary { margin: 12pt 0 0 auto; width: 65%; font-size: 9pt; page-break-inside: avoid; }
     .rental-summary th, .rental-summary td { padding: 4pt 5pt; border-bottom: 1px solid #d9e0e6; }
-    .rental-summary th { text-align: left; font-weight: normal; }
+    .rental-summary th { width: 66%; text-align: left; font-weight: normal; }
     .rental-summary .rental-total th, .rental-summary .rental-total td { font-weight: bold; }
     .rental-balance { background: #e7f0f1; }
     .rental-document--owner .rental-balance { background: #f3ede1; }

@@ -289,7 +289,7 @@ describe('RentalInvoicesAndBillsPage', () => {
         await waitFor(() => {
             expect(rentalBillingApi.getRentalBillingDetail).toHaveBeenCalledWith(1);
             expect(screen.getByText('Monthly Rental Base Charge')).toBeInTheDocument();
-            expect(screen.getByText('Payment Allocations & Receipts')).toBeInTheDocument();
+            expect(screen.getByText('Customer receipt allocations')).toBeInTheDocument();
             expect(screen.getByText('REC-0088')).toBeInTheDocument();
         });
     });

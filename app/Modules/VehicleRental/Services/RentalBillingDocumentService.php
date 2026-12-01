@@ -26,22 +26,26 @@ use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
 use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoiceLineType;
+use Modules\Invoice\Enums\InvoicePartyType;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Models\InvoiceAdjustment;
 use Modules\Invoice\Models\InvoiceLine;
 use Modules\Invoice\Services\InvoiceBalanceService;
+use Modules\Invoice\Services\InvoiceFinancialPresentation;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentDirection;
+use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\BaseChargeSource;
+use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\RentalBasis;
@@ -71,6 +75,9 @@ final class RentalBillingDocumentService
         private readonly InvoiceStatusService $statusService,
         private readonly InvoiceBalanceService $balanceService,
         private readonly TwoStageInvoicingService $invoicingService,
+        private readonly InvoiceFinancialPresentation $financialPresentation,
+        private readonly BaseRentPreview $baseRentPreview,
+        private readonly RentalDriverPricing $driverPricing,
         private readonly OwnerSettlementBillingService $ownerSettlementBillingService,
         private readonly ?TimezoneResolverInterface $timezoneResolver = null,
     ) {}
@@ -109,14 +116,16 @@ final class RentalBillingDocumentService
             $search = trim((string) $filters['search']);
             $query->where(function (Builder $q) use ($search): void {
                 $q->where('invoice_number', 'like', "%{$search}%")
-                    ->orWhereHas('customer', function (Builder $cq) use ($search): void {
-                        $cq->where('name', 'like', "%{$search}%")
-                            ->orWhere('code', 'like', "%{$search}%");
-                    })
-                    ->orWhereHas('supplier', function (Builder $sq) use ($search): void {
-                        $sq->where('name', 'like', "%{$search}%")
-                            ->orWhere('code', 'like', "%{$search}%");
-                    })
+                    ->orWhere('party_name_snapshot', 'like', "%{$search}%")
+                    ->orWhere('party_code_snapshot', 'like', "%{$search}%")
+                    ->orWhere(fn (Builder $side) => $side->where('direction', InvoiceDirection::Outbound)
+                        ->where('party_type', InvoicePartyType::Customer)
+                        ->whereHas('customer', fn (Builder $party) => $party
+                            ->where('name', 'like', "%{$search}%")->orWhere('code', 'like', "%{$search}%")))
+                    ->orWhere(fn (Builder $side) => $side->where('direction', InvoiceDirection::Inbound)
+                        ->where('party_type', InvoicePartyType::Supplier)
+                        ->whereHas('supplier', fn (Builder $party) => $party
+                            ->where('name', 'like', "%{$search}%")->orWhere('code', 'like', "%{$search}%")))
                     ->orWhereHas('sources', function (Builder $sq) use ($search): void {
                         $sq->where('source_document_number', 'like', "%{$search}%");
                     });
@@ -144,7 +153,8 @@ final class RentalBillingDocumentService
             $query->whereIn('status', $this->statusService->settlementStatuses())
                 ->where('invoice_type', '!=', InvoiceType::Credit);
             match ($filters['balance_status']) {
-                'paid' => $query->where('balance_due', '<=', 0),
+                'paid' => $query->where('balance_due', 0),
+                'overpaid' => $query->where('balance_due', '<', 0),
                 'unpaid', 'partially_paid' => $query->where('balance_due', '>', 0)
                     ->where('status', $filters['balance_status'] === 'unpaid' ? InvoiceStatus::Posted : InvoiceStatus::PartiallyPaid)
                     ->where(function (Builder $b) use ($today): void {
@@ -232,10 +242,12 @@ final class RentalBillingDocumentService
                 $bucket['total_wht_withheld'] = $this->math->add($bucket['total_wht_withheld'], $withheld);
             }
 
-            $bucket['total_outstanding'] = $this->math->add($bucket['total_outstanding'], $remaining);
-            if ($invoice->due_date !== null && $invoice->due_date->toDateString() < $today && $this->math->isPositive($remaining)) {
-                $counts[$side]['overdue_count'] = ($counts[$side]['overdue_count'] ?? 0) + 1;
-                $bucket['overdue_amount'] = $this->math->add($bucket['overdue_amount'], $remaining);
+            if ($this->math->isPositive($remaining)) {
+                $bucket['total_outstanding'] = $this->math->add($bucket['total_outstanding'], $remaining);
+                if ($invoice->due_date !== null && $invoice->due_date->toDateString() < $today) {
+                    $counts[$side]['overdue_count'] = ($counts[$side]['overdue_count'] ?? 0) + 1;
+                    $bucket['overdue_amount'] = $this->math->add($bucket['overdue_amount'], $remaining);
+                }
             }
             unset($bucket);
         }
@@ -271,7 +283,7 @@ final class RentalBillingDocumentService
                 'supplier',
                 'currency',
                 'balance',
-                'lines',
+                'lines' => fn ($query) => $query->orderBy('line_number'),
                 'adjustments',
                 'sources',
             ])
@@ -306,11 +318,13 @@ final class RentalBillingDocumentService
                 'payment_id' => $alloc->payment_id,
                 'payment_number' => $payment?->payment_number ?? ('#'.$alloc->payment_id),
                 'payment_date' => $alloc->allocation_date?->toDateString() ?? $payment?->payment_date?->toDateString(),
-                'method_name' => $firstLine?->payment_method_name_snapshot ?? 'Payment',
+                'method_name' => $payment?->lines->pluck('payment_method_name_snapshot')->filter()->unique()->implode(', ') ?: 'Payment',
                 'reference' => $firstLine?->reference_number ?? $firstLine?->instrument_number ?? '-',
                 'allocated_amount' => (string) $alloc->allocated_amount,
                 'realized_at' => $alloc->realized_at?->toIso8601String(),
                 'status' => $alloc->status instanceof AllocationStatus ? $alloc->status->value : (string) $alloc->status,
+                'applied' => $alloc->status === AllocationStatus::Active
+                    && $payment?->posting_status === PaymentPostingStatus::Posted,
                 'receipt_url' => $alloc->payment_id ? "/api/v1/payments/{$alloc->payment_id}/receipt" : null,
             ];
         })->values()->all();
@@ -347,7 +361,7 @@ final class RentalBillingDocumentService
             'unit_price' => (string) $line->unit_price,
             'discount_amount' => (string) ($line->discount_amount ?? '0.000000'),
             'subtotal' => $this->math->mul($line->quantity, $line->unit_price),
-            'tax_total' => (string) $line->tax_amount,
+            'tax_total' => $this->financialPresentation->ordinaryTaxForLine($line),
             'grand_total' => (string) $line->line_total,
             'charge_amount' => (string) $line->charge_amount,
             'deductions' => $line->metadata['rental_line_deductions'] ?? [],
@@ -360,226 +374,12 @@ final class RentalBillingDocumentService
             'adjustment_type' => $adj->adjustment_type instanceof AdjustmentType ? $adj->adjustment_type->value : (string) $adj->adjustment_type,
             'effect' => $adj->effect instanceof AdjustmentEffect ? $adj->effect->value : (string) $adj->effect,
             'amount' => (string) $adj->amount,
+            'description' => $adj->description,
             'rate_snapshot' => $adj->rate_snapshot !== null ? (string) $adj->rate_snapshot : null,
         ])->values()->all();
 
-        $cycle = BillingCycle::query()
-            ->forContext($context->tenantId, $context->organizationUnitId)
-            ->where(function (Builder $b) use ($invoice): void {
-                $b->where('initial_invoice_id', $invoice->id)
-                    ->orWhere('supplementary_invoice_id', $invoice->id)
-                    ->orWhere('final_invoice_id', $invoice->id);
-            })
-            ->with(['charts.runningChart', 'charts.vehicle', 'items'])
-            ->first();
-
-        if ($cycle === null) {
-            foreach ($invoice->sources as $source) {
-                if (str_starts_with((string) $source->source_type, 'vehicle_rental_billing_cycle')) {
-                    $cycle = BillingCycle::query()
-                        ->forContext($context->tenantId, $context->organizationUnitId)
-                        ->where('id', (int) $source->source_id)
-                        ->with(['charts.runningChart', 'charts.vehicle', 'items'])
-                        ->first();
-                    if ($cycle !== null) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        $telematics = null;
-        if ($cycle !== null && $cycle->charts->isNotEmpty()) {
-            $totKm = '0.000000';
-            $normMin = 0;
-            $doubMin = 0;
-            $tripMin = 0;
-            $nightOuts = 0;
-            $teleVehicles = [];
-            $teleDrivers = [];
-
-            foreach ($cycle->charts as $c) {
-                $totKm = $this->math->add($totKm, (string) ($c->commercial_km ?? '0.000000'), 6);
-                $normMin += (int) ($c->normal_ot_minutes ?? 0);
-                $doubMin += (int) ($c->double_ot_minutes ?? 0);
-                $tripMin += (int) ($c->triple_ot_minutes ?? 0);
-                $nightOuts += (int) ($c->night_outs ?? 0);
-                $vNo = $c->vehicle?->registration_number ?? $c->vehicle?->vehicle_number;
-                if ($vNo) {
-                    $teleVehicles[] = $vNo;
-                }
-                if ($c->driver_name_snapshot) {
-                    $teleDrivers[] = $c->driver_name_snapshot;
-                }
-            }
-
-            $telematics = [
-                'has_charts' => true,
-                'trips_count' => $cycle->charts->count(),
-                'commercial_km' => $totKm,
-                'normal_ot_hours' => $this->math->div((string) $normMin, '60', 2),
-                'double_ot_hours' => $this->math->div((string) $doubMin, '60', 2),
-                'triple_ot_hours' => $this->math->div((string) $tripMin, '60', 2),
-                'night_outs' => $nightOuts,
-                'vehicles' => array_values(array_unique($teleVehicles)),
-                'drivers' => array_values(array_unique($teleDrivers)),
-            ];
-        }
-
-        if ($telematics === null && $rentalContext && ! empty($rentalContext['agreement']['id'])) {
-            $agrId = (int) $rentalContext['agreement']['id'];
-            $isCust = ($rentalContext['agreement']['kind'] ?? '') === 'customer';
-            $timezone = $this->calendar->timezone($context);
-            $pStart = OperationalTime::database(CarbonImmutable::parse(($invoice->supply_period_start ?? $invoice->invoice_date)->toDateString(), $timezone));
-            $pEnd = OperationalTime::database(CarbonImmutable::parse(($invoice->supply_period_end ?? $invoice->invoice_date)->toDateString(), $timezone)->addDay());
-
-            $chartsQuery = RunningChart::query()
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
-                ->where('status', RunningChartStatus::Finalized)
-                ->where('starts_at', '<', $pEnd)
-                ->where('ends_at', '>', $pStart);
-
-            if ($isCust) {
-                $chartsQuery->whereHas('vehicleUse', fn ($q) => $q->where('customer_agreement_id', $agrId))
-                    ->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
-            } else {
-                $chartsQuery->whereHas('vehicleUse', fn ($q) => $q->where('owner_agreement_id', $agrId))
-                    ->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]);
-            }
-
-            $charts = $chartsQuery->with(['vehicleUse.vehicle'])->get();
-            if ($charts->isNotEmpty()) {
-                $totKm = '0.000000';
-                $normMin = 0;
-                $doubMin = 0;
-                $tripMin = 0;
-                $nightOuts = 0;
-                $teleVehicles = [];
-                $teleDrivers = [];
-
-                foreach ($charts as $c) {
-                    $totKm = $this->math->add($totKm, (string) ($c->commercial_km ?? '0.000000'), 6);
-                    $normMin += (int) ($c->normal_ot_minutes ?? 0);
-                    $doubMin += (int) ($c->double_ot_minutes ?? 0);
-                    $tripMin += (int) ($c->triple_ot_minutes ?? 0);
-                    $nightOuts += (int) ($c->night_outs ?? 0);
-                    $vNo = $c->vehicleUse?->vehicle?->registration_number ?? $c->vehicleUse?->vehicle?->vehicle_number;
-                    if ($vNo) {
-                        $teleVehicles[] = $vNo;
-                    }
-                    if ($c->driver_name_snapshot) {
-                        $teleDrivers[] = $c->driver_name_snapshot;
-                    }
-                }
-
-                $telematics = [
-                    'has_charts' => true,
-                    'trips_count' => $charts->count(),
-                    'commercial_km' => $totKm,
-                    'normal_ot_hours' => $this->math->div((string) $normMin, '60', 2),
-                    'double_ot_hours' => $this->math->div((string) $doubMin, '60', 2),
-                    'triple_ot_hours' => $this->math->div((string) $tripMin, '60', 2),
-                    'night_outs' => $nightOuts,
-                    'vehicles' => array_values(array_unique($teleVehicles)),
-                    'drivers' => array_values(array_unique($teleDrivers)),
-                ];
-            }
-        }
-
-        $whtAmount = '0.000000';
-        $maintenanceAmount = '0.000000';
-        foreach ($invoice->adjustments as $adj) {
-            $adjType = $adj->adjustment_type instanceof AdjustmentType ? $adj->adjustment_type->value : (string) $adj->adjustment_type;
-            if ($adjType === AdjustmentType::Withholding->value || $adjType === 'withholding') {
-                $whtAmount = $this->math->add($whtAmount, (string) $adj->amount);
-            } elseif ($adjType === AdjustmentType::Discount->value || $adjType === 'discount') {
-                $maintenanceAmount = $this->math->add($maintenanceAmount, (string) $adj->amount);
-            }
-        }
-
-        // Categorize line items if billing cycle is absent
-        $lineBaseRent = '0.000000';
-        $lineDriver = '0.000000';
-        $lineExcessKm = '0.000000';
-        $lineOvertime = '0.000000';
-        $lineNightOut = '0.000000';
-        $lineTolls = '0.000000';
-        $lineAdditions = '0.000000';
-        $lineDeductions = '0.000000';
-        $hasCategorizedLines = false;
-
-        if ($cycle === null) {
-            foreach ($invoice->lines as $line) {
-                $desc = strtolower((string) ($line->description ?? ''));
-                $lineAmt = $this->math->sub($line->line_total, $line->tax_amount);
-                if (str_contains($desc, 'base') || str_contains($desc, 'lease rent')) {
-                    $lineBaseRent = $this->math->add($lineBaseRent, $lineAmt, 6);
-                    $hasCategorizedLines = true;
-                } elseif (str_contains($desc, 'driver services') || str_contains($desc, 'driver allowance') || str_contains($desc, 'driver salary') || str_contains($desc, 'driver rate')) {
-                    $lineDriver = $this->math->add($lineDriver, $lineAmt, 6);
-                    $hasCategorizedLines = true;
-                } elseif (str_contains($desc, 'excess mileage') || str_contains($desc, 'excess km')) {
-                    $lineExcessKm = $this->math->add($lineExcessKm, $lineAmt, 6);
-                    $hasCategorizedLines = true;
-                } elseif (str_contains($desc, 'overtime') || str_contains($desc, ' ot') || str_ends_with($desc, 'ot') || str_contains($desc, '1.5x') || str_contains($desc, '2.0x') || str_contains($desc, '3.0x')) {
-                    $lineOvertime = $this->math->add($lineOvertime, $lineAmt, 6);
-                    $hasCategorizedLines = true;
-                } elseif (str_contains($desc, 'night-out') || str_contains($desc, 'night out')) {
-                    $lineNightOut = $this->math->add($lineNightOut, $lineAmt, 6);
-                    $hasCategorizedLines = true;
-                } elseif (str_contains($desc, 'toll') || str_contains($desc, 'highway') || str_contains($desc, 'parking')) {
-                    $lineTolls = $this->math->add($lineTolls, $lineAmt, 6);
-                    $hasCategorizedLines = true;
-                } elseif (str_contains($desc, 'addition') || str_contains($desc, 'surcharge') || str_contains($desc, 'debit note')) {
-                    $lineAdditions = $this->math->add($lineAdditions, $lineAmt, 6);
-                    $hasCategorizedLines = true;
-                } elseif (str_contains($desc, 'discount') || str_contains($desc, 'credit note') || str_contains($desc, 'rebate') || str_contains($desc, 'deduction')) {
-                    $lineDeductions = $this->math->add($lineDeductions, $lineAmt, 6);
-                    $hasCategorizedLines = true;
-                }
-            }
-        }
-
-        $baseRentAmount = $cycle !== null
-            ? (string) $cycle->base_rent_amount
-            : ($hasCategorizedLines ? $lineBaseRent : (string) $invoice->subtotal);
-
-        $driverAmount = $cycle !== null
-            ? $this->math->sum($cycle->items
-                ->filter(fn ($it) => in_array($it->category, [BillingCycleItemCategory::DriverSalary, BillingCycleItemCategory::DriverAllowance], true))
-                ->pluck('amount'))
-            : $lineDriver;
-
-        $excessKmAmount = $cycle !== null ? (string) $cycle->excess_km_amount : $lineExcessKm;
-        $overtimeAmount = $cycle !== null ? (string) $cycle->overtime_amount : $lineOvertime;
-        $nightOutAmount = $cycle !== null ? (string) $cycle->night_out_amount : $lineNightOut;
-        $tollsAmount = $cycle !== null ? (string) $cycle->tolls_amount : $lineTolls;
-        $rawAdditions = $cycle !== null ? (string) $cycle->additions_amount : $lineAdditions;
-        $additionsAmount = ($cycle !== null && $this->math->compare($rawAdditions, $driverAmount) >= 0)
-            ? $this->math->sub($rawAdditions, $driverAmount, 6)
-            : $rawAdditions;
-        $deductionsAmount = $cycle !== null
-            ? (string) $cycle->deductions_amount
-            : ($hasCategorizedLines && $this->math->compare($lineDeductions, '0.000000') > 0 ? $lineDeductions : (string) ($invoice->discount_total ?? '0.000000'));
-
-        $financialBreakdown = [
-            'base_rent_amount' => $baseRentAmount,
-            'driver_amount' => $driverAmount,
-            'excess_km_amount' => $excessKmAmount,
-            'overtime_amount' => $overtimeAmount,
-            'night_out_amount' => $nightOutAmount,
-            'tolls_amount' => $tollsAmount,
-            'additions_amount' => $additionsAmount,
-            'deductions_amount' => $deductionsAmount,
-            'net_subtotal' => (string) $invoice->subtotal,
-            'tax_amount' => (string) $invoice->tax_total,
-            'wht_withheld' => $whtAmount,
-            'maintenance_deductions' => $maintenanceAmount,
-            'grand_total' => (string) $invoice->grand_total,
-            'paid_total' => (string) ($invoice->paid_total ?? $invoice->balance?->paid_amount ?? '0.000000'),
-            'balance_due' => $balanceDue,
-        ];
+        $financialBreakdown = $this->documentBreakdown($invoice);
+        $financialBreakdown['balance_due'] = $balanceDue;
 
         $baseItem = $this->formatDocumentItem($invoice, $rentalContext);
 
@@ -587,8 +387,10 @@ final class RentalBillingDocumentService
             'lines' => $lines,
             'adjustments' => $adjustments,
             'payments' => $payments,
-            'telematics' => $telematics,
+            'telematics' => $this->documentTelematics($context, $invoice),
             'financial_breakdown' => $financialBreakdown,
+            'document_totals' => $this->financialPresentation->totals($invoice),
+            'credits' => $this->financialPresentation->credits($invoice),
             'statement_url' => "/api/v1/vehicle-rental/billing/documents/{$invoice->id}/statement",
             'print_url' => "/api/v1/invoices/{$invoice->id}/print",
             'pdf_url' => "/api/v1/invoices/{$invoice->id}/pdf",
@@ -610,7 +412,7 @@ final class RentalBillingDocumentService
                 'supplier',
                 'currency',
                 'balance',
-                'lines',
+                'lines' => fn ($query) => $query->orderBy('line_number'),
                 'adjustments',
                 'sources',
                 'documentSnapshot',
@@ -619,90 +421,31 @@ final class RentalBillingDocumentService
 
         $this->visibleDirections($context, $invoice->direction->value);
 
-        $cycle = BillingCycle::query()
-            ->forContext($context->tenantId, $context->organizationUnitId)
-            ->where(function (Builder $b) use ($invoice): void {
-                $b->where('initial_invoice_id', $invoice->id)
-                    ->orWhere('supplementary_invoice_id', $invoice->id)
-                    ->orWhere('final_invoice_id', $invoice->id);
-            })
-            ->first();
-
-        if ($cycle === null) {
-            foreach ($invoice->sources as $source) {
-                if (str_starts_with((string) $source->source_type, 'vehicle_rental_billing_cycle')) {
-                    $cycle = BillingCycle::query()
-                        ->forContext($context->tenantId, $context->organizationUnitId)
-                        ->where('id', (int) $source->source_id)
-                        ->first();
-                    if ($cycle !== null) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if ($cycle !== null) {
-            return app(TwoStageInvoicingService::class)->getCycleStatementData($context, $cycle->id);
-        }
-
         $contexts = $this->bulkLoadRentalContexts($context, collect([$invoice]));
         $rentalContext = $contexts[$invoice->id] ?? [];
         $agreement = $rentalContext['agreement'] ?? null;
         $vehicle = $rentalContext['report_vehicle'] ?? null;
-        $party = $invoice->direction === InvoiceDirection::Outbound ? $invoice->customer : $invoice->supplier;
+        $isCustomerInvoice = $invoice->direction === InvoiceDirection::Outbound;
+        $party = $isCustomerInvoice ? $invoice->customer : $invoice->supplier;
+        $snapshot = $invoice->documentSnapshot;
+        $organizationName = $isCustomerInvoice ? $snapshot?->seller_legal_name : $snapshot?->buyer_legal_name;
+        $partyAddress = $isCustomerInvoice ? $snapshot?->buyer_address : $snapshot?->seller_address;
         $currencyCode = $invoice->currency_code_snapshot ?? $invoice->currency?->code ?? '';
         $remaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due);
         $posted = in_array($invoice->status->value, $this->statusService->settlementStatuses(), true);
         $unposted = in_array($invoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
 
-        // Categorize lines for direct invoices
-        $lineBaseRent = '0.000000';
-        $lineDriver = '0.000000';
-        $lineExcessKm = '0.000000';
-        $lineOvertime = '0.000000';
-        $lineNightOut = '0.000000';
-        $lineTolls = '0.000000';
-        $lineAdditions = '0.000000';
-        $lineDeductions = '0.000000';
-
-        foreach ($invoice->lines as $line) {
-            $desc = strtolower((string) ($line->description ?? ''));
-            $lineAmt = $this->math->sub($line->line_total, $line->tax_amount);
-            if (preg_match('/^(?:stage [0-9]+ )?(?:base rent|vehicle hire)/', $desc) === 1 || in_array($line->source_line_type, [BaseChargeSource::Customer->value, BaseChargeSource::Owner->value], true)) {
-                $lineBaseRent = $this->math->add($lineBaseRent, $lineAmt, 6);
-            } elseif (str_contains($desc, 'excess mileage') || str_contains($desc, 'excess km')) {
-                $lineExcessKm = $this->math->add($lineExcessKm, $lineAmt, 6);
-            } elseif (str_contains($desc, 'overtime') || str_contains($desc, ' ot') || str_ends_with($desc, 'ot') || str_contains($desc, '1.5x') || str_contains($desc, '2.0x') || str_contains($desc, '3.0x')) {
-                $lineOvertime = $this->math->add($lineOvertime, $lineAmt, 6);
-            } elseif (str_contains($desc, 'night-out') || str_contains($desc, 'night out')) {
-                $lineNightOut = $this->math->add($lineNightOut, $lineAmt, 6);
-            } elseif (str_contains($desc, 'driver services') || str_contains($desc, 'driver allowance') || str_contains($desc, 'driver salary') || str_contains($desc, 'driver rate')) {
-                $lineDriver = $this->math->add($lineDriver, $lineAmt, 6);
-            } elseif (str_contains($desc, 'toll') || str_contains($desc, 'highway') || str_contains($desc, 'parking')) {
-                $lineTolls = $this->math->add($lineTolls, $lineAmt, 6);
-            } elseif (str_contains($desc, 'addition') || str_contains($desc, 'surcharge') || str_contains($desc, 'debit note')) {
-                $lineAdditions = $this->math->add($lineAdditions, $lineAmt, 6);
-            } elseif (str_contains($desc, 'discount') || str_contains($desc, 'rebate') || str_contains($desc, 'deduction')) {
-                $lineDeductions = $this->math->add($lineDeductions, $this->math->abs($lineAmt));
-            } else {
-                $lineAdditions = $this->math->add($lineAdditions, $lineAmt);
-            }
-        }
-
-        $baseRentAmount = $invoice->lines->isEmpty() ? (string) $invoice->subtotal : $lineBaseRent;
-        $deductionsAmount = $this->math->add($lineDeductions, $this->math->sum($invoice->adjustments
-            ->where('effect', AdjustmentEffect::Decrease)->pluck('amount')));
+        $breakdown = $this->documentBreakdown($invoice);
 
         return [
             'header' => [
-                'company_name' => 'AutoERP Vehicle Rental Operations',
-                'report_title' => $invoice->direction === InvoiceDirection::Outbound ? 'Customer Rental Billing Statement' : 'Lessor Settlement Financial Statement',
+                'company_name' => $organizationName ?: 'Vehicle Rental Operations',
+                'report_title' => $invoice->direction === InvoiceDirection::Outbound ? 'Customer Rental Billing Statement' : 'Vehicle Owner Bill Statement',
                 'cycle_number' => $invoice->invoice_number,
                 'as_of_date' => $this->calendar->today($context)->toDateString(),
                 'status' => strtoupper($invoice->status instanceof InvoiceStatus ? $invoice->status->value : (string) $invoice->status),
-                'mode' => 'Direct Settlement',
-                'finalization_mode' => 'Direct',
+                'mode' => 'Single document',
+                'finalization_mode' => 'Invoice or bill',
             ],
             'agreement' => [
                 'id' => $agreement['id'] ?? null,
@@ -719,24 +462,21 @@ final class RentalBillingDocumentService
                 'name' => $invoice->party_name_snapshot ?: ($party?->display_name ?? $party?->name ?? 'Commercial Client'),
                 'code' => $invoice->party_code_snapshot ?? $party?->code ?? $party?->customer_number ?? $party?->supplier_number ?? '—',
                 'phone' => $invoice->party_phone_snapshot ?? $party?->phone ?? $party?->mobile ?? '—',
-                'address' => $party?->billing_address ?? $party?->address ?? '—',
+                'address' => $snapshot === null ? ($party?->billing_address ?? $party?->address ?? '—') : ($partyAddress ?? '—'),
             ],
             'financials' => [
-                'base_rent_amount' => $baseRentAmount,
-                'driver_amount' => $lineDriver,
-                'excess_km_amount' => $lineExcessKm,
-                'overtime_amount' => $lineOvertime,
-                'night_out_amount' => $lineNightOut,
-                'tolls_amount' => $lineTolls,
-                'additions_amount' => $lineAdditions,
-                'deductions_amount' => $deductionsAmount,
-                'net_subtotal' => (string) $invoice->subtotal,
-                'tax_amount' => (string) $invoice->tax_total,
+                ...$breakdown,
                 'total_billed_amount' => (string) $invoice->grand_total,
                 'total_paid_amount' => (string) ($invoice->paid_total ?? $invoice->balance?->paid_amount ?? '0.000000'),
+                'total_credit_amount' => (string) $invoice->credit_total,
                 'unposted_amount' => $unposted ? $remaining : '0.000000',
                 'balance_due' => $posted ? $remaining : '0.000000',
-                'balance_label' => $invoice->invoice_type === InvoiceType::Credit ? 'Remaining credit' : 'Posted balance due',
+                'balance_label' => match (true) {
+                    $invoice->invoice_type === InvoiceType::Credit => 'Remaining credit',
+                    $this->math->isNegative($remaining) => 'Overpayment balance',
+                    $invoice->direction === InvoiceDirection::Outbound => 'Posted amount due from customer',
+                    default => 'Posted amount payable to owner',
+                },
             ],
             'invoices' => [
                 'initial' => [
@@ -766,6 +506,104 @@ final class RentalBillingDocumentService
                 'driver_name' => null,
             ])->all(),
             'reassignments' => [],
+        ];
+    }
+
+    private function documentBreakdown(Invoice $invoice): array
+    {
+        $components = array_fill_keys([
+            'base_rent_amount', 'driver_amount', 'excess_km_amount', 'overtime_amount',
+            'night_out_amount', 'tolls_amount', 'additions_amount',
+        ], '0.000000');
+        foreach ($invoice->lines as $line) {
+            $key = $this->documentLineComponent($line);
+            $base = $this->math->mul($line->quantity, $line->unit_price);
+            $components[$key] = $this->math->add($components[$key], $base);
+        }
+        $totals = $this->financialPresentation->totals($invoice);
+        $ownerDeductions = $invoice->direction === InvoiceDirection::Inbound
+            ? $invoice->adjustments->filter(fn (InvoiceAdjustment $row): bool => $row->effect === AdjustmentEffect::Decrease
+                && $row->adjustment_type === AdjustmentType::Discount)
+            : collect();
+
+        return [
+            ...$components,
+            'deductions_amount' => (string) $invoice->discount_total,
+            'net_subtotal' => $totals['net_before_tax'],
+            'tax_amount' => $totals['ordinary_tax'],
+            'wht_withheld' => $this->math->abs($totals['withholding']),
+            'maintenance_deductions' => $this->math->sum($ownerDeductions->pluck('amount')),
+            'grand_total' => (string) $invoice->grand_total,
+            'paid_total' => (string) $invoice->paid_total,
+        ];
+    }
+
+    private function documentLineComponent(InvoiceLine $line): string
+    {
+        $category = $line->metadata['rental_category'] ?? null;
+        $classified = match ($category) {
+            'base' => 'base_rent_amount',
+            'driver', BillingCycleItemCategory::DriverSalary->value, BillingCycleItemCategory::DriverAllowance->value => 'driver_amount',
+            'mileage', BillingCycleItemCategory::ExcessKm->value => 'excess_km_amount',
+            'normal', 'double', 'triple', BillingCycleItemCategory::Overtime->value => 'overtime_amount',
+            'night', BillingCycleItemCategory::NightOut->value, BillingCycleItemCategory::NightOutAllowance->value => 'night_out_amount',
+            'pooled_toll', BillingCycleItemCategory::Toll->value, BillingCycleItemCategory::TollCharge->value => 'tolls_amount',
+            null, 'usage' => null,
+            default => 'additions_amount',
+        };
+        if ($classified !== null) {
+            return $classified;
+        }
+
+        $description = strtolower($line->description);
+
+        return match (true) {
+            in_array($line->source_line_type, [BaseChargeSource::Customer->value, BaseChargeSource::Owner->value], true),
+            preg_match('/^(?:(?:stage [0-9]+|assessed|gross vehicle) )?(?:base rent|base lease rent|vehicle hire|lease rent)/', $description) === 1 => 'base_rent_amount',
+            preg_match('/\b(?:excess mileage|excess km)\b/', $description) === 1 => 'excess_km_amount',
+            preg_match('/\b(?:overtime|ot)\b/', $description) === 1 => 'overtime_amount',
+            preg_match('/\bnight[- ]outs?\b/', $description) === 1 => 'night_out_amount',
+            preg_match('/\bdriver (?:services|allowance|salary|rate)\b/', $description) === 1 => 'driver_amount',
+            preg_match('/^(?:tolls?|highway)\b/', $description) === 1 => 'tolls_amount',
+            default => 'additions_amount',
+        };
+    }
+
+    private function documentTelematics(AgreementContext $context, Invoice $invoice): ?array
+    {
+        $source = $invoice->sources->first(fn ($row): bool => in_array($row->source_type, [
+            'vehicle_rental_billing_cycle_supplementary', 'vehicle_rental_billing_cycle_consolidated',
+        ], true));
+        $charts = $source === null ? collect() : BillingCycle::query()
+            ->forContext($context->tenantId, $context->organizationUnitId)
+            ->with('charts.vehicle')
+            ->find($source->source_id)?->charts ?? collect();
+        $vehicles = $charts->pluck('vehicle');
+        if ($source === null) {
+            $chartIds = $invoice->sources->where('source_type', OwnerSettlementBillingService::CHART_SOURCE_TYPE)->pluck('source_id');
+            if ($chartIds->isNotEmpty()) {
+                $charts = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
+                    ->with('vehicleUse.vehicle')
+                    ->whereKey($chartIds->all())
+                    ->get();
+                $vehicles = $charts->pluck('vehicleUse.vehicle');
+            }
+        }
+
+        if ($charts->isEmpty()) {
+            return null;
+        }
+
+        return [
+            'has_charts' => true,
+            'trips_count' => $charts->count(),
+            'commercial_km' => $this->math->sum($charts->pluck('commercial_km')->map(fn ($km): string => (string) ($km ?? '0'))),
+            'normal_ot_hours' => $this->math->div((string) $charts->sum('normal_ot_minutes'), '60', 2),
+            'double_ot_hours' => $this->math->div((string) $charts->sum('double_ot_minutes'), '60', 2),
+            'triple_ot_hours' => $this->math->div((string) $charts->sum('triple_ot_minutes'), '60', 2),
+            'night_outs' => $charts->sum('night_outs'),
+            'vehicles' => $vehicles->filter()->map(fn ($vehicle) => $vehicle->registration_number ?? $vehicle->vehicle_number)->filter()->unique()->values()->all(),
+            'drivers' => $charts->pluck('driver_name_snapshot')->filter()->unique()->values()->all(),
         ];
     }
 
@@ -941,7 +779,9 @@ final class RentalBillingDocumentService
             $balanceStatus = 'unposted';
         } elseif ($invoice->invoice_type === InvoiceType::Credit) {
             $balanceStatus = $this->math->isPositive($balanceDue) ? 'credit_available' : 'credit_applied';
-        } elseif ($this->math->compare($balanceDue, '0.000000') <= 0) {
+        } elseif ($this->math->isNegative($balanceDue)) {
+            $balanceStatus = 'overpaid';
+        } elseif ($this->math->isZero($balanceDue)) {
             $balanceStatus = 'paid';
         } elseif ($invoice->due_date !== null && $invoice->due_date->toDateString() < $today && $this->math->compare($balanceDue, '0.000000') > 0) {
             $balanceStatus = 'overdue';
@@ -1009,9 +849,9 @@ final class RentalBillingDocumentService
             'party' => [
                 'id' => $invoice->party_id,
                 'type' => $invoice->party_type,
-                'name' => $partyName,
-                'code' => $partyCode,
-                'phone' => $partyPhone,
+                'name' => $invoice->party_name_snapshot ?: $partyName,
+                'code' => $invoice->party_code_snapshot ?: $partyCode,
+                'phone' => $invoice->party_phone_snapshot ?: $partyPhone,
             ],
             'agreement' => $context['agreement'] ?? null,
             'vehicle' => $context['vehicle'] ?? null,
@@ -1408,27 +1248,29 @@ final class RentalBillingDocumentService
             throw ValidationException::withMessages(['custody_days' => ['Custody days cannot exceed the selected period.']]);
         }
 
-        $isDaily = $agreement->basis === RentalBasis::Daily || ($agreement->basis?->value ?? '') === 'daily';
+        $isDaily = $agreement->basis === RentalBasis::Daily;
+        $baseRent = $baseRate;
         if ($isDaily) {
-            $baseRent = $this->math->mul($baseRate, (string) $custodyDays, 6);
-            $baseRentUnitPrice = $baseRate;
-        } else {
-            $baseRent = $custodyDays >= $daysInPeriod
-                ? $baseRate
-                : $this->math->div($this->math->mul($baseRate, (string) $custodyDays, 6), (string) $daysInPeriod, 6);
-            $baseRentUnitPrice = $custodyDays > 0 ? $this->math->div($baseRent, (string) $custodyDays, 6) : $baseRate;
+            $baseRent = $this->math->mul($baseRate, $custodyDays);
+        } elseif (! isset($input['base_rent_amount']) && isset($agreement->terms['base_rate'])) {
+            $baseRent = $this->baseRentPreview->calculate(AgreementKind::Customer, $context, $agreement->id, [
+                'policy' => BaseRentPolicy::ActualCalendarDays->value,
+                'expected_version' => $agreement->row_version,
+                'from' => $fromStr,
+                'until' => $untilStr,
+            ])['base_rent'];
+        }
+        if (! $isDaily && $custodyDays < $daysInPeriod) {
+            $baseRent = $this->math->div($this->math->mul($baseRent, $custodyDays), $daysInPeriod);
         }
 
-        $driverRate = (string) ($input['driver_rate'] ?? $agreement->terms['driver_rate'] ?? '0.000000');
-        $driverAmount = '0.000000';
-        if ($this->math->compare($driverRate, '0.000000') > 0) {
-            if ($isDaily) {
-                $driverAmount = $this->math->mul($driverRate, (string) $custodyDays, 6);
-            } else {
-                $driverAmount = $custodyDays >= $daysInPeriod
-                    ? $driverRate
-                    : $this->math->div($this->math->mul($driverRate, (string) $custodyDays, 6), (string) $daysInPeriod, 6);
-            }
+        $driverRate = (string) ($input['driver_rate'] ?? $agreement->terms['driver_rate'] ?? '0');
+        $driver = $this->driverPricing->forPeriod($agreement, $fromDate, $untilDate, $driverRate);
+        $driverAmount = $driver['amount'];
+        $driverFormula = $driver['formula'];
+        if ($custodyDays < $daysInPeriod && $this->math->isPositive($driverAmount)) {
+            $driverAmount = $this->math->div($this->math->mul($driverAmount, $custodyDays), $daysInPeriod);
+            $driverFormula = '('.$driverFormula.") × {$custodyDays}/{$daysInPeriod} custody days";
         }
 
         $vehicle = $agreement->vehicleUses->first()?->vehicle;
@@ -1439,8 +1281,8 @@ final class RentalBillingDocumentService
             [
                 'line_number' => 1,
                 'description' => "Base Rental Fee · {$vehicleNo} · {$custodyDays}/{$daysInPeriod} Custody Days ({$fromStr} To {$untilStr})",
-                'quantity' => (string) $custodyDays,
-                'unit_price' => $baseRentUnitPrice,
+                'quantity' => $isDaily ? (string) $custodyDays : '1',
+                'unit_price' => $isDaily ? $baseRate : $baseRent,
                 'discount_amount' => '0.000000',
                 'line_total' => $baseRent,
             ],
@@ -1471,7 +1313,7 @@ final class RentalBillingDocumentService
             $nightOuts += (int) ($c->night_outs ?? 0);
         }
 
-        $freeKm = (string) ($agreement->terms['included_km'] ?? '0.000000');
+        $freeKm = (string) ($agreement->terms['included_km'] ?? $agreement->terms['free_km_allowance'] ?? '0.000000');
         $excessRate = (string) ($input['excess_km_rate'] ?? $agreement->terms['excess_km_rate'] ?? '0.000000');
         $excessKm = isset($input['excess_km']) && is_numeric($input['excess_km'])
             ? (string) $input['excess_km']
@@ -1515,9 +1357,9 @@ final class RentalBillingDocumentService
         if ($this->math->compare($driverAmount, '0.000000') > 0) {
             $lines[] = [
                 'line_number' => $lineNum++,
-                'description' => "Dedicated Driver Services & Allowance ({$custodyDays} Days @ {$driverRate})",
-                'quantity' => (string) $custodyDays,
-                'unit_price' => $driverRate,
+                'description' => 'Driver services and allowance · '.$driverFormula,
+                'quantity' => $isDaily ? (string) $custodyDays : '1',
+                'unit_price' => $isDaily ? $driverRate : $driverAmount,
                 'discount_amount' => '0.000000',
                 'line_total' => $driverAmount,
             ];

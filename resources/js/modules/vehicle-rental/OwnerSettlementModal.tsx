@@ -122,6 +122,7 @@ export function OwnerSettlementModal({
                 start_date: startDate,
                 end_date: endDate,
                 wht_rate: whtRate,
+                invoice_date: invoiceDate,
                 ...(choices.length ? { line_choices: choices } : {}),
             };
             if (!review || !reviewIsCurrent) {
@@ -135,7 +136,6 @@ export function OwnerSettlementModal({
                 ...inputs,
                 expected_version: review.agreement.version,
                 preview_token: review.preview_token,
-                invoice_date: invoiceDate,
                 due_date: dueDate || null,
                 exchange_rate: exchangeRate,
             });
@@ -224,7 +224,7 @@ export function OwnerSettlementModal({
                     </div>
 
                     <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 space-y-1">
-                        <p>Net payable = gross charges − withholding − confirmed deductions</p>
+                        <p>Net payable = charges including tax − withholding − confirmed deductions</p>
                     </div>
 
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -236,7 +236,7 @@ export function OwnerSettlementModal({
                             max="100"
                             value={whtRate}
                             onChange={e => { setWhtRate(e.target.value); setReviewIsCurrent(false); }}
-                            hint="Enter the applicable rate. Withholding equals gross payable multiplied by this percentage."
+                            hint="Leave at zero to use the supplier tax profile. A manual rate applies to the reviewed charges."
                             disabled={submitting}
                             required
                         />
@@ -244,7 +244,7 @@ export function OwnerSettlementModal({
                             label="Bill Invoice Date"
                             type="date"
                             value={invoiceDate}
-                            onChange={e => setInvoiceDate(e.target.value)}
+                            onChange={e => { setInvoiceDate(e.target.value); resetReview(); }}
                             disabled={submitting}
                             hint="AP ledger posting date"
                             required
@@ -290,7 +290,12 @@ export function OwnerSettlementModal({
                                 <span>{reviewIsCurrent ? 'Net payable' : 'Net payable from last review'}</span>
                                 <MoneyDisplay value={review.financial_breakdown.net_payable} currency={review.currency_code} />
                             </div>
-                            {hasUnappliedDeductions && (
+                            {isPositiveDecimal(review.financial_breakdown.tax_amount ?? '0') && (
+                            <p className="text-xs text-slate-600">
+                                Includes <MoneyDisplay value={review.financial_breakdown.tax_amount ?? '0'} currency={review.currency_code} /> in supplier tax.
+                            </p>
+                        )}
+                        {hasUnappliedDeductions && (
                                 <p role="alert" className="text-sm text-red-700">
                                     Confirmed deductions exceed the available amount by <MoneyDisplay value={review.financial_breakdown.unapplied_deductions} />. Review the deduction records before creating the bill.
                                 </p>

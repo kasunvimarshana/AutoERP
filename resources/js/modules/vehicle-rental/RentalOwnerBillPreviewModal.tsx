@@ -275,18 +275,27 @@ export function RentalOwnerBillPreviewModal({
                                 <div className="text-xs text-slate-500 max-w-sm space-y-1">
                                     <div className="font-semibold text-slate-700">Statutory & Reconciliation Policy</div>
                                     <p>
-                                        Withholding is calculated at {preview.wht_rate}% of gross payable. Confirmed deductions are limited by the remaining amount.
+                                        {preview.uses_configured_withholding
+                                            ? 'Withholding comes from the supplier tax profile.'
+                                            : `Manual withholding applies ${preview.wht_rate}% to agreed and reviewed charges.` }
+                                        {' '}Confirmed deductions are limited by the remaining amount.
                                     </p>
                                 </div>
 
                                 <div className="w-full md:w-80 space-y-2 text-sm">
                                     <div className="flex justify-between text-slate-600">
-                                        <span>Gross Lease Rent & Usage:</span>
+                                        <span>Charges including tax</span>
                                         <span className="font-mono"><MoneyDisplay currency={preview.currency_code} value={preview.financial_breakdown.gross_payable} /></span>
                                     </div>
+                                    {isPositiveDecimal(preview.financial_breakdown.tax_amount ?? '0') && (
+                                        <div className="flex justify-between text-slate-600">
+                                            <span>Tax included above</span>
+                                            <MoneyDisplay currency={preview.currency_code} value={preview.financial_breakdown.tax_amount ?? '0'} />
+                                        </div>
+                                    )}
                                     {isPositiveDecimal(preview.financial_breakdown.wht_amount) && (
                                         <div className="flex justify-between text-rose-600">
-                                            <span>Withholding tax ({preview.wht_rate}%)</span>
+                                            <span>{preview.uses_configured_withholding ? 'Withholding from tax profile' : `Withholding tax (${preview.wht_rate}%)`}</span>
                                             <span className="font-mono">-<MoneyDisplay currency={preview.currency_code} value={preview.financial_breakdown.wht_amount} /></span>
                                         </div>
                                     )}

@@ -99,7 +99,7 @@ final class PaymentHardeningAuditTest extends TestCase
                 'starts_on' => '2026-11-01',
                 'basis' => 'daily',
                 'driver_mode' => 'self_drive',
-                'terms' => 'Standard rental agreement terms',
+                'terms' => json_encode(['base_rate' => '1000'], JSON_THROW_ON_ERROR),
                 'status' => 'active',
                 'row_version' => 1,
                 'created_at' => now(),
@@ -516,7 +516,7 @@ final class PaymentHardeningAuditTest extends TestCase
                 'dimension' => 'document',
                 'from_state' => 'draft',
                 'to_state' => 'approved',
-                'changed_by' => 1,
+                'changed_by' => $payment->created_by,
                 'occurred_at' => now(),
             ]);
 

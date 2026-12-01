@@ -270,7 +270,7 @@ final class InvoiceBalanceUpdater
             ? $balance->status
             : InvoiceBalanceStatus::from((string) $balance->status);
 
-        if ($balanceStatus === InvoiceBalanceStatus::Paid) {
+        if (in_array($balanceStatus, [InvoiceBalanceStatus::Paid, InvoiceBalanceStatus::Overpaid], true)) {
             $nextInvoiceStatus = InvoiceStatus::Paid;
         } elseif ($balanceStatus === InvoiceBalanceStatus::Partial) {
             $nextInvoiceStatus = InvoiceStatus::PartiallyPaid;

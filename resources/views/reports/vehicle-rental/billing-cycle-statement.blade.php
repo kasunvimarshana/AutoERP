@@ -443,7 +443,7 @@ Phone: +94713525253
     <!-- Ad-hoc Additions and Deductions -->
     @if (!empty($items) && count($items) > 0)
     <div class="section-title">
-        <span>Ad-Hoc Additions & Contractual Deductions</span>
+        <span>{{ ($header['mode'] ?? '') === 'Single document' ? 'Document lines' : 'Ad-Hoc Additions & Contractual Deductions' }}</span>
     </div>
     <table class="data-table">
         <thead>
@@ -617,6 +617,12 @@ Phone: +94713525253
                         <td>Total Settled Payments:</td>
                         <td class="text-right font-bold" style="color: #166534;">{{ $agreement['currency'] }} {{ $money($financials['total_paid_amount']) }}</td>
                     </tr>
+                    @if ($decimalMath->isPositive((string) ($financials['total_credit_amount'] ?? '0')))
+                    <tr>
+                        <td>Credits applied</td>
+                        <td class="text-right">{{ $agreement['currency'] }} {{ $money($financials['total_credit_amount']) }}</td>
+                    </tr>
+                    @endif
                     @if (bccomp($financials['unposted_amount'] ?? '0', '0', 6) > 0)
                     <tr>
                         <td>Unposted Balance:</td>

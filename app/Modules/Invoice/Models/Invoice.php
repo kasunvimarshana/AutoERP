@@ -199,4 +199,9 @@ final class Invoice extends TenantOwnedModel
     {
         return $this->hasMany(InvoiceCreditAllocation::class, 'invoice_id');
     }
+
+    public function creditApplications(): HasMany
+    {
+        return $this->hasMany(InvoiceCreditAllocation::class, 'credit_source_id');
+    }
 }

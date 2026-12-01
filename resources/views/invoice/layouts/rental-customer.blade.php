@@ -10,6 +10,7 @@ Phone: +94713525253
         ? 'Customer Rental '.$document['title'] : 'Customer Rental Invoice',
     'supplierLabel' => 'Rental provider',
     'purchaserLabel' => 'Bill to customer',
+    'adjustmentHeading' => 'Allowances and invoice adjustments',
     'paymentHeading' => 'Payments received',
     'balanceLabel' => 'Amount due from customer',
     'totalLabel' => $document['kind'] === 'credit_note' ? 'Credit note total' : 'Invoice total',

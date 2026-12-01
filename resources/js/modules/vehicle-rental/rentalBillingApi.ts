@@ -17,7 +17,7 @@ export interface RentalBillingDocument {
     invoice_type: string;
     direction: 'outbound' | 'inbound';
     status: string;
-    balance_status: 'unpaid' | 'partially_paid' | 'paid' | 'overdue' | 'cancelled' | 'unposted' | 'credit_available' | 'credit_applied';
+    balance_status: 'unpaid' | 'partially_paid' | 'paid' | 'overdue' | 'cancelled' | 'unposted' | 'credit_available' | 'credit_applied' | 'overpaid';
     invoice_date: string | null;
     due_date: string | null;
     currency: {
@@ -88,6 +88,7 @@ export interface RentalBillingAdjustment {
     effect: string;
     amount: string;
     rate_snapshot: string | null;
+    description?: string | null;
 }
 
 export interface RentalBillingPayment {
@@ -101,6 +102,7 @@ export interface RentalBillingPayment {
     realized_at: string | null;
     status: string;
     receipt_url: string | null;
+    applied?: boolean;
 }
 
 export interface RentalTelematicsSummary {
@@ -137,6 +139,19 @@ export interface RentalBillingDetail extends RentalBillingDocument {
     lines: RentalBillingLine[];
     adjustments: RentalBillingAdjustment[];
     payments: RentalBillingPayment[];
+    credits?: Array<{ label: string; amount: string }>;
+    document_totals?: {
+        line_discounts: string;
+        line_charges: string;
+        included_tax: string;
+        recorded_line_difference: string;
+        lines_before_tax: string;
+        document_adjustments_before_tax: string;
+        net_before_tax: string;
+        ordinary_tax: string;
+        withholding: string;
+        recorded_total_difference: string;
+    };
     telematics: RentalTelematicsSummary | null;
     financial_breakdown: RentalFinancialBreakdown;
     statement_url: string | null;
@@ -345,6 +360,7 @@ export interface RentalOwnerBillPreviewRequest {
     start_date: string;
     end_date: string;
     wht_rate?: string | number;
+    invoice_date?: string;
     include_maintenance_chargebacks?: boolean;
     line_overrides?: OwnerBillLineOverride[];
     line_choices?: RentalLineChoice[];
@@ -410,6 +426,7 @@ export interface RentalOwnerBillPreview {
         until: string;
     };
     wht_rate: string;
+    uses_configured_withholding?: boolean;
     lines: Array<RentalQuotationLine & {
         original_key?: string;
         generated_amount?: string;
@@ -421,6 +438,7 @@ export interface RentalOwnerBillPreview {
     adjustments: RentalOwnerBillAdjustment[];
     financial_breakdown: {
         gross_payable: string;
+        tax_amount?: string;
         manual_variance?: string;
         base_payable: string;
         usage_payable: string;

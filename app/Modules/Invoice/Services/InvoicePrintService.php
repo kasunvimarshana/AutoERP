@@ -60,6 +60,7 @@ final class InvoicePrintService
         private readonly TenantExecutionContextInterface $executionContext,
         private readonly InvoicePaymentMethodProviderInterface $paymentMethods,
         private readonly InvoiceLayoutResolverInterface $layoutResolver,
+        private readonly InvoiceFinancialPresentation $financialPresentation,
         private readonly ?TimezoneResolverInterface $timezoneResolver = null,
         private readonly ?InvoiceCustomBladeRenderer $customBladeRenderer = null,
         private readonly ?CurrencyDirectoryInterface $currencies = null,
@@ -129,7 +130,7 @@ final class InvoicePrintService
             ], true);
         $isOutboundA4 = ! $showsFinancialDetail && $usesOutboundLayout && $layout === InvoicePrintLayout::StandardA4;
         $isOutboundContinuous = $usesOutboundLayout && $layout === InvoicePrintLayout::Continuous85By55;
-        $lines = $this->lines($invoice->lines, $currency);
+        $lines = $this->lines($invoice->lines, $currency, $showsFinancialDetail);
 
         $templateType = $resolvedLayout->template_type instanceof BackedEnum
             ? (string) $resolvedLayout->template_type->value
@@ -249,7 +250,7 @@ final class InvoicePrintService
     }
 
     /** @param Collection<int, InvoiceLine> $lines @return list<array<string, mixed>> */
-    private function lines(Collection $lines, array $currency): array
+    private function lines(Collection $lines, array $currency, bool $showsFinancialDetail): array
     {
         return $lines
             ->sortBy('line_number')
@@ -262,6 +263,7 @@ final class InvoicePrintService
                 'display_name' => $this->lineDisplayName($line),
                 'description' => (string) $line->description,
                 'formula' => $this->nullableString($line->metadata['rental_formula'] ?? null),
+                'override_reason' => $this->nullableString($line->metadata['rental_override_reason'] ?? null),
                 'original_amount' => isset($line->metadata['rental_original_amount'])
                     ? $this->money($line->metadata['rental_original_amount'], $currency) : null,
                 'line_deductions' => array_map(fn (array $deduction): array => [
@@ -277,7 +279,7 @@ final class InvoicePrintService
                     ?? $this->nullableString($line->uom_name_snapshot),
                 'unit_price' => $this->money($line->unit_price, $currency),
                 'discount_amount' => $this->money($line->discount_amount, $currency),
-                'tax_amount' => $this->money($line->tax_amount, $currency),
+                'tax_amount' => $this->money($showsFinancialDetail ? $this->financialPresentation->ordinaryTaxForLine($line) : $line->tax_amount, $currency),
                 'charge_amount' => $this->money($line->charge_amount, $currency),
                 'line_total' => $this->money($line->line_total, $currency),
             ])
@@ -316,16 +318,11 @@ final class InvoicePrintService
 
     private function financialDetail(Invoice $invoice, array $currency, array $references, InvoiceLayout $layout): array
     {
-        $invoice->loadMissing(['sources', 'creditAllocations']);
+        $invoice->loadMissing('sources');
         $referenceLabels = $layout->settings['reference_labels'] ?? [];
         $references = collect($references)->filter(fn (array $reference): bool => in_array($reference['label'], $referenceLabels, true));
         $sourceNumbers = $invoice->sources->pluck('source_document_number')->filter()->unique()->diff($references->pluck('value'))->values();
 
-        $creditInvoiceIds = $invoice->creditAllocations->where('credit_source_type', 'invoice')->pluck('credit_source_id')->unique();
-        $creditNumbers = $creditInvoiceIds->isEmpty() ? collect() : Invoice::query()
-            ->where('tenant_id', $invoice->tenant_id)->where('organization_unit_id', $invoice->organization_unit_id)
-            ->where('direction', $invoice->direction)->where('party_type', $invoice->party_type)->where('party_id', $invoice->party_id)
-            ->whereIn('id', $creditInvoiceIds)->pluck('invoice_number', 'id');
         $payments = $invoice->party_id === null ? [] : $this->paymentMethods->settledAllocationsForInvoice(
             (int) $invoice->id,
             (int) $invoice->tenant_id,
@@ -338,7 +335,7 @@ final class InvoicePrintService
         return [
             'references' => $references->all(),
             'source_numbers' => $sourceNumbers->all(),
-            'line_total' => $this->money($this->math->sum($invoice->lines->pluck('line_total')->all()), $currency),
+            'totals' => array_map(fn (string $amount): array => $this->money($amount, $currency), $this->financialPresentation->totals($invoice)),
             'adjustments' => $invoice->adjustments->sortBy('id')->map(fn (InvoiceAdjustment $adjustment): array => [
                 'label' => $adjustment->name,
                 'type' => $this->label($adjustment->adjustment_type->value),
@@ -351,14 +348,12 @@ final class InvoicePrintService
                 ...$payment,
                 'amount' => $this->money($payment['amount'], $currency),
             ], $payments),
-            'credits' => $invoice->creditAllocations->sortBy('id')->map(fn ($credit): array => [
-                'label' => $credit->credit_source_type === 'invoice'
-                    ? ($creditNumbers[$credit->credit_source_id] ?? 'Invoice credit')
-                    : $this->label($credit->credit_source_type),
-                'amount' => $this->money($credit->allocated_amount, $currency),
-            ])->values()->all(),
-            'is_payable' => in_array($invoice->status, [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid, InvoiceStatus::Paid], true)
-                && $invoice->invoice_type !== InvoiceType::Credit,
+            'credits' => array_map(fn (array $credit): array => [
+                'label' => $credit['label'],
+                'amount' => $this->money($credit['amount'], $currency),
+            ], $this->financialPresentation->credits($invoice)),
+            'is_unposted' => in_array($invoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true),
+            'is_inactive' => in_array($invoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true),
         ];
     }
 

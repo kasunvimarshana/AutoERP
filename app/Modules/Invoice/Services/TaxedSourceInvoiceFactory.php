@@ -38,6 +38,28 @@ final class TaxedSourceInvoiceFactory
 
     public function prepare(CreateInvoiceData $source, FinancePostingProfileCode $profile, FinanceAccountRoleCode $role): CreateInvoiceData
     {
+        $source = $this->prepareTax($source);
+        // Component summaries include withholding; withholding is not output/input tax.
+        $ordinaryTax = $this->math->sub($source->taxCalculation->taxAmount, $source->taxCalculation->withholdingAmount);
+        $base = $this->math->sub($this->math->add($source->taxCalculation->totalAmount, $source->taxCalculation->withholdingAmount), $ordinaryTax);
+        $plan = $source->direction === InvoiceDirection::Outbound
+            ? $this->plans->outbound($profile, $source->invoiceDate, $role, $base, $ordinaryTax, $source->taxCalculation->withholdingAmount)
+            : $this->plans->inbound($profile, $source->invoiceDate, $role, $base, $ordinaryTax, $source->taxCalculation->withholdingAmount);
+        if ($source->invoiceType === InvoiceType::Credit) {
+            $plan = new InvoicePostingPlanData($plan->profile, $plan->postingDate, array_map(
+                static fn (InvoicePostingLineData $line) => new InvoicePostingLineData(...array_replace(
+                    get_object_vars($line),
+                    ['debit' => $line->credit, 'credit' => $line->debit],
+                )),
+                $plan->lines,
+            ), $plan->description);
+        }
+
+        return new CreateInvoiceData(...array_replace(get_object_vars($source), ['postingPlan' => $plan]));
+    }
+
+    public function prepareTax(CreateInvoiceData $source): CreateInvoiceData
+    {
         if ($source->adjustments !== [] || $source->taxCalculation !== null || $source->postingPlan !== null) {
             throw new InvalidArgumentException('Source invoice tax preparation requires unprepared lines and no header adjustments.');
         }
@@ -71,22 +93,9 @@ final class TaxedSourceInvoiceFactory
         }
         $adjustments = $this->math->isZero($tax->withholdingAmount) ? [] : [new InvoiceAdjustmentData(name: 'Tax withholding',
             adjustmentType: AdjustmentType::Withholding, effect: AdjustmentEffect::Decrease, amount: $tax->withholdingAmount, isSystemGenerated: true)];
-        // Component summaries include withholding; withholding is not output/input tax.
-        $ordinaryTax = $this->math->sub($tax->taxAmount, $tax->withholdingAmount);
-        $base = $this->math->sub($this->math->add($tax->totalAmount, $tax->withholdingAmount), $ordinaryTax);
-        $plan = $source->direction === InvoiceDirection::Outbound
-            ? $this->plans->outbound($profile, $source->invoiceDate, $role, $base, $ordinaryTax, $tax->withholdingAmount)
-            : $this->plans->inbound($profile, $source->invoiceDate, $role, $base, $ordinaryTax, $tax->withholdingAmount);
-        if ($source->invoiceType === InvoiceType::Credit) {
-            $plan = new InvoicePostingPlanData($plan->profile, $plan->postingDate, array_map(
-                static fn (InvoicePostingLineData $line) => new InvoicePostingLineData(...array_replace(
-                    get_object_vars($line),
-                    ['debit' => $line->credit, 'credit' => $line->debit],
-                )),
-                $plan->lines,
-            ), $plan->description);
-        }
 
-        return new CreateInvoiceData(...array_replace(get_object_vars($source), ['lines' => $lines, 'adjustments' => $adjustments, 'taxCalculation' => $tax, 'postingPlan' => $plan]));
+        return new CreateInvoiceData(...array_replace(get_object_vars($source), [
+            'lines' => $lines, 'adjustments' => $adjustments, 'taxCalculation' => $tax,
+        ]));
     }
 }

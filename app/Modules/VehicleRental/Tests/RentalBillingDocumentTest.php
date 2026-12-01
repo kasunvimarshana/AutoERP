@@ -32,12 +32,15 @@ use Modules\Invoice\Enums\InvoicePartyType;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
+use Modules\Invoice\Services\InvoiceBalanceUpdater;
 use Modules\Invoice\Services\InvoiceCreationService;
+use Modules\Invoice\Services\InvoicePostingPlanFactory;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Invoice\Services\TaxedSourceInvoiceFactory;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\DTOs\PaymentLineData;
 use Modules\Payment\Models\PaymentMethod;
+use Modules\Supplier\Models\Supplier;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
@@ -184,7 +187,7 @@ final class RentalBillingDocumentTest extends TestCase
         $customerLinks = $this->postJson("/api/v1/invoices/{$customerInvoice->id}/signed-print")->assertOk()->json('data');
         $ownerLinks = $this->postJson("/api/v1/invoices/{$ownerBill->id}/signed-print")->assertOk()->json('data');
         $creditLinks = $this->postJson("/api/v1/invoices/{$credit->id}/signed-print")->assertOk()->json('data');
-        $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Credit remaining']);
+        $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Credit remaining', 'Credit applied to documents', $customerInvoice->invoice_number]);
         $this->get($customerLinks['print_url'])->assertOk()
             ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', 'Customer service discount', $receipt->payment_number, $credit->invoice_number, '20,300.00'])
             ->assertDontSee(['PRINT-OWNER-AGREEMENT', $disbursement->payment_number, 'Statutory Withholding Tax Deduction']);
@@ -195,7 +198,13 @@ final class RentalBillingDocumentTest extends TestCase
             $pdf = $this->get($links['pdf_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
             $this->assertStringStartsWith('%PDF', $pdf->getContent());
         }
-        $lines = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}")->assertOk()->json('data.lines');
+        $lines = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}")->assertOk()
+            ->assertJsonPath('data.balance_due', '20300.000000')
+            ->assertJsonPath('data.payments.0.applied', true)
+            ->assertJsonPath('data.credits.0.label', $credit->invoice_number)
+            ->assertJsonPath('data.document_totals.line_discounts', '-200.000000')
+            ->assertJsonPath('data.document_totals.net_before_tax', '30400.000000')
+            ->json('data.lines');
         $this->assertSame('29800.000000', $lines[0]['grand_total']);
         $this->assertSame('600.000000', $lines[1]['grand_total']);
     }
@@ -456,6 +465,16 @@ final class RentalBillingDocumentTest extends TestCase
             $agreements = app(AgreementService::class);
             $custAg = $agreements->create(AgreementKind::Customer, $context, $customerData);
             $custAg = $agreements->change(AgreementKind::Customer, $context, $custAg->id, $custAg->row_version, AgreementAction::Activate);
+            $supplier = Supplier::query()->find($custAg->customer_id) ?? new Supplier;
+            $supplier->forceFill([
+                'id' => $custAg->customer_id,
+                'tenant_id' => $context->tenantId,
+                'supplier_number' => 'FOREIGN-PARTY-NAME',
+                'code' => 'FOREIGN-PARTY-NAME',
+                'name' => 'FOREIGN-PARTY-NAME',
+                'supplier_type' => 'individual',
+                'status' => 'active',
+            ])->save();
 
             $invoiceService = app(InvoiceCreationService::class);
             $invoiceService->create(new CreateInvoiceData(
@@ -504,6 +523,8 @@ final class RentalBillingDocumentTest extends TestCase
         $responseNone = $this->getJson('/api/v1/vehicle-rental/billing/documents?search=NONEXISTENT_XYZ_123');
         $responseNone->assertOk();
         $responseNone->assertJsonCount(0, 'data');
+        $this->getJson('/api/v1/vehicle-rental/billing/documents?search=FOREIGN-PARTY-NAME')
+            ->assertOk()->assertJsonCount(0, 'data');
     }
 
     public function test_kpi_summary_calculates_ar_and_ap_metrics(): void
@@ -537,6 +558,12 @@ final class RentalBillingDocumentTest extends TestCase
                 partyType: InvoicePartyType::Customer->value,
                 partyId: $custAg->customer_id,
                 createdBy: $context->actorId,
+                postingPlan: app(InvoicePostingPlanFactory::class)->outbound(
+                    FinancePostingProfileCode::CustomerRentalInvoice,
+                    '2026-08-01',
+                    FinanceAccountRoleCode::RentalRevenue,
+                    '50000.000000',
+                ),
                 lines: [
                     new InvoiceLineData(
                         lineNumber: 1,
@@ -613,6 +640,19 @@ final class RentalBillingDocumentTest extends TestCase
         $this->assertSame('0.000000', $data['owner_ap']['total_gross_billed']);
         $this->assertSame('0.000000', $data['owner_ap']['total_wht_withheld']);
         $this->assertSame('36000.000000', $data['owner_ap']['draft_amount']);
+
+        FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context): void {
+            $invoice = Invoice::query()->where('direction', InvoiceDirection::Outbound)->sole();
+            $statuses = app(InvoiceStatusService::class);
+            $approved = $statuses->transition($invoice, InvoiceStatus::Approved, $context->actorId);
+            $posted = $statuses->transition($approved, InvoiceStatus::Posted, $context->actorId);
+            app(InvoiceBalanceUpdater::class)->applyPayment($posted, '50100.000000', allowOverpayment: true);
+        });
+        $this->getJson('/api/v1/vehicle-rental/billing/summary')->assertOk()
+            ->assertJsonPath('data.customer_ar.total_outstanding', '0.000000');
+        $this->getJson('/api/v1/vehicle-rental/billing/documents?balance_status=overpaid')->assertOk()
+            ->assertJsonPath('data.0.balance_due', '-100.000000');
     }
 
     public function test_document_detail_endpoint_and_draft_update(): void
@@ -1706,8 +1746,8 @@ final class RentalBillingDocumentTest extends TestCase
             TenantFeature::INVOICE,
         ]);
 
-        $invoiceId = 0;
-        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, &$invoiceId): void {
+        $invoiceId = $initialId = 0;
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, &$invoiceId, &$initialId): void {
             $customerData['starts_on'] = '2026-09-01';
             $customerData['ends_on'] = '2026-09-30';
             $customerData['agreed_on'] = '2026-09-01';
@@ -1723,7 +1763,7 @@ final class RentalBillingDocumentTest extends TestCase
             $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $custAg->id, [
                 'period_from' => '2026-09-01',
                 'period_until' => '2026-09-30',
-                'issue_initial_invoice' => false,
+                'issue_initial_invoice' => true,
             ]);
 
             // Add an ad-hoc addition of 5000.00
@@ -1743,11 +1783,18 @@ final class RentalBillingDocumentTest extends TestCase
             ], (int) $cycle->row_version);
 
             $invoiceId = $finalized->supplementary_invoice_id;
+            $initialId = $finalized->initial_invoice_id;
         });
 
         // 1. Check document detail API
         $res = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$invoiceId}");
-        $res->assertOk();
+        $res->assertOk()
+            ->assertJsonPath('data.financial_breakdown.base_rent_amount', '0.000000')
+            ->assertJsonPath('data.financial_breakdown.grand_total', '25000.000000');
+        $this->getJson("/api/v1/vehicle-rental/billing/documents/{$initialId}")->assertOk()
+            ->assertJsonPath('data.financial_breakdown.base_rent_amount', '60000.000000')
+            ->assertJsonPath('data.financial_breakdown.driver_amount', '0.000000')
+            ->assertJsonPath('data.financial_breakdown.additions_amount', '0.000000');
         $fb = $res->json('data.financial_breakdown');
 
         $this->assertNotNull($fb);
@@ -1756,7 +1803,7 @@ final class RentalBillingDocumentTest extends TestCase
 
         // 2. Check statement API
         $stmtRes = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$invoiceId}/statement?format=json");
-        $stmtRes->assertOk();
+        $stmtRes->assertOk()->assertJsonPath('data.financials.total_billed_amount', '25000.000000');
         $stmtFinancials = $stmtRes->json('data.financials');
         $this->assertEqualsWithDelta(20000.0, (float) $stmtFinancials['driver_amount'], 0.01);
         $this->assertEqualsWithDelta(5000.0, (float) $stmtFinancials['additions_amount'], 0.01);

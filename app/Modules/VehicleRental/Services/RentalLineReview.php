@@ -12,6 +12,8 @@ final class RentalLineReview
 {
     private array $remaining;
 
+    private array $formulas = [];
+
     public array $lines = [];
 
     public array $decisions = [];
@@ -38,6 +40,7 @@ final class RentalLineReview
             return $amount;
         }
 
+        $this->formulas[$identity] = $formula;
         $key = hash('sha256', json_encode([$this->scope, $identity, $label, $amount, $formula], JSON_THROW_ON_ERROR));
         $choice = $this->remaining[$key] ?? null;
         unset($this->remaining[$key]);
@@ -83,6 +86,7 @@ final class RentalLineReview
     public function metadata(string $identity, ?string $formula = null): array
     {
         $decision = $this->decisions[$identity] ?? null;
+        $formula ??= $this->formulas[$identity] ?? null;
         $metadata = $formula === null ? [] : ['rental_formula' => $formula];
         if ($decision !== null && $decision['amount'] !== null) {
             $metadata['rental_original_amount'] = $decision['original'];

@@ -1,0 +1,121 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Modules\Invoice\Services;
+
+use Modules\Core\Services\DecimalMath;
+use Modules\Invoice\Constants\InvoiceTaxMetadata;
+use Modules\Invoice\Enums\AdjustmentEffect;
+use Modules\Invoice\Enums\AdjustmentType;
+use Modules\Invoice\Enums\InvoiceType;
+use Modules\Invoice\Models\Invoice;
+use Modules\Invoice\Models\InvoiceCreditAllocation;
+use Modules\Invoice\Models\InvoiceLine;
+
+final class InvoiceFinancialPresentation
+{
+    public function __construct(private readonly DecimalMath $math) {}
+
+    /** @return array<string, string> */
+    public function totals(Invoice $invoice): array
+    {
+        $invoice->loadMissing(['lines', 'adjustments']);
+        $lineDiscount = $this->math->sum($invoice->lines->pluck('discount_amount'));
+        $lineTax = $this->math->sum($invoice->lines->map($this->ordinaryTaxForLine(...)));
+        $recordedLineTax = $this->math->sum($invoice->lines->pluck('tax_amount'));
+        $ordinaryTax = $this->math->add($lineTax, $this->math->sub($invoice->tax_total, $recordedLineTax));
+        $inclusiveTax = $this->math->sum($invoice->lines->map(fn (InvoiceLine $line): string => $this->inclusiveTaxForLine($line)));
+        $lineCharges = $this->math->sum($invoice->lines->pluck('charge_amount'));
+        $linesBeforeTax = $this->math->sub($this->math->sum($invoice->lines->pluck('line_total')), $lineTax);
+        $adjustmentsBeforeTax = '0.000000';
+        $withholding = '0.000000';
+        foreach ($invoice->adjustments as $adjustment) {
+            $signed = $adjustment->effect === AdjustmentEffect::Decrease
+                ? $this->math->sub('0', (string) $adjustment->amount)
+                : (string) $adjustment->amount;
+            if ($adjustment->adjustment_type === AdjustmentType::Withholding) {
+                $withholding = $this->math->add($withholding, $signed);
+            } elseif ($adjustment->adjustment_type !== AdjustmentType::Tax) {
+                $adjustmentsBeforeTax = $this->math->add($adjustmentsBeforeTax, $signed);
+            }
+        }
+
+        $net = $this->math->add($linesBeforeTax, $adjustmentsBeforeTax);
+        $lineDifference = $this->math->sub($linesBeforeTax, $this->math->sum([
+            (string) $invoice->subtotal, $this->math->sub('0', $lineDiscount), $lineCharges, $this->math->sub('0', $inclusiveTax),
+        ]));
+        $documentDifference = $this->math->sub($invoice->grand_total, $this->math->sum([
+            $net, $ordinaryTax, $withholding,
+        ]));
+
+        return [
+            'line_discounts' => $this->math->sub('0', $lineDiscount),
+            'line_charges' => $lineCharges,
+            'included_tax' => $this->math->sub('0', $inclusiveTax),
+            'recorded_line_difference' => $lineDifference,
+            'lines_before_tax' => $linesBeforeTax,
+            'document_adjustments_before_tax' => $adjustmentsBeforeTax,
+            'net_before_tax' => $net,
+            'ordinary_tax' => $ordinaryTax,
+            'withholding' => $withholding,
+            'recorded_total_difference' => $documentDifference,
+        ];
+    }
+
+    public function ordinaryTaxForLine(InvoiceLine $line): string
+    {
+        $withholding = $line->metadata[InvoiceTaxMetadata::WITHHOLDING_AMOUNT] ?? null;
+        if ($withholding === null) {
+            return (string) $line->tax_amount;
+        }
+
+        return $this->math->sub($line->tax_amount, (string) $withholding);
+    }
+
+    private function inclusiveTaxForLine(InvoiceLine $line): string
+    {
+        $taxes = collect($line->tax_snapshot ?? [])
+            ->where(InvoiceTaxMetadata::CALCULATION_METHOD, InvoiceTaxMetadata::CALCULATION_METHOD_INCLUSIVE)
+            ->reject(fn (array $tax): bool => (bool) ($tax[InvoiceTaxMetadata::IS_WITHHOLDING] ?? false));
+
+        return $this->math->sum($taxes->pluck(InvoiceTaxMetadata::TAX_AMOUNT));
+    }
+
+    /** @return list<array{label: string, amount: string}> */
+    public function credits(Invoice $invoice): array
+    {
+        $sourceTypes = ['invoice', 'credit_note', ''];
+        $scope = fn ($query) => $query->where('tenant_id', $invoice->tenant_id)
+            ->where('organization_unit_id', $invoice->organization_unit_id)
+            ->where('direction', $invoice->direction)
+            ->where('party_type', $invoice->party_type)
+            ->where('party_id', $invoice->party_id)
+            ->where('currency_id', $invoice->currency_id);
+
+        if ($invoice->invoice_type === InvoiceType::Credit) {
+            return $invoice->creditApplications()->whereIn('credit_source_type', $sourceTypes)
+                ->withWhereHas('invoice', $scope)
+                ->orderBy('id')
+                ->get()
+                ->map(fn (InvoiceCreditAllocation $row): array => [
+                    'label' => $row->invoice->invoice_number,
+                    'amount' => (string) $row->allocated_amount,
+                ])->all();
+        }
+
+        $invoice->loadMissing('creditAllocations');
+        $identifiers = $invoice->creditAllocations->whereIn('credit_source_type', $sourceTypes)->pluck('credit_source_id')->unique();
+        $references = $identifiers->isEmpty() ? collect() : $scope(Invoice::query())
+            ->where('invoice_type', InvoiceType::Credit)
+            ->whereKey($identifiers->all())
+            ->pluck('invoice_number', 'id');
+
+        return $invoice->creditAllocations->sortBy('id')->values()->map(fn (InvoiceCreditAllocation $row): array => [
+            'label' => in_array($row->credit_source_type, $sourceTypes, true)
+                ? ($references[$row->credit_source_id] ?? 'Invoice credit')
+                : ucfirst(str_replace('_', ' ', $row->credit_source_type)),
+            'amount' => (string) $row->allocated_amount,
+        ])->all();
+    }
+}

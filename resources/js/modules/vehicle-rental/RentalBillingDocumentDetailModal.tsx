@@ -243,27 +243,25 @@ export function RentalBillingDocumentDetailModal({
 
                         <div className="flex items-center gap-2">
                             <StatusBadge status={detail.status} />
-                            <StatusBadge
-                                status={detail.balance_status}
-                                label={
-                                    detail.balance_status === 'paid'
-                                        ? 'Fully Paid'
-                                        : detail.balance_status === 'overdue'
-                                        ? 'Overdue'
-                                        : detail.balance_status === 'partially_paid'
-                                        ? 'Partially Paid'
-                                        : detail.balance_status === 'cancelled'
-                                        ? 'Cancelled'
-                                        : 'Unpaid'
-                                }
-                            />
+                            {!['draft', 'approved', 'cancelled', 'void', 'reversed'].includes(detail.status) && (
+                                <StatusBadge status={detail.balance_status} label={{
+                                    paid: 'Settled',
+                                    overdue: 'Overdue',
+                                    partially_paid: 'Partially settled',
+                                    cancelled: 'Closed',
+                                    unposted: 'Awaiting posting',
+                                    credit_available: 'Credit available',
+                                    credit_applied: 'Credit applied',
+                                    overpaid: 'Overpaid',
+                                    unpaid: 'Unpaid',
+                                }[detail.balance_status]} />
+                            )}
                         </div>
                     </div>
 
-                    {/* Cancellation Alert if Cancelled */}
-                    {detail.status === 'cancelled' && (
+                    {['cancelled', 'void', 'reversed'].includes(detail.status) && (
                         <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs">
-                            <div className="font-bold">This document has been cancelled / voided.</div>
+                            <div className="font-bold">This document is closed.</div>
                             {detail.cancellation_reason && (
                                 <div className="mt-1">
                                     <span className="font-semibold">Reason:</span> {detail.cancellation_reason}
@@ -443,7 +441,10 @@ export function RentalBillingDocumentDetailModal({
                                     <tbody className="divide-y divide-slate-100 text-slate-800">
                                         {detail.adjustments.map((adj, idx) => (
                                             <tr key={adj.id || idx}>
-                                                <td className="py-2 px-3 font-medium">{adj.name}</td>
+                                                <td className="py-2 px-3 font-medium">
+                                                    {adj.name}
+                                                    {adj.description && <div className="text-slate-500">{adj.description}</div>}
+                                                </td>
                                                 <td className="py-2 px-3 capitalize text-slate-600">{adj.adjustment_type}</td>
                                                 <td className="py-2 px-3 text-center">
                                                     <span className={`px-2 py-0.5 rounded text-2xs font-bold uppercase ${
@@ -469,14 +470,26 @@ export function RentalBillingDocumentDetailModal({
                         <dl className="space-y-1.5 text-sm">
                             {[
                                 { label: 'Charges before discounts and tax', amount: detail.subtotal },
-                                { label: 'Additional charges', amount: detail.charge_total, optional: true },
-                                { label: 'Discounts, deductions and withholding', amount: detail.discount_total, optional: true },
-                                { label: 'Tax', amount: detail.tax_total, optional: true },
-                                { label: 'Other adjustments', amount: detail.adjustment_total, optional: true },
-                                { label: detail.direction === 'outbound' ? 'Invoice total' : 'Net bill total', amount: detail.grand_total },
-                                { label: 'Payments applied', amount: detail.paid_total },
+                                { label: 'Line allowances', amount: detail.document_totals?.line_discounts, optional: true },
+                                { label: 'Additional line charges', amount: detail.document_totals?.line_charges, optional: true },
+                                { label: 'Tax already included in prices', amount: detail.document_totals?.included_tax, optional: true },
+                                { label: 'Recorded line variance', amount: detail.document_totals?.recorded_line_difference, optional: true },
+                                { label: 'Line subtotal before tax', amount: detail.document_totals?.lines_before_tax, optional: true },
+                                { label: 'Net document adjustments before tax', amount: detail.document_totals?.document_adjustments_before_tax, optional: true },
+                                { label: 'Tax', amount: detail.document_totals?.ordinary_tax ?? detail.tax_total, optional: true },
+                                { label: 'Withholding deducted', amount: detail.document_totals?.withholding, optional: true },
+                                { label: 'Recorded total variance', amount: detail.document_totals?.recorded_total_difference, optional: true },
+                                { label: detail.invoice_type === 'credit' ? 'Credit note total' : detail.direction === 'outbound' ? 'Invoice total' : 'Net bill total', amount: detail.grand_total },
+                                { label: 'Payments applied', amount: detail.paid_total, optional: detail.invoice_type === 'credit' },
                                 { label: 'Credits applied', amount: detail.credit_total },
-                                { label: 'Outstanding balance', amount: detail.balance_due },
+                                {
+                                    label: ['draft', 'approved'].includes(detail.status) ? 'Balance after posting'
+                                        : ['cancelled', 'void', 'reversed'].includes(detail.status) ? 'Closed balance'
+                                        : detail.invoice_type === 'credit' ? 'Credit remaining'
+                                        : detail.balance_status === 'overpaid' ? 'Overpayment balance'
+                                        : detail.direction === 'outbound' ? 'Amount due from customer' : 'Amount payable to owner',
+                                    amount: detail.balance_due,
+                                },
                             ].filter(row => !row.optional || Number(row.amount) !== 0 && row.amount !== undefined).map(row => (
                                 <div key={row.label} className="flex justify-between gap-3">
                                     <dt>{row.label}</dt>
@@ -486,11 +499,27 @@ export function RentalBillingDocumentDetailModal({
                         </dl>
                     </div>
 
+                    {!!detail.credits?.length && (
+                        <div className="space-y-2">
+                            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                                {detail.invoice_type === 'credit' ? 'Credit applied to documents' : 'Applied credit notes'}
+                            </h4>
+                            <dl className="divide-y rounded-xl border border-slate-200 bg-white px-3 text-sm">
+                                {detail.credits.map((credit, index) => (
+                                    <div key={index} className="flex justify-between gap-3 py-2">
+                                        <dt>{credit.label}</dt>
+                                        <dd><MoneyDisplay value={credit.amount} currency={detail.currency.code} /></dd>
+                                    </div>
+                                ))}
+                            </dl>
+                        </div>
+                    )}
+
                     {/* Payment History & Allocations */}
-                    <div className="space-y-2">
+                    {detail.invoice_type !== 'credit' && <div className="space-y-2">
                         <div className="flex items-center justify-between">
                             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                                Payment Allocations & Receipts
+                                {detail.direction === 'outbound' ? 'Customer receipt allocations' : 'Owner disbursement allocations'}
                             </h4>
                             {detail.can_record_payment && (
                                 <Button
@@ -512,6 +541,7 @@ export function RentalBillingDocumentDetailModal({
                                         <th className="py-2 px-3">Payment #</th>
                                         <th className="py-2 px-3">Method</th>
                                         <th className="py-2 px-3">Reference</th>
+                                        <th className="py-2 px-3">Status</th>
                                         <th className="py-2 px-3 text-right">Allocated Amount</th>
                                         <th className="py-2 px-3 text-center">Receipt</th>
                                     </tr>
@@ -523,8 +553,9 @@ export function RentalBillingDocumentDetailModal({
                                             <td className="py-2 px-3 font-mono font-medium text-slate-900">{p.payment_number}</td>
                                             <td className="py-2 px-3 capitalize">{p.method_name}</td>
                                             <td className="py-2 px-3 text-slate-500">{p.reference}</td>
-                                            <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700">
-                                                <MoneyDisplay value={p.allocated_amount} />
+                                            <td className="py-2 px-3 capitalize text-slate-600">{p.applied ? 'Applied' : p.status === 'active' ? 'Awaiting posting' : p.status}</td>
+                                            <td className="py-2 px-3 text-right font-mono font-semibold">
+                                                <MoneyDisplay value={p.allocated_amount} currency={detail.currency.code} />
                                             </td>
                                             <td className="py-2 px-3 text-center">
                                                 {p.receipt_url && (
@@ -541,7 +572,7 @@ export function RentalBillingDocumentDetailModal({
                                     ))}
                                     {detail.payments.length === 0 && (
                                         <tr>
-                                            <td colSpan={6} className="py-4 text-center text-slate-400">
+                                            <td colSpan={7} className="py-4 text-center text-slate-400">
                                                 No payments have been allocated to this document yet.
                                             </td>
                                         </tr>
@@ -549,7 +580,7 @@ export function RentalBillingDocumentDetailModal({
                                 </tbody>
                             </table>
                         </div>
-                    </div>
+                    </div>}
 
                     {/* Inline Edit Form for Draft Document */}
                     {editing && (

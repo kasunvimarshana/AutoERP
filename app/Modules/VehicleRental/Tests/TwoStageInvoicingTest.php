@@ -1896,7 +1896,7 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertEqualsWithDelta(2000.0, (float) $acItem->amount, 0.01);
 
             // Driver Rate: 3500.00
-            $driverItem = $cycle->items->firstWhere('description', 'Agreed Driver Rate');
+            $driverItem = $cycle->items->firstWhere('category', BillingCycleItemCategory::DriverSalary);
             $this->assertNotNull($driverItem);
             $this->assertEqualsWithDelta(3500.0, (float) $driverItem->amount, 0.01);
         });
@@ -2362,7 +2362,7 @@ final class TwoStageInvoicingTest extends TestCase
             $driverItem = $cycle->items()->where('category', BillingCycleItemCategory::DriverSalary)->first();
             $this->assertNotNull($driverItem);
             $this->assertSame('12500.000000', (string) $driverItem->amount);
-            $this->assertStringContainsString('5 Days', $driverItem->description);
+            $this->assertStringContainsString('5 days × 2500.000000/day', $driverItem->description);
         });
     }
 }

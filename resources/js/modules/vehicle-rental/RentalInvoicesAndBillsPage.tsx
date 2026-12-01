@@ -50,6 +50,7 @@ const BALANCE_STATUS_OPTIONS = [
     { value: 'partially_paid', label: 'Partially Paid' },
     { value: 'paid', label: 'Fully Paid' },
     { value: 'overdue', label: 'Overdue' },
+    { value: 'overpaid', label: 'Overpaid' },
 ];
 
 export default function RentalInvoicesAndBillsPage() {

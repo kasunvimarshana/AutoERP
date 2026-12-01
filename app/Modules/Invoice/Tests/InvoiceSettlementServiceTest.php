@@ -20,6 +20,7 @@ use Modules\Finance\Enums\FinancePostingProfileCode;
 use Modules\Invoice\Contracts\InvoiceSettlementServiceInterface;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceLineData;
+use Modules\Invoice\Enums\InvoiceBalanceStatus;
 use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
@@ -76,6 +77,17 @@ final class InvoiceSettlementServiceTest extends TestCase
 
         $this->assertSame('600.000000', $reversed->balanceBefore);
         $this->assertSame('1000.000000', $reversed->balanceAfter);
+
+        $this->withTenantExecutionContext($tenantId, function () use ($invoice, $settlements): void {
+            $oversettlement = $settlements->applyPaymentAllocation((int) $invoice->getKey(), '1100.000000', allowOverpayment: true);
+            $this->assertSame('-100.000000', $oversettlement->balanceAfter);
+            $this->assertSame(InvoiceStatus::Paid, $invoice->refresh()->status);
+            $this->assertSame(InvoiceBalanceStatus::Overpaid, $invoice->balance()->sole()->status);
+
+            $reopened = $settlements->reversePaymentAllocation((int) $invoice->getKey(), '200.000000');
+            $this->assertSame('100.000000', $reopened->balanceAfter);
+            $this->assertSame(InvoiceStatus::PartiallyPaid, $invoice->refresh()->status);
+        });
     }
 
     public function test_credit_note_allocation_tracks_remaining_balance_and_prevents_overallocation(): void
