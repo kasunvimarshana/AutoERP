@@ -52,9 +52,10 @@ export default function PaymentMethodListPage() {
         }
         setBusyId(row.id);
         try {
-            if (action === 'activate') await activatePaymentMethod(row.id);
-            if (action === 'deactivate') await deactivatePaymentMethod(row.id);
-            if (action === 'delete') await deletePaymentMethod(row.id);
+            if (row.row_version === undefined) throw new Error('Reload the payment method before making changes.');
+            if (action === 'activate') await activatePaymentMethod(row.id, row.row_version);
+            if (action === 'deactivate') await deactivatePaymentMethod(row.id, row.row_version);
+            if (action === 'delete') await deletePaymentMethod(row.id, row.row_version);
             result.reload();
         } catch (error) {
             setActionError(toApiError(error));

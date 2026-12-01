@@ -15,6 +15,7 @@ namespace Modules\Payment\Services;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Modules\Core\Services\DecimalMath;
+use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Enums\PaymentDocumentStatus;
 use Modules\Payment\Enums\PaymentInstrumentStatus;
 use Modules\Payment\Enums\PaymentLifecycleDimension;
@@ -58,8 +59,8 @@ final class PaymentSettlementService
                 throw new InvalidArgumentException('Payment settlement event date cannot be before the payment date.');
             }
 
-            $line = PaymentLine::query()
-                ->where('payment_id', $lockedPayment->getKey())
+            $line = $lockedPayment->lines()
+                ->where('organization_unit_id', $lockedPayment->organization_unit_id)
                 ->lockForUpdate()
                 ->findOrFail($lineId);
             if ((int) $line->row_version !== $expectedLineVersion) {
@@ -124,7 +125,16 @@ final class PaymentSettlementService
         $type = $this->methodType($line);
         $fromStatus = strtolower(trim((string) $line->status));
 
-        return ($this->allowedTransitions()[$type] ?? [])[$fromStatus] ?? [];
+        $allowed = ($this->allowedTransitions()[$type] ?? [])[$fromStatus] ?? [];
+        if ($type === PaymentMethodType::Cheque->value && $fromStatus === PaymentInstrumentStatus::Pending->value) {
+            $inapplicable = $payment->direction === PaymentDirection::Outbound
+                ? PaymentInstrumentStatus::Received->value
+                : PaymentInstrumentStatus::Issued->value;
+
+            return array_values(array_diff($allowed, [$inapplicable]));
+        }
+
+        return $allowed;
     }
 
     private function assertPaymentAllowsSettlement(Payment $payment): void

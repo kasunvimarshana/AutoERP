@@ -34,6 +34,8 @@ Route::prefix('api/v1/payments')->middleware($middleware)->name('api.v1.payments
         Route::get('cheque-templates/{id}', [ChequeTemplateController::class, 'show'])->whereNumber('id')->name('cheque-templates.show');
     });
     Route::post('cheque-templates', [ChequeTemplateController::class, 'store'])->middleware($requires(PaymentPermission::TEMPLATES_CREATE))->name('cheque-templates.store');
+    Route::get('cheque-templates/{id}/calibration', [ChequeTemplateController::class, 'calibration'])
+        ->whereNumber('id')->middleware($requires(PaymentPermission::TEMPLATES_VIEW))->name('cheque-templates.calibration');
     Route::put('cheque-templates/{id}', [ChequeTemplateController::class, 'update'])->whereNumber('id')->middleware($requires(PaymentPermission::TEMPLATES_UPDATE))->name('cheque-templates.update');
     Route::delete('cheque-templates/{id}', [ChequeTemplateController::class, 'destroy'])->whereNumber('id')->middleware($requires(PaymentPermission::TEMPLATES_DELETE))->name('cheque-templates.destroy');
 
@@ -81,6 +83,9 @@ Route::prefix('api/v1/payments')->middleware($middleware)->name('api.v1.payments
         ->whereNumber(['payment', 'line'])
         ->middleware($requires(PaymentPermission::CHEQUES_PREVIEW))
         ->name('lines.cheque-print.preview');
+    Route::get('cheque-print/templates', [ChequePrintController::class, 'templates'])
+        ->middleware($requires(PaymentPermission::CHEQUES_PREVIEW))
+        ->name('cheque-print.templates');
     Route::get('{payment}/lines/{line}/cheque-print/export/{format}', [ChequePrintController::class, 'export'])
         ->whereNumber(['payment', 'line'])
         ->whereIn('format', ['html', 'print', 'pdf'])

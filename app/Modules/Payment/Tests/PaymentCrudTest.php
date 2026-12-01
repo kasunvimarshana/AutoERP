@@ -314,7 +314,7 @@ final class PaymentCrudTest extends TestCase
             $this->expectException(InvalidArgumentException::class);
             $this->expectExceptionMessage('Payment methods used by expenses cannot be deleted; deactivate the method instead.');
 
-            $service->delete($method);
+            $service->delete($method, (int) $method->refresh()->row_version);
         });
     }
 
@@ -333,7 +333,7 @@ final class PaymentCrudTest extends TestCase
             ]);
 
             $service = app(PaymentMethodService::class);
-            $service->delete($method);
+            $service->delete($method, (int) $method->refresh()->row_version);
 
             $this->assertSoftDeleted('payment_methods', ['id' => $method->id]);
         });

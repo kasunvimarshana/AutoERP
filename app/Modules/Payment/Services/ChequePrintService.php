@@ -16,21 +16,23 @@ use Carbon\CarbonInterface;
 use InvalidArgumentException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Payment\Enums\ChequePrintStatus;
+use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Enums\PaymentDocumentStatus;
+use Modules\Payment\Enums\PaymentInstrumentStatus;
 use Modules\Payment\Enums\PaymentMethodType;
 use Modules\Payment\Http\Resources\ChequeTemplateResource;
 use Modules\Payment\Models\ChequePrintLog;
 use Modules\Payment\Models\ChequeTemplate;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentLine;
-use Modules\ReferenceData\Contracts\CurrencyDirectoryInterface;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class ChequePrintService
 {
     public function __construct(
         private readonly DecimalMath $math,
         private readonly AmountInWordsService $amountInWords,
-        private readonly ?CurrencyDirectoryInterface $currencies = null,
+        private readonly ChequeLayout $layout,
     ) {}
 
     public function preview(Payment $payment, PaymentLine $line, ChequeTemplate $template): array
@@ -38,54 +40,31 @@ final class ChequePrintService
         $this->assertPrintable($payment, $line, $template);
         $chequeDate = $line->instrument_date ?? $payment->cheque_date ?? $payment->payment_date;
         $dateFormat = (string) ($template->metadata['date_format'] ?? 'd/m/Y');
+        $dateFormat = in_array($dateFormat, ChequeLayout::DATE_FORMATS, true) ? $dateFormat : 'd/m/Y';
         $formattedDate = $chequeDate instanceof CarbonInterface ? $chequeDate->format($dateFormat) : (string) $chequeDate;
         $amount = (string) $line->amount;
-        $metadata = is_array($line->metadata) ? $line->metadata : [];
-        $payeeName = (string) (
-            $metadata['payee_name']
-            ?? $payment->payee_name
-            ?? $payment->party_name_snapshot
-            ?? ''
-        );
+        $payeeName = $this->payee($payment, $line);
 
         $tMeta = is_array($template->metadata) ? $template->metadata : [];
         $prefix = (string) ($tMeta['amount_prefix'] ?? '**');
         $suffix = (string) ($tMeta['amount_suffix'] ?? '**');
-        $currencyCode = (string) ($payment->currency?->code ?? $tMeta['currency_code'] ?? 'LKR');
-        $decimalPlaces = (int) ($payment->currency?->decimal_places
-            ?? ($this->currencies !== null ? $this->currencies->getDecimalPlaces(code: $currencyCode) : null)
-            ?? match (strtoupper($currencyCode)) {
-                'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' => 0,
-                'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 3,
-                'CLF', 'UYW' => 4,
-                default => 2,
-            });
+        $payment->loadMissing('currency');
+        $paymentCurrency = $payment->currency_code_snapshot ?? $payment->currency?->code;
+        $currencyCode = strtoupper((string) ($paymentCurrency ?? $tMeta['currency_code'] ?? 'LKR'));
+        $decimalPlaces = (int) ($payment->currency?->decimal_places ?? $this->amountInWords->decimalPlaces($currencyCode));
 
         $roundedAmount = $this->math->round($amount, $decimalPlaces);
-        $negative = $this->math->isNegative($roundedAmount);
-        $absolute = $negative ? substr($roundedAmount, 1) : $roundedAmount;
-        [$whole, $fraction] = array_pad(explode('.', $absolute, 2), 2, '');
-        $whole = $whole === '' ? '0' : $whole;
-        $whole = preg_replace('/\B(?=(\d{3})+(?!\d))/', ',', $whole) ?? $whole;
-        $formattedAmount = $prefix.($negative ? '-' : '').$whole.($decimalPlaces > 0 ? '.'.str_pad($fraction, $decimalPlaces, '0') : '').$suffix;
+        $formattedAmount = $prefix.$this->math->format($roundedAmount, $decimalPlaces).$suffix;
 
         $amountWords = $this->amountInWords->convert($amount, $currencyCode, $decimalPlaces);
         if (($tMeta['amount_words_case'] ?? 'title') === 'upper') {
             $amountWords = mb_strtoupper($amountWords);
         }
-        $wordsLine1 = $amountWords;
-        $wordsLine2 = '';
-        if (mb_strlen($amountWords) > 45) {
-            $wrapped = wordwrap($amountWords, 45, "\n");
-            $lines = explode("\n", $wrapped, 2);
-            $wordsLine1 = $lines[0];
-            $wordsLine2 = isset($lines[1]) ? trim(str_replace("\n", ' ', $lines[1])) : '';
-        }
 
         $rawDigits = preg_replace('/\D/', '', $formattedDate) ?? '';
         $dateDigits = str_split($rawDigits);
 
-        $crossingType = (string) ($tMeta['crossing_type'] ?? 'ac_payee');
+        $crossingType = (string) ($tMeta['crossing_type'] ?? 'none');
         $crossingText = match ($crossingType) {
             'ac_payee' => 'A/C PAYEE ONLY',
             'not_negotiable' => 'NOT NEGOTIABLE',
@@ -101,22 +80,18 @@ final class ChequePrintService
         $printerOffsetX = (float) ($tMeta['printer_offset_x_mm'] ?? 0);
         $printerOffsetY = (float) ($tMeta['printer_offset_y_mm'] ?? 0);
 
-        $printCount = ChequePrintLog::query()
-            ->where('tenant_id', $payment->tenant_id)
-            ->where('payment_id', $payment->getKey())
+        $logs = $payment->chequePrintLogs()
             ->where('payment_line_id', $line->getKey())
-            ->count();
+            ->where('print_status', ChequePrintStatus::Printed->value);
+        $printCount = (clone $logs)->count();
         $lastPrintedLog = $printCount > 0
-            ? ChequePrintLog::query()
-                ->where('tenant_id', $payment->tenant_id)
-                ->where('payment_id', $payment->getKey())
-                ->where('payment_line_id', $line->getKey())
+            ? $logs
                 ->with('printedBy')
-                ->latest('printed_at')
+                ->latest('printed_at')->latest('id')
                 ->first()
             : null;
 
-        return [
+        $preview = [
             'payment' => [
                 'id' => (int) $payment->getKey(),
                 'payment_number' => (string) $payment->payment_number,
@@ -136,16 +111,14 @@ final class ChequePrintService
                 'amount_prefix' => $prefix,
                 'amount_suffix' => $suffix,
                 'amount_in_words' => $amountWords,
-                'amount_words_line_1' => $wordsLine1,
-                'amount_words_line_2' => $wordsLine2,
-                'cheque_number' => $line->instrument_number ?? $payment->cheque_number,
+                'cheque_number' => $this->chequeNumber($payment, $line),
                 'cheque_date' => $chequeDate instanceof CarbonInterface ? $chequeDate->toDateString() : $chequeDate,
                 'formatted_cheque_date' => $formattedDate,
                 'date_digits' => $dateDigits,
                 'currency_code' => $currencyCode,
                 'crossing_type' => $crossingType,
                 'crossing_text' => $crossingText,
-                'show_bearer_strike' => (bool) ($tMeta['bearer_strike_through'] ?? true),
+                'show_bearer_strike' => (bool) ($tMeta['bearer_strike_through'] ?? false),
                 'memo_text' => (string) $payment->payment_number,
                 'external_bank_name' => $line->external_bank_name,
                 'external_bank_branch' => $line->external_bank_branch,
@@ -158,37 +131,101 @@ final class ChequePrintService
                 'last_printed_at' => $lastPrintedLog?->printed_at?->toIso8601String(),
                 'last_printed_by' => $lastPrintedLog?->printed_by,
                 'last_printed_by_name' => $lastPrintedLog?->relationLoaded('printedBy') && $lastPrintedLog->printedBy ? (string) ($lastPrintedLog->printedBy->name ?? $lastPrintedLog->printedBy->email ?? '') : null,
-                'is_reprint' => $printCount > 0,
+                'is_reprint' => $printCount > 0 || $line->status === PaymentInstrumentStatus::Issued->value,
             ],
-            'template' => array_merge($template->toArray(), (new ChequeTemplateResource($template))->resolve()),
+            'template' => (new ChequeTemplateResource($template))->resolve(),
         ];
+        $preview['layout'] = $this->layout->compose($template, $preview['line']);
+        $fields = array_column($preview['layout']['fields'], 'text', 'key');
+        $preview['line']['amount_words_line_1'] = $fields['words-0'] ?? '';
+        $preview['line']['amount_words_line_2'] = $fields['words-1'] ?? '';
+        $blockers = $preview['layout']['errors'];
+        if (! ChequeLayout::calibrated($template)) {
+            $blockers[] = 'Calibrate this template against the bank cheque and printer before printing.';
+        }
+        if ($line->instrument_date === null && $payment->cheque_date === null) {
+            $blockers[] = 'The cheque requires a recorded instrument date.';
+        }
+        if ($payment->lines()->whereKeyNot($line->getKey())
+            ->where('payment_method_type_snapshot', PaymentMethodType::Cheque->value)
+            ->where('instrument_number', $preview['line']['cheque_number'])
+            ->where(fn ($query) => $query->where('external_bank_name', $line->external_bank_name)->orWhereNull('external_bank_name'))
+            ->exists()) {
+            $blockers[] = 'Another cheque line uses the same leaf number for this bank. Review the payment before printing.';
+        }
+        if ($paymentCurrency === null) {
+            $blockers[] = 'The payment does not record a currency for this cheque.';
+        } elseif (filled($tMeta['currency_code'] ?? null) && strtoupper($tMeta['currency_code']) !== $currencyCode) {
+            $blockers[] = 'The payment currency differs from the cheque template currency.';
+        }
+        if ($this->math->compare($amount, $roundedAmount) !== 0) {
+            $blockers[] = 'The payment amount exceeds the currency precision. Print requires the exact recorded amount.';
+        }
+        $preview['print_blockers'] = $blockers;
+        $preview['print_token'] = hash('sha256', json_encode([
+            $payment->getKey(), $payment->row_version, $line->getKey(), $line->row_version, $line->status,
+            $template->getKey(), $template->row_version, ChequeLayout::fingerprint($template), $lastPrintedLog?->getKey(),
+            $printCount, $preview['layout']['fields'], $preview['line']['cheque_number'],
+        ], JSON_THROW_ON_ERROR));
+
+        return $preview;
     }
 
     public function markPrinted(
         Payment $payment,
         PaymentLine $line,
         ChequeTemplate $template,
+        string $token,
         ?int $printedBy = null,
         ?string $notes = null,
     ): ChequePrintLog {
-        $this->assertPrintable($payment, $line, $template);
+        return $payment->getConnection()->transaction(function () use ($payment, $line, $template, $token, $printedBy, $notes): ChequePrintLog {
+            $payment = Payment::query()->lockForUpdate()->findOrFail($payment->getKey());
+            $line = $payment->lines()->lockForUpdate()->findOrFail($line->getKey());
+            $template = ChequeTemplate::query()->lockForUpdate()->findOrFail($template->getKey());
+            $preview = $this->preview($payment, $line, $template);
+            $this->assertOutputAllowed($preview, $token, filled($notes));
 
-        return ChequePrintLog::query()->create([
-            'tenant_id' => $payment->tenant_id,
-            'organization_unit_id' => $payment->organization_unit_id,
-            'payment_id' => $payment->getKey(),
-            'payment_line_id' => $line->getKey(),
-            'cheque_template_id' => $template->getKey(),
-            'printed_by' => $printedBy,
-            'printed_at' => now(),
-            'print_status' => ChequePrintStatus::Printed->value,
-            'notes' => $notes,
-        ]);
+            return $payment->chequePrintLogs()->create([
+                'tenant_id' => $payment->tenant_id,
+                'organization_unit_id' => $payment->organization_unit_id,
+                'payment_line_id' => $line->getKey(),
+                'cheque_template_id' => $template->getKey(),
+                'printed_by' => $printedBy,
+                'printed_at' => now(),
+                'print_status' => ChequePrintStatus::Printed->value,
+                'notes' => $notes,
+            ]);
+        }, 3);
+    }
+
+    public function assertOutputAllowed(array $preview, string $token, bool $acknowledged): void
+    {
+        if (! hash_equals($preview['print_token'], $token)) {
+            throw new ConflictHttpException('The cheque, template or print history changed. Reload the preview before continuing.');
+        }
+        if ($preview['print_blockers'] !== []) {
+            throw new InvalidArgumentException(implode(' ', $preview['print_blockers']));
+        }
+        if ($preview['line']['is_reprint'] && ! $acknowledged) {
+            throw new InvalidArgumentException('Confirm the reprint and record a reason before continuing.');
+        }
+    }
+
+    public static function eligible(Payment $payment, PaymentLine $line): bool
+    {
+        return $payment->document_status === PaymentDocumentStatus::Approved
+            && $payment->direction === PaymentDirection::Outbound
+            && $line->payment_method_type_snapshot === PaymentMethodType::Cheque->value
+            && in_array($line->instrument_direction, [null, 'issued'], true)
+            && in_array($line->status, [PaymentInstrumentStatus::Pending->value, PaymentInstrumentStatus::Issued->value], true);
     }
 
     private function assertPrintable(Payment $payment, PaymentLine $line, ChequeTemplate $template): void
     {
-        if ((int) $line->payment_id !== (int) $payment->getKey()) {
+        if ((int) $line->payment_id !== (int) $payment->getKey()
+            || $line->tenant_id !== $payment->tenant_id
+            || $line->organization_unit_id !== $payment->organization_unit_id) {
             throw new InvalidArgumentException('Cheque line must belong to the selected payment.');
         }
         if ((int) $payment->tenant_id !== (int) $template->tenant_id
@@ -199,29 +236,43 @@ final class ChequePrintService
         if (! (bool) $template->is_active) {
             throw new InvalidArgumentException('Cheque template must be active.');
         }
-        if ($this->documentStatus($payment) !== PaymentDocumentStatus::Approved) {
-            throw new InvalidArgumentException('Only approved cheque payments can be printed.');
-        }
-        if ((string) $line->payment_method_type_snapshot !== PaymentMethodType::Cheque->value) {
-            throw new InvalidArgumentException('Selected payment line is not cheque-capable.');
+        if (! self::eligible($payment, $line)) {
+            throw new InvalidArgumentException('Only pending or issued cheque lines on approved outgoing payments can be printed.');
         }
 
-        $metadata = is_array($line->metadata) ? $line->metadata : [];
-        $payeeName = (string) (
-            $metadata['payee_name']
-            ?? $payment->payee_name
-            ?? $payment->party_name_snapshot
-            ?? ''
-        );
-        if (trim($payeeName) === '') {
+        if ($this->payee($payment, $line) === '') {
             throw new InvalidArgumentException('Cheque line requires a payee name.');
         }
-        if (trim((string) ($line->instrument_number ?? $payment->cheque_number)) === '') {
+        if ($this->chequeNumber($payment, $line) === '') {
             throw new InvalidArgumentException('Cheque line requires an instrument number.');
         }
         if ($this->math->compare((string) $line->amount, '0.000000') <= 0) {
             throw new InvalidArgumentException('Cheque line amount must be greater than zero.');
         }
+    }
+
+    private function payee(Payment $payment, PaymentLine $line): string
+    {
+        foreach ([$line->metadata['payee_name'] ?? null, $payment->payee_name, $payment->party_name_snapshot] as $name) {
+            if (is_string($name) && trim($name) !== '') {
+                return trim($name);
+            }
+        }
+
+        return '';
+    }
+
+    private function chequeNumber(Payment $payment, PaymentLine $line): string
+    {
+        if (filled($line->instrument_number)) {
+            return trim($line->instrument_number);
+        }
+
+        if (filled($payment->cheque_number) && $payment->lines()->where('payment_method_type_snapshot', PaymentMethodType::Cheque->value)->count() === 1) {
+            return trim($payment->cheque_number);
+        }
+
+        return '';
     }
 
     private function documentStatus(Payment $payment): PaymentDocumentStatus

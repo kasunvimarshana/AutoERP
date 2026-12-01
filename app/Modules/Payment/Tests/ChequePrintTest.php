@@ -26,6 +26,8 @@ use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentLine;
 use Modules\Payment\Models\PaymentMethod;
 use Modules\Payment\Services\ChequePrintService;
+use Modules\Payment\Services\ChequeTemplateService;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Tests\TestCase;
 
 final class ChequePrintTest extends TestCase
@@ -94,7 +96,7 @@ final class ChequePrintTest extends TestCase
         [$payment, $line, $template] = $this->fixture(PaymentDocumentStatus::Voided);
 
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Only approved cheque payments can be printed.');
+        $this->expectExceptionMessage('Only pending or issued cheque lines on approved outgoing payments can be printed.');
 
         $this->withTenantExecutionContext((int) $payment->tenant_id, fn () => app(ChequePrintService::class)->preview($payment, $line, $template));
     }
@@ -106,18 +108,49 @@ final class ChequePrintTest extends TestCase
             PaymentPostingStatus::Posted,
         );
 
-        $log = $this->withTenantExecutionContext((int) $payment->tenant_id, fn () => app(ChequePrintService::class)->markPrinted(
-            $payment,
-            $line,
-            $template,
-            printedBy: 10,
-            notes: 'Test print confirmed',
-        ));
+        $this->withTenantExecutionContext((int) $payment->tenant_id, function () use ($payment, $line, $template): void {
+            $template = app(ChequeTemplateService::class)->update($template, ['confirm_calibration' => true], 1);
+            $service = app(ChequePrintService::class);
+            $preview = $service->preview($payment, $line, $template);
+            self::assertSame([], $preview['print_blockers']);
+            $log = $service->markPrinted($payment, $line, $template, $preview['print_token'], printedBy: 10, notes: 'Test print confirmed');
 
-        self::assertSame((int) $payment->getKey(), (int) $log->payment_id);
-        self::assertSame((int) $line->getKey(), (int) $log->payment_line_id);
-        self::assertSame('printed', (string) $log->print_status->value);
-        self::assertSame('Test print confirmed', $log->notes);
+            self::assertSame((int) $payment->getKey(), (int) $log->payment_id);
+            self::assertSame((int) $line->getKey(), (int) $log->payment_line_id);
+            self::assertSame('printed', (string) $log->print_status->value);
+            self::assertSame('Test print confirmed', $log->notes);
+            $reprint = $service->preview($payment, $line, $template);
+            self::assertTrue($reprint['line']['is_reprint']);
+
+            $this->expectException(ConflictHttpException::class);
+            $service->markPrinted($payment, $line, $template, $preview['print_token'], printedBy: 10);
+        });
+    }
+
+    public function test_inbound_and_terminal_cheque_lines_are_ineligible(): void
+    {
+        [$payment, $line] = $this->fixture(PaymentDocumentStatus::Approved);
+        self::assertTrue(ChequePrintService::eligible($payment, $line));
+        $payment->direction = 'inbound';
+        self::assertFalse(ChequePrintService::eligible($payment, $line));
+        $payment->direction = 'outbound';
+        $line->status = 'cleared';
+        self::assertFalse(ChequePrintService::eligible($payment, $line));
+    }
+
+    public function test_box_pitch_and_offsets_use_millimeters_and_protect_clearing_band(): void
+    {
+        [$payment, $line, $template] = $this->fixture(
+            PaymentDocumentStatus::Approved,
+            templateMetadata: ['date_letter_spacing' => 4.5, 'printer_offset_x_mm' => -1, 'clearing_band_mm' => 50],
+        );
+        $preview = $this->withTenantExecutionContext((int) $payment->tenant_id, fn () => app(ChequePrintService::class)->preview($payment, $line, $template));
+
+        $fields = array_column($preview['layout']['fields'], null, 'key');
+        self::assertSame(154.0, $fields['date-0']['x']);
+        self::assertSame(158.5, $fields['date-1']['x']);
+        self::assertContains('Amount in words does not fit above the reserved clearing band and within the page.', $preview['print_blockers']);
+        self::assertArrayNotHasKey('cheque_number', $fields);
     }
 
     /**
@@ -128,7 +161,7 @@ final class ChequePrintTest extends TestCase
         PaymentDocumentStatus $documentStatus,
         PaymentPostingStatus $postingStatus = PaymentPostingStatus::NotPosted,
         string $amount = '12500.000000',
-        array $templateMetadata = ['date_format' => 'd/m/Y'],
+        array $templateMetadata = ['date_format' => 'd/m/Y', 'currency_code' => 'LKR'],
     ): array {
         $tenantId = $this->tenantId();
 
@@ -157,6 +190,7 @@ final class ChequePrintTest extends TestCase
                 'reference_number' => 'CHQ-1001',
                 'cheque_number' => '1001',
                 'cheque_date' => '2026-06-11',
+                'currency_code_snapshot' => $templateMetadata['currency_code'] ?? 'LKR',
                 'payee_name' => 'ABC Supplier',
                 'total_amount' => $amount,
                 'allocated_amount' => '0.000000',
@@ -207,7 +241,7 @@ final class ChequePrintTest extends TestCase
                 'metadata' => $templateMetadata,
             ]);
 
-            return [$payment, $line, $template];
+            return [$payment->refresh(), $line->refresh(), $template->refresh()];
         });
     }
 

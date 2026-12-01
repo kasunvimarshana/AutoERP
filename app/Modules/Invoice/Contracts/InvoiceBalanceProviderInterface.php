@@ -30,6 +30,16 @@ interface InvoiceBalanceProviderInterface
      */
     public function getInvoiceReferences(array $invoiceIds): array;
 
+    /**
+     * @param  list<int>  $invoiceIds
+     * @return array<int, array{
+     *     invoice_number: string|null,
+     *     invoice_date: string|null,
+     *     sources: list<array{type: string, number: string}>
+     * }>
+     */
+    public function getInvoiceReceiptReferences(array $invoiceIds, ?int $organizationUnitId): array;
+
     public function getInvoiceBalance(int $invoiceId): InvoiceBalanceResult;
 
     public function getBalance(int $invoiceId): BalanceResultData;

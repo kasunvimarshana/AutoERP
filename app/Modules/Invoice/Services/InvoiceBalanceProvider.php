@@ -23,6 +23,7 @@ use Modules\Invoice\Enums\InvoicePartyType;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
+use Modules\Invoice\Models\InvoiceSource;
 use Modules\ReferenceData\Models\CurrencyModel;
 use Modules\Tenant\Models\TenantModel;
 
@@ -71,6 +72,27 @@ final class InvoiceBalanceProvider implements InvoiceBalanceProviderInterface
                 ? $balance->status
                 : InvoiceBalanceStatus::from((string) $balance->status),
         );
+    }
+
+    public function getInvoiceReceiptReferences(array $invoiceIds, ?int $organizationUnitId): array
+    {
+        return Invoice::query()->where('organization_unit_id', $organizationUnitId)
+            ->whereIn('id', array_values(array_unique($invoiceIds)))
+            ->with(['sources' => fn ($sources) => $sources
+                ->where('organization_unit_id', $organizationUnitId)
+                ->whereNotNull('source_document_number')->orderBy('id')
+                ->select(['id', 'invoice_id', 'source_type', 'source_document_number'])])
+            ->get(['id', 'invoice_number', 'invoice_date'])
+            ->mapWithKeys(fn (Invoice $invoice): array => [
+                (int) $invoice->getKey() => [
+                    'invoice_number' => $invoice->invoice_number,
+                    'invoice_date' => $invoice->invoice_date?->toDateString(),
+                    'sources' => $invoice->sources->map(fn (InvoiceSource $source): array => [
+                        'type' => (string) $source->source_type,
+                        'number' => (string) $source->source_document_number,
+                    ])->all(),
+                ],
+            ])->all();
     }
 
     public function getBalance(int $invoiceId): BalanceResultData

@@ -8,6 +8,7 @@
 
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useAuth } from '@/modules/auth/AuthProvider';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { LinkButton } from '@/shared/components/Button';
 import { ConfirmDialog } from '@/shared/components/ConfirmDialog';
@@ -16,24 +17,27 @@ import { DataTable, type DataColumn } from '@/shared/components/DataTable';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
+import { Pagination } from '@/shared/components/Pagination';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { useApi } from '@/shared/hooks/useApi';
 import { deleteChequeTemplate, listChequeTemplates } from './chequePrintApi';
 import type { ChequeTemplate } from './chequePrintTypes';
+import { hasPaymentPermission, paymentPermissions } from '../paymentPermissions';
 
 export default function ChequeTemplateListPage() {
+    const auth = useAuth();
+    const canCreate = hasPaymentPermission(auth, paymentPermissions.templatesCreate);
+    const canUpdate = hasPaymentPermission(auth, paymentPermissions.templatesUpdate);
+    const canDelete = hasPaymentPermission(auth, paymentPermissions.templatesDelete);
     const [search, setSearch] = useState('');
-    const templates = useApi((signal) => listChequeTemplates({ all: true, search: search || undefined }, signal), [search]);
+    const [page, setPage] = useState(1);
+    const templates = useApi((signal) => listChequeTemplates({ search: search || undefined, page }, signal), [search, page]);
     const [deleting, setDeleting] = useState<ChequeTemplate | null>(null);
     const [busy, setBusy] = useState(false);
     const [actionError, setActionError] = useState<ApiError | null>(null);
 
     const rows = templates.data?.data ?? [];
-    const filteredRows = search
-        ? rows.filter((r) =>
-            r.template_name.toLowerCase().includes(search.toLowerCase()) ||
-            (r.bank_name ?? '').toLowerCase().includes(search.toLowerCase()))
-        : rows;
+    const isShared = (row: ChequeTemplate) => row.organization_unit_id == null && Boolean(auth.organizationUnit);
 
     const columns: DataColumn<ChequeTemplate>[] = [
         {
@@ -90,7 +94,12 @@ export default function ChequeTemplateListPage() {
         {
             key: 'status',
             header: 'Status',
-            render: (row) => <StatusBadge status={row.is_active ? 'active' : 'inactive'} />,
+            render: (row) => (
+                <div className="space-y-1">
+                    <StatusBadge status={row.is_active ? 'active' : 'inactive'} />
+                    <p className="text-xs text-slate-600">{row.is_calibrated ? 'Calibrated' : 'Calibration required'}</p>
+                </div>
+            ),
         },
         {
             key: 'actions',
@@ -99,13 +108,13 @@ export default function ChequeTemplateListPage() {
             mobile: false,
             render: (row) => (
                 <div className="flex justify-end items-center gap-3">
-                    <Link
+                    {(isShared(row) ? canCreate : canUpdate) && <Link
                         className="font-semibold text-blue-600 hover:text-blue-800 hover:underline"
-                        to={`/payments/cheque-templates/${row.id}/edit`}
+                        to={isShared(row) ? `/payments/cheque-templates/create?copy=${row.id}` : `/payments/cheque-templates/${row.id}/edit`}
                     >
-                        Edit
-                    </Link>
-                    {row.can_delete !== false && !row.is_default ? (
+                        {isShared(row) ? 'Copy' : 'Edit'}
+                    </Link>}
+                    {!isShared(row) && canDelete && (row.can_delete !== false && !row.is_default ? (
                         <button
                             type="button"
                             className="font-semibold text-rose-700 hover:text-rose-900 hover:underline"
@@ -120,7 +129,7 @@ export default function ChequeTemplateListPage() {
                         >
                             Locked
                         </span>
-                    )}
+                    ))}
                 </div>
             ),
         },
@@ -131,7 +140,7 @@ export default function ChequeTemplateListPage() {
         setBusy(true);
         setActionError(null);
         try {
-            await deleteChequeTemplate(deleting.id);
+            await deleteChequeTemplate(deleting.id, deleting.row_version);
             setDeleting(null);
             templates.reload();
         } catch (error) {
@@ -146,7 +155,7 @@ export default function ChequeTemplateListPage() {
             <ContentHeader
                 title="Cheque templates"
                 description="Manage bank-specific cheque dimensions, millimeter alignments, and print configurations."
-                actions={<LinkButton to="/payments/cheque-templates/create">New template</LinkButton>}
+                actions={canCreate && <LinkButton to="/payments/cheque-templates/create">New template</LinkButton>}
             />
             <ErrorAlert error={actionError ?? templates.error} />
 
@@ -154,7 +163,7 @@ export default function ChequeTemplateListPage() {
                 <Input
                     placeholder="Search templates or banks..."
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
+                    onChange={(e) => { setSearch(e.target.value); setPage(1); }}
                 />
             </div>
 
@@ -162,12 +171,13 @@ export default function ChequeTemplateListPage() {
                 <LoadingState />
             ) : (
                 <DataTable
-                    rows={filteredRows}
+                    rows={rows}
                     columns={columns}
                     rowKey={(row) => row.id}
                     emptyMessage="No cheque templates have been configured."
                 />
             )}
+            <Pagination meta={templates.data?.meta} onPageChange={setPage} />
 
             <ConfirmDialog
                 open={Boolean(deleting)}

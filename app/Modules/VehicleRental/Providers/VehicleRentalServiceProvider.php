@@ -18,11 +18,13 @@ use Modules\Core\Tenancy\TenantFeature;
 use Modules\Invoice\Contracts\InvoiceDefaultPrintLayoutProviderInterface;
 use Modules\Invoice\Contracts\InvoiceSourceRestorationHandlerInterface;
 use Modules\Payment\Contracts\PaymentAllocationPolicyInterface;
+use Modules\Payment\Contracts\PaymentReceiptAgreementReferenceInterface;
 use Modules\Vehicle\Contracts\VehicleAvailabilityBlockerInterface;
 use Modules\VehicleRental\Services\Invoice\RentalInvoicePrintLayoutProvider;
 use Modules\VehicleRental\Services\Invoice\VehicleRentalInvoiceRestorationHandler;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RentalDepositAllocationPolicy;
+use Modules\VehicleRental\Services\RentalPaymentAgreementReference;
 use Modules\VehicleRental\Services\VehicleUseAvailabilityBlocker;
 
 final class VehicleRentalServiceProvider extends ServiceProvider
@@ -36,6 +38,7 @@ final class VehicleRentalServiceProvider extends ServiceProvider
         $this->app->tag([VehicleRentalInvoiceRestorationHandler::class], InvoiceSourceRestorationHandlerInterface::TAG);
         $this->app->tag([RentalInvoicePrintLayoutProvider::class], InvoiceDefaultPrintLayoutProviderInterface::TAG);
         $this->app->tag([RentalDepositAllocationPolicy::class], PaymentAllocationPolicyInterface::TAG);
+        $this->app->tag([RentalPaymentAgreementReference::class], PaymentReceiptAgreementReferenceInterface::TAG);
     }
 
     public function boot(): void

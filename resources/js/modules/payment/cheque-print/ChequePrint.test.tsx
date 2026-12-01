@@ -17,6 +17,7 @@ import type { ChequePrintPayment, ChequeTemplate } from './chequePrintTypes';
 
 const api = vi.hoisted(() => ({
     listChequeTemplates: vi.fn(),
+    listChequePrintTemplates: vi.fn(),
     previewCheque: vi.fn(),
     updateChequeTemplate: vi.fn(),
     markChequePrinted: vi.fn(),
@@ -24,13 +25,14 @@ const api = vi.hoisted(() => ({
     deleteChequeTemplate: vi.fn(),
     getChequeTemplate: vi.fn(),
     createChequeTemplate: vi.fn(),
+    exportReportBlob: vi.fn(),
 }));
 
 vi.mock('@/modules/auth/AuthProvider', () => ({
     useAuth: () => ({
         user: { id: 1, name: 'Admin', role: 'super admin' },
         roles: ['super admin'],
-        permissions: ['cheques.print', 'cheques.preview', 'cheque-templates.update'],
+        permissions: ['cheques.print', 'cheques.preview', 'cheque-templates.update', 'cheque-templates.delete'],
         permissionsLoaded: true,
     }),
 }));
@@ -40,6 +42,7 @@ vi.mock('./chequePrintApi', async (importOriginal) => {
     return {
         ...actual,
         listChequeTemplates: api.listChequeTemplates,
+        listChequePrintTemplates: api.listChequePrintTemplates,
         previewCheque: api.previewCheque,
         updateChequeTemplate: api.updateChequeTemplate,
         markChequePrinted: api.markChequePrinted,
@@ -50,6 +53,8 @@ vi.mock('./chequePrintApi', async (importOriginal) => {
         getChequeExportUrl: vi.fn((paymentId, lineId, format) => `/api/v1/payments/${paymentId}/lines/${lineId}/cheque-print/export/${format}`),
     };
 });
+
+vi.mock('@/shared/utils/reportExport', () => ({ exportReportBlob: api.exportReportBlob }));
 
 function mockTemplate(): ChequeTemplate {
     return {
@@ -120,7 +125,8 @@ function mockPayment(): ChequePrintPayment {
 describe('ChequePrint Component Suite', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        api.listChequePrintLogs.mockResolvedValue([]);
+        api.listChequePrintLogs.mockResolvedValue({ data: [] });
+        api.exportReportBlob.mockResolvedValue(undefined);
     });
 
     describe('ChequePreviewCanvas', () => {
@@ -216,15 +222,17 @@ describe('ChequePrint Component Suite', () => {
     });
 
     describe('ChequePrintPreviewPage', () => {
-        it('marks cheque as printed even when coordinates were not adjusted (testing bug fix)', async () => {
+        it('requires a stock check and prepares the print layout before confirmation', async () => {
             const user = userEvent.setup();
             const template = mockTemplate();
             const payment = mockPayment();
 
-            api.listChequeTemplates.mockResolvedValue({ data: [template] });
+            api.listChequePrintTemplates.mockResolvedValue({ data: [template] });
             api.previewCheque.mockResolvedValue({
                 payment,
                 template,
+                print_token: 'current-token',
+                print_blockers: [],
             });
             api.markChequePrinted.mockResolvedValue({
                 id: 1,
@@ -249,30 +257,34 @@ describe('ChequePrint Component Suite', () => {
                 expect(screen.getByText('Ceylon Auto Supplies')).toBeInTheDocument();
             });
 
-            const markBtn = screen.getByRole('button', { name: /mark printed/i });
-            expect(markBtn).toBeEnabled();
+            const download = screen.getByRole('button', { name: 'Download print PDF' });
+            const open = screen.getByRole('button', { name: 'Open print layout' });
+            const markBtn = screen.getByRole('button', { name: 'Confirm physical print' });
+            expect(download).toBeDisabled();
+            expect(markBtn).toBeDisabled();
+            await user.click(screen.getByRole('checkbox', { name: /I checked that the stock matches/i }));
+            await user.click(open);
+            await waitFor(() => expect(markBtn).toBeEnabled());
+            expect(api.exportReportBlob).toHaveBeenCalledWith(expect.objectContaining({ format: 'print' }));
 
             await user.click(markBtn);
 
             await waitFor(() => {
-                expect(api.markChequePrinted).toHaveBeenCalledWith(50, 1, 10, '');
-                expect(screen.getByText(/Cheque successfully recorded as printed/i)).toBeInTheDocument();
+                expect(api.markChequePrinted).toHaveBeenCalledWith(50, 1, 10, 'current-token', '');
+                expect(screen.getByText(/Cheque recorded as printed/i)).toBeInTheDocument();
             });
         });
 
-        it('saves alignment with expected_version concurrency check', async () => {
-            const user = userEvent.setup();
+        it('explains template blockers and withholds print controls', async () => {
             const template = mockTemplate();
             const payment = mockPayment();
 
-            api.listChequeTemplates.mockResolvedValue({ data: [template] });
+            api.listChequePrintTemplates.mockResolvedValue({ data: [template] });
             api.previewCheque.mockResolvedValue({
                 payment,
                 template,
-            });
-            api.updateChequeTemplate.mockResolvedValue({
-                ...template,
-                row_version: 4,
+                print_token: 'current-token',
+                print_blockers: ['Calibrate this template before printing.'],
             });
 
             render(
@@ -290,43 +302,22 @@ describe('ChequePrint Component Suite', () => {
                 expect(screen.getByText('Ceylon Auto Supplies')).toBeInTheDocument();
             });
 
-            // Date X input is the first 'X (mm)' input in the calibration panel
-            const xInputs = screen.getAllByLabelText('X (mm)');
-            const dateXInput = xInputs[0];
-            await user.clear(dateXInput);
-            await user.type(dateXInput, '170');
-
-            const saveBtn = screen.getByRole('button', { name: /save alignment to template/i });
-            expect(saveBtn).toBeEnabled();
-
-            await user.click(saveBtn);
-
-            await waitFor(() => {
-                expect(api.updateChequeTemplate).toHaveBeenCalledWith(10, expect.objectContaining({
-                    date_x_mm: '170',
-                    expected_version: 3,
-                }));
-            });
+            expect(screen.getByText('Calibrate this template before printing.')).toBeInTheDocument();
+            expect(screen.queryByRole('button', { name: 'Download print PDF' })).not.toBeInTheDocument();
         });
 
         it('displays re-print warning banner when previous print logs exist', async () => {
             const template = mockTemplate();
-            const payment = mockPayment();
+            const payment = {
+                ...mockPayment(),
+                is_reprint: true,
+                print_count: 1,
+                last_printed_by_name: 'John Doe',
+                last_printed_at: '2026-11-27T08:00:00Z',
+            };
 
-            api.listChequeTemplates.mockResolvedValue({ data: [template] });
-            api.previewCheque.mockResolvedValue({ payment, template });
-            api.listChequePrintLogs.mockResolvedValue([
-                {
-                    id: 1,
-                    payment_id: 50,
-                    line_id: 1,
-                    cheque_template_id: 10,
-                    printed_by_id: 2,
-                    printed_by_name: 'John Doe',
-                    printed_at: '2026-11-27T08:00:00Z',
-                    notes: 'Initial check run',
-                },
-            ]);
+            api.listChequePrintTemplates.mockResolvedValue({ data: [template] });
+            api.previewCheque.mockResolvedValue({ payment, template, print_token: 'reprint-token', print_blockers: [] });
 
             render(
                 <MemoryRouter initialEntries={['/payments/50/lines/1/cheque-print']}>
@@ -340,10 +331,14 @@ describe('ChequePrint Component Suite', () => {
             );
 
             await waitFor(() => {
-                expect(screen.getByText(/Re-print mode/i)).toBeInTheDocument();
-                expect(screen.getByText(/recorded as printed/i)).toBeInTheDocument();
+                expect(screen.getByText(/Reprint review/i)).toBeInTheDocument();
                 expect(screen.getByText(/1 time\(s\)/i)).toBeInTheDocument();
             });
+
+            await userEvent.click(screen.getByRole('checkbox', { name: /I checked that the stock matches/i }));
+            expect(screen.getByRole('button', { name: 'Download print PDF' })).toBeDisabled();
+            await userEvent.type(screen.getByLabelText('Reprint reason (required)'), 'Spoiled leaf');
+            expect(screen.getByRole('button', { name: 'Download print PDF' })).toBeEnabled();
         });
     });
 });

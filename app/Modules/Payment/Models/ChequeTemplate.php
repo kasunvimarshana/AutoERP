@@ -81,6 +81,6 @@ final class ChequeTemplate extends TenantOwnedModel
 
     public function canDelete(): bool
     {
-        return ! $this->is_default && ! $this->printLogs()->exists();
+        return ! $this->is_default && ! ($this->print_logs_exists ?? $this->printLogs()->exists());
     }
 }

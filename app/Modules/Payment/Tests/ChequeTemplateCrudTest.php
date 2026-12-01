@@ -189,6 +189,7 @@ final class ChequeTemplateCrudTest extends TestCase
 
         $template1->refresh();
         self::assertFalse((bool) $template1->is_default);
+        self::assertSame(2, $template1->row_version);
     }
 
     public function test_updating_cheque_template_with_correct_version_increments_row_version(): void
@@ -261,9 +262,10 @@ final class ChequeTemplateCrudTest extends TestCase
 
         $response = $this->withTenantExecutionContext($tenantId, fn () => $this->deleteJson("api/v1/payments/cheque-templates/{$template->id}", [
             'tenant_id' => $tenantId,
+            'expected_version' => 1,
         ]));
 
-        $response->assertStatus(500);
+        $response->assertConflict();
         $this->assertDatabaseHas('cheque_templates', ['id' => $template->id, 'deleted_at' => null]);
     }
 
@@ -287,9 +289,10 @@ final class ChequeTemplateCrudTest extends TestCase
 
         $response = $this->withTenantExecutionContext($tenantId, fn () => $this->deleteJson("api/v1/payments/cheque-templates/{$template->id}", [
             'tenant_id' => $tenantId,
+            'expected_version' => 1,
         ]));
 
-        $response->assertStatus(500);
+        $response->assertConflict();
         $this->assertDatabaseHas('cheque_templates', ['id' => $template->id, 'deleted_at' => null]);
     }
 
@@ -302,6 +305,7 @@ final class ChequeTemplateCrudTest extends TestCase
 
         $response = $this->withTenantExecutionContext($tenantId, fn () => $this->deleteJson("api/v1/payments/cheque-templates/{$template->id}", [
             'tenant_id' => $tenantId,
+            'expected_version' => 1,
         ]));
 
         $response->assertNoContent();
@@ -341,6 +345,56 @@ final class ChequeTemplateCrudTest extends TestCase
         $response->assertSee('**12,500.00**');
         $response->assertSee('Twelve Thousand Five Hundred Only');
         $response->assertSee('A/C PAYEE ONLY');
+        $response->assertSee('PREVIEW ONLY')->assertDontSee('Print cheque');
+    }
+
+    public function test_physical_export_requires_current_calibration_and_reprint_acknowledgement(): void
+    {
+        $tenantId = $this->tenantId();
+        $this->actingAsSuperAdmin($tenantId);
+        $template = $this->createTemplate($tenantId, 'Operator Stock', isDefault: true);
+        [$payment, $line] = $this->paymentFixture($tenantId);
+        $root = "/api/v1/payments/{$payment->id}/lines/{$line->id}/cheque-print";
+        $templateUrl = "/api/v1/payments/cheque-templates/{$template->id}";
+        $query = "tenant_id={$tenantId}&cheque_template_id={$template->id}";
+
+        $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $root, $templateUrl, $query): void {
+            $before = $this->getJson("$root/preview?$query")->assertOk()->json('data');
+            $this->getJson("$root/export/pdf?$query&print_token={$before['print_token']}")->assertUnprocessable();
+            $this->get("$templateUrl/calibration?tenant_id=$tenantId")->assertOk()->assertDownload('cheque-calibration.pdf');
+            $this->putJson($templateUrl, ['tenant_id' => $tenantId, 'expected_version' => 1, 'confirm_calibration' => true])
+                ->assertOk()->assertJsonPath('data.is_calibrated', true);
+            $this->getJson("$root/export/pdf?$query&print_token={$before['print_token']}")->assertConflict();
+
+            $current = $this->getJson("$root/preview?$query")->assertOk()->assertJsonPath('data.print_blockers', [])->json('data');
+            $pdf = $this->get("$root/export/pdf?$query&print_token={$current['print_token']}")->assertOk()->assertDownload();
+            self::assertStringStartsWith('%PDF-', $pdf->getContent());
+            self::assertSame(1, preg_match_all('/\/Type\s*\/Page\b/', $pdf->getContent()));
+            self::assertSame(1, preg_match('/\/MediaBox\s*\[\s*0(?:\.0+)?\s+0(?:\.0+)?\s+([\d.]+)\s+([\d.]+)\s*\]/', $pdf->getContent(), $paper));
+            self::assertEqualsWithDelta(210 * 72 / 25.4, (float) $paper[1], 0.1);
+            self::assertEqualsWithDelta(99 * 72 / 25.4, (float) $paper[2], 0.1);
+
+            $this->postJson($root, ['tenant_id' => $tenantId, 'print_token' => $current['print_token']])->assertCreated();
+            $this->postJson($root, ['tenant_id' => $tenantId, 'print_token' => $current['print_token']])->assertConflict();
+            $reprint = $this->getJson("$root/preview?$query")->assertOk()->assertJsonPath('data.line.is_reprint', true)->json('data');
+            $this->getJson("$root/export/pdf?$query&print_token={$reprint['print_token']}")->assertUnprocessable();
+            $this->postJson($root, ['tenant_id' => $tenantId, 'print_token' => $reprint['print_token']])->assertUnprocessable();
+            $this->putJson($templateUrl, ['tenant_id' => $tenantId, 'expected_version' => 2, 'payee_x_mm' => 26])
+                ->assertOk()->assertJsonPath('data.is_calibrated', false);
+        });
+    }
+
+    public function test_partial_updates_validate_the_merged_template(): void
+    {
+        $tenantId = $this->tenantId();
+        $this->actingAsSuperAdmin($tenantId);
+        $template = $this->createTemplate($tenantId, 'Partial Layout');
+
+        $this->withTenantExecutionContext($tenantId, fn () => $this->putJson("/api/v1/payments/cheque-templates/{$template->id}", [
+            'tenant_id' => $tenantId,
+            'expected_version' => 1,
+            'page_width_mm' => 150,
+        ]))->assertUnprocessable()->assertJsonValidationErrors(['date_x_mm', 'amount_x_mm']);
     }
 
     public function test_payment_with_printed_cheques_cannot_be_deleted(): void
@@ -626,6 +680,7 @@ final class ChequeTemplateCrudTest extends TestCase
                 'crossing_type' => 'ac_payee',
                 'amount_prefix' => '**',
                 'amount_suffix' => '**',
+                'currency_code' => 'LKR',
             ],
         ]));
     }
@@ -662,6 +717,7 @@ final class ChequeTemplateCrudTest extends TestCase
                 'cheque_number' => '8800',
                 'cheque_date' => '2026-06-11',
                 'payee_name' => 'Acme Supplier Ltd.',
+                'currency_code_snapshot' => 'LKR',
                 'total_amount' => '12500.000000',
                 'allocated_amount' => '0.000000',
                 'unapplied_amount' => '12500.000000',

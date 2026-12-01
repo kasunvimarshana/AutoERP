@@ -102,6 +102,9 @@ final class Payment extends TenantOwnedModel
                     'currency_symbol_snapshot',
                     'source_type',
                     'source_id',
+                    'cheque_number',
+                    'cheque_date',
+                    'payee_name',
                 ];
                 if ($payment->isDirty($immutableAttributes)) {
                     throw new LogicException('Historical posted payment financial attributes are immutable in place. Use governed reversal or adjustment.');

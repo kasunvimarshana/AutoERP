@@ -20,8 +20,8 @@ export const BANK_CHEQUE_PRESETS: BankChequePreset[] = [
     {
         id: 'cts-2010',
         bankName: 'Standard CTS-2010',
-        label: 'Standard CTS-2010 / LankaPay (203.2 x 88.9 mm)',
-        description: 'Industry-standard 8" x 3.5" CTS layout used across Sri Lanka, India, and Commonwealth banks.',
+        label: 'Generic boxed-date leaf (203.2 × 88.9 mm)',
+        description: 'Approximate layout for measuring a leaf with a boxed date.',
         payload: {
             bank_name: 'Standard CTS-2010',
             template_name: 'Standard CTS-2010 Cheque',
@@ -66,8 +66,8 @@ export const BANK_CHEQUE_PRESETS: BankChequePreset[] = [
     {
         id: 'commercial-bank',
         bankName: 'Commercial Bank of Ceylon',
-        label: 'Commercial Bank of Ceylon (Standard Personal & Corporate)',
-        description: 'Calibrated for Commercial Bank of Ceylon pre-printed cheque leaves with boxed date and bearer strike.',
+        label: 'Commercial Bank of Ceylon',
+        description: 'Approximate starting layout. Check the date boxes, payee line and amount box on your stock.',
         payload: {
             bank_name: 'Commercial Bank of Ceylon',
             template_name: 'Commercial Bank Standard Cheque',
@@ -113,7 +113,7 @@ export const BANK_CHEQUE_PRESETS: BankChequePreset[] = [
         id: 'sampath-bank',
         bankName: 'Sampath Bank',
         label: 'Sampath Bank PLC',
-        description: 'Calibrated for Sampath Bank commercial and corporate cheque books.',
+        description: 'Approximate starting layout. Verify dimensions on the issued stock.',
         payload: {
             bank_name: 'Sampath Bank',
             template_name: 'Sampath Bank Cheque',
@@ -159,7 +159,7 @@ export const BANK_CHEQUE_PRESETS: BankChequePreset[] = [
         id: 'hnb',
         bankName: 'Hatton National Bank',
         label: 'Hatton National Bank (HNB)',
-        description: 'Calibrated for HNB customer and corporate cheque stationery.',
+        description: 'Approximate starting layout. Verify dimensions on the issued stock.',
         payload: {
             bank_name: 'Hatton National Bank',
             template_name: 'HNB Cheque',
@@ -205,7 +205,7 @@ export const BANK_CHEQUE_PRESETS: BankChequePreset[] = [
         id: 'boc',
         bankName: 'Bank of Ceylon',
         label: 'Bank of Ceylon (BOC)',
-        description: 'Calibrated for BOC standard current account cheque leaves.',
+        description: 'Approximate starting layout. Measure from the detached leaf edge, excluding the counterfoil.',
         payload: {
             bank_name: 'Bank of Ceylon',
             template_name: 'BOC Standard Cheque',
@@ -251,7 +251,7 @@ export const BANK_CHEQUE_PRESETS: BankChequePreset[] = [
         id: 'continuous-a4-voucher',
         bankName: '',
         label: 'Continuous Voucher Cheque (1/3 A4 - 210 x 99 mm)',
-        description: 'Standard 1/3 A4 computerized continuous/voucher cheque stationery with extended memo area.',
+        description: 'Starting dimensions for stock measured at one third of an A4 sheet.',
         payload: {
             bank_name: '',
             template_name: 'Continuous Voucher Cheque (1/3 A4)',
@@ -296,8 +296,8 @@ export const BANK_CHEQUE_PRESETS: BankChequePreset[] = [
     {
         id: 'us-business',
         bankName: 'US Standard',
-        label: 'US Business Check (ANSI X9.37 / 8.5" x 3.5")',
-        description: 'Standard American business check 215.9 x 88.9 mm with top-right date and bottom-left memo line.',
+        label: 'US-style sample (215.9 × 88.9 mm)',
+        description: 'Approximate USD stock example with month-first date.',
         payload: {
             bank_name: 'US Standard',
             template_name: 'US Business Check (ANSI X9)',
@@ -342,8 +342,8 @@ export const BANK_CHEQUE_PRESETS: BankChequePreset[] = [
     {
         id: 'uk-standard',
         bankName: 'UK Standard',
-        label: 'UK Standard Cheque (8" x 4" - 203.2 x 101.6 mm)',
-        description: 'Standard United Kingdom clearing cheque format with crossing and date box.',
+        label: 'UK-style sample (203.2 × 101.6 mm)',
+        description: 'Approximate GBP stock example. Verify the leaf dimensions and date positions.',
         payload: {
             bank_name: 'UK Standard',
             template_name: 'UK Standard Cheque',

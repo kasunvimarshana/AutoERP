@@ -25,6 +25,7 @@ final class ListChequeTemplateRequest extends TenantScopedRequest
             'search' => ['nullable', 'string', 'max:100'],
             'per_page' => ['nullable', 'integer', 'between:1,100'],
             'all' => ['nullable', 'boolean'],
+            'expected_version' => [$this->isMethod('delete') ? 'required' : 'nullable', 'integer', 'min:1'],
         ];
     }
 }

@@ -28,6 +28,11 @@ export interface ChequeTemplateMetadata {
     signatory_x_mm?: number | string | null;
     signatory_y_mm?: number | string | null;
     amount_words_case?: 'title' | 'upper';
+    payee_width_mm?: number | string | null;
+    amount_width_mm?: number | string | null;
+    amount_words_width_mm?: number | string | null;
+    amount_words_line_2_width_mm?: number | string | null;
+    clearing_band_mm?: number | string | null;
     [key: string]: unknown;
 }
 
@@ -59,6 +64,7 @@ export interface ChequeTemplate {
     font_family?: string | null;
     is_default: boolean;
     is_active: boolean;
+    is_calibrated?: boolean;
     can_delete?: boolean;
     metadata?: ChequeTemplateMetadata | null;
     created_at?: string;
@@ -67,6 +73,7 @@ export interface ChequeTemplate {
 
 export interface ChequeTemplatePayload {
     expected_version?: number;
+    confirm_calibration?: boolean;
     bank_name?: string | null;
     template_name: string;
     page_width_mm: string;
@@ -100,6 +107,8 @@ export interface ChequePrintPayment {
     amount_words_line_2?: string;
     cheque_number?: string | null;
     cheque_date?: string | null;
+    external_bank_name?: string | null;
+    external_bank_branch?: string | null;
     formatted_cheque_date?: string | null;
     date_digits?: string[];
     currency_code?: string;
@@ -124,6 +133,25 @@ export interface ChequePrintPayment {
 export interface ChequePrintPreview {
     payment: ChequePrintPayment;
     template: ChequeTemplate;
+    layout?: ChequeLayout;
+    print_token?: string;
+    print_blockers?: string[];
+}
+
+export interface ChequeLayout {
+    font: string;
+    errors: string[];
+    fields: Array<{
+        key: string;
+        text: string;
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        size: number;
+        bold: boolean;
+        kind: 'text' | 'crossing' | 'strike';
+    }>;
 }
 
 export interface ChequePrintLog {

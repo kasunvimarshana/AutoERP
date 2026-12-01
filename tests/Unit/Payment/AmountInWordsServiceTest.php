@@ -65,7 +65,7 @@ final class AmountInWordsServiceTest extends TestCase
     {
         self::assertSame('One and Two Hundred Fifty Fils Only', $this->service->convert('1.250000', 'KWD'));
         self::assertSame('Ten and Five Hundred Fils Only', $this->service->convert('10.500000', 'BHD'));
-        self::assertSame('Twenty and Seven Hundred Fifty Fils Only', $this->service->convert('20.750000', 'OMR'));
+        self::assertSame('Twenty and Seven Hundred Fifty Baisa Only', $this->service->convert('20.750000', 'OMR'));
     }
 
     public function test_it_supports_explicit_decimal_places(): void

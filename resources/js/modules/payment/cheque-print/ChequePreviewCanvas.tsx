@@ -7,7 +7,7 @@
  */
 
 import type { CSSProperties } from 'react';
-import type { ChequePrintPayment, ChequeTemplate } from './chequePrintTypes';
+import type { ChequeLayout, ChequePrintPayment, ChequeTemplate } from './chequePrintTypes';
 
 function fieldStyle(
     template: ChequeTemplate,
@@ -29,6 +29,7 @@ function fieldStyle(
 export interface ChequePreviewCanvasProps {
     payment: ChequePrintPayment;
     template: ChequeTemplate;
+    layout?: ChequeLayout;
     showGrid?: boolean;
     activeField?: string | null;
     onSelectField?: (fieldKey: string) => void;
@@ -37,6 +38,7 @@ export interface ChequePreviewCanvasProps {
 export function ChequePreviewCanvas({
     payment,
     template,
+    layout,
     showGrid = false,
     activeField = null,
     onSelectField,
@@ -70,6 +72,46 @@ export function ChequePreviewCanvas({
     const offsetX = Number(meta.printer_offset_x_mm ?? payment.printer_offset_x_mm ?? 0);
     const offsetY = Number(meta.printer_offset_y_mm ?? payment.printer_offset_y_mm ?? 0);
     const hasOffset = !isNaN(offsetX) && !isNaN(offsetY) && (offsetX !== 0 || offsetY !== 0);
+
+    if (layout) {
+        return (
+            <div
+                className="relative shrink-0 overflow-hidden bg-white text-black"
+                aria-label={`Cheque preview for ${payment.payment_number}`}
+                style={{ width: `${template.page_width_mm}mm`, height: `${template.page_height_mm}mm`, fontFamily: layout.font }}
+            >
+                <span className="absolute left-3 top-2 z-10 text-sm font-bold text-slate-500">PREVIEW ONLY</span>
+                {layout.fields.map((field) => (
+                    <div
+                        key={field.key}
+                        className="absolute whitespace-nowrap"
+                        style={{
+                            left: `${field.x}mm`,
+                            top: `${field.y}mm`,
+                            fontSize: `${field.size}pt`,
+                            fontWeight: field.bold ? 'bold' : 'normal',
+                            lineHeight: 1.2,
+                            ...(field.kind === 'strike' ? {
+                                width: `${field.width}mm`, height: `${field.height}mm`, background: '#000',
+                            } : {}),
+                        }}
+                    >
+                        {field.kind === 'crossing' ? (
+                            <span
+                                className="absolute text-center"
+                                style={{
+                                    left: '1mm', top: '3.5mm', width: '32mm', height: '10mm',
+                                    borderBlock: '0.4mm solid #000', lineHeight: '9mm', transform: 'rotate(-12deg)',
+                                }}
+                            >
+                                {field.text}
+                            </span>
+                        ) : field.text}
+                    </div>
+                ))}
+            </div>
+        );
+    }
 
     return (
         <>
@@ -130,9 +172,9 @@ export function ChequePreviewCanvas({
                     onClick={() => onSelectField?.('date')}
                 >
                     {dateLetterSpacing > 0 && dateDigits.length > 0 ? (
-                        <div className="flex" style={{ gap: `${dateLetterSpacing}mm` }}>
+                        <div className="flex">
                             {dateDigits.map((digit, idx) => (
-                                <span key={idx} className="inline-block w-[4.5mm] text-center font-mono">
+                                <span key={idx} className="inline-block" style={{ width: `${dateLetterSpacing}mm` }}>
                                     {digit}
                                 </span>
                             ))}

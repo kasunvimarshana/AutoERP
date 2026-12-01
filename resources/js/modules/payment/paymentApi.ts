@@ -65,6 +65,8 @@ export interface PaymentLine {
     returned_date?: string | null;
     notes?: string | null;
     allowed_settlement_statuses?: string[];
+    can_preview_cheque?: boolean;
+    metadata?: { payee_name?: string | null } | null;
 }
 
 export interface Payment extends Record<string, unknown> {
@@ -310,18 +312,18 @@ export async function updatePaymentMethod(id: number, payload: Partial<PaymentMe
     return response.data.data;
 }
 
-export async function activatePaymentMethod(id: number) {
-    const response = await apiClient.post<ApiResource<PaymentMethod>>(`${endpoints.payments}/methods/${id}/activate`);
+export async function activatePaymentMethod(id: number, expectedVersion: number) {
+    const response = await apiClient.post<ApiResource<PaymentMethod>>(`${endpoints.payments}/methods/${id}/activate`, { expected_version: expectedVersion });
     return response.data.data;
 }
 
-export async function deactivatePaymentMethod(id: number) {
-    const response = await apiClient.post<ApiResource<PaymentMethod>>(`${endpoints.payments}/methods/${id}/deactivate`);
+export async function deactivatePaymentMethod(id: number, expectedVersion: number) {
+    const response = await apiClient.post<ApiResource<PaymentMethod>>(`${endpoints.payments}/methods/${id}/deactivate`, { expected_version: expectedVersion });
     return response.data.data;
 }
 
-export async function deletePaymentMethod(id: number) {
-    await apiClient.delete(`${endpoints.payments}/methods/${id}`);
+export async function deletePaymentMethod(id: number, expectedVersion: number) {
+    await apiClient.delete(`${endpoints.payments}/methods/${id}`, { data: { expected_version: expectedVersion } });
 }
 
 async function paymentAction(id: number, path: string, expectedVersion: number, reason?: string) {

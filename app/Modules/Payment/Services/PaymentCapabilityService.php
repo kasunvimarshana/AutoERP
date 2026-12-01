@@ -17,7 +17,6 @@ use Modules\Core\Services\DecimalMath;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentAllocationState;
 use Modules\Payment\Enums\PaymentDocumentStatus;
-use Modules\Payment\Enums\PaymentMethodType;
 use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Enums\PaymentType;
 use Modules\Payment\Models\Payment;
@@ -57,9 +56,9 @@ final class PaymentCapabilityService
                 ->where('posting_status', PaymentPostingStatus::Posted->value))
             ->exists();
         $availableUnapplied = $this->refundPolicy->availableUnappliedAmount($payment);
-        $hasChequeLine = $payment->relationLoaded('lines')
-            ? $payment->lines->contains(fn ($line): bool => (string) $line->payment_method_type_snapshot === PaymentMethodType::Cheque->value)
-            : $payment->lines()->where('payment_method_type_snapshot', PaymentMethodType::Cheque->value)->exists();
+        $hasChequeLine = $document === PaymentDocumentStatus::Approved
+            && ($payment->relationLoaded('lines') ? $payment->lines : $payment->lines()->get())
+                ->contains(fn ($line): bool => ChequePrintService::eligible($payment, $line));
 
         return [
             'can_edit' => $this->reasons($document !== PaymentDocumentStatus::Draft, 'Only draft payments can be edited.'),
@@ -82,7 +81,6 @@ final class PaymentCapabilityService
             'can_refund' => array_values(array_filter([
                 $isRefund ? 'A refund payment cannot be refunded again.' : null,
                 ! $posted ? 'Only posted payments can be refunded.' : null,
-                $paymentType === PaymentType::Refund ? 'Refund payments cannot be refunded again.' : null,
                 $this->math->compare($availableUnapplied, '0.000000') <= 0 ? 'Payment has no refundable unreserved amount.' : null,
             ])),
             'can_void' => array_values(array_filter([
@@ -102,11 +100,11 @@ final class PaymentCapabilityService
                 $terminal ? 'Terminal payment documents cannot be settled.' : null,
             ])),
             'can_preview_cheque' => array_values(array_filter([
-                ! $hasChequeLine ? 'Payment has no cheque-capable line.' : null,
+                ! $hasChequeLine ? 'Payment has no pending or issued outgoing cheque line.' : null,
                 $document !== PaymentDocumentStatus::Approved ? 'Only approved payments can be previewed.' : null,
             ])),
             'can_print_cheque' => array_values(array_filter([
-                ! $hasChequeLine ? 'Payment has no cheque-capable line.' : null,
+                ! $hasChequeLine ? 'Payment has no pending or issued outgoing cheque line.' : null,
                 $document !== PaymentDocumentStatus::Approved ? 'Only approved payments can be printed.' : null,
             ])),
             'allocation_complete' => $allocation === PaymentAllocationState::FullyAllocated ? [] : ['Payment is not fully allocated.'],

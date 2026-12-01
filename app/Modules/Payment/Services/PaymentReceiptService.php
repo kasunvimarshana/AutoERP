@@ -12,20 +12,29 @@ declare(strict_types=1);
 
 namespace Modules\Payment\Services;
 
-use Carbon\Carbon;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Container\Attributes\Tag;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Arr;
+use InvalidArgumentException;
 use Modules\Core\Services\DecimalMath;
+use Modules\Customer\Models\Customer;
+use Modules\Hr\Models\HrEmployee;
+use Modules\Invoice\Contracts\InvoiceBalanceProviderInterface;
+use Modules\Payment\Contracts\PaymentReceiptAgreementReferenceInterface;
 use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\Payment\Models\PaymentLine;
+use Modules\Supplier\Models\Supplier;
 
 final class PaymentReceiptService
 {
     public function __construct(
         private readonly AmountInWordsService $words,
         private readonly DecimalMath $math,
+        private readonly InvoiceBalanceProviderInterface $invoiceReferences,
+        #[Tag(PaymentReceiptAgreementReferenceInterface::TAG)]
+        private readonly iterable $agreementReferences = [],
     ) {}
 
     public function getReceiptData(Payment $payment): array
@@ -46,25 +55,19 @@ final class PaymentReceiptService
 
         $curCode = $payment->currency_code_snapshot ?? $payment->currency?->code ?? 'LKR';
         $curSymbol = $payment->currency_symbol_snapshot ?? $payment->currency?->symbol ?? 'Rs.';
+        $precision = $payment->currency?->decimal_places ?? $this->words->decimalPlaces($curCode);
+        $format = fn (mixed $value): string => $this->math->format((string) ($value ?? '0'), $precision);
 
-        $invoiceSources = [];
-        if ($payment->allocations->isNotEmpty()) {
-            $invoiceIds = $payment->allocations->pluck('invoice_id')->filter()->all();
-            if (! empty($invoiceIds)) {
-                $invoiceSources = DB::table('invoice_sources')
-                    ->where('tenant_id', $payment->tenant_id)
-                    ->whereIn('invoice_id', $invoiceIds)
-                    ->whereNotNull('source_document_number')
-                    ->pluck('source_document_number', 'invoice_id')
-                    ->all();
-            }
-        }
+        $invoiceIds = $payment->allocations->pluck('invoice_id')->filter()->values()->all();
+        $references = $invoiceIds === [] ? [] : $this->invoiceReferences->getInvoiceReceiptReferences(
+            $invoiceIds, $payment->organization_unit_id,
+        );
 
-        $lines = $payment->lines->map(function (PaymentLine $line) {
+        $lines = $payment->lines->map(function (PaymentLine $line) use ($format) {
             $metadata = is_array($line->metadata) ? $line->metadata : [];
-            $methodType = $line->paymentMethod?->method_type instanceof \BackedEnum
+            $methodType = $line->payment_method_type_snapshot ?: ($line->paymentMethod?->method_type instanceof \BackedEnum
                 ? $line->paymentMethod->method_type->value
-                : (string) ($line->paymentMethod?->method_type ?? 'other');
+                : (string) ($line->paymentMethod?->method_type ?? 'other'));
 
             $details = [];
             if (! empty($line->reference_number)) {
@@ -82,40 +85,27 @@ final class PaymentReceiptService
 
             return [
                 'id' => $line->id,
-                'method_name' => $line->paymentMethod?->name ?? ucfirst($methodType),
+                'method_name' => $line->payment_method_name_snapshot ?? $line->paymentMethod?->name ?? ucfirst($methodType),
                 'method_type' => $methodType,
                 'amount' => (string) $line->amount,
+                'display_amount' => $format($line->amount),
                 'reference' => $line->reference_number,
                 'details' => implode(' · ', $details),
             ];
         })->all();
 
-        $missingSnapshots = $payment->allocations->filter(
-            fn (PaymentAllocation $a) => empty($a->invoice_number_snapshot) || $a->invoice_date_snapshot === null
-        );
-        $legacyInvoices = [];
-        if ($missingSnapshots->isNotEmpty()) {
-            $missingIds = $missingSnapshots->pluck('invoice_id')->filter()->all();
-            if (! empty($missingIds)) {
-                $legacyInvoices = DB::table('invoices')
-                    ->where('tenant_id', $payment->tenant_id)
-                    ->whereIn('id', $missingIds)
-                    ->get(['id', 'invoice_number', 'invoice_date'])
-                    ->keyBy('id')
-                    ->all();
-            }
-        }
-
-        $allocations = $payment->allocations->map(function (PaymentAllocation $alloc) use ($legacyInvoices, $invoiceSources) {
-            $legacy = $legacyInvoices[$alloc->invoice_id] ?? null;
+        $allocations = $payment->allocations->map(function (PaymentAllocation $alloc) use ($references, $format) {
+            $legacy = $references[$alloc->invoice_id] ?? [];
             $invNo = ! empty($alloc->invoice_number_snapshot)
                 ? $alloc->invoice_number_snapshot
-                : ($legacy?->invoice_number ?? "INV-#{$alloc->invoice_id}");
+                : ($legacy['invoice_number'] ?? 'Invoice reference unavailable');
             $invDate = $alloc->invoice_date_snapshot?->toDateString()
-                ?? ($legacy?->invoice_date ? Carbon::parse($legacy->invoice_date)->toDateString() : '—');
+                ?? $legacy['invoice_date'] ?? '—';
 
             $allocMeta = is_array($alloc->metadata) ? $alloc->metadata : [];
-            $allocAgrRef = $allocMeta['agreement_reference'] ?? ($invoiceSources[$alloc->invoice_id] ?? null);
+            $source = Arr::first($legacy['sources'] ?? [], fn (array $value): bool => str_starts_with($value['type'], 'vehicle_rental_')
+                || str_starts_with($value['type'], 'rental_'));
+            $allocAgrRef = $allocMeta['agreement_reference'] ?? $source['number'] ?? null;
 
             return [
                 'id' => $alloc->id,
@@ -127,6 +117,10 @@ final class PaymentReceiptService
                 'balance_before' => (string) $alloc->invoice_balance_before,
                 'allocated_amount' => (string) $alloc->allocated_amount,
                 'balance_after' => (string) $alloc->invoice_balance_after,
+                'display_invoice_total' => $format($alloc->invoice_total),
+                'display_balance_before' => $format($alloc->invoice_balance_before),
+                'display_allocated_amount' => $format($alloc->allocated_amount),
+                'display_balance_after' => $format($alloc->invoice_balance_after),
                 'status' => $alloc->status,
             ];
         })->all();
@@ -142,23 +136,8 @@ final class PaymentReceiptService
                 $agreementRefs[] = (string) $allocItem['agreement_reference'];
             }
         }
-        if (empty($agreementRefs) && ! empty($invoiceSources)) {
-            $agreementRefs = array_values(array_unique(array_filter($invoiceSources)));
-        }
         if (empty($agreementRefs) && ! empty($payment->source_id)) {
-            $ref = null;
-            if (Schema::hasTable('vehicle_rental_customer_agreements')) {
-                $ref = DB::table('vehicle_rental_customer_agreements')
-                    ->where('tenant_id', $payment->tenant_id)
-                    ->where('id', $payment->source_id)
-                    ->value('reference');
-            }
-            if (! $ref && Schema::hasTable('vehicle_rental_owner_agreements')) {
-                $ref = DB::table('vehicle_rental_owner_agreements')
-                    ->where('tenant_id', $payment->tenant_id)
-                    ->where('id', $payment->source_id)
-                    ->value('reference');
-            }
+            $ref = $this->agreementReference($payment);
             if ($ref) {
                 $agreementRefs[] = $ref;
             }
@@ -172,9 +151,9 @@ final class PaymentReceiptService
             $wordsText = $this->words->convert(
                 (string) $payment->total_amount,
                 $curCode,
-                $payment->currency?->decimal_places,
+                $precision,
             );
-        } catch (\Throwable) {
+        } catch (InvalidArgumentException) {
             $wordsText = '';
         }
 
@@ -185,25 +164,19 @@ final class PaymentReceiptService
 
         if (! $partyName && $payment->party_id && $payment->party_type) {
             $partyTypeStr = strtolower(trim((string) $payment->party_type));
-            $table = str_contains($partyTypeStr, 'customer')
-                ? 'customers'
-                : (str_contains($partyTypeStr, 'supplier') || str_contains($partyTypeStr, 'vendor')
-                    ? 'suppliers'
-                    : (str_contains($partyTypeStr, 'employee')
-                        ? (Schema::hasTable('hr_employees') ? 'hr_employees' : (Schema::hasTable('employees') ? 'employees' : null))
-                        : null));
-
-            if ($table && Schema::hasTable($table)) {
-                $p = DB::table($table)
-                    ->where('tenant_id', $payment->tenant_id)
-                    ->where('id', $payment->party_id)
-                    ->first();
-                if ($p) {
-                    $partyName = $p->display_name ?? $p->name ?? null;
-                    $partyCode = $p->customer_number ?? $p->supplier_number ?? $p->employee_number ?? $p->code ?? '';
-                    $partyPhone = $p->phone ?? $p->mobile ?? '';
-                    $partyEmail = $p->email ?? '';
-                }
+            $query = match (true) {
+                str_contains($partyTypeStr, 'customer') => Customer::query(),
+                str_contains($partyTypeStr, 'supplier'), str_contains($partyTypeStr, 'vendor') => Supplier::query(),
+                str_contains($partyTypeStr, 'employee') => HrEmployee::query(),
+                default => null,
+            };
+            $party = $query?->where(fn (Builder $scope) => $scope->whereNull('organization_unit_id')
+                ->orWhere('organization_unit_id', $payment->organization_unit_id))->find($payment->party_id);
+            if ($party) {
+                $partyName = $party->display_name ?? $party->name ?? null;
+                $partyCode = $party->customer_number ?? $party->supplier_number ?? $party->employee_number ?? $party->code ?? '';
+                $partyPhone = $party->phone ?? $party->mobile ?? '';
+                $partyEmail = $party->email ?? '';
             }
         }
 
@@ -213,7 +186,7 @@ final class PaymentReceiptService
             'is_inbound' => $isInbound,
             'payment_number' => $payment->payment_number,
             'payment_date' => $payment->payment_date->toDateString(),
-            'created_at' => $payment->created_at?->toIso8601String() ?? now()->toIso8601String(),
+            'created_at' => $payment->created_at?->toIso8601String(),
             'status' => $payment->document_status instanceof \BackedEnum ? $payment->document_status->value : (string) $payment->document_status,
             'posting_status' => $payment->posting_status instanceof \BackedEnum ? $payment->posting_status->value : (string) $payment->posting_status,
             'party' => [
@@ -233,10 +206,26 @@ final class PaymentReceiptService
             'total_amount' => (string) $payment->total_amount,
             'allocated_amount' => (string) $payment->allocated_amount,
             'unapplied_amount' => $unapplied,
+            'display_total_amount' => $format($payment->total_amount),
+            'display_allocated_amount' => $format($payment->allocated_amount),
+            'display_unapplied_amount' => $format($unapplied),
+            'has_unapplied_amount' => $this->math->isPositive($unapplied),
             'amount_in_words' => $wordsText,
             'lines' => $lines,
             'allocations' => $allocations,
             'allocations_count' => count($allocations),
         ];
+    }
+
+    private function agreementReference(Payment $payment): ?string
+    {
+        foreach ($this->agreementReferences as $resolver) {
+            $reference = $resolver->resolve($payment);
+            if ($reference !== null) {
+                return $reference;
+            }
+        }
+
+        return null;
     }
 }

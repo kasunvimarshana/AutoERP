@@ -33,5 +33,6 @@ final class UpdatePaymentData
         public readonly ?int $updatedBy,
         public readonly array $lines,
         public readonly array $allocations,
+        public readonly bool $payeeNameProvided = false,
     ) {}
 }

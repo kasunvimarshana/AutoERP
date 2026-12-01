@@ -13,19 +13,37 @@ declare(strict_types=1);
 namespace Modules\Payment\Database\Seeders;
 
 use Illuminate\Database\Seeder;
-use Illuminate\Support\Facades\DB;
+use Modules\Core\Contracts\TenantExecutionContextInterface;
+use Modules\Payment\Models\ChequeTemplate;
+use Modules\Payment\Models\PaymentMethod;
+use Modules\Tenant\Models\TenantModel;
 
 final class PaymentSeeder extends Seeder
 {
-    public function run(): void
+    public function run(TenantExecutionContextInterface $context): void
     {
-        DB::transaction(function (): void {
-            $this->seedDefaultMethods();
-            $this->seedChequeTemplates();
-        }, 3);
+        $seed = function (int $tenantId) use ($context): void {
+            $context->runForTenant($tenantId, function () use ($tenantId): void {
+                (new ChequeTemplate)->getConnection()->transaction(function () use ($tenantId): void {
+                    TenantModel::query()->lockForUpdate()->findOrFail($tenantId);
+                    $this->seedDefaultMethods($tenantId);
+                    $this->seedChequeTemplates($tenantId);
+                }, 3);
+            });
+        };
+        if ($context->tenantId() !== null) {
+            $seed($context->tenantId());
+
+            return;
+        }
+        $context->runAsControlPlane(function () use ($seed): void {
+            foreach (TenantModel::query()->select('id')->lazyById() as $tenant) {
+                $seed((int) $tenant->getKey());
+            }
+        });
     }
 
-    private function seedDefaultMethods(): void
+    private function seedDefaultMethods(int $tenantId): void
     {
         $methods = [
             ['CASH', 'Cash', 'cash', 'both', false, false, 10],
@@ -37,29 +55,25 @@ final class PaymentSeeder extends Seeder
             ['OTHER', 'Other', 'other', 'both', false, false, 999],
         ];
 
-        foreach (DB::table('tenants')->pluck('id') as $tenantId) {
-            foreach ($methods as [$code, $name, $type, $direction, $requiresReference, $requiresInstrumentDetails, $sortOrder]) {
-                DB::table('payment_methods')->updateOrInsert(
-                    ['tenant_id' => $tenantId, 'organization_unit_id' => null, 'code' => $code],
-                    [
-                        'scope_key' => 'tenant:'.$tenantId,
-                        'name' => $name,
-                        'method_type' => $type,
-                        'direction_allowed' => $direction,
-                        'requires_reference' => $requiresReference,
-                        'requires_instrument_details' => $requiresInstrumentDetails,
-                        'is_active' => true,
-                        'sort_order' => $sortOrder,
-                        'metadata' => json_encode(['seed_source' => 'payment_module'], JSON_THROW_ON_ERROR),
-                        'updated_at' => now(),
-                        'created_at' => now(),
-                    ],
-                );
-            }
+        foreach ($methods as [$code, $name, $type, $direction, $requiresReference, $requiresInstrumentDetails, $sortOrder]) {
+            PaymentMethod::withTrashed()->firstOrCreate(
+                ['tenant_id' => $tenantId, 'organization_unit_id' => null, 'code' => $code],
+                [
+                    'scope_key' => 'tenant:'.$tenantId,
+                    'name' => $name,
+                    'method_type' => $type,
+                    'direction_allowed' => $direction,
+                    'requires_reference' => $requiresReference,
+                    'requires_instrument_details' => $requiresInstrumentDetails,
+                    'is_active' => true,
+                    'sort_order' => $sortOrder,
+                    'metadata' => ['seed_source' => 'payment_module'],
+                ],
+            );
         }
     }
 
-    private function seedChequeTemplates(): void
+    private function seedChequeTemplates(int $tenantId): void
     {
         $templates = [
             [
@@ -259,39 +273,36 @@ final class PaymentSeeder extends Seeder
             ],
         ];
 
-        foreach (DB::table('tenants')->pluck('id') as $tenantId) {
-            foreach ($templates as $tpl) {
-                $isDefault = (bool) $tpl['is_default'];
-                DB::table('cheque_templates')->updateOrInsert(
-                    [
-                        'tenant_id' => $tenantId,
-                        'organization_unit_id' => null,
-                        'template_name' => $tpl['template_name'],
-                    ],
-                    [
-                        'bank_name' => $tpl['bank_name'],
-                        'page_width_mm' => $tpl['page_width_mm'],
-                        'page_height_mm' => $tpl['page_height_mm'],
-                        'date_x_mm' => $tpl['date_x_mm'],
-                        'date_y_mm' => $tpl['date_y_mm'],
-                        'payee_x_mm' => $tpl['payee_x_mm'],
-                        'payee_y_mm' => $tpl['payee_y_mm'],
-                        'amount_x_mm' => $tpl['amount_x_mm'],
-                        'amount_y_mm' => $tpl['amount_y_mm'],
-                        'amount_words_x_mm' => $tpl['amount_words_x_mm'],
-                        'amount_words_y_mm' => $tpl['amount_words_y_mm'],
-                        'font_size' => $tpl['font_size'],
-                        'font_family' => $tpl['font_family'],
-                        'is_default' => $isDefault,
-                        'is_active' => true,
-                        'default_scope_key' => $isDefault ? 'tenant:'.$tenantId : null,
-                        'metadata' => json_encode($tpl['metadata'], JSON_THROW_ON_ERROR),
-                        'row_version' => 1,
-                        'updated_at' => now(),
-                        'created_at' => now(),
-                    ],
-                );
-            }
+        $hasDefault = ChequeTemplate::query()->whereNull('organization_unit_id')->where('is_default', true)->exists();
+        foreach ($templates as $tpl) {
+            $isDefault = $tpl['is_default'] && ! $hasDefault;
+            ChequeTemplate::withTrashed()->firstOrCreate(
+                [
+                    'tenant_id' => $tenantId,
+                    'organization_unit_id' => null,
+                    'template_name' => $tpl['template_name'],
+                ],
+                [
+                    'bank_name' => $tpl['bank_name'],
+                    'page_width_mm' => $tpl['page_width_mm'],
+                    'page_height_mm' => $tpl['page_height_mm'],
+                    'date_x_mm' => $tpl['date_x_mm'],
+                    'date_y_mm' => $tpl['date_y_mm'],
+                    'payee_x_mm' => $tpl['payee_x_mm'],
+                    'payee_y_mm' => $tpl['payee_y_mm'],
+                    'amount_x_mm' => $tpl['amount_x_mm'],
+                    'amount_y_mm' => $tpl['amount_y_mm'],
+                    'amount_words_x_mm' => $tpl['amount_words_x_mm'],
+                    'amount_words_y_mm' => $tpl['amount_words_y_mm'],
+                    'font_size' => $tpl['font_size'],
+                    'font_family' => $tpl['font_family'],
+                    'is_default' => $isDefault,
+                    'is_active' => true,
+                    'default_scope_key' => $isDefault ? 'tenant:'.$tenantId : null,
+                    'metadata' => $tpl['metadata'],
+                    'row_version' => 1,
+                ],
+            );
         }
     }
 }

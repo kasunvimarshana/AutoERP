@@ -31,6 +31,7 @@ final class ListPaymentMethodRequest extends TenantScopedRequest
             'search' => ['nullable', 'string', 'max:150'],
             'page' => ['nullable', 'integer', 'min:1'],
             'per_page' => ['nullable', 'integer', 'between:1,100'],
+            'expected_version' => [$this->isMethod('get') ? 'sometimes' : 'required', 'integer', 'min:1'],
         ];
     }
 }

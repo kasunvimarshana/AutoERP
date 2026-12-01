@@ -12,14 +12,15 @@ declare(strict_types=1);
 
 namespace Modules\Payment\Services;
 
+use Illuminate\Container\Attributes\Tag;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator as Paginator;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
+use Modules\Payment\Contracts\PaymentMethodUsageInterface;
 use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Enums\PaymentMethodDirection;
 use Modules\Payment\Models\PaymentMethod;
@@ -27,6 +28,11 @@ use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class PaymentMethodService
 {
+    public function __construct(
+        #[Tag(PaymentMethodUsageInterface::TAG)]
+        private readonly iterable $usageChecks = [],
+    ) {}
+
     public function paginate(array $filters, int $tenantId, ?int $organizationUnitId, int $perPage): LengthAwarePaginator
     {
         $query = $this->scope(PaymentMethod::query(), $tenantId, $organizationUnitId);
@@ -115,13 +121,11 @@ final class PaymentMethodService
 
     public function update(PaymentMethod $method, array $payload): PaymentMethod
     {
-        $expectedVersion = isset($payload['expected_version']) ? (int) $payload['expected_version'] : null;
+        $expectedVersion = (int) ($payload['expected_version'] ?? 0);
 
         return DB::transaction(function () use ($method, $payload, $expectedVersion): PaymentMethod {
             $locked = PaymentMethod::query()->lockForUpdate()->findOrFail($method->getKey());
-            if ($expectedVersion !== null && (int) $locked->row_version !== $expectedVersion) {
-                throw new ConflictHttpException('Payment method was changed by someone else. Reload before saving.');
-            }
+            $this->assertVersion($locked, $expectedVersion);
             $attributes = $this->attributes($payload, (int) $locked->tenant_id, $locked->organization_unit_id);
             $this->assertUniqueCode($attributes['code'], $attributes['tenant_id'], $attributes['organization_unit_id'], (int) $locked->getKey());
             $locked->fill($attributes);
@@ -132,10 +136,11 @@ final class PaymentMethodService
         });
     }
 
-    public function setActive(PaymentMethod $method, bool $isActive): PaymentMethod
+    public function setActive(PaymentMethod $method, bool $isActive, int $expectedVersion): PaymentMethod
     {
-        return DB::transaction(function () use ($method, $isActive): PaymentMethod {
+        return $method->getConnection()->transaction(function () use ($method, $isActive, $expectedVersion): PaymentMethod {
             $locked = PaymentMethod::query()->lockForUpdate()->findOrFail($method->getKey());
+            $this->assertVersion($locked, $expectedVersion);
             $locked->forceFill([
                 'is_active' => $isActive,
                 'row_version' => (int) $locked->row_version + 1,
@@ -145,38 +150,28 @@ final class PaymentMethodService
         });
     }
 
-    public function delete(PaymentMethod $method): void
+    public function delete(PaymentMethod $method, int $expectedVersion): void
     {
-        if ($method->lines()->exists()) {
-            throw new InvalidArgumentException('Payment methods used by payments cannot be deleted; deactivate the method instead.');
-        }
-
-        if (Schema::hasTable('expenses')) {
-            $hasColumnId = Schema::hasColumn('expenses', 'payment_method_id');
-            $hasColumnSnapshot = Schema::hasColumn('expenses', 'payment_method_id_snapshot');
-
-            if ($hasColumnId || $hasColumnSnapshot) {
-                $expenseExists = DB::table('expenses')
-                    ->where('tenant_id', (int) $method->tenant_id)
-                    ->where(function ($q) use ($method, $hasColumnId, $hasColumnSnapshot): void {
-                        if ($hasColumnId) {
-                            $q->where('payment_method_id', $method->getKey());
-                        }
-                        if ($hasColumnSnapshot) {
-                            $hasColumnId
-                                ? $q->orWhere('payment_method_id_snapshot', $method->getKey())
-                                : $q->where('payment_method_id_snapshot', $method->getKey());
-                        }
-                    })
-                    ->exists();
-
-                if ($expenseExists) {
-                    throw new InvalidArgumentException('Payment methods used by expenses cannot be deleted; deactivate the method instead.');
-                }
+        $method->getConnection()->transaction(function () use ($method, $expectedVersion): void {
+            $locked = PaymentMethod::query()->lockForUpdate()->findOrFail($method->getKey());
+            $this->assertVersion($locked, $expectedVersion);
+            if ($locked->lines()->exists()) {
+                throw new InvalidArgumentException('Payment methods used by payments cannot be deleted; deactivate the method instead.');
             }
-        }
 
-        $method->delete();
+            foreach ($this->usageChecks as $usage) {
+                $usage->assertDeletable($locked);
+            }
+
+            $locked->delete();
+        });
+    }
+
+    private function assertVersion(PaymentMethod $method, int $expectedVersion): void
+    {
+        if ($method->row_version !== $expectedVersion) {
+            throw new ConflictHttpException('Payment method was changed by someone else. Reload before saving.');
+        }
     }
 
     public function assertUsable(

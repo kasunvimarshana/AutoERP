@@ -70,6 +70,7 @@ final class UpdatePaymentRequest extends TenantScopedRequest
             updatedBy: $this->currentUserId(),
             lines: $this->paymentLineData(),
             allocations: $this->paymentAllocationData(),
+            payeeNameProvided: $this->has('payee_name'),
         );
     }
 

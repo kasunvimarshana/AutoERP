@@ -84,7 +84,7 @@ export default function PaymentDetailPage() {
 
     const value = paymentState.data;
     const fromPurchase = location.pathname.startsWith('/purchase/payments/');
-    const chequeLine = value.lines?.find((line) => line.payment_method?.method_type === 'cheque') ?? null;
+    const chequeLines = value.lines?.filter((line) => line.can_preview_cheque) ?? [];
     const capabilities = value.capabilities ?? {};
     const canAllocate = Boolean(capabilities.can_allocate) && hasPaymentPermission(auth, paymentPermissions.allocate);
     const canReverseAllocation = Boolean(capabilities.can_reverse_allocation) && hasPaymentPermission(auth, paymentPermissions.allocate);
@@ -97,7 +97,7 @@ export default function PaymentDetailPage() {
     const canVoid = Boolean(capabilities.can_void) && hasPaymentPermission(auth, paymentPermissions.void);
     const canEdit = Boolean(capabilities.can_edit) && hasPaymentPermission(auth, paymentPermissions.update);
     const canDeleteDraft = value.document_status === 'draft' && hasPaymentPermission(auth, paymentPermissions.void);
-    const canPrintCheque = Boolean(capabilities.can_print_cheque) && chequeLine?.id && (hasPaymentPermission(auth, paymentPermissions.chequesPrint) || hasPaymentPermission(auth, paymentPermissions.chequesPreview));
+    const canPreviewCheque = hasPaymentPermission(auth, paymentPermissions.chequesPreview);
     const reversalValid = reversalReason.trim() !== '';
 
     const lineColumns: DataColumn<PaymentLine>[] = [
@@ -116,8 +116,7 @@ export default function PaymentDetailPage() {
             key: 'payee_reference',
             header: 'Payee / Ref',
             render: (row) => {
-                const meta = (row as unknown as { metadata?: Record<string, unknown> }).metadata;
-                const payee = (meta?.payee_name as string) || value.payee_name;
+                const payee = row.metadata?.payee_name || value.payee_name;
                 return (
                     <div>
                         {payee && <div className="font-medium text-slate-800">{payee}</div>}
@@ -152,10 +151,10 @@ export default function PaymentDetailPage() {
             header: '',
             className: 'text-right',
             render: (row) => {
-                if (row.payment_method?.method_type === 'cheque' && canPrintCheque) {
+                if (row.can_preview_cheque && canPreviewCheque) {
                     return (
                         <LinkButton to={`/payments/${id}/lines/${row.id}/cheque-print`} variant="secondary">
-                            Print cheque
+                            Preview cheque
                         </LinkButton>
                     );
                 }
@@ -244,7 +243,9 @@ export default function PaymentDetailPage() {
                 {canPost && <Button loading={busy} onClick={() => void runPaymentAction('post')}>Post</Button>}
                 {canVoid && <Button variant="danger" loading={busy} onClick={() => void runPaymentAction('void')}>Void</Button>}
                 {canDeleteDraft && <Button variant="danger" loading={busy} onClick={() => setDeleteConfirmOpen(true)}>Delete draft</Button>}
-                {canPrintCheque && <LinkButton to={`/payments/${id}/lines/${chequeLine.id}/cheque-print`}>Print cheque</LinkButton>}
+                {canPreviewCheque && chequeLines.length === 1 && (
+                    <LinkButton to={`/payments/${id}/lines/${chequeLines[0].id}/cheque-print`} variant="secondary">Preview cheque</LinkButton>
+                )}
                 <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'print'), 'print')}>Print receipt</Button>
                 <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'html'), 'html')}>View receipt</Button>
                 <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'pdf'), 'pdf')}>PDF receipt</Button>
@@ -254,16 +255,6 @@ export default function PaymentDetailPage() {
             <Tabs tabs={tabs} active={tabState.activeTab} onChange={tabState.openTab} />
             <div className="p-5">
                 <ErrorAlert error={actionError} />
-                {canPrintCheque && (
-                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 bg-blue-50 p-3.5 text-blue-900">
-                        <div className="text-sm">
-                            <span className="font-semibold">Approved Cheque Payment:</span> Cheque instrument details are ready for physical cheque printing onto bank stationery.
-                        </div>
-                        <LinkButton to={`/payments/${id}/lines/${chequeLine.id}/cheque-print`}>
-                            Print physical cheque
-                        </LinkButton>
-                    </div>
-                )}
                 {canVoid && <div className="mb-4 max-w-xl"><Input label="Void reason" value={voidReason} onChange={(event) => setVoidReason(event.target.value)} /></div>}
                 {tabState.activeTab === 'summary' && <DetailGrid items={[
                     { label: 'Document', value: <StatusBadge status={value.document_status} /> },

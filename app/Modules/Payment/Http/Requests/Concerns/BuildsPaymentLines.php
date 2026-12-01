@@ -32,7 +32,7 @@ trait BuildsPaymentLines
             'lines.*.external_bank_name' => ['nullable', 'string', 'max:150'],
             'lines.*.external_bank_branch' => ['nullable', 'string', 'max:150'],
             'lines.*.instrument_number' => ['nullable', 'string', 'max:150'],
-            'lines.*.instrument_date' => ['nullable', 'date'],
+            'lines.*.instrument_date' => ['nullable', 'date_format:Y-m-d'],
             'lines.*.payee_name' => ['nullable', 'string', 'max:255'],
             'lines.*.notes' => ['nullable', 'string'],
             'lines.*.cleared_amount' => ['prohibited'],

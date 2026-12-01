@@ -1,331 +1,224 @@
-/**
- * AutoERP Enterprise System
- *
- * @author Kasun Vimarshana <kasunvmail@gmail.com>
- *
- * Phone: +94713525253
- */
-
-import { exportDocument } from '@/shared/utils/reportExport';
 import { useState } from 'react';
 import { useParams } from 'react-router-dom';
+import { useAuth } from '@/modules/auth/AuthProvider';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
-import { Button } from '@/shared/components/Button';
+import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
-import { DecimalInput } from '@/shared/components/DecimalInput';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
+import { Pagination } from '@/shared/components/Pagination';
 import { Panel } from '@/shared/components/Panel';
 import { Select } from '@/shared/components/Select';
 import { useApi } from '@/shared/hooks/useApi';
-import {
-    getChequeExportUrl,
-    listChequePrintLogs,
-    listChequeTemplates,
-    markChequePrinted,
-    previewCheque,
-    updateChequeTemplate,
-} from './chequePrintApi';
-import { ChequePreviewCanvas } from './ChequePreviewCanvas';
-import {
-    coordinateFields,
-    type ChequeCoordinateKey,
-    type ChequeTemplate,
-} from './chequePrintTypes';
 import { formatBusinessDateTime } from '@/shared/utils/businessDate';
-import { useAuth } from '@/modules/auth/AuthProvider';
+import { exportReportBlob } from '@/shared/utils/reportExport';
 import { hasPaymentPermission, paymentPermissions } from '../paymentPermissions';
+import { ChequePreviewCanvas } from './ChequePreviewCanvas';
+import { getChequeExportUrl, listChequePrintLogs, listChequePrintTemplates, markChequePrinted, previewCheque } from './chequePrintApi';
 
 export default function ChequePrintPreviewPage() {
+    const { paymentId, lineId } = useParams();
+    return <ChequePrintWorkspace key={`${paymentId}/${lineId}`} paymentId={Number(paymentId)} lineId={Number(lineId)} />;
+}
+
+function ChequePrintWorkspace({ paymentId, lineId }: { paymentId: number; lineId: number }) {
     const auth = useAuth();
-    const canMarkPrinted = hasPaymentPermission(auth, paymentPermissions.chequesPrint);
-    const canUpdateTemplate = hasPaymentPermission(auth, paymentPermissions.templatesUpdate);
-    const params = useParams();
-    const paymentId = Number(params.paymentId);
-    const lineId = Number(params.lineId);
-
-    const templates = useApi((signal) => listChequeTemplates({ all: true, activeOnly: true }, signal), []);
+    const canPrint = hasPaymentPermission(auth, paymentPermissions.chequesPrint);
+    const canEdit = hasPaymentPermission(auth, paymentPermissions.templatesView)
+        && hasPaymentPermission(auth, paymentPermissions.templatesUpdate);
+    const canCopy = hasPaymentPermission(auth, paymentPermissions.templatesView)
+        && hasPaymentPermission(auth, paymentPermissions.templatesCreate);
+    const [search, setSearch] = useState('');
+    const [page, setPage] = useState(1);
+    const [historyPage, setHistoryPage] = useState(1);
     const [templateId, setTemplateId] = useState<number | null>(null);
-    const templateRows = templates.data?.data ?? [];
-    const defaultTemplateId = (templateRows.find((template) => template.is_default) ?? templateRows[0])?.id ?? null;
-    const selectedTemplateId = templateId ?? defaultTemplateId;
-
-    const preview = useApi(
-        (signal) => previewCheque(paymentId, lineId, selectedTemplateId ?? undefined, signal),
-        [paymentId, lineId, selectedTemplateId],
-        selectedTemplateId !== null,
-    );
-
-    const printLogs = useApi(
-        (signal) => listChequePrintLogs(paymentId, lineId, signal),
-        [paymentId, lineId],
-    );
-
-    const [adjustedTemplate, setAdjustedTemplate] = useState<ChequeTemplate | null>(null);
+    const [confirmedToken, setConfirmedToken] = useState<string | null>(null);
+    const [openedToken, setOpenedToken] = useState<string | null>(null);
     const [notes, setNotes] = useState('');
     const [busy, setBusy] = useState(false);
     const [actionError, setActionError] = useState<ApiError | null>(null);
     const [message, setMessage] = useState('');
-    const [showGrid, setShowGrid] = useState(false);
-    const [activeField, setActiveField] = useState<string | null>(null);
 
-    const activeTemplate = adjustedTemplate?.id === preview.data?.template.id
-        ? adjustedTemplate
-        : preview.data?.template ?? null;
+    const templates = useApi((signal) => listChequePrintTemplates(search, page, signal), [search, page]);
+    const rows = templates.data?.data ?? [];
+    const preview = useApi(
+        (signal) => previewCheque(paymentId, lineId, templateId ?? undefined, signal),
+        [paymentId, lineId, templateId],
+        templateId !== null || rows.length > 0,
+    );
+    const history = useApi((signal) => listChequePrintLogs(paymentId, lineId, historyPage, signal), [paymentId, lineId, historyPage]);
+    const selected = preview.data && (templateId === null || preview.data.template.id === templateId) ? preview.data : null;
+    const template = selected?.template;
+    const payment = selected?.payment;
+    const token = selected?.print_token;
+    const blockers = selected?.print_blockers ?? [];
+    const ready = Boolean(canPrint && token && confirmedToken === token && !preview.loading
+        && blockers.length === 0 && (!payment?.is_reprint || notes.trim() !== ''));
+    const templateOptions = template && !rows.some((row) => row.id === template.id) ? [template, ...rows] : rows;
+    const operator = payment?.last_printed_by_name;
 
-    function changeCoordinate(key: ChequeCoordinateKey, value: string) {
-        if (!activeTemplate) return;
-        setAdjustedTemplate({
-            ...activeTemplate,
-            [key]: value || null,
-        } as ChequeTemplate);
-    }
-
-    function changeOffset(axis: 'x' | 'y', value: string) {
-        if (!activeTemplate) return;
-        const metaKey = axis === 'x' ? 'printer_offset_x_mm' : 'printer_offset_y_mm';
-        setAdjustedTemplate({
-            ...activeTemplate,
-            metadata: {
-                ...activeTemplate.metadata,
-                [metaKey]: value ? Number(value) : null,
-            },
-        } as ChequeTemplate);
-    }
-
-    async function saveAlignment() {
-        if (!activeTemplate) return;
+    async function openPrintDocument(format: 'print' | 'pdf') {
+        if (!ready || !template || !token) return;
         setBusy(true);
         setActionError(null);
         setMessage('');
         try {
-            const coordinatePayload = Object.fromEntries(
-                coordinateFields.flatMap(([x, y]) => [[x, activeTemplate[x]], [y, activeTemplate[y]]]),
-            );
-
-            await updateChequeTemplate(activeTemplate.id, {
-                ...coordinatePayload,
-                metadata: activeTemplate.metadata,
-                expected_version: activeTemplate.row_version,
+            await exportReportBlob({
+                url: getChequeExportUrl(paymentId, lineId, format, template.id),
+                format,
+                params: { print_token: token, reprint_acknowledged: payment?.is_reprint ? 1 : undefined },
             });
-
-            preview.reload();
-            setMessage('Alignment successfully saved to template.');
+            setOpenedToken(token);
         } catch (error) {
             setActionError(toApiError(error));
+            preview.reload();
         } finally {
             setBusy(false);
         }
     }
 
-    async function markPrinted() {
-        if (!activeTemplate) return;
+    async function recordPrinted() {
+        if (!ready || !template || !token || openedToken !== token) return;
         setBusy(true);
         setActionError(null);
         setMessage('');
         try {
-            const log = await markChequePrinted(paymentId, lineId, activeTemplate.id, notes);
-            setMessage(`Cheque successfully recorded as printed at ${formatBusinessDateTime(log.printed_at)}.`);
-            printLogs.reload();
+            const log = await markChequePrinted(paymentId, lineId, template.id, token, notes.trim());
+            setMessage(`Cheque recorded as printed at ${formatBusinessDateTime(log.printed_at)}.`);
+            setOpenedToken(null);
+            setConfirmedToken(null);
+            setNotes('');
+            setHistoryPage(1);
+            history.reload();
+            preview.reload();
         } catch (error) {
             setActionError(toApiError(error));
+            preview.reload();
         } finally {
             setBusy(false);
         }
     }
-
-    const options = templateRows.map((template) => ({
-        value: String(template.id),
-        label: `${template.bank_name ? `${template.bank_name} - ` : ''}${template.template_name}${template.is_default ? ' (default)' : ''}`,
-    }));
-
-    const pdfUrl = activeTemplate
-        ? getChequeExportUrl(paymentId, lineId, 'pdf', activeTemplate.id)
-        : null;
 
     return (
-        <div className="cheque-print-workspace">
-            <div className="no-print space-y-4">
-                <ContentHeader
-                    title="Cheque preview & print"
-                    description={
-                        preview.data
-                            ? `${preview.data.payment.payment_number} &bull; ${preview.data.payment.payee_name} &bull; ${preview.data.payment.formatted_amount ?? preview.data.payment.amount}`
-                            : 'Select a bank template, verify alignment, and print or export.'
-                    }
-                />
-                <ErrorAlert error={actionError ?? templates.error ?? preview.error} />
-                {message && (
-                    <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm font-medium text-emerald-800">
-                        {message}
-                    </div>
-                )}
-                {printLogs.data && printLogs.data.length > 0 ? (
-                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 flex items-center justify-between">
-                        <div>
-                            <span className="font-bold">Notice:</span> This cheque has been recorded as printed <strong>{printLogs.data.length} time(s)</strong>.
-                            Last printed on {formatBusinessDateTime(printLogs.data[0].printed_at)} {printLogs.data[0].printed_by_name ? `by ${printLogs.data[0].printed_by_name}` : ''}.
-                        </div>
-                        <span className="rounded bg-amber-200 px-2 py-0.5 text-xs font-semibold uppercase text-amber-800">
-                            Re-print mode
-                        </span>
-                    </div>
-                ) : (
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-600">
-                        Status: Cheque has not yet been marked as printed.
-                    </div>
-                )}
-
-                <Panel>
-                    <div className="grid gap-4 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1.5fr)_auto_auto_auto] md:items-end">
-                        <Select
-                            label="Cheque template"
-                            value={selectedTemplateId ?? ''}
-                            options={options}
-                            onChange={(event) => {
-                                setTemplateId(event.target.value ? Number(event.target.value) : null);
-                                setAdjustedTemplate(null);
-                            }}
-                        />
-                        <Input
-                            label="Audit notes"
-                            placeholder="Optional print audit log notes..."
-                            value={notes}
-                            onChange={(event) => setNotes(event.target.value)}
-                        />
-                        {pdfUrl ? (
-                            <Button
-                                variant="secondary"
-                                onClick={() => exportDocument(pdfUrl, 'pdf')}
-                            >
-                                Download PDF
-                            </Button>
-                        ) : null}
-                        <Button
-                            variant="secondary"
-                            disabled={!preview.data}
-                            onClick={() => window.print()}
-                        >
-                            Print
-                        </Button>
-                        {canMarkPrinted && (
-                            <Button
-                                loading={busy}
-                                disabled={!preview.data}
-                                onClick={() => void markPrinted()}
-                            >
-                                Mark printed
-                            </Button>
-                        )}
-                    </div>
-                </Panel>
-            </div>
-
-            {preview.loading || templates.loading ? (
-                <div className="no-print mt-6"><LoadingState /></div>
-            ) : templateRows.length === 0 ? (
-                <div className="no-print mt-6 rounded-lg border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
-                    No active cheque templates found. Please create and activate a template first.
+        <div className="space-y-4">
+            <ContentHeader
+                title="Cheque preview and print"
+                description={payment && `${payment.payment_number} · ${payment.payee_name} · ${payment.currency_code ?? ''} ${payment.formatted_amount ?? payment.amount}`}
+                actions={<LinkButton to={`/payments/${paymentId}`} variant="secondary">Back to payment</LinkButton>}
+            />
+            <ErrorAlert error={actionError ?? templates.error ?? preview.error} />
+            {message && <p role="status" className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">{message}</p>}
+            <Panel title="Cheque template">
+                <div className="grid gap-3 sm:grid-cols-2">
+                    <Input
+                        label="Find templates"
+                        value={search}
+                        onChange={(event) => { setSearch(event.target.value); setPage(1); }}
+                    />
+                    <Select
+                        label="Cheque template"
+                        value={templateId ?? template?.id ?? ''}
+                        options={[
+                            { value: '', label: 'Select a template' },
+                            ...templateOptions.map((row) => ({
+                                value: String(row.id),
+                                label: [row.bank_name, row.template_name, row.is_calibrated ? 'Calibrated' : 'Calibration required'].filter(Boolean).join(' · '),
+                            })),
+                        ]}
+                        onChange={(event) => {
+                            setTemplateId(event.target.value ? Number(event.target.value) : null);
+                            setOpenedToken(null);
+                            setConfirmedToken(null);
+                            setNotes('');
+                            setActionError(null);
+                        }}
+                    />
                 </div>
-            ) : preview.data && activeTemplate && (
+                <Pagination meta={templates.data?.meta} onPageChange={setPage} />
+                {!templates.loading && rows.length === 0 && !template && <p className="text-sm text-slate-600">No active templates match this search.</p>}
+                {template && (template.organization_unit_id == null ? canCopy : canEdit) && (
+                    <LinkButton
+                        variant="secondary"
+                        to={template.organization_unit_id == null ? `/payments/cheque-templates/create?copy=${template.id}` : `/payments/cheque-templates/${template.id}/edit`}
+                    >
+                        {template.organization_unit_id == null ? 'Copy template' : 'Edit template'}
+                    </LinkButton>
+                )}
+            </Panel>
+            {(templates.loading || preview.loading) && <LoadingState />}
+            {selected && template && payment && (
                 <>
-                    {/* Cheque Canvas Stage */}
-                    <div className="cheque-print-stage mt-6 overflow-auto rounded-xl border border-slate-300 bg-slate-200 p-6 flex flex-col items-center print:m-0 print:overflow-visible print:border-0 print:bg-white print:p-0">
-                        <div className="no-print mb-3 flex w-full max-w-4xl justify-between items-center text-xs text-slate-600">
-                            <span className="font-medium">
-                                Template: {activeTemplate.template_name} ({activeTemplate.page_width_mm} &times; {activeTemplate.page_height_mm} mm)
-                            </span>
-                            <label className="flex items-center gap-1.5 cursor-pointer font-medium select-none">
-                                <input
-                                    type="checkbox"
-                                    checked={showGrid}
-                                    onChange={(e) => setShowGrid(e.target.checked)}
-                                />
-                                10mm calibration grid
-                            </label>
-                        </div>
-
-                        <ChequePreviewCanvas
-                            payment={preview.data.payment}
-                            template={activeTemplate}
-                            showGrid={showGrid}
-                            activeField={activeField}
-                            onSelectField={(f) => setActiveField(f)}
-                        />
+                    <p className="text-sm text-slate-700">
+                        Cheque {payment.cheque_number} · {payment.formatted_cheque_date ?? payment.cheque_date}
+                        {payment.external_bank_name && ` · Recorded bank ${payment.external_bank_name}${payment.external_bank_branch ? ` (${payment.external_bank_branch})` : ''}`}
+                    </p>
+                    <div className="overflow-auto rounded-xl border border-slate-300 bg-slate-100 p-4">
+                        <ChequePreviewCanvas payment={payment} template={template} layout={selected.layout} />
                     </div>
-
-                    {/* Calibration Adjustment Panel */}
-                    <div className="no-print mt-6">
-                        <Panel title="Printer Calibration & Alignment Nudge">
-                            <p className="mb-4 text-xs text-slate-500">
-                                Enter positions in millimeters from the top-left edge. Test print on plain paper, hold it against your bank cheque to check alignment, then save.
-                            </p>
-                            <div className="space-y-3">
-                                {coordinateFields.map(([xKey, yKey, label]) => (
-                                    <div
-                                        key={label}
-                                        className={`grid gap-3 sm:grid-cols-[minmax(0,1fr)_160px_160px] sm:items-end rounded-lg p-2 transition-colors ${
-                                            activeField === label.toLowerCase().replace(/\s+/g, '_') ? 'bg-blue-50/60' : ''
-                                        }`}
-                                    >
-                                        <div className="pb-2 text-sm font-semibold text-slate-800">
-                                            {label}
-                                        </div>
-                                        <DecimalInput
-                                            label="X (mm)"
-                                            value={activeTemplate[xKey] ?? ''}
-                                            onFocus={() => setActiveField(label.toLowerCase().replace(/\s+/g, '_'))}
-                                            onChange={(event) => changeCoordinate(xKey, event.target.value)}
-                                        />
-                                        <DecimalInput
-                                            label="Y (mm)"
-                                            value={activeTemplate[yKey] ?? ''}
-                                            onFocus={() => setActiveField(label.toLowerCase().replace(/\s+/g, '_'))}
-                                            onChange={(event) => changeCoordinate(yKey, event.target.value)}
-                                        />
-                                    </div>
-                                ))}
-
-                                <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_160px_160px] sm:items-end rounded-lg p-2 bg-slate-50/80 border border-slate-200">
-                                    <div>
-                                        <div className="text-sm font-semibold text-slate-800">Hardware Printer Offset</div>
-                                        <div className="text-xs text-slate-500">Global shift (X right, Y down) for feed tray hardware margin alignment</div>
-                                    </div>
-                                    <DecimalInput
-                                        label="Offset X (mm)"
-                                        value={String(activeTemplate.metadata?.printer_offset_x_mm ?? '0')}
-                                        onChange={(event) => changeOffset('x', event.target.value)}
+                    {blockers.length > 0 && (
+                        <div role="alert" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+                            <strong>Printing unavailable</strong>
+                            <ul className="list-disc pl-5">{blockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul>
+                        </div>
+                    )}
+                    {payment.is_reprint && (
+                        <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+                            Reprint review. {payment.print_count
+                                ? `Recorded as printed ${payment.print_count} time(s). Last confirmation ${formatBusinessDateTime(payment.last_printed_at ?? '')}${operator ? ` by ${operator}` : ''}.`
+                                : 'This cheque is already marked issued.'}
+                        </p>
+                    )}
+                    {canPrint && blockers.length === 0 && (
+                        <Panel title="Print on bank stationery">
+                            <div className="space-y-3 text-sm">
+                                <p>Use the calibrated printer and feed orientation. Print one copy at actual size (100%). Verify the result before signing or releasing the cheque.</p>
+                                <label className="flex items-start gap-2">
+                                    <input
+                                        type="checkbox"
+                                        disabled={!token || busy}
+                                        checked={Boolean(token && confirmedToken === token)}
+                                        onChange={(event) => setConfirmedToken(event.target.checked ? token ?? null : null)}
                                     />
-                                    <DecimalInput
-                                        label="Offset Y (mm)"
-                                        value={String(activeTemplate.metadata?.printer_offset_y_mm ?? '0')}
-                                        onChange={(event) => changeOffset('y', event.target.value)}
-                                    />
+                                    <span>I checked that the stock matches {template.bank_name || template.template_name} and that the leaf number is {payment.cheque_number}.</span>
+                                </label>
+                                <Input
+                                    label={payment.is_reprint ? 'Reprint reason (required)' : 'Print notes (optional)'}
+                                    value={notes}
+                                    maxLength={2000}
+                                    onChange={(event) => setNotes(event.target.value)}
+                                />
+                                <div className="flex flex-wrap gap-2">
+                                    <Button variant="secondary" disabled={!ready || busy} onClick={() => void openPrintDocument('print')}>
+                                        Open print layout
+                                    </Button>
+                                    <Button variant="secondary" disabled={!ready || busy} onClick={() => void openPrintDocument('pdf')}>
+                                        Download print PDF
+                                    </Button>
+                                    <Button disabled={!ready || busy || openedToken !== token} onClick={() => void recordPrinted()}>
+                                        Confirm physical print
+                                    </Button>
                                 </div>
                             </div>
-                            <div className="mt-5 flex justify-end gap-3 pt-4 border-t border-slate-100">
-                                <Button
-                                    variant="secondary"
-                                    onClick={() => setAdjustedTemplate(null)}
-                                    disabled={!adjustedTemplate}
-                                >
-                                    Reset to saved
-                                </Button>
-                                {canUpdateTemplate && (
-                                    <Button
-                                        loading={busy}
-                                        disabled={!adjustedTemplate}
-                                        onClick={() => void saveAlignment()}
-                                    >
-                                        Save alignment to template
-                                    </Button>
-                                )}
-                            </div>
                         </Panel>
-                    </div>
+                    )}
                 </>
             )}
+            <details className="rounded-lg border border-slate-200 p-3">
+                <summary className="cursor-pointer font-medium">Print history</summary>
+                <ErrorAlert error={history.error} />
+                {history.loading && <LoadingState />}
+                {history.data?.data.length === 0 && <p className="mt-2 text-sm">No print confirmations recorded.</p>}
+                <ul className="mt-2 space-y-2 text-sm">
+                    {history.data?.data.map((log) => (
+                        <li key={log.id}>
+                            {formatBusinessDateTime(log.printed_at)} · {log.printed_by_name || 'Operator unavailable'} · {log.cheque_template_name || 'Template unavailable'} · {log.print_status}
+                            {log.notes && <p className="whitespace-pre-wrap text-slate-600">{log.notes}</p>}
+                        </li>
+                    ))}
+                </ul>
+                <Pagination meta={history.data?.meta} onPageChange={setHistoryPage} />
+            </details>
         </div>
     );
 }

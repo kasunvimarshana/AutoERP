@@ -284,6 +284,13 @@ final class PaymentValidationService
             ? $methodType
             : PaymentMethodType::tryFrom((string) $methodType);
 
+        if ($methodType === PaymentMethodType::Cheque && $line->instrumentDirection !== null) {
+            $expected = $direction === PaymentDirection::Outbound ? 'issued' : 'received';
+            if ($line->instrumentDirection !== $expected) {
+                throw new InvalidArgumentException('Cheque instrument direction must match the payment direction.');
+            }
+        }
+
         if (array_key_exists('cash_received_amount', $metadata)) {
             if ($methodType !== PaymentMethodType::Cash || $direction !== PaymentDirection::Inbound) {
                 throw new InvalidArgumentException('Cash received is only valid for an inbound cash payment method.');

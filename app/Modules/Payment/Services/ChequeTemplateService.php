@@ -15,14 +15,16 @@ namespace Modules\Payment\Services;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
-use LogicException;
 use Modules\Payment\Models\ChequeTemplate;
+use Modules\Tenant\Models\TenantModel;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class ChequeTemplateService
 {
+    public function __construct(private readonly ChequeLayout $layout) {}
+
     /**
      * @return LengthAwarePaginator<ChequeTemplate>
      */
@@ -33,7 +35,13 @@ final class ChequeTemplateService
         ?string $search = null,
         int $perPage = 20,
     ): LengthAwarePaginator {
-        $query = $this->scope(ChequeTemplate::query(), $tenantId, $organizationUnitId);
+        return $this->listing($tenantId, $organizationUnitId, $isActive, $search)
+            ->paginate(max(1, min(100, $perPage)));
+    }
+
+    private function listing(int $tenantId, ?int $organizationUnitId, ?bool $isActive, ?string $search): Builder
+    {
+        $query = $this->scope(ChequeTemplate::query(), $tenantId, $organizationUnitId)->withExists('printLogs');
         if ($isActive !== null) {
             $query->where('is_active', $isActive);
         }
@@ -45,21 +53,16 @@ final class ChequeTemplateService
             });
         }
 
-        return $query->orderByDesc('is_default')
+        return $query->orderByDesc('organization_unit_id')->orderByDesc('is_default')
             ->orderBy('bank_name')
             ->orderBy('template_name')
-            ->paginate(max(1, min(100, $perPage)));
+            ->orderBy('id');
     }
 
     /** @return Collection<int, ChequeTemplate> */
-    public function list(int $tenantId, ?int $organizationUnitId, ?bool $isActive = null): Collection
+    public function list(int $tenantId, ?int $organizationUnitId, ?bool $isActive = null, ?string $search = null): Collection
     {
-        $query = $this->scope(ChequeTemplate::query(), $tenantId, $organizationUnitId);
-        if ($isActive !== null) {
-            $query->where('is_active', $isActive);
-        }
-
-        return $query->orderByDesc('is_default')->orderBy('bank_name')->orderBy('template_name')->get();
+        return $this->listing($tenantId, $organizationUnitId, $isActive, $search)->get();
     }
 
     public function find(int $id, int $tenantId, ?int $organizationUnitId): ChequeTemplate
@@ -67,9 +70,24 @@ final class ChequeTemplateService
         return $this->scope(ChequeTemplate::query(), $tenantId, $organizationUnitId)->findOrFail($id);
     }
 
+    public function findForWrite(int $id, int $tenantId, ?int $organizationUnitId): ChequeTemplate
+    {
+        $template = $this->find($id, $tenantId, $organizationUnitId);
+        if ($template->organization_unit_id !== $organizationUnitId) {
+            throw new ConflictHttpException('Shared cheque templates are read-only. Copy the layout into this organization unit.');
+        }
+
+        return $template;
+    }
+
     public function create(array $payload, int $tenantId, ?int $organizationUnitId): ChequeTemplate
     {
-        return DB::transaction(function () use ($payload, $tenantId, $organizationUnitId): ChequeTemplate {
+        if ($payload['confirm_calibration'] ?? false) {
+            throw ValidationException::withMessages(['confirm_calibration' => 'Save and test the template before confirming calibration.']);
+        }
+
+        return (new ChequeTemplate)->getConnection()->transaction(function () use ($payload, $tenantId, $organizationUnitId): ChequeTemplate {
+            TenantModel::query()->lockForUpdate()->findOrFail($tenantId);
             $attributes = $this->attributes($payload);
             $attributes['tenant_id'] = $tenantId;
             $attributes['organization_unit_id'] = $organizationUnitId;
@@ -84,20 +102,28 @@ final class ChequeTemplateService
                 $this->clearDefault($tenantId, $organizationUnitId);
             }
 
-            return ChequeTemplate::query()->create($attributes);
-        });
+            $template = new ChequeTemplate($attributes);
+            $this->layout->validateTemplate($template);
+            $template->save();
+
+            return $template->refresh();
+        }, 3);
     }
 
-    public function update(ChequeTemplate $template, array $payload, ?int $expectedVersion = null): ChequeTemplate
+    public function update(ChequeTemplate $template, array $payload, int $expectedVersion): ChequeTemplate
     {
-        return DB::transaction(function () use ($template, $payload, $expectedVersion): ChequeTemplate {
+        return $template->getConnection()->transaction(function () use ($template, $payload, $expectedVersion): ChequeTemplate {
+            TenantModel::query()->lockForUpdate()->findOrFail($template->tenant_id);
             $template = ChequeTemplate::query()->lockForUpdate()->findOrFail($template->getKey());
 
-            if ($expectedVersion !== null && (int) $template->row_version !== $expectedVersion) {
+            if ($template->row_version !== $expectedVersion) {
                 throw new ConflictHttpException('Cheque template was changed by someone else. Reload before saving.');
             }
 
             $attributes = $this->attributes($payload);
+            if (isset($attributes['metadata'])) {
+                $attributes['metadata'] = array_replace($template->metadata ?? [], $attributes['metadata']);
+            }
             if (array_key_exists('is_default', $attributes)) {
                 $attributes['is_default'] = (bool) $attributes['is_default'];
             }
@@ -110,31 +136,40 @@ final class ChequeTemplateService
             if ($willBeDefault && ! $willBeActive) {
                 throw new InvalidArgumentException('Inactive cheque templates cannot be default templates.');
             }
-            if (! $willBeDefault && (bool) $template->is_default) {
-                throw new InvalidArgumentException('Select another default cheque template before clearing this default.');
-            }
             $attributes['default_scope_key'] = $willBeDefault ? $this->scopeKey((int) $template->tenant_id, $template->organization_unit_id) : null;
             if ($willBeDefault) {
                 $this->clearDefault((int) $template->tenant_id, $template->organization_unit_id, (int) $template->getKey());
             }
 
             $attributes['row_version'] = ((int) $template->row_version) + 1;
-            $template->fill($attributes)->save();
+            $previousLayout = ChequeLayout::fingerprint($template);
+            $template->fill($attributes);
+            $this->layout->validateTemplate($template);
+            if ($payload['confirm_calibration'] ?? false) {
+                $this->calibrate($template, $previousLayout);
+            }
+            $template->save();
 
             return $template->refresh();
-        });
+        }, 3);
     }
 
-    public function delete(ChequeTemplate $template): void
+    public function delete(ChequeTemplate $template, int $expectedVersion): void
     {
-        if ((bool) $template->is_default) {
-            throw new LogicException('The default cheque template cannot be deleted. Select another default cheque template first.');
-        }
-        if ($template->printLogs()->exists()) {
-            throw new LogicException('Cheque templates with print history cannot be deleted. Deactivate the template instead.');
-        }
+        $template->getConnection()->transaction(function () use ($template, $expectedVersion): void {
+            $locked = ChequeTemplate::query()->lockForUpdate()->findOrFail($template->getKey());
+            if ($locked->row_version !== $expectedVersion) {
+                throw new ConflictHttpException('Cheque template changed. Reload before deleting.');
+            }
+            if ($locked->is_default) {
+                throw new ConflictHttpException('Clear the default setting before deleting this template.');
+            }
+            if ($locked->printLogs()->exists()) {
+                throw new ConflictHttpException('Cheque templates with print history must be deactivated.');
+            }
 
-        $template->delete();
+            $locked->delete();
+        }, 3);
     }
 
     public function resolveActive(int $tenantId, ?int $organizationUnitId, ?int $templateId = null): ChequeTemplate
@@ -144,7 +179,7 @@ final class ChequeTemplateService
             return $query->findOrFail($templateId);
         }
 
-        $template = $query->orderByDesc('is_default')->orderByRaw('organization_unit_id is null')->orderBy('id')->first();
+        $template = $query->orderByDesc('organization_unit_id')->orderByDesc('is_default')->orderBy('id')->first();
         if (! $template instanceof ChequeTemplate) {
             throw new InvalidArgumentException('An active cheque template is required.');
         }
@@ -166,12 +201,12 @@ final class ChequeTemplateService
 
     private function clearDefault(int $tenantId, ?int $organizationUnitId, ?int $exceptId = null): void
     {
-        $query = ChequeTemplate::query()->where('tenant_id', $tenantId)->lockForUpdate();
+        $query = ChequeTemplate::query()->where('tenant_id', $tenantId)->where('is_default', true);
         $organizationUnitId === null ? $query->whereNull('organization_unit_id') : $query->where('organization_unit_id', $organizationUnitId);
         if ($exceptId !== null) {
             $query->whereKeyNot($exceptId);
         }
-        $query->update(['is_default' => false, 'default_scope_key' => null]);
+        $query->increment('row_version', 1, ['is_default' => false, 'default_scope_key' => null]);
     }
 
     private function scopeKey(int $tenantId, ?int $organizationUnitId): string
@@ -181,8 +216,25 @@ final class ChequeTemplateService
 
     private function attributes(array $payload): array
     {
-        unset($payload['id'], $payload['tenant_id'], $payload['organization_unit_id'], $payload['expected_version']);
+        unset($payload['id'], $payload['tenant_id'], $payload['organization_unit_id'], $payload['expected_version'],
+            $payload['confirm_calibration'], $payload['default_scope_key'], $payload['row_version'],
+            $payload['metadata'][ChequeLayout::CALIBRATION_KEY]);
 
         return $payload;
+    }
+
+    private function calibrate(ChequeTemplate $template, string $previousLayout): void
+    {
+        if (! filled($template->bank_name) || ! filled($template->metadata['currency_code'] ?? null)) {
+            throw ValidationException::withMessages(['confirm_calibration' => 'Record the issuing bank and stock currency before confirming calibration.']);
+        }
+        if ($previousLayout !== ChequeLayout::fingerprint($template)) {
+            throw ValidationException::withMessages(['confirm_calibration' => 'Save the changes and test the new layout before confirming calibration.']);
+        }
+        $errors = $this->layout->calibrationSample($template)['errors'];
+        if ($errors !== []) {
+            throw ValidationException::withMessages(['confirm_calibration' => $errors]);
+        }
+        $template->metadata = array_replace($template->metadata ?? [], [ChequeLayout::CALIBRATION_KEY => $previousLayout]);
     }
 }

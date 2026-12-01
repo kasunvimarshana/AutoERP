@@ -103,6 +103,7 @@ final class PaymentMethodController
         return new PaymentMethodResource($this->methods->setActive(
             $this->methods->find($id, $request->tenantId(), $request->organizationUnitId()),
             true,
+            (int) $request->validated('expected_version'),
         ));
     }
 
@@ -113,13 +114,17 @@ final class PaymentMethodController
         return new PaymentMethodResource($this->methods->setActive(
             $this->methods->find($id, $request->tenantId(), $request->organizationUnitId()),
             false,
+            (int) $request->validated('expected_version'),
         ));
     }
 
     public function destroy(ListPaymentMethodRequest $request, int $id): JsonResponse
     {
         $this->authorization->assert($request->currentUserId(), $request->tenantId(), PaymentPermission::METHODS_DELETE);
-        $this->methods->delete($this->methods->find($id, $request->tenantId(), $request->organizationUnitId()));
+        $this->methods->delete(
+            $this->methods->find($id, $request->tenantId(), $request->organizationUnitId()),
+            (int) $request->validated('expected_version'),
+        );
 
         return response()->json(status: 204);
     }

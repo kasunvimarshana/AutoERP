@@ -15,6 +15,7 @@ namespace Modules\Payment\Http\Resources;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Modules\Payment\Models\ChequeTemplate;
+use Modules\Payment\Services\ChequeLayout;
 
 /**
  * @mixin ChequeTemplate
@@ -54,7 +55,8 @@ final class ChequeTemplateResource extends JsonResource
             'font_family' => $this->font_family !== null ? (string) $this->font_family : null,
             'is_default' => (bool) $this->is_default,
             'is_active' => (bool) $this->is_active,
-            'metadata' => is_array($this->metadata) ? $this->metadata : null,
+            'metadata' => $this->metadata === null ? null : array_diff_key($this->metadata, [ChequeLayout::CALIBRATION_KEY => true]),
+            'is_calibrated' => ChequeLayout::calibrated($this->resource),
             'can_delete' => $this->canDelete(),
             'created_at' => $this->created_at?->toISOString(),
             'updated_at' => $this->updated_at?->toISOString(),

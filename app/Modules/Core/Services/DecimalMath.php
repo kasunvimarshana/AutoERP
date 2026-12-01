@@ -137,6 +137,15 @@ final class DecimalMath
         return $this->compare($value, '0', $scale) === 0;
     }
 
+    public function format(int|string $value, int $scale): string
+    {
+        $rounded = $this->round($value, $scale);
+        [$whole, $fraction] = array_pad(explode('.', $rounded, 2), 2, null);
+        $grouped = preg_replace('/(?<=\d)(?=(\d{3})+$)/', ',', $whole);
+
+        return $grouped.($fraction === null ? '' : '.'.$fraction);
+    }
+
     public function abs(int|string $value, ?int $scale = null): string
     {
         $canonical = $this->canonical($value);

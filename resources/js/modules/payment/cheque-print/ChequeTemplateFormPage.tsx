@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { fieldError, toApiError, type ApiError } from '@/shared/api/apiError';
 import { Button } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
@@ -17,7 +17,8 @@ import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Panel } from '@/shared/components/Panel';
 import { Select } from '@/shared/components/Select';
-import { createChequeTemplate, getChequeTemplate, updateChequeTemplate } from './chequePrintApi';
+import { exportReportBlob } from '@/shared/utils/reportExport';
+import { createChequeTemplate, getChequeCalibrationUrl, getChequeTemplate, updateChequeTemplate } from './chequePrintApi';
 import { ChequePreviewCanvas } from './ChequePreviewCanvas';
 import { BANK_CHEQUE_PRESETS } from './bankChequePresets';
 import type { ChequePrintPayment, ChequeTemplate, ChequeTemplatePayload } from './chequePrintTypes';
@@ -35,8 +36,8 @@ const initialTemplate: ChequeTemplatePayload = {
     amount_y_mm: '45',
     amount_words_x_mm: '25',
     amount_words_y_mm: '55',
-    cheque_number_x_mm: '15',
-    cheque_number_y_mm: '12',
+    cheque_number_x_mm: '',
+    cheque_number_y_mm: '',
     font_size: '12',
     font_family: 'Arial',
     is_default: false,
@@ -44,20 +45,14 @@ const initialTemplate: ChequeTemplatePayload = {
     metadata: {
         date_format: 'd/m/Y',
         date_letter_spacing: '',
-        crossing_type: 'ac_payee',
-        crossing_x_mm: '15',
-        crossing_y_mm: '10',
-        bearer_strike_through: true,
-        bearer_x_mm: '155',
-        bearer_y_mm: '36',
+        crossing_type: 'none',
+        bearer_strike_through: false,
         amount_words_line_2_x_mm: '25',
         amount_words_line_2_y_mm: '62',
         amount_prefix: '**',
         amount_suffix: '**',
         amount_words_case: 'title',
         currency_code: 'LKR',
-        memo_x_mm: '25',
-        memo_y_mm: '75',
         printer_offset_x_mm: '0',
         printer_offset_y_mm: '0',
         signatory_text: '',
@@ -91,16 +86,25 @@ const samplePayment: ChequePrintPayment = {
 export default function ChequeTemplateFormPage() {
     const templateId = Number(useParams().id);
     const editing = Number.isInteger(templateId) && templateId > 0;
+    const [query] = useSearchParams();
+    const copyId = Number(query.get('copy'));
+    const copying = !editing && Number.isSafeInteger(copyId) && copyId > 0;
+    const sourceId = editing ? templateId : copying ? copyId : null;
     const navigate = useNavigate();
 
     const [form, setForm] = useState<ChequeTemplatePayload>(initialTemplate);
     const [rowVersion, setRowVersion] = useState<number | undefined>(undefined);
-    const [loading, setLoading] = useState(editing);
+    const [loading, setLoading] = useState(sourceId !== null);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<ApiError | null>(null);
     const [activeField, setActiveField] = useState<string | null>(null);
     const [showGrid, setShowGrid] = useState(false);
     const [selectedPreset, setSelectedPreset] = useState<string>('');
+    const [dirty, setDirty] = useState(false);
+    const [calibrated, setCalibrated] = useState(false);
+    const [sampleVersion, setSampleVersion] = useState<number>();
+    const [confirmCalibration, setConfirmCalibration] = useState(false);
+    const [saved, setSaved] = useState(false);
 
     const presetOptions = [
         { value: '', label: '-- Select a bank layout preset --' },
@@ -111,23 +115,32 @@ export default function ChequeTemplateFormPage() {
         setSelectedPreset(presetId);
         const preset = BANK_CHEQUE_PRESETS.find((p) => p.id === presetId);
         if (!preset) return;
+        setDirty(true);
         setForm({
             ...preset.payload,
             is_default: form.is_default,
+            metadata: {
+                ...preset.payload.metadata,
+                crossing_type: 'none',
+                bearer_strike_through: false,
+                memo_x_mm: null,
+                memo_y_mm: null,
+            },
         });
     }
 
     useEffect(() => {
-        if (!editing) return;
+        if (sourceId === null) return;
         const controller = new AbortController();
-        getChequeTemplate(templateId, controller.signal)
+        getChequeTemplate(sourceId, controller.signal)
             .then((template) => {
                 if (controller.signal.aborted) return;
                 setRowVersion(template.row_version);
+                setCalibrated(editing && Boolean(template.is_calibrated));
                 const meta = template.metadata ?? {};
                 setForm({
                     bank_name: template.bank_name ?? '',
-                    template_name: template.template_name,
+                    template_name: copying ? `${template.template_name} (copy)` : template.template_name,
                     page_width_mm: String(template.page_width_mm),
                     page_height_mm: String(template.page_height_mm),
                     date_x_mm: String(template.date_x_mm),
@@ -142,22 +155,23 @@ export default function ChequeTemplateFormPage() {
                     cheque_number_y_mm: template.cheque_number_y_mm != null ? String(template.cheque_number_y_mm) : '',
                     font_size: String(template.font_size),
                     font_family: template.font_family ?? 'Arial',
-                    is_default: template.is_default,
+                    is_default: editing && template.is_default,
                     is_active: template.is_active,
                     metadata: {
+                        ...meta,
                         date_format: meta.date_format ?? 'd/m/Y',
                         date_letter_spacing: meta.date_letter_spacing != null ? String(meta.date_letter_spacing) : '',
-                        crossing_type: (meta.crossing_type as 'none' | 'ac_payee' | 'not_negotiable') ?? 'ac_payee',
-                        crossing_x_mm: meta.crossing_x_mm != null ? String(meta.crossing_x_mm) : '15',
-                        crossing_y_mm: meta.crossing_y_mm != null ? String(meta.crossing_y_mm) : '10',
-                        bearer_strike_through: meta.bearer_strike_through ?? true,
+                        crossing_type: meta.crossing_type ?? 'none',
+                        crossing_x_mm: meta.crossing_x_mm != null ? String(meta.crossing_x_mm) : '',
+                        crossing_y_mm: meta.crossing_y_mm != null ? String(meta.crossing_y_mm) : '',
+                        bearer_strike_through: meta.bearer_strike_through ?? false,
                         bearer_x_mm: meta.bearer_x_mm != null ? String(meta.bearer_x_mm) : '',
                         bearer_y_mm: meta.bearer_y_mm != null ? String(meta.bearer_y_mm) : '',
                         amount_words_line_2_x_mm: meta.amount_words_line_2_x_mm != null ? String(meta.amount_words_line_2_x_mm) : '',
                         amount_words_line_2_y_mm: meta.amount_words_line_2_y_mm != null ? String(meta.amount_words_line_2_y_mm) : '',
                         amount_prefix: meta.amount_prefix ?? '**',
                         amount_suffix: meta.amount_suffix ?? '**',
-                        currency_code: meta.currency_code ?? 'LKR',
+                        currency_code: meta.currency_code ?? '',
                         memo_x_mm: meta.memo_x_mm != null ? String(meta.memo_x_mm) : '',
                         memo_y_mm: meta.memo_y_mm != null ? String(meta.memo_y_mm) : '',
                         printer_offset_x_mm: meta.printer_offset_x_mm != null ? String(meta.printer_offset_x_mm) : '0',
@@ -172,13 +186,15 @@ export default function ChequeTemplateFormPage() {
             .catch((requestError) => !controller.signal.aborted && setError(toApiError(requestError)))
             .finally(() => !controller.signal.aborted && setLoading(false));
         return () => controller.abort();
-    }, [editing, templateId]);
+    }, [copying, editing, sourceId]);
 
     function change<K extends keyof ChequeTemplatePayload>(key: K, value: ChequeTemplatePayload[K]) {
+        setDirty(true);
         setForm((current) => ({ ...current, [key]: value }));
     }
 
     function changeMeta(key: string, value: unknown) {
+        setDirty(true);
         setForm((current) => ({
             ...current,
             metadata: {
@@ -191,6 +207,7 @@ export default function ChequeTemplateFormPage() {
     async function save() {
         setSaving(true);
         setError(null);
+        setSaved(false);
         try {
             const meta = form.metadata ?? {};
             const cleanMeta = {
@@ -220,18 +237,36 @@ export default function ChequeTemplateFormPage() {
                 cheque_number_y_mm: form.cheque_number_y_mm || null,
                 metadata: cleanMeta,
                 expected_version: editing ? rowVersion : undefined,
+                confirm_calibration: editing && !dirty && sampleVersion === rowVersion && confirmCalibration,
             };
 
             const saved = editing
-                ? await updateChequeTemplate(templateId, payload)
+                ? await updateChequeTemplate(templateId, payload.confirm_calibration
+                    ? { expected_version: rowVersion, confirm_calibration: true }
+                    : payload)
                 : await createChequeTemplate(payload);
 
             setRowVersion(saved.row_version);
-            navigate(`/payments/cheque-templates/${saved.id}/edit`, { replace: true });
+            setCalibrated(Boolean(saved.is_calibrated));
+            setDirty(false);
+            setConfirmCalibration(false);
+            setSampleVersion(undefined);
+            setSaved(true);
+            if (!editing) navigate(`/payments/cheque-templates/${saved.id}/edit`, { replace: true });
         } catch (requestError) {
             setError(toApiError(requestError));
         } finally {
             setSaving(false);
+        }
+    }
+
+    async function downloadCalibration() {
+        setError(null);
+        try {
+            await exportReportBlob({ url: getChequeCalibrationUrl(templateId), format: 'pdf' });
+            setSampleVersion(rowVersion);
+        } catch (requestError) {
+            setError(toApiError(requestError));
         }
     }
 
@@ -284,13 +319,14 @@ export default function ChequeTemplateFormPage() {
                     description="Measure your bank cheque layout in millimeters from the top-left corner and calibrate positioning."
                     actions={
                         <div className="flex gap-2">
-                            <Button type="button" variant="secondary" onClick={() => window.print()}>
-                                Test print layout
+                            <Button type="button" variant="secondary" disabled={!editing || dirty || !rowVersion} onClick={() => void downloadCalibration()}>
+                                Download calibration PDF
                             </Button>
                         </div>
                     }
                 />
                 <ErrorAlert error={error} />
+                {saved && <p role="status" className="text-sm text-emerald-700">Template saved.</p>}
             </div>
 
             <form
@@ -304,10 +340,10 @@ export default function ChequeTemplateFormPage() {
                 <div className="no-print">
                     <Panel title="Bank Preset Quick Start">
                         <Select
-                            label="Pre-fill layout from researched bank standards"
+                            label="Start from an approximate layout"
                             value={selectedPreset}
                             options={presetOptions}
-                            hint="Selecting a bank preset automatically populates standard physical dimensions, boxed date spacing, payee coordinates, and crossing rules."
+                            hint="Presets are measuring aids. Match the issued stock and calibrate the printer before use."
                             onChange={(e) => applyPreset(e.target.value)}
                         />
                     </Panel>
@@ -354,7 +390,7 @@ export default function ChequeTemplateFormPage() {
                                     onChange={(e) => change('font_size', e.target.value)}
                                 />
                                 <Input
-                                    label="Font family"
+                                    label="Print font"
                                     value={form.font_family ?? ''}
                                     error={fieldError(error, 'font_family')}
                                     placeholder="Arial, Courier, Helvetica"
@@ -507,17 +543,27 @@ export default function ChequeTemplateFormPage() {
                                     />
                                 </div>
 
-                                <Input
+                                <Select
                                     label="Date format"
                                     value={form.metadata?.date_format ?? 'd/m/Y'}
-                                    hint="PHP date format (e.g. d/m/Y, d-m-Y)"
+                                    options={[
+                                        { value: 'd/m/Y', label: '28/11/2030' },
+                                        { value: 'm/d/Y', label: '11/28/2030' },
+                                        { value: 'Y-m-d', label: '2030-11-28' },
+                                        { value: 'd-m-Y', label: '28-11-2030' },
+                                        { value: 'd.m.Y', label: '28.11.2030' },
+                                        { value: 'dmY', label: '28112030' },
+                                        { value: 'mdY', label: '11282030' },
+                                        { value: 'Ymd', label: '20301128' },
+                                        { value: 'd M Y', label: '28 Nov 2030' },
+                                    ]}
                                     onChange={(e) => changeMeta('date_format', e.target.value)}
                                 />
                                 <DecimalInput
-                                    label="Date box spacing (mm)"
+                                    label="Date box pitch (mm)"
                                     value={String(form.metadata?.date_letter_spacing ?? '')}
                                     placeholder="e.g. 2.5 for boxed cheques"
-                                    hint="Leave empty for continuous string"
+                                    hint="Distance from one digit origin to the next. Leave blank for a continuous date."
                                     onChange={(e) => changeMeta('date_letter_spacing', e.target.value)}
                                 />
 
@@ -586,7 +632,35 @@ export default function ChequeTemplateFormPage() {
                             </div>
                         </Panel>
 
-                        <Panel title="Hardware Printer Margins & Offsets">
+                        <Panel title="Field widths and clearing band">
+                            <div className="grid gap-4 sm:grid-cols-2">
+                                {([
+                                    ['payee_width_mm', 'Payee width (mm)'],
+                                    ['amount_width_mm', 'Amount box width (mm)'],
+                                    ['amount_words_width_mm', 'Amount in words line 1 width (mm)'],
+                                    ['amount_words_line_2_width_mm', 'Amount in words line 2 width (mm)'],
+                                    ['clearing_band_mm', 'Reserved bottom band (mm)'],
+                                ] as const).map(([key, label]) => (
+                                    <DecimalInput
+                                        key={key}
+                                        label={label}
+                                        value={String(form.metadata?.[key] ?? '')}
+                                        placeholder={key === 'clearing_band_mm' ? '16' : 'Available width'}
+                                        error={fieldError(error, `metadata.${key}`)}
+                                        onChange={(event) => changeMeta(key, event.target.value || null)}
+                                    />
+                                ))}
+                                <Input
+                                    label="Cheque stock currency"
+                                    value={form.metadata?.currency_code ?? ''}
+                                    placeholder="LKR"
+                                    hint="Required for physical calibration."
+                                    onChange={(event) => changeMeta('currency_code', event.target.value.toUpperCase())}
+                                />
+                            </div>
+                        </Panel>
+
+                        <Panel title="Printer offsets">
                             <p className="mb-3 text-xs text-slate-500">
                                 Global hardware offsets shift all fields on print to compensate for printer tray feed hardware margins.
                             </p>
@@ -639,11 +713,27 @@ export default function ChequeTemplateFormPage() {
                     </div>
                 </div>
 
+                <Panel title="Physical calibration">
+                    <p className="mb-3 text-sm text-slate-700">
+                        {calibrated && !dirty ? 'This layout has a calibration confirmation.' : 'Save the layout, then download its calibration PDF.'}
+                        {' '}Print the sample on plain paper at 100% and hold it against the bank leaf. Measure the page and check every field, including the clearing band and signature area.
+                    </p>
+                    <label className="flex items-start gap-2 text-sm">
+                        <input
+                            type="checkbox"
+                            checked={!dirty && confirmCalibration}
+                            disabled={!editing || dirty || rowVersion === undefined || sampleVersion !== rowVersion}
+                            onChange={(event) => setConfirmCalibration(event.target.checked)}
+                        />
+                        I verified the saved layout against this bank stock and printer.
+                    </label>
+                </Panel>
+
                 <div className="no-print flex justify-end gap-3 pt-4 border-t border-slate-200">
                     <Button type="button" variant="secondary" onClick={() => navigate('/payments/cheque-templates')}>
                         Cancel
                     </Button>
-                    <Button type="submit" loading={saving}>
+                    <Button type="submit" disabled={editing && rowVersion === undefined} loading={saving}>
                         {editing ? 'Save changes' : 'Create template'}
                     </Button>
                 </div>

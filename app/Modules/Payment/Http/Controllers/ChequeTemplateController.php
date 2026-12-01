@@ -18,8 +18,11 @@ use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\Http\Requests\ListChequeTemplateRequest;
 use Modules\Payment\Http\Requests\UpsertChequeTemplateRequest;
 use Modules\Payment\Http\Resources\ChequeTemplateResource;
+use Modules\Payment\Services\ChequeLayout;
 use Modules\Payment\Services\ChequeTemplateService;
 use Modules\Payment\Services\PaymentAuthorizationService;
+use Spatie\LaravelPdf\Facades\Pdf;
+use Symfony\Component\HttpFoundation\Response;
 
 final class ChequeTemplateController
 {
@@ -38,6 +41,7 @@ final class ChequeTemplateController
                 $request->tenantId(),
                 $request->organizationUnitId(),
                 $isActive,
+                $request->validated('search'),
             ));
         }
 
@@ -83,12 +87,33 @@ final class ChequeTemplateController
         ChequeTemplateService $service,
     ): ChequeTemplateResource {
         $this->authorization->assert($request->currentUserId(), $request->tenantId(), PaymentPermission::TEMPLATES_UPDATE);
-        $expectedVersion = $request->filled('expected_version') ? (int) $request->input('expected_version') : null;
-
-        $template = $service->find($id, $request->tenantId(), $request->organizationUnitId());
-        $saved = $service->update($template, $request->validated(), $expectedVersion);
+        $template = $service->findForWrite($id, $request->tenantId(), $request->organizationUnitId());
+        $saved = $service->update($template, $request->validated(), (int) $request->validated('expected_version'));
 
         return new ChequeTemplateResource($saved);
+    }
+
+    public function calibration(
+        ListChequeTemplateRequest $request,
+        int $id,
+        ChequeTemplateService $service,
+        ChequeLayout $layout,
+    ): Response {
+        $this->authorization->assert($request->currentUserId(), $request->tenantId(), PaymentPermission::TEMPLATES_VIEW);
+        $template = $service->find($id, $request->tenantId(), $request->organizationUnitId());
+        $this->authorization->assert($request->currentUserId(), $request->tenantId(), PaymentPermission::TEMPLATES_UPDATE);
+        $sample = $layout->calibrationSample($template);
+
+        return Pdf::view('payment.cheque-print', [
+            'template' => $template->toArray(),
+            'layout' => $sample,
+            'mode' => 'calibration',
+        ])->driver('dompdf')
+            ->paperSize((float) $template->page_width_mm, (float) $template->page_height_mm, 'mm')
+            ->margins(0, 0, 0, 0)
+            ->name('cheque-calibration.pdf')
+            ->download()
+            ->toResponse($request);
     }
 
     public function destroy(
@@ -97,7 +122,10 @@ final class ChequeTemplateController
         ChequeTemplateService $service,
     ): JsonResponse {
         $this->authorization->assert($request->currentUserId(), $request->tenantId(), PaymentPermission::TEMPLATES_DELETE);
-        $service->delete($service->find($id, $request->tenantId(), $request->organizationUnitId()));
+        $service->delete(
+            $service->findForWrite($id, $request->tenantId(), $request->organizationUnitId()),
+            (int) $request->validated('expected_version'),
+        );
 
         return response()->json(status: 204);
     }

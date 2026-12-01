@@ -44,8 +44,14 @@ final class PaymentLine extends TenantOwnedModel
                     'requires_reference_snapshot',
                     'requires_instrument_details_snapshot',
                     'amount',
+                    'instrument_direction',
+                    'instrument_number',
+                    'instrument_date',
+                    'external_bank_name',
+                    'external_bank_branch',
                 ];
-                if ($line->isDirty($immutableAttributes)) {
+                if ($line->isDirty($immutableAttributes)
+                    || ($line->metadata['payee_name'] ?? null) !== ($line->getOriginal('metadata')['payee_name'] ?? null)) {
                     throw new LogicException('Financial attributes of non-draft payment lines are immutable in place.');
                 }
             }

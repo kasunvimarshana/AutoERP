@@ -14,6 +14,7 @@ namespace Modules\Payment\Http\Resources;
 
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
+use Modules\Payment\Services\ChequePrintService;
 use Modules\Payment\Services\PaymentCapabilityService;
 use Modules\Payment\Services\PaymentSettlementService;
 
@@ -102,6 +103,7 @@ final class PaymentResource extends JsonResource
                 'returned_date' => $line->returned_date?->toDateString(),
                 'notes' => $line->notes,
                 'allowed_settlement_statuses' => $settlements->allowedTransitionsForLine($this->resource, $line),
+                'can_preview_cheque' => ChequePrintService::eligible($this->resource, $line),
                 'card_brand' => ($line->metadata ?? [])['card_brand'] ?? null,
                 'cash_received_amount' => ($line->metadata ?? [])['cash_received_amount'] ?? null,
                 'cash_change_amount' => ($line->metadata ?? [])['cash_change_amount'] ?? null,

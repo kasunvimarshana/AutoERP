@@ -308,7 +308,7 @@ Phone: +94713525253
             <tr>
                 <td style="font-weight: 600;">{{ $line['method_name'] }}</td>
                 <td style="color: #475569;">{{ $line['details'] ?: '—' }}</td>
-                <td class="text-right" style="font-weight: 700;">{{ number_format((float) $line['amount'], 2) }}</td>
+                <td class="text-right" style="font-weight: 700;">{{ $line['display_amount'] }}</td>
             </tr>
             @endforeach
         </tbody>
@@ -337,10 +337,10 @@ Phone: +94713525253
                 <td style="font-weight: 600; color: #2563eb;">{{ $alloc['invoice_number'] }}</td>
                 <td style="color: #475569; font-weight: 600;">{{ $alloc['agreement_reference'] ?: '—' }}</td>
                 <td>{{ $alloc['invoice_date'] }}</td>
-                <td class="text-right">{{ number_format((float) $alloc['invoice_total'], 2) }}</td>
-                <td class="text-right">{{ number_format((float) $alloc['balance_before'], 2) }}</td>
-                <td class="text-right" style="font-weight: 700; color: #059669;">{{ number_format((float) $alloc['allocated_amount'], 2) }}</td>
-                <td class="text-right" style="font-weight: 600;">{{ number_format((float) $alloc['balance_after'], 2) }}</td>
+                <td class="text-right">{{ $alloc['display_invoice_total'] }}</td>
+                <td class="text-right">{{ $alloc['display_balance_before'] }}</td>
+                <td class="text-right" style="font-weight: 700; color: #059669;">{{ $alloc['display_allocated_amount'] }}</td>
+                <td class="text-right" style="font-weight: 600;">{{ $alloc['display_balance_after'] }}</td>
             </tr>
             @endforeach
         </tbody>
@@ -352,17 +352,17 @@ Phone: +94713525253
         <table class="summary-table">
             <tr>
                 <td class="text-right" style="color: #64748b;">Total Amount Settled:</td>
-                <td class="text-right" style="font-weight: 600;">{{ $currency['symbol'] }} {{ number_format((float) $allocated_amount, 2) }}</td>
+                <td class="text-right" style="font-weight: 600;">{{ $currency['symbol'] }} {{ $display_allocated_amount }}</td>
             </tr>
-            @if((float) $unapplied_amount > 0)
+            @if($has_unapplied_amount)
             <tr>
                 <td class="text-right" style="color: #059669; font-weight: 600;">Advance / Unapplied Surplus:</td>
-                <td class="text-right" style="color: #059669; font-weight: 700;">{{ $currency['symbol'] }} {{ number_format((float) $unapplied_amount, 2) }}</td>
+                <td class="text-right" style="color: #059669; font-weight: 700;">{{ $currency['symbol'] }} {{ $display_unapplied_amount }}</td>
             </tr>
             @endif
             <tr class="total-row">
                 <td class="text-right">Total Payment:</td>
-                <td class="text-right" style="color: {{ $is_inbound ? '#059669' : '#2563eb' }};">{{ $currency['symbol'] }} {{ number_format((float) $total_amount, 2) }}</td>
+                <td class="text-right" style="color: {{ $is_inbound ? '#059669' : '#2563eb' }};">{{ $currency['symbol'] }} {{ $display_total_amount }}</td>
             </tr>
         </table>
     </div>

@@ -61,7 +61,16 @@ export const updateChequeTemplate = (id: number, payload: Partial<ChequeTemplate
     apiClient.put<ApiResource<ChequeTemplate>>(`${templatesPath}/${id}`, payload)
         .then((response) => response.data.data);
 
-export const deleteChequeTemplate = (id: number) => apiClient.delete(`${templatesPath}/${id}`);
+export const deleteChequeTemplate = (id: number, expectedVersion: number) =>
+    apiClient.delete(`${templatesPath}/${id}`, { data: { expected_version: expectedVersion } });
+
+export const getChequeCalibrationUrl = (id: number) => `${templatesPath}/${id}/calibration`;
+
+export const listChequePrintTemplates = (search: string, page: number, signal?: AbortSignal) =>
+    apiClient.get<ApiCollection<ChequeTemplate>>(`${endpoints.payments}/cheque-print/templates`, {
+        params: { search: search || undefined, page, per_page: 20 },
+        signal,
+    }).then((response) => response.data);
 
 export const previewCheque = (paymentId: number, lineId: number, templateId?: number, signal?: AbortSignal) =>
     apiClient.get<ApiResource<ChequePrintPreview & { line?: ChequePrintPayment }>>(`${endpoints.payments}/${paymentId}/lines/${lineId}/cheque-print/preview`, {
@@ -94,12 +103,13 @@ export const getChequeExportUrl = (
     return templateId ? `${base}?cheque_template_id=${templateId}` : base;
 };
 
-export const markChequePrinted = (paymentId: number, lineId: number, templateId: number, notes?: string) =>
+export const markChequePrinted = (paymentId: number, lineId: number, templateId: number, token: string, notes?: string) =>
     apiClient.post<ApiResource<ChequePrintLog>>(`${endpoints.payments}/${paymentId}/lines/${lineId}/cheque-print`, {
         cheque_template_id: templateId,
+        print_token: token,
         notes: notes || undefined,
     }).then((response) => response.data.data);
 
-export const listChequePrintLogs = (paymentId: number, lineId: number, signal?: AbortSignal) =>
-    apiClient.get<{ data: ChequePrintLog[] }>(`${endpoints.payments}/${paymentId}/lines/${lineId}/cheque-print/logs`, { signal })
-        .then((response) => response.data.data);
+export const listChequePrintLogs = (paymentId: number, lineId: number, page: number, signal?: AbortSignal) =>
+    apiClient.get<ApiCollection<ChequePrintLog>>(`${endpoints.payments}/${paymentId}/lines/${lineId}/cheque-print/logs`, { params: { page }, signal })
+        .then((response) => response.data);

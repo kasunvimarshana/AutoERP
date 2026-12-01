@@ -67,14 +67,7 @@ final class AmountInWordsService
         }
 
         $code = strtoupper(trim((string) $currency));
-        $places = $decimalPlaces ?? ($this->currencies !== null && $code !== ''
-            ? $this->currencies->getDecimalPlaces(code: $code)
-            : match ($code) {
-                'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' => 0,
-                'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 3,
-                'CLF', 'UYW' => 4,
-                default => 2,
-            });
+        $places = $decimalPlaces ?? $this->decimalPlaces($code);
 
         $math = $this->math ?? new DecimalMath;
         $rounded = $math->round($normalized, $places);
@@ -98,15 +91,30 @@ final class AmountInWordsService
         }
 
         if ($places === 2) {
-            $minorWords = ucwords($this->underThousandWords($minorValue), " \t\r\n\f\v-").' Cents';
-        } elseif ($places === 3 && in_array($code, ['KWD', 'BHD', 'OMR', 'IQD', 'JOD'], true)) {
+            $minorWords = ucwords($this->underThousandWords($minorValue), " \t\r\n\f\v-").($minorValue === 1 ? ' Cent' : ' Cents');
+        } elseif ($places === 3 && in_array($code, ['KWD', 'BHD', 'IQD', 'JOD'], true)) {
             $minorWords = ucwords($this->underThousandWords($minorValue), " \t\r\n\f\v-").' Fils';
+        } elseif ($places === 3 && $code === 'OMR') {
+            $minorWords = ucwords($this->underThousandWords($minorValue), " \t\r\n\f\v-").' Baisa';
         } else {
             $denominator = bcpow('10', (string) $places);
             $minorWords = $fractionDigits.'/'.$denominator;
         }
 
         return $prefix.$wholeFormatted.' and '.$minorWords.' Only';
+    }
+
+    public function decimalPlaces(string $currencyCode): int
+    {
+        $code = strtoupper(trim($currencyCode));
+        $record = $code === '' ? null : $this->currencies?->findByCode($code);
+
+        return $record['decimal_places'] ?? match ($code) {
+            'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF' => 0,
+            'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 3,
+            'CLF', 'UYW' => 4,
+            default => 2,
+        };
     }
 
     private function wholeNumberWords(string $number): string
