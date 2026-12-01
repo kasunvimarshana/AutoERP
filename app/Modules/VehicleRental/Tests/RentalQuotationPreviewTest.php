@@ -14,6 +14,7 @@ namespace Modules\VehicleRental\Tests;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Modules\Core\Services\DecimalMath;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementKind;
@@ -99,6 +100,10 @@ class RentalQuotationPreviewTest extends TestCase
         $this->assertTrue($data['is_preview']);
         $this->assertFalse($data['persisted']);
         $this->assertStringStartsWith('QUOT-', $data['quotation_number']);
+        $math = app(DecimalMath::class);
+        foreach ($data['lines'] as $line) {
+            $this->assertSame($line['line_total'], $math->sub($math->mul($line['quantity'], $line['unit_price']), $line['discount_amount']));
+        }
 
         $breakdown = $data['breakdown'] ?? $data['financial_breakdown'];
         $this->assertEqualsWithDelta(60000.0, (float) ($breakdown['base_rent_amount'] ?? $breakdown['base_rent']), 0.01);

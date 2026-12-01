@@ -20,6 +20,7 @@ Phone: +94713525253
     .rental-parties td + td { border-left: 4pt solid #fff; }
     .rental-parties h2 { font-size: 9pt; margin: 0 0 4pt; color: #465967; }
     .rental-references { margin: 9pt 0; font-size: 9pt; overflow-wrap: break-word; }
+    .rental-context > div { display: inline-block; width: 48%; vertical-align: top; }
     .rental-section { font-size: 11pt; margin: 12pt 0 4pt; page-break-after: avoid; }
     .rental-ledger { font-size: 9pt; line-height: 12pt; }
     .rental-ledger tr { page-break-inside: avoid; }

@@ -491,7 +491,7 @@ export interface BillingCyclePreview {
     net_subtotal: string;
     tax_amount: string;
     total_billed_amount: string;
-    initial_invoice?: { id: number; invoice_number: string; grand_total: string; paid_total: string; balance_due: string } | null;
+    initial_invoice?: { id: number; invoice_number: string; invoice_date?: string; status?: string; grand_total: string; paid_total: string; balance_due: string } | null;
     gross_delta_amount: string;
     charts_count: number;
     items_count: number;

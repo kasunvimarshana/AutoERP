@@ -16,7 +16,7 @@ import { Input } from '@/shared/components/Input';
 import { Textarea } from '@/shared/components/Textarea';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
-import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
+import { MoneyDisplay as CurrencyMoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { resolveCurrencyDecimalPlaces } from '@/shared/utils/currency';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
@@ -30,6 +30,11 @@ import {
     cancelRentalBillingDocument,
     type RentalBillingDetail,
 } from './rentalBillingApi';
+
+function MoneyDisplay(props: React.ComponentProps<typeof CurrencyMoneyDisplay>) {
+    const recordedPrecision = (String(props.value ?? '').split('.')[1] ?? '').replace(/0+$/, '').length;
+    return <CurrencyMoneyDisplay {...props} decimalPlaces={Math.max(resolveCurrencyDecimalPlaces(props.currency), recordedPrecision)} />;
+}
 
 interface Props {
     open: boolean;
@@ -287,6 +292,9 @@ export function RentalBillingDocumentDetailModal({
                             </div>
                             {detail.party.address && <div className="text-xs text-slate-700">{detail.party.address}</div>}
                             {detail.party.email && <div className="text-xs text-slate-700">{detail.party.email}</div>}
+                            {detail.party.tin && <div className="text-xs text-slate-700">TIN {detail.party.tin}</div>}
+                            {detail.party.vat_registration_number && <div className="text-xs text-slate-700">VAT registration {detail.party.vat_registration_number}</div>}
+                            {detail.party.svat_registration_number && <div className="text-xs text-slate-700">SVAT registration {detail.party.svat_registration_number}</div>}
                         </div>
 
                         <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-2">
@@ -342,7 +350,7 @@ export function RentalBillingDocumentDetailModal({
                                     {detail.telematics.trips_count} Running {detail.telematics.trips_count === 1 ? 'Chart' : 'Charts'} Attached
                                 </span>
                             </div>
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
                                 <div className="p-2.5 rounded-lg bg-white border border-indigo-100/80">
                                     <div className="text-2xs text-slate-500 font-medium">Commercial Distance</div>
                                     <div className="font-mono font-bold text-slate-900 text-sm mt-0.5">
@@ -359,6 +367,12 @@ export function RentalBillingDocumentDetailModal({
                                     <div className="text-2xs text-slate-500 font-medium">Double OT</div>
                                     <div className="font-mono font-bold text-slate-900 text-sm mt-0.5">
                                         {detail.telematics.double_ot_hours} hrs
+                                    </div>
+                                </div>
+                                <div className="p-2.5 rounded-lg bg-white border border-indigo-100/80">
+                                    <div className="text-2xs text-slate-500 font-medium">Triple OT</div>
+                                    <div className="font-mono font-bold text-slate-900 text-sm mt-0.5">
+                                        {detail.telematics.triple_ot_hours} hrs
                                     </div>
                                 </div>
                                 <div className="p-2.5 rounded-lg bg-white border border-indigo-100/80">
@@ -395,7 +409,6 @@ export function RentalBillingDocumentDetailModal({
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 text-slate-800">
                                     {detail.lines.map((line, idx) => {
-                                        const ratePrecision = (line.unit_price.split('.')[1] ?? '').replace(/0+$/, '').length;
                                         return (
                                             <tr key={line.id || idx} className="hover:bg-slate-50/50">
                                                 <td className="py-2 px-3 text-center text-slate-400">{line.line_number}</td>
@@ -418,7 +431,7 @@ export function RentalBillingDocumentDetailModal({
                                                     {line.unit && <> {line.unit}</>}
                                                 </td>
                                                 <td className="py-2 px-3 text-right font-mono">
-                                                    <MoneyDisplay value={line.unit_price} currency={currency} decimalPlaces={Math.max(resolveCurrencyDecimalPlaces(currency), ratePrecision)} />
+                                                    <MoneyDisplay value={line.unit_price} currency={currency} />
                                                 </td>
                                                 {hasLineDiscounts && (
                                                     <td className="py-2 px-3 text-right font-mono text-amber-700">
@@ -511,12 +524,13 @@ export function RentalBillingDocumentDetailModal({
                                 { label: 'Recorded line variance', amount: detail.document_totals?.recorded_line_difference, optional: true },
                                 { label: 'Line subtotal before tax', amount: detail.document_totals?.lines_before_tax, optional: true },
                                 { label: 'Net document adjustments before tax', amount: detail.document_totals?.document_adjustments_before_tax, optional: true },
+                                { label: 'Net amount before tax', amount: Number(detail.document_totals?.document_adjustments_before_tax ?? 0) !== 0 ? detail.document_totals?.net_before_tax : undefined, optional: true },
                                 { label: 'Tax', amount: detail.document_totals?.ordinary_tax ?? detail.tax_total, optional: true },
                                 { label: 'Withholding deducted', amount: detail.document_totals?.withholding, optional: true },
                                 { label: 'Recorded total variance', amount: detail.document_totals?.recorded_total_difference, optional: true },
                                 { label: detail.invoice_type === 'credit' ? 'Credit note total' : detail.direction === 'outbound' ? 'Invoice total' : 'Net bill total', amount: detail.grand_total },
                                 { label: 'Payments applied', amount: detail.paid_total, optional: detail.invoice_type === 'credit' },
-                                { label: 'Credits applied', amount: detail.credit_total },
+                                { label: detail.invoice_type === 'credit' ? 'Credit used' : 'Credits applied', amount: detail.credit_total },
                                 {
                                     label: ['draft', 'approved'].includes(detail.status) ? 'Balance after posting'
                                         : ['cancelled', 'void', 'reversed'].includes(detail.status) ? 'Closed balance'

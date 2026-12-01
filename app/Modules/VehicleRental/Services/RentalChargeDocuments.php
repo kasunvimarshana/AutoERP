@@ -40,6 +40,7 @@ use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
+use Modules\VehicleRental\Enums\BillingCycleMode;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\MileagePolicy;
 use Modules\VehicleRental\Enums\UsageChargeComponent;
@@ -48,6 +49,7 @@ use Modules\VehicleRental\Models\Agreement;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
 use Modules\VehicleRental\Models\BillingCycle;
+use Modules\VehicleRental\Models\CustomerUsageCharge;
 use Modules\VehicleRental\Models\RentalCharge;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
@@ -76,6 +78,9 @@ final class RentalChargeDocuments
 
         $customer = $kind === AgreementKind::Customer;
         [$from, $until] = $this->commercialPeriod($charge, $context);
+        if ($customer && $charge->component === MileagePolicy::COMPONENT) {
+            $this->assertCustomerMileagePoolAvailable($context, $agreement, $charge->period_from, $charge->period_until);
+        }
         $cycleAlreadyCoversCharge = BillingCycle::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->where($customer ? 'customer_agreement_id' : 'owner_agreement_id', $agreement->id)
@@ -112,6 +117,34 @@ final class RentalChargeDocuments
         return $this->invoices->create($this->factory->prepare($source,
             $customer ? FinancePostingProfileCode::CustomerRentalInvoice : FinancePostingProfileCode::SupplierRentalInvoice,
             $customer ? FinanceAccountRoleCode::RentalRevenue : FinanceAccountRoleCode::RentalExpense));
+    }
+
+    public function assertCustomerMileagePoolAvailable(AgreementContext $context, Agreement $agreement, string $from, string $until): void
+    {
+        $cycleExists = BillingCycle::query()
+            ->forContext($context->tenantId, $context->organizationUnitId)
+            ->where('customer_agreement_id', $agreement->id)
+            ->where('status', '!=', BillingCycleStatus::Cancelled)
+            ->where('period_from', '<=', $until)
+            ->where('period_until', '>=', $from)
+            ->where(fn ($cycles) => $cycles->where('billing_mode', BillingCycleMode::WithRunningChart)->orWhereHas('charts'))
+            ->exists();
+        if ($cycleExists) {
+            throw new ConflictHttpException('A chart-based billing cycle overlaps this mileage allowance period. Manage the mileage from that billing cycle.');
+        }
+    }
+
+    public function assertCustomerMileageDocumentsAvailable(AgreementContext $context, int $agreementId, string $from, string $until): void
+    {
+        $chargeIds = CustomerUsageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->where('agreement_id', $agreementId)
+            ->where('component', MileagePolicy::COMPONENT)
+            ->whereNull('voided_at')
+            ->where('period_from', '<=', $until)
+            ->where('period_until', '>=', $from)
+            ->pluck('id')->all();
+
+        $this->assertChargesHaveNoLiveDocuments($context, UsageChargeSource::Customer->value, $chargeIds);
     }
 
     /** @return array{string, string, array<string, string>} */

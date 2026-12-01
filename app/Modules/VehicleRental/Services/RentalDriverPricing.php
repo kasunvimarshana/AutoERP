@@ -2,6 +2,12 @@
 
 declare(strict_types=1);
 
+/**
+ * @author Kasun Vimarshana <kasunvmail@gmail.com>
+ *
+ * Phone: +94713525253
+ */
+
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
@@ -13,7 +19,7 @@ final class RentalDriverPricing
 {
     public function __construct(private readonly DecimalMath $math) {}
 
-    /** @return array{amount: string, formula: string} */
+    /** @return array{amount: string, formula: string, days?: int, daily_rate?: string} */
     public function forPeriod(Agreement $agreement, CarbonImmutable $from, CarbonImmutable $until, ?string $quotedRate = null): array
     {
         $rate = $quotedRate ?? (string) ($agreement->terms['driver_rate'] ?? '0');
@@ -25,7 +31,7 @@ final class RentalDriverPricing
         if ($agreement->basis === RentalBasis::Daily) {
             $days = (int) $from->diffInDays($end);
 
-            return ['amount' => $this->math->mul($rate, $days), 'formula' => "{$days} days × {$rate}/day"];
+            return ['amount' => $this->math->mul($rate, $days), 'formula' => "{$days} days × {$rate}/day", 'days' => $days, 'daily_rate' => $rate];
         }
 
         $total = '0.000000';

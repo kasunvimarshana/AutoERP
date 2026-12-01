@@ -110,7 +110,8 @@ final class RentalBillingDocumentTest extends TestCase
                 $customer = $agreements->create(AgreementKind::Customer, $context, array_replace($customerData, [
                     'reference' => 'PRINT-CUSTOMER-AGREEMENT',
                     'starts_on' => '2026-09-01',
-                    'terms' => ['base_rate' => '30000'],
+                    'terms' => ['base_rate' => '30000', 'included_km' => '100', 'excess_km_rate' => '10',
+                        'normal_ot_rate' => '4', 'double_ot_rate' => '6', 'triple_ot_rate' => '8', 'night_out_rate' => '25'],
                 ]));
                 $customer = $agreements->change(AgreementKind::Customer, $context, $customer->id, $customer->row_version, AgreementAction::Activate);
                 $owner = $agreements->create(AgreementKind::Owner, $context, array_replace($ownerData, [
@@ -120,15 +121,35 @@ final class RentalBillingDocumentTest extends TestCase
                 ]));
                 $owner = $agreements->change(AgreementKind::Owner, $context, $owner->id, $owner->row_version, AgreementAction::Activate);
 
+                $uses = app(VehicleUseService::class);
+                $use = $uses->plan($context, $customer->id, $customer->row_version, [
+                    'vehicle_id' => $ownerData['vehicle_id'], 'owner_agreement_id' => $owner->id,
+                    'starts_at' => '2026-09-05T08:00:00+00:00', 'ends_at' => '2026-09-06T18:00:00+00:00',
+                ]);
+                $use = $uses->transition($context, $use->id, $use->row_version, VehicleUseAction::Handover, [
+                    'occurred_at' => '2026-09-05T08:00:00+00:00', 'odometer' => '10000', 'reason' => 'Collected',
+                ]);
+                $charts = app(RunningChartService::class);
+                $chart = $charts->create($context, $use->id, $use->row_version, [
+                    'reference' => 'CUSTOMER-PRINT-CHART', 'starts_at' => '2026-09-05T08:00:00+00:00', 'ends_at' => '2026-09-06T18:00:00+00:00',
+                    'entry_type' => 'customer', 'commercial_km' => '130', 'normal_ot_minutes' => 75,
+                    'double_ot_minutes' => 120, 'triple_ot_minutes' => 30, 'night_outs' => 1,
+                ]);
+                $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize);
+                $customer->refresh();
+
                 $invoicing = app(TwoStageInvoicingService::class);
                 $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $customer->id, [
                     'period_from' => '2026-09-01',
                     'period_until' => '2026-09-30',
                     'issue_initial_invoice' => false,
+                    'billing_mode' => 'with_running_chart',
                 ]);
+                $cycle = $invoicing->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
                 foreach ([
                     ['item_type' => 'addition', 'category' => 'driver_allowance', 'description' => 'Customer driver service', 'quantity' => '64', 'unit_rate' => '9.375'],
                     ['item_type' => 'deduction', 'category' => 'goodwill_discount', 'description' => 'Customer service discount', 'unit_rate' => '200'],
+                    ['item_type' => 'addition', 'category' => 'other', 'description' => 'Additional service fee', 'unit_rate' => '0.001234'],
                 ] as $item) {
                     $invoicing->addItem($context, $cycle->id, $item, $cycle->row_version);
                     $cycle->refresh();
@@ -176,7 +197,7 @@ final class RentalBillingDocumentTest extends TestCase
                 $chargeJournal = FinanceJournalEntry::query()->where('journal_number', $customerInvoice->fresh('postingPlan')->postingPlan->finance_posting_reference)
                     ->where('organization_unit_id', $context->organizationUnitId)->with('lines')->sole();
                 $creditSides = $creditJournal->lines->keyBy('account_id');
-                $chargeDebit = $chargeJournal->lines->firstWhere('debit', '30400.000000');
+                $chargeDebit = $chargeJournal->lines->firstWhere('debit', '30746.001234');
                 $this->assertSame('100.000000', $creditSides[$chargeDebit->account_id]->credit);
                 $this->assertSame('0.000000', $creditSides[$chargeDebit->account_id]->debit);
 
@@ -189,7 +210,9 @@ final class RentalBillingDocumentTest extends TestCase
         $creditLinks = $this->postJson("/api/v1/invoices/{$credit->id}/signed-print")->assertOk()->json('data');
         $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Adjusted invoice', 'Credit remaining', 'Credit applied to documents', $customerInvoice->invoice_number]);
         $this->get($customerLinks['print_url'])->assertOk()
-            ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', 'Customer service discount', '9.375', $receipt->payment_number, $credit->invoice_number, '20,300.00'])
+            ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', 'Customer service discount',
+                'Excess Mileage Charge', 'Driver Overtime', 'Triple', 'Driver Night-Out Allowance', 'Additional service fee',
+                'Assigned Vehicle(s)', '9.375', '0.001234', $receipt->payment_number, $credit->invoice_number, '20,646.001234'])
             ->assertDontSee(['PRINT-OWNER-AGREEMENT', $disbursement->payment_number, 'Statutory Withholding Tax Deduction']);
         $this->get($ownerLinks['print_url'])->assertOk()
             ->assertSee(['Vehicle Owner Bill', 'PRINT-OWNER-AGREEMENT', 'Statutory Withholding Tax Deduction (5%)', $disbursement->payment_number, '14,000.00'])
@@ -204,25 +227,33 @@ final class RentalBillingDocumentTest extends TestCase
             ->assertDontSee([$receipt->payment_number, $credit->invoice_number]);
         $this->get("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}/statement?format=print")
             ->assertOk()
-            ->assertSee(['9.375', 'Posted amount due from customer', 'Customer service discount', $receipt->payment_number, $credit->invoice_number])
+            ->assertSee(['9.375', '20646.001234', 'Posted amount due from customer', 'Customer service discount', $receipt->payment_number, $credit->invoice_number])
             ->assertDontSee(['Withholding deducted', $disbursement->payment_number]);
-        foreach ([$customerLinks, $ownerLinks] as $links) {
+        foreach ([[$customerLinks, 2], [$ownerLinks, 1]] as [$links, $maxPages]) {
             $pdf = $this->get($links['pdf_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
             $this->assertStringStartsWith('%PDF', $pdf->getContent());
-            $this->assertSame(1, preg_match_all('~/Type\s*/Page\b~', $pdf->getContent()));
+            $this->assertMatchesRegularExpression('~/MediaBox\s*\[0(?:\.\d+)?\s+0(?:\.\d+)?\s+595\.\d+\s+841\.\d+\]~', $pdf->getContent());
+            $pages = preg_match_all('~/Type\s*/Page\b~', $pdf->getContent());
+            $this->assertGreaterThanOrEqual(1, $pages);
+            $this->assertLessThanOrEqual($maxPages, $pages);
         }
         $lines = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}")->assertOk()
-            ->assertJsonPath('data.balance_due', '20300.000000')
+            ->assertJsonPath('data.balance_due', '20646.001234')
+            ->assertJsonPath('data.financial_breakdown.excess_km_amount', '300.000000')
+            ->assertJsonPath('data.financial_breakdown.overtime_amount', '21.000000')
+            ->assertJsonPath('data.financial_breakdown.night_out_amount', '25.000000')
+            ->assertJsonPath('data.financial_breakdown.additions_amount', '0.001234')
             ->assertJsonPath('data.supply_period_start', '2026-09-01')
             ->assertJsonPath('data.supply_period_end', '2026-09-30')
             ->assertJsonPath('data.payments.0.applied', true)
             ->assertJsonPath('data.credits.0.label', $credit->invoice_number)
             ->assertJsonPath('data.document_totals.line_discounts', '-200.000000')
-            ->assertJsonPath('data.document_totals.net_before_tax', '30400.000000')
+            ->assertJsonPath('data.document_totals.net_before_tax', '30746.001234')
             ->json('data.lines');
         $this->assertSame('29800.000000', $lines[0]['grand_total']);
-        $this->assertSame('600.000000', $lines[1]['grand_total']);
-        $this->assertSame('9.375000', $lines[1]['unit_price']);
+        $driverLine = collect($lines)->firstWhere('description', 'Customer driver service');
+        $this->assertSame('600.000000', $driverLine['grand_total']);
+        $this->assertSame('9.375000', $driverLine['unit_price']);
     }
 
     public function test_billing_review_routes_apply_only_selected_lines_and_hide_unused_sections(): void
@@ -1799,6 +1830,7 @@ final class RentalBillingDocumentTest extends TestCase
                 'period_from' => '2026-09-01',
                 'period_until' => '2026-09-30',
                 'issue_initial_invoice' => true,
+                'invoice_date' => '2026-09-01',
             ]);
 
             // Add an ad-hoc addition of 5000.00

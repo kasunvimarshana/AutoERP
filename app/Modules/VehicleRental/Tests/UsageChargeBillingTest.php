@@ -36,6 +36,7 @@ use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\MileageAllowance;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RunningChartService;
+use Modules\VehicleRental\Services\TwoStageInvoicingService;
 use Modules\VehicleRental\Services\UsageChargeBilling;
 use Modules\VehicleRental\Services\VehicleUseService;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
@@ -136,6 +137,51 @@ final class UsageChargeBillingTest extends TestCase
             $this->expectException(ConflictHttpException::class);
             $service->assessMileage(AgreementKind::Customer, $ctx, $chart->id, $this->mileageInput($c, $chart, $quote));
         }, ['starts_at' => '2026-09-07T09:00:00+00:00', 'ends_at' => '2026-09-07T17:00:00+00:00', 'commercial_km' => '40'], ['included_km' => '100', 'excess_km_rate' => '90']);
+    }
+
+    public function test_standalone_mileage_and_chart_billing_cannot_share_an_allowance_pool(): void
+    {
+        $this->billable(function ($context, $agreement, $owner, $chart): void {
+            $usage = app(UsageChargeBilling::class);
+            $quote = $usage->previewMileage(AgreementKind::Customer, $context, $chart->id);
+            $assessment = $usage->assessMileage(AgreementKind::Customer, $context, $chart->id, $this->mileageInput($agreement, $chart, $quote));
+            $this->assertSame('3600.000000', $assessment['invoice']->grand_total);
+            $next = $this->nextMileageChart($context, $chart, '90');
+
+            $cycles = app(TwoStageInvoicingService::class);
+            $period = ['period_from' => '2026-09-08', 'period_until' => '2026-09-08'];
+            try {
+                $cycles->createCycle(AgreementKind::Customer, $context, $agreement->id, $period + ['billing_mode' => 'with_running_chart', 'issue_initial_invoice' => true]);
+                self::fail('A chart cycle was created for an already billed mileage allowance period.');
+            } catch (ConflictHttpException $exception) {
+                $this->assertStringContainsString('active document', $exception->getMessage());
+                $this->assertDatabaseCount('vehicle_rental_billing_cycles', 0);
+                $this->assertDatabaseCount('invoices', 1);
+            }
+
+            $cycle = $cycles->createCycle(AgreementKind::Customer, $context, $agreement->id, $period);
+            try {
+                $cycles->attachRunningCharts($context, $cycle->id, [$next->id], $cycle->row_version);
+                self::fail('A cycle accepted other mileage from an already billed allowance period.');
+            } catch (ConflictHttpException $exception) {
+                $this->assertStringContainsString('active document', $exception->getMessage());
+                $this->assertSame($cycle->row_version, $cycle->fresh()->row_version);
+                $this->assertFalse($cycle->charts()->exists());
+            }
+
+            app(InvoiceStatusService::class)->transition($assessment['invoice'], InvoiceStatus::Cancelled, $context->actorId);
+            $cycle = $cycles->attachRunningCharts($context, $cycle->id, [$next->id], $cycle->row_version);
+            $this->assertTrue($cycle->charts()->exists());
+
+            try {
+                $usage->reissue(AgreementKind::Customer, $context, $chart->id, $assessment['assessment']['id'], $this->input($agreement, $chart));
+                self::fail('Standalone mileage was reissued for a pool reserved by a chart cycle.');
+            } catch (ConflictHttpException $exception) {
+                $this->assertStringContainsString('overlaps this mileage allowance period', $exception->getMessage());
+                $this->assertDatabaseCount('invoices', 1);
+                $this->assertDatabaseCount('vehicle_rental_customer_usage_charges', 1);
+            }
+        }, ['starts_at' => '2026-09-07T09:00:00+00:00', 'ends_at' => '2026-09-07T17:00:00+00:00', 'commercial_km' => '140'], ['base_rate' => '3000', 'included_km' => '100', 'excess_km_rate' => '90']);
     }
 
     public function test_mileage_corrections_unwind_dependencies_and_preserve_both_sides(): void

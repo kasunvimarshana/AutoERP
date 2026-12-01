@@ -71,6 +71,9 @@ final class UsageChargeBilling
             if ($calculation['pool_head'] !== (int) $data['expected_pool_head'] || $calculation['timezone'] !== $data['expected_timezone']) {
                 throw new ConflictHttpException('This mileage allowance changed. Review a new quote before assessing.');
             }
+            if ($kind === AgreementKind::Customer) {
+                $this->documents->assertCustomerMileagePoolAvailable($context, $agreement, $calculation['cycle_from'], $calculation['cycle_until']);
+            }
             $calculation += ['agreement' => ['id' => $agreement->id, 'reference' => $agreement->reference, 'version' => $revision->row_version, 'kind' => $kind->value],
                 'chart' => ['id' => $chart->id, 'reference' => $chart->reference, 'version' => $chart->row_version, 'starts_at' => $chart->starts_at_input, 'ends_at' => $chart->ends_at_input],
                 'description' => 'Excess distance · '.$chart->reference.' · '.$calculation['excess_km'].' km at '.$calculation['rate'].'/km'];

@@ -257,7 +257,16 @@ Phone: +94713525253
 <body class="mode-{{ $mode ?? 'screen' }}">
 @php
     $decimalMath = app(\Modules\Core\Services\DecimalMath::class);
-    $money = static fn ($value) => $decimalMath->roundToCurrency((string) ($value ?? '0'), $agreement['currency_precision'] ?? 2);
+    $money = static function ($value) use ($decimalMath, $agreement, $financials) {
+        $amount = (string) ($value ?? '0');
+        $scale = $agreement['currency_precision'] ?? 2;
+        if (isset($financials['document_totals'])) {
+            $fraction = explode('.', $amount, 2)[1] ?? '';
+            $scale = max($scale, strlen(rtrim($fraction, '0')));
+        }
+
+        return $decimalMath->roundToCurrency($amount, $scale);
+    };
 @endphp
 
 @if (($mode ?? 'screen') === 'screen')
@@ -685,6 +694,12 @@ Phone: +94713525253
                     <tr>
                           <td>{{ !empty($document_credit_note) ? 'Credit used' : 'Credits applied' }}</td>
                         <td class="text-right">{{ $agreement['currency'] }} {{ $money($financials['total_credit_amount']) }}</td>
+                    </tr>
+                    @endif
+                    @if ($decimalMath->isPositive((string) ($financials['available_credit_amount'] ?? '0')))
+                    <tr>
+                        <td>Available credit</td>
+                        <td class="text-right">{{ $agreement['currency'] }} {{ $money($financials['available_credit_amount']) }}</td>
                     </tr>
                     @endif
                     @if (bccomp($financials['unposted_amount'] ?? '0', '0', 6) > 0)

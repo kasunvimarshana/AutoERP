@@ -405,8 +405,13 @@ final class RentalBillingDocumentService
         return array_merge($baseItem, [
             'party' => [
                 ...$baseItem['party'],
+                'name' => ($customer ? $snapshot?->buyer_legal_name : $snapshot?->seller_legal_name) ?: $baseItem['party']['name'],
+                'phone' => $snapshot === null ? $baseItem['party']['phone'] : ($customer ? $snapshot->buyer_phone : $snapshot->seller_phone),
                 'address' => $customer ? $snapshot?->buyer_address : $snapshot?->seller_address,
                 'email' => $customer ? $snapshot?->buyer_email : $snapshot?->seller_email,
+                'tin' => $customer ? $snapshot?->buyer_tin : $snapshot?->seller_tin,
+                'vat_registration_number' => $customer ? $snapshot?->buyer_vat_registration_number : $snapshot?->seller_vat_registration_number,
+                'svat_registration_number' => $customer ? $snapshot?->buyer_svat_registration_number : $snapshot?->seller_svat_registration_number,
             ],
             'supply_date' => $snapshot?->supply_date?->toDateString(),
             'supply_period_start' => $snapshot?->supply_period_start?->toDateString(),
@@ -487,9 +492,12 @@ final class RentalBillingDocumentService
                 'vehicle_number' => $vehicle['registration_number'] ?? null,
             ],
             'party' => [
-                'name' => $invoice->party_name_snapshot ?: ($party?->display_name ?? $party?->name ?? 'Commercial Client'),
+                'name' => ($isCustomerInvoice ? $snapshot?->buyer_legal_name : $snapshot?->seller_legal_name)
+                    ?: ($invoice->party_name_snapshot ?: ($party?->display_name ?? $party?->name ?? 'Commercial Client')),
                 'code' => $invoice->party_code_snapshot ?? $party?->code ?? $party?->customer_number ?? $party?->supplier_number ?? '—',
-                'phone' => $invoice->party_phone_snapshot ?? $party?->phone ?? $party?->mobile ?? '—',
+                'phone' => $snapshot === null
+                    ? ($invoice->party_phone_snapshot ?? $party?->phone ?? $party?->mobile ?? '—')
+                    : (($isCustomerInvoice ? $snapshot->buyer_phone : $snapshot->seller_phone) ?? '—'),
                 'address' => $snapshot === null ? ($party?->billing_address ?? $party?->address ?? '—') : ($partyAddress ?? '—'),
             ],
             'financials' => [
@@ -1261,7 +1269,9 @@ final class RentalBillingDocumentService
         $fromDate = CarbonImmutable::parse($fromStr, $this->calendar->timezone($context));
         $untilDate = CarbonImmutable::parse($untilStr, $this->calendar->timezone($context));
 
-        $baseRate = (string) ($input['base_rent_amount'] ?? $agreement->terms['base_monthly_rate'] ?? $agreement->terms['base_rate'] ?? $agreement->terms['daily_rate'] ?? '0.000000');
+        $isDaily = $agreement->basis === RentalBasis::Daily;
+        $legacyRate = $agreement->terms[$isDaily ? 'daily_rate' : 'base_monthly_rate'] ?? '0.000000';
+        $baseRate = (string) ($input['base_rent_amount'] ?? $agreement->terms['base_rate'] ?? $legacyRate);
         $daysInPeriod = (int) $fromDate->diffInDays($untilDate) + 1;
 
         $custodyDays = isset($input['custody_days']) && is_numeric($input['custody_days'])
@@ -1271,7 +1281,6 @@ final class RentalBillingDocumentService
             throw ValidationException::withMessages(['custody_days' => ['Custody days cannot exceed the selected period.']]);
         }
 
-        $isDaily = $agreement->basis === RentalBasis::Daily;
         $baseRent = $baseRate;
         if ($isDaily) {
             $baseRent = $this->math->mul($baseRate, $custodyDays);
@@ -1392,43 +1401,30 @@ final class RentalBillingDocumentService
             $lines[] = [
                 'line_number' => $lineNum++,
                 'description' => "Excess Mileage Charge · {$excessKm} km @ {$excessRate}/km",
-                'quantity' => '1.000000',
-                'unit_price' => $excessKmAmount,
+                'quantity' => $excessKm,
+                'unit_price' => $excessRate,
                 'discount_amount' => '0.000000',
                 'line_total' => $excessKmAmount,
             ];
         }
 
-        if ($this->math->compare($normalAmt, '0.000000') > 0) {
+        foreach ([
+            'Normal' => [$normalOtHours, $normalOtRate, $normalAmt, $normalOt, 'normal_ot_hours'],
+            'Double' => [$doubleOtHours, $doubleOtRate, $doubleAmt, $doubleOt, 'double_ot_hours'],
+            'Triple' => [$tripleOtHours, $tripleOtRate, $tripleAmt, $tripleOt, 'triple_ot_hours'],
+        ] as $tier => [$hours, $rate, $amount, $minutes, $field]) {
+            if (! $this->math->isPositive($amount)) {
+                continue;
+            }
+            $extends = $this->math->compare($this->math->mul($hours, $rate), $amount) === 0;
+            $measure = isset($input[$field]) || $extends ? "{$hours} hrs" : "{$minutes} min";
             $lines[] = [
                 'line_number' => $lineNum++,
-                'description' => "Driver Overtime · Normal · {$normalOtHours} hrs @ {$normalOtRate}/hr",
-                'quantity' => '1.000000',
-                'unit_price' => $normalAmt,
+                'description' => "Driver Overtime · {$tier} · {$measure} @ {$rate}/hr",
+                'quantity' => $extends ? $hours : '1.000000',
+                'unit_price' => $extends ? $rate : $amount,
                 'discount_amount' => '0.000000',
-                'line_total' => $normalAmt,
-            ];
-        }
-
-        if ($this->math->compare($doubleAmt, '0.000000') > 0) {
-            $lines[] = [
-                'line_number' => $lineNum++,
-                'description' => "Driver Overtime · Double · {$doubleOtHours} hrs @ {$doubleOtRate}/hr",
-                'quantity' => '1.000000',
-                'unit_price' => $doubleAmt,
-                'discount_amount' => '0.000000',
-                'line_total' => $doubleAmt,
-            ];
-        }
-
-        if ($this->math->compare($tripleAmt, '0.000000') > 0) {
-            $lines[] = [
-                'line_number' => $lineNum++,
-                'description' => "Driver Overtime · Triple · {$tripleOtHours} hrs @ {$tripleOtRate}/hr",
-                'quantity' => '1.000000',
-                'unit_price' => $tripleAmt,
-                'discount_amount' => '0.000000',
-                'line_total' => $tripleAmt,
+                'line_total' => $amount,
             ];
         }
 
@@ -1436,8 +1432,8 @@ final class RentalBillingDocumentService
             $lines[] = [
                 'line_number' => $lineNum++,
                 'description' => "Driver Night-Out Allowance · {$nightOutsCount} Nights @ {$nightOutRate}",
-                'quantity' => '1.000000',
-                'unit_price' => $nightOutAmount,
+                'quantity' => (string) $nightOutsCount,
+                'unit_price' => $nightOutRate,
                 'discount_amount' => '0.000000',
                 'line_total' => $nightOutAmount,
             ];

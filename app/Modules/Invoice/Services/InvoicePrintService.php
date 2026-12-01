@@ -208,7 +208,7 @@ final class InvoicePrintService
                 'capitalizes_company_header' => $this->isOutbound($invoice),
                 'shows_service_discount_breakdown' => $this->enumValue($invoice->invoice_type) === InvoiceType::Service->value,
                 'lines' => $lines,
-                'amounts' => $this->amounts($invoice, $currency, $taxLabel, $usesFocusedPrint),
+                'amounts' => $this->amounts($invoice, $currency, $taxLabel, $usesFocusedPrint, $showsFinancialDetail),
             ],
         ];
 
@@ -265,10 +265,10 @@ final class InvoicePrintService
                 'formula' => $this->nullableString($line->metadata['rental_formula'] ?? null),
                 'override_reason' => $this->nullableString($line->metadata['rental_override_reason'] ?? null),
                 'original_amount' => isset($line->metadata['rental_original_amount'])
-                    ? $this->money($line->metadata['rental_original_amount'], $currency) : null,
+                    ? $this->money($line->metadata['rental_original_amount'], $currency, $showsFinancialDetail) : null,
                 'line_deductions' => array_map(fn (array $deduction): array => [
                     'label' => $deduction['label'],
-                    'amount' => $this->money($deduction['amount'], $currency),
+                    'amount' => $this->money($deduction['amount'], $currency, $showsFinancialDetail),
                 ], $line->metadata['rental_line_deductions'] ?? []),
                 'quantity' => [
                     'raw' => (string) $line->quantity,
@@ -279,22 +279,22 @@ final class InvoicePrintService
                     ?? $this->nullableString($line->uom_name_snapshot)
                     ?? ($showsFinancialDetail ? $this->nullableString($line->metadata['rental_unit'] ?? null) : null),
                 'unit_price' => $this->money($line->unit_price, $currency, $showsFinancialDetail),
-                'discount_amount' => $this->money($line->discount_amount, $currency),
-                'tax_amount' => $this->money($showsFinancialDetail ? $this->financialPresentation->ordinaryTaxForLine($line) : $line->tax_amount, $currency),
-                'included_tax' => $showsFinancialDetail ? $this->money($this->financialPresentation->inclusiveTaxForLine($line), $currency) : null,
+                'discount_amount' => $this->money($line->discount_amount, $currency, $showsFinancialDetail),
+                'tax_amount' => $this->money($showsFinancialDetail ? $this->financialPresentation->ordinaryTaxForLine($line) : $line->tax_amount, $currency, $showsFinancialDetail),
+                'included_tax' => $showsFinancialDetail ? $this->money($this->financialPresentation->inclusiveTaxForLine($line), $currency, true) : null,
                 'tax_components' => $showsFinancialDetail ? array_map(fn (array $tax): array => [
                     ...$tax,
                     'rate' => rtrim(rtrim($this->formatDecimal($tax['rate'], DecimalMath::SCALE), '0'), '.'),
-                    'amount' => $this->money($tax['amount'], $currency),
+                    'amount' => $this->money($tax['amount'], $currency, true),
                 ], $this->financialPresentation->ordinaryTaxComponents($line)) : [],
-                'charge_amount' => $this->money($line->charge_amount, $currency),
-                'line_total' => $this->money($line->line_total, $currency),
+                'charge_amount' => $this->money($line->charge_amount, $currency, $showsFinancialDetail),
+                'line_total' => $this->money($line->line_total, $currency, $showsFinancialDetail),
             ])
             ->all();
     }
 
     /** @return array<string, array{label:string, raw:string, display:string}> */
-    private function amounts(Invoice $invoice, array $currency, string $taxLabel, bool $usesFocusedPrint): array
+    private function amounts(Invoice $invoice, array $currency, string $taxLabel, bool $usesFocusedPrint, bool $preservePrecision): array
     {
         $lineDiscountTotal = $invoice->lines->reduce(
             fn (string $total, InvoiceLine $line): string => $this->math->add($total, (string) $line->discount_amount),
@@ -316,10 +316,10 @@ final class InvoicePrintService
             'tax_total' => $this->labeledMoney($taxLabel.' Amount', $invoice->tax_total, $currency),
             'charge_total' => $this->labeledMoney('Charges', $invoice->charge_total, $currency),
             'adjustment_total' => $this->labeledMoney('Other adjustments', $invoice->adjustment_total, $currency),
-            'grand_total' => $this->labeledMoney('Total Amount including '.$taxLabel, $invoice->grand_total, $currency),
-            'paid_total' => $this->labeledMoney('Paid', $invoice->paid_total, $currency),
-            'credit_total' => $this->labeledMoney($usesFocusedPrint ? 'Credit' : 'Credits', $invoice->credit_total, $currency),
-            'balance_due' => $this->labeledMoney('Balance due', $invoice->balance_due, $currency),
+            'grand_total' => $this->labeledMoney('Total Amount including '.$taxLabel, $invoice->grand_total, $currency, $preservePrecision),
+            'paid_total' => $this->labeledMoney('Paid', $invoice->paid_total, $currency, $preservePrecision),
+            'credit_total' => $this->labeledMoney($usesFocusedPrint ? 'Credit' : 'Credits', $invoice->credit_total, $currency, $preservePrecision),
+            'balance_due' => $this->labeledMoney('Balance due', $invoice->balance_due, $currency, $preservePrecision),
         ];
     }
 
@@ -342,22 +342,22 @@ final class InvoicePrintService
         return [
             'references' => $references->all(),
             'source_numbers' => $sourceNumbers->all(),
-            'totals' => array_map(fn (string $amount): array => $this->money($amount, $currency), $this->financialPresentation->totals($invoice)),
+            'totals' => array_map(fn (string $amount): array => $this->money($amount, $currency, true), $this->financialPresentation->totals($invoice)),
             'adjustments' => $invoice->adjustments->sortBy('id')->map(fn (InvoiceAdjustment $adjustment): array => [
                 'label' => $adjustment->name,
                 'type' => $this->label($adjustment->adjustment_type->value),
                 'description' => $adjustment->description,
                 'amount' => $this->money($adjustment->effect === AdjustmentEffect::Decrease
                     ? $this->math->sub('0', (string) $adjustment->amount)
-                    : $adjustment->amount, $currency),
+                    : $adjustment->amount, $currency, true),
             ])->values()->all(),
             'payments' => array_map(fn (array $payment): array => [
                 ...$payment,
-                'amount' => $this->money($payment['amount'], $currency),
+                'amount' => $this->money($payment['amount'], $currency, true),
             ], $payments),
             'credits' => array_map(fn (array $credit): array => [
                 'label' => $credit['label'],
-                'amount' => $this->money($credit['amount'], $currency),
+                'amount' => $this->money($credit['amount'], $currency, true),
             ], $this->financialPresentation->credits($invoice)),
             'is_unposted' => in_array($invoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true),
             'is_inactive' => in_array($invoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true),
@@ -428,11 +428,11 @@ final class InvoicePrintService
     }
 
     /** @return array{label:string, raw:string, display:string} */
-    private function labeledMoney(string $label, mixed $value, array $currency): array
+    private function labeledMoney(string $label, mixed $value, array $currency, bool $preservePrecision = false): array
     {
         return [
             'label' => $label,
-            ...$this->money($value, $currency),
+            ...$this->money($value, $currency, $preservePrecision),
         ];
     }
 

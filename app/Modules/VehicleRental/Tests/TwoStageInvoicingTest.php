@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Tests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use Modules\Configuration\Contracts\ConfigurationResolverInterface;
 use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
@@ -35,6 +36,7 @@ use Modules\Payment\Services\PaymentAllocationService;
 use Modules\Payment\Services\PaymentCreationService;
 use Modules\Payment\Services\PaymentDocumentLifecycleService;
 use Modules\Payment\Services\PaymentPostingService;
+use Modules\VehicleRental\Constants\RentalConfiguration;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
@@ -258,6 +260,7 @@ final class TwoStageInvoicingTest extends TestCase
                 'period_until' => '2026-09-30',
                 'issue_initial_invoice' => true,
                 'finalization_mode' => 'supplementary_invoice',
+                'invoice_date' => '2026-09-01',
             ]);
 
             // Add addition of 10,000
@@ -270,6 +273,15 @@ final class TwoStageInvoicingTest extends TestCase
             ], (int) $cycle->row_version);
 
             $cycle->refresh();
+
+            try {
+                $invoicing->finalize($context, $cycle->id, ['invoice_date' => '2026-08-31'], $cycle->row_version);
+                self::fail('Supplementary invoicing accepted a date before the provisional invoice.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('invoice_date', $exception->errors());
+                $this->assertSame($cycle->row_version, $cycle->fresh()->row_version);
+                $this->assertNull($cycle->fresh()->supplementary_invoice_id);
+            }
 
             // Finalize with Mode A
             $finalized = $invoicing->finalize($context, $cycle->id, [
@@ -1275,7 +1287,7 @@ final class TwoStageInvoicingTest extends TestCase
     public function test_mode_a_with_negative_delta_issues_credit_note(): void
     {
         [$context, $customerData] = $this->fixture();
-        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+        $this->grant($context, [...array_keys(RentalAuthorization::descriptions()), InvoicePermission::APPROVE, InvoicePermission::POST]);
 
         $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData): void {
             $customerData['starts_on'] = '2026-09-01';
@@ -1304,11 +1316,24 @@ final class TwoStageInvoicingTest extends TestCase
 
             $cycle->refresh();
 
-            // Finalize with Mode A
-            $finalized = $invoicing->finalize($context, $cycle->id, [
+            $finalization = [
                 'finalization_mode' => BillingFinalizationMode::SupplementaryInvoice->value,
                 'invoice_date' => '2026-09-30',
-            ], (int) $cycle->row_version);
+            ];
+            try {
+                $invoicing->finalize($context, $cycle->id, $finalization, $cycle->row_version);
+                self::fail('Supplementary credit was created against an unposted provisional invoice.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('finalization_mode', $exception->errors());
+                $this->assertSame($cycle->row_version, $cycle->fresh()->row_version);
+                $this->assertDatabaseCount('invoices', 1);
+            }
+
+            FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+            $status = app(InvoiceStatusService::class);
+            $approved = $status->transition($cycle->initialInvoice, InvoiceStatus::Approved, $context->actorId);
+            $status->transition($approved, InvoiceStatus::Posted, $context->actorId);
+            $finalized = $invoicing->finalize($context, $cycle->id, $finalization, $cycle->row_version);
 
             $this->assertSame(BillingCycleStatus::Finalized, $finalized->status);
             $this->assertNotNull($finalized->supplementary_invoice_id);
@@ -1318,6 +1343,10 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertNotNull($creditInvoice);
             $this->assertEqualsWithDelta(5000.0, (float) $creditInvoice->grand_total, 0.01);
             $this->assertSame('credit', $creditInvoice->invoice_type->value);
+            $this->assertSame(InvoiceStatus::Paid, $creditInvoice->status);
+            $this->assertSame('0.000000', $creditInvoice->balance_due);
+            $this->assertSame('5000.000000', $finalized->initialInvoice->credit_total);
+            $this->assertSame('25000.000000', $finalized->initialInvoice->balance_due);
             $this->assertEqualsWithDelta(25000.0, (float) $finalized->total_billed_amount, 0.01);
         });
     }
@@ -1959,7 +1988,7 @@ final class TwoStageInvoicingTest extends TestCase
     public function test_mode_a_credit_note_itemized_deductions_preserved(): void
     {
         [$context, $customerData, $ownerData] = $this->fixture();
-        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+        $this->grant($context, [...array_keys(RentalAuthorization::descriptions()), InvoicePermission::APPROVE, InvoicePermission::POST]);
 
         $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): void {
             $customerData['starts_on'] = '2026-09-01';
@@ -1994,6 +2023,7 @@ final class TwoStageInvoicingTest extends TestCase
                 'period_from' => '2026-09-01',
                 'period_until' => '2026-09-30',
                 'issue_initial_invoice' => true,
+                'invoice_date' => '2026-09-01',
             ]);
 
             // Add two deduction items: 8,000 and 6,000 (total deductions = 14,000 > 10,000 initial invoice)
@@ -2015,7 +2045,12 @@ final class TwoStageInvoicingTest extends TestCase
             ], (int) $cycle->row_version);
 
             $cycle->refresh();
-            // Finalize with Mode A: Supplementary invoice delta is negative (-4,000), issuing Credit Note
+            FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+            $status = app(InvoiceStatusService::class);
+            $approved = $status->transition($cycle->initialInvoice, InvoiceStatus::Approved, $context->actorId);
+            $status->transition($approved, InvoiceStatus::Posted, $context->actorId);
+
+            // The credit clears the 10,000 provisional invoice and leaves 4,000 available.
             $finalized = $invoicing->finalize($context, $cycle->id, [
                 'finalization_mode' => BillingFinalizationMode::SupplementaryInvoice->value,
                 'invoice_date' => '2026-09-30',
@@ -2028,6 +2063,11 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertNotNull($creditNote);
             $this->assertEqualsWithDelta(14000.0, (float) $creditNote->grand_total, 0.01);
             $this->assertEqualsWithDelta(0.0, (float) $finalized->total_billed_amount, 0.01);
+            $this->assertSame('4000.000000', $creditNote->balance_due);
+            $this->assertSame('0.000000', $finalized->initialInvoice->balance_due);
+            $statement = $invoicing->getCycleStatementData($context, $cycle->id);
+            $this->assertSame('10000.000000', $statement['financials']['total_credit_amount']);
+            $this->assertSame('4000.000000', $statement['financials']['available_credit_amount']);
 
             // Item descriptions should be preserved on credit note lines
             $lineDescriptions = $creditNote->lines->pluck('description')->join(' ');
@@ -2416,7 +2456,47 @@ final class TwoStageInvoicingTest extends TestCase
             $driverItem = $cycle->items()->where('category', BillingCycleItemCategory::DriverSalary)->first();
             $this->assertNotNull($driverItem);
             $this->assertSame('12500.000000', (string) $driverItem->amount);
+            $this->assertSame('5.000000', $driverItem->quantity);
+            $this->assertSame('2500.000000', $driverItem->unit_rate);
             $this->assertStringContainsString('5 days × 2500.000000/day', $driverItem->description);
+        });
+    }
+
+    public function test_customer_invoice_uses_the_local_custody_day_for_vehicle_attribution(): void
+    {
+        [$context, $customerData, $ownerData] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+        $this->mock(ConfigurationResolverInterface::class, fn ($mock) => $mock->shouldReceive('value')
+            ->with(RentalConfiguration::WORKSPACE_TIMEZONE, $context->tenantId, $context->organizationUnitId)
+            ->zeroOrMoreTimes()->andReturn('Asia/Colombo'));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): void {
+            $customerData['terms'] = ['base_rate' => '3000'];
+            $customerData['basis'] = 'daily';
+            $agreements = app(AgreementService::class);
+            $customer = $agreements->create(AgreementKind::Customer, $context, $customerData);
+            $customer = $agreements->change(AgreementKind::Customer, $context, $customer->id, $customer->row_version, AgreementAction::Activate);
+            $owner = $agreements->create(AgreementKind::Owner, $context, $ownerData);
+            $owner = $agreements->change(AgreementKind::Owner, $context, $owner->id, $owner->row_version, AgreementAction::Activate);
+
+            $uses = app(VehicleUseService::class);
+            $use = $uses->plan($context, $customer->id, $customer->row_version, [
+                'vehicle_id' => $ownerData['vehicle_id'], 'owner_agreement_id' => $owner->id,
+                'starts_at' => '2026-09-07T01:00:00+05:30', 'ends_at' => '2026-09-07T02:00:00+05:30',
+            ]);
+            $use = $uses->transition($context, $use->id, $use->row_version, VehicleUseAction::Handover, [
+                'occurred_at' => '2026-09-07T01:00:00+05:30', 'reason' => 'Collected',
+            ]);
+
+            $invoicing = app(TwoStageInvoicingService::class);
+            $cycle = $invoicing->createCycle(AgreementKind::Customer, $context, $customer->id, [
+                'period_from' => '2026-09-07', 'period_until' => '2026-09-07',
+            ]);
+            $preview = $invoicing->previewFinalStage($context, $cycle->id);
+            $this->assertSame($use->vehicle_id, $preview['vehicle_attributions'][0]['vehicle_id']);
+            $document = $invoicing->finalize($context, $cycle->id, ['invoice_date' => '2026-09-07'], $cycle->row_version)->supplementaryInvoice;
+            $this->assertSame('3000.000000', $document->grand_total);
+            $this->assertStringContainsString($use->vehicle()->firstOrFail()->registration_number, $document->lines()->sole()->description);
         });
     }
 }

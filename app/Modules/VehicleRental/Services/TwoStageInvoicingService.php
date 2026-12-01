@@ -61,6 +61,7 @@ use Modules\VehicleRental\Enums\BillingCycleItemType;
 use Modules\VehicleRental\Enums\BillingCycleMode;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\BillingFinalizationMode;
+use Modules\VehicleRental\Enums\MileagePolicy;
 use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
@@ -176,6 +177,9 @@ final class TwoStageInvoicingService
                 'with_running_chart' => BillingCycleMode::WithRunningChart,
                 default => BillingCycleMode::WithoutRunningChart,
             };
+            if ($customer && $billingMode === BillingCycleMode::WithRunningChart) {
+                $this->chargeDocuments->assertCustomerMileageDocumentsAvailable($context, $agreementId, $periodFrom, $periodUntil);
+            }
 
             $rawFinalMode = (string) ($input['finalization_mode'] ?? 'supplementary_invoice');
             $finalizationMode = match ($rawFinalMode) {
@@ -343,8 +347,8 @@ final class TwoStageInvoicingService
         $item->item_type = BillingCycleItemType::Addition;
         $item->category = BillingCycleItemCategory::DriverSalary;
         $item->description = Str::limit('Agreed Driver Rate · '.$driver['formula'], 255, '');
-        $item->quantity = self::WHOLE_CHARGE;
-        $item->unit_rate = $driver['amount'];
+        $item->quantity = isset($driver['days']) ? (string) $driver['days'] : self::WHOLE_CHARGE;
+        $item->unit_rate = $driver['daily_rate'] ?? $driver['amount'];
         $item->amount = $driver['amount'];
         $item->driver_employee_id = $driverId;
         $item->save();
@@ -372,6 +376,11 @@ final class TwoStageInvoicingService
             $this->assertCycleVersion($cycle, $expectedVersion);
 
             $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
+            if ($kind === AgreementKind::Customer) {
+                // Lock the agreement before reads establish a snapshot that could miss a concurrent standalone invoice.
+                $customer = $cycle->customerAgreement()->forContext($context->tenantId, $context->organizationUnitId)->lockForUpdate()->firstOrFail();
+                $cycle->setRelation('customerAgreement', $customer);
+            }
             $this->authorization->assertBilling($context, $kind);
 
             if ($cycle->status === BillingCycleStatus::Finalized || $cycle->status === BillingCycleStatus::Cancelled) {
@@ -435,14 +444,9 @@ final class TwoStageInvoicingService
             if ($alreadyFinalized) {
                 throw ValidationException::withMessages(['chart_ids' => ['One or more running charts are already finalized in another billing cycle.']]);
             }
-            $usageCharge = $kind === AgreementKind::Customer ? CustomerUsageCharge::class : OwnerUsageCharge::class;
-            $charges = $usageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
-                ->where('agreement_id', $agreementId)
-                ->whereIn('running_chart_id', $chartIds)
-                ->whereNull('voided_at')
-                ->pluck('id')
-                ->all();
-            $this->chargeDocuments->assertChargesHaveNoLiveDocuments($context, UsageChargeSource::forKind($kind)->value, $charges);
+            if ($chartIds !== []) {
+                $this->assertUsageAvailableForCycle($kind, $context, $cycle, $chartIds);
+            }
             $cycle->charts()->delete();
 
             // Defect 4: Toll expenses aggregation
@@ -563,6 +567,24 @@ final class TwoStageInvoicingService
 
             return $cycle->load(['charts.runningChart', 'charts.vehicle', 'items']);
         });
+    }
+
+    private function assertUsageAvailableForCycle(AgreementKind $kind, AgreementContext $context, BillingCycle $cycle, array $chartIds): void
+    {
+        $customer = $kind === AgreementKind::Customer;
+        $usageCharge = $customer ? CustomerUsageCharge::class : OwnerUsageCharge::class;
+        $charges = $usageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->where('agreement_id', $customer ? $cycle->customer_agreement_id : $cycle->owner_agreement_id)
+            ->whereNull('voided_at')
+            ->whereIn('running_chart_id', $chartIds)
+            ->when($customer, fn (Builder $query) => $query->where('component', '!=', MileagePolicy::COMPONENT))
+            ->pluck('id')
+            ->all();
+
+        $this->chargeDocuments->assertChargesHaveNoLiveDocuments($context, UsageChargeSource::forKind($kind)->value, $charges);
+        if ($customer) {
+            $this->chargeDocuments->assertCustomerMileageDocumentsAvailable($context, $cycle->customer_agreement_id, $cycle->period_from->toDateString(), $cycle->period_until->toDateString());
+        }
     }
 
     public function addItem(
@@ -718,15 +740,17 @@ final class TwoStageInvoicingService
         // Physical custody calculation derived from VehicleUse handover/return boundaries
         $foreignKey = $cycle->customer_agreement_id !== null ? 'customer_agreement_id' : 'owner_agreement_id';
         $agreementId = $cycle->customer_agreement_id ?? $cycle->owner_agreement_id;
+        $timezone = $this->calendar->timezone($context);
+        [$fromInstant, $untilInstant] = $this->chartWindow($context, $cycle);
 
         $uses = VehicleUse::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->where($foreignKey, $agreementId)
-            ->where('starts_at', '<=', $cycle->period_until->endOfDay())
-            ->where(function ($q) use ($cycle) {
+            ->where('starts_at', '<', $untilInstant)
+            ->where(function ($q) use ($fromInstant) {
                 $q->whereNull('ends_at')
-                    ->orWhere('ends_at', '>=', $cycle->period_from->startOfDay())
-                    ->orWhere('returned_at', '>=', $cycle->period_from->startOfDay());
+                    ->orWhere('ends_at', '>=', $fromInstant)
+                    ->orWhere('returned_at', '>=', $fromInstant);
             })
             ->where('status', '!=', VehicleUseStatus::Cancelled->value)
             ->with(['vehicle.make', 'vehicle.model'])
@@ -740,8 +764,8 @@ final class TwoStageInvoicingService
             $handoverTime = $use->handed_over_at ?? $use->starts_at;
             $returnTime = $use->returned_at ?? $use->ends_at;
 
-            $startStr = $handoverTime?->toDateString() ?? $cycle->period_from->toDateString();
-            $endStr = $returnTime?->toDateString() ?? $cycle->period_until->toDateString();
+            $startStr = $handoverTime?->setTimezone($timezone)->toDateString() ?? $cycle->period_from->toDateString();
+            $endStr = $returnTime?->setTimezone($timezone)->toDateString() ?? $cycle->period_until->toDateString();
 
             $uStartDay = CarbonImmutable::parse(max($startStr, $cycle->period_from->toDateString()))->startOfDay();
             $uEndDay = CarbonImmutable::parse(min($endStr, $cycle->period_until->toDateString()))->startOfDay();
@@ -752,7 +776,7 @@ final class TwoStageInvoicingService
                 $hasNextConsecutive = false;
                 if ($index < $useCount - 1) {
                     $nextUse = $uses[$index + 1];
-                    $nextHandover = ($nextUse->handed_over_at ?? $nextUse->starts_at)?->toDateString() ?? $cycle->period_from->toDateString();
+                    $nextHandover = ($nextUse->handed_over_at ?? $nextUse->starts_at)?->setTimezone($timezone)->toDateString() ?? $cycle->period_from->toDateString();
                     $nextStartDay = CarbonImmutable::parse(max($nextHandover, $cycle->period_from->toDateString()))->startOfDay();
                     if (($nextStartDay->equalTo($uEndDay) && $nextStartDay->greaterThan($uStartDay))
                         || ($nextUse->replaces_use_id === $use->id && $nextStartDay->lessThanOrEqualTo($uEndDay) && $nextStartDay->greaterThan($uStartDay))) {
@@ -1171,6 +1195,8 @@ final class TwoStageInvoicingService
             'initial_invoice' => $cycle->initialInvoice ? [
                 'id' => $cycle->initialInvoice->id,
                 'invoice_number' => $cycle->initialInvoice->invoice_number,
+                'invoice_date' => $cycle->initialInvoice->invoice_date->toDateString(),
+                'status' => $cycle->initialInvoice->status->value,
                 'grand_total' => (string) $cycle->initialInvoice->grand_total,
                 'paid_total' => (string) $cycle->initialInvoice->paid_total,
                 'balance_due' => (string) $cycle->initialInvoice->balance_due,
@@ -1395,6 +1421,9 @@ final class TwoStageInvoicingService
                 if ($finalizedCharts->count() !== count($attachedChartIds)) {
                     throw ValidationException::withMessages(['cycle' => ['One or more running charts attached to this billing cycle are reversed or no longer finalized. Update attached charts before finalizing.']]);
                 }
+                if ($kind === AgreementKind::Customer) {
+                    $this->assertUsageAvailableForCycle($kind, $context, $cycle, $attachedChartIds);
+                }
             }
 
             $rawFinalMode = (string) ($data['finalization_mode'] ?? $cycle->finalization_mode->value);
@@ -1442,6 +1471,18 @@ final class TwoStageInvoicingService
                     }
                 } else {
                     $deltaAmount = $this->math->sub((string) $cycle->net_subtotal, (string) $cycle->base_rent_amount, 6);
+                    if ($kind === AgreementKind::Customer && ! $this->math->isZero($deltaAmount)) {
+                        $initial = $cycle->initialInvoice()->where('tenant_id', $context->tenantId)
+                            ->where('organization_unit_id', $context->organizationUnitId)->lockForUpdate()->firstOrFail();
+                        [$date] = $this->resolveInvoiceAndDueDate($context, $data);
+                        if ($date < $initial->invoice_date->toDateString()) {
+                            throw ValidationException::withMessages(['invoice_date' => ['The supplementary document date cannot precede the provisional invoice date.']]);
+                        }
+                        if ($this->math->isNegative($deltaAmount) && ! in_array($initial->status->value, $this->invoiceStatusService->settlementStatuses(), true)) {
+                            throw ValidationException::withMessages(['finalization_mode' => ['Post the provisional invoice before issuing a supplementary credit, or use a consolidated invoice.']]);
+                        }
+                        $cycle->setRelation('initialInvoice', $initial);
+                    }
                     if ($this->math->compare($deltaAmount, '0.000000') > 0) {
                         $suppInvoice = $this->issueSupplementaryInvoice($kind, $context, $agreement, $cycle, $deltaAmount, $data);
                         $cycle->supplementary_invoice_id = $suppInvoice->id;
@@ -1635,6 +1676,10 @@ final class TwoStageInvoicingService
             ->filter(fn (Invoice $invoice): bool => $invoice->invoice_type !== InvoiceType::Credit);
         $posted = $documents->filter(fn (Invoice $invoice): bool => in_array($invoice->status->value, $this->invoiceStatusService->settlementStatuses(), true));
         $unposted = $documents->filter(fn (Invoice $invoice): bool => in_array($invoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true));
+        $supplementaryCredit = $cycle->supplementaryInvoice;
+        $availableCredit = $supplementaryCredit?->invoice_type === InvoiceType::Credit
+            && in_array($supplementaryCredit->status->value, $this->invoiceStatusService->settlementStatuses(), true)
+            ? (string) $supplementaryCredit->balance_due : '0.000000';
         $rawAdditions = (string) ($cycle->additions_amount ?? '0.000000');
         $netAdditions = $this->math->compare($rawAdditions, $driverAmount) >= 0
             ? $this->math->sub($rawAdditions, $driverAmount, 6)
@@ -1679,6 +1724,8 @@ final class TwoStageInvoicingService
                 'tax_amount' => $cycle->tax_amount,
                 'total_billed_amount' => $cycle->total_billed_amount,
                 'total_paid_amount' => $this->math->sum($posted->pluck('paid_total')),
+                'total_credit_amount' => $this->math->sum($posted->pluck('credit_total')),
+                'available_credit_amount' => $availableCredit,
                 'unposted_amount' => $this->math->sum($unposted->pluck('balance_due')),
                 'balance_due' => $this->math->sum($posted->pluck('balance_due')),
             ],
@@ -2367,20 +2414,23 @@ final class TwoStageInvoicingService
         BillingCycle $cycle,
         string $amount,
         string $sourceType,
-        int $sourceId
+        int $sourceId,
+        array $metadata = [],
     ): array {
         $cycleDays = max(1, $cycle->period_from->diffInDays($cycle->period_until) + 1);
         $foreignKey = $cycle->customer_agreement_id !== null ? 'customer_agreement_id' : 'owner_agreement_id';
         $agreementId = $cycle->customer_agreement_id ?? $cycle->owner_agreement_id;
+        $timezone = $this->calendar->timezone($context);
+        [$fromInstant, $untilInstant] = $this->chartWindow($context, $cycle);
 
         $uses = VehicleUse::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->where($foreignKey, $agreementId)
-            ->where('starts_at', '<=', $cycle->period_until->endOfDay())
-            ->where(function ($q) use ($cycle) {
+            ->where('starts_at', '<', $untilInstant)
+            ->where(function ($q) use ($fromInstant) {
                 $q->whereNull('ends_at')
-                    ->orWhere('ends_at', '>=', $cycle->period_from->startOfDay())
-                    ->orWhere('returned_at', '>=', $cycle->period_from->startOfDay());
+                    ->orWhere('ends_at', '>=', $fromInstant)
+                    ->orWhere('returned_at', '>=', $fromInstant);
             })
             ->where('status', '!=', VehicleUseStatus::Cancelled->value)
             ->with(['vehicle.make', 'vehicle.model'])
@@ -2394,8 +2444,8 @@ final class TwoStageInvoicingService
             $handoverTime = $use->handed_over_at ?? $use->starts_at;
             $returnTime = $use->returned_at ?? $use->ends_at;
 
-            $startStr = $handoverTime?->toDateString() ?? $cycle->period_from->toDateString();
-            $endStr = $returnTime?->toDateString() ?? $cycle->period_until->toDateString();
+            $startStr = $handoverTime?->setTimezone($timezone)->toDateString() ?? $cycle->period_from->toDateString();
+            $endStr = $returnTime?->setTimezone($timezone)->toDateString() ?? $cycle->period_until->toDateString();
 
             $uStartDay = CarbonImmutable::parse(max($startStr, $cycle->period_from->toDateString()))->startOfDay();
             $uEndDay = CarbonImmutable::parse(min($endStr, $cycle->period_until->toDateString()))->startOfDay();
@@ -2406,7 +2456,7 @@ final class TwoStageInvoicingService
                 $hasNextConsecutive = false;
                 if ($index < $useCount - 1) {
                     $nextUse = $uses[$index + 1];
-                    $nextHandover = ($nextUse->handed_over_at ?? $nextUse->starts_at)?->toDateString() ?? $cycle->period_from->toDateString();
+                    $nextHandover = ($nextUse->handed_over_at ?? $nextUse->starts_at)?->setTimezone($timezone)->toDateString() ?? $cycle->period_from->toDateString();
                     $nextStartDay = CarbonImmutable::parse(max($nextHandover, $cycle->period_from->toDateString()))->startOfDay();
                     if (($nextStartDay->equalTo($uEndDay) && $nextStartDay->greaterThan($uStartDay))
                         || ($nextUse->replaces_use_id === $use->id && $nextStartDay->lessThanOrEqualTo($uEndDay) && $nextStartDay->greaterThan($uStartDay))) {
@@ -2434,7 +2484,7 @@ final class TwoStageInvoicingService
 
         if ($uses->isNotEmpty() && count($custodyMap) > 1 && $totalCustodyDays > 0) {
             $allocatedSoFar = '0.000000';
-            $vehicles = $uses->unique('vehicle_id')->values();
+            $vehicles = $uses->filter(fn (VehicleUse $use): bool => isset($custodyMap[$use->vehicle_id]))->unique('vehicle_id')->values();
             $count = $vehicles->count();
 
             foreach ($vehicles as $index => $u) {
@@ -2463,7 +2513,7 @@ final class TwoStageInvoicingService
                     lineType: InvoiceLineType::Charge,
                     sourceLineType: $sourceType,
                     sourceLineId: $srcLineId,
-                    metadata: ['rental_category' => 'base', 'rental_formula' => "{$vDays} of {$totalCustodyDays} custody days"],
+                    metadata: ['rental_category' => 'base', 'rental_formula' => "{$vDays} of {$totalCustodyDays} custody days", ...$metadata],
                 );
 
                 $sourceLines[] = new InvoiceSourceLineData(
@@ -2482,8 +2532,8 @@ final class TwoStageInvoicingService
             }
         } else {
             $regNo = null;
-            if ($uses->isNotEmpty()) {
-                $v = $uses->first()->vehicle;
+            if ($custodyMap !== []) {
+                $v = $uses->firstWhere('vehicle_id', array_key_first($custodyMap))->vehicle;
                 $regNo = $v?->registration_number ?? $v?->vehicle_number;
                 if ($regNo) {
                     $vehicleNumbers[] = $regNo;
@@ -2501,7 +2551,7 @@ final class TwoStageInvoicingService
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                metadata: ['rental_category' => 'base'],
+                metadata: ['rental_category' => 'base', ...$metadata],
             );
 
             $sourceLines[] = new InvoiceSourceLineData(
@@ -2562,37 +2612,13 @@ final class TwoStageInvoicingService
         $vehicleNumbers = [];
         $lineNumber = 1;
 
-        if ($consolidated && $this->math->isPositive((string) $cycle->base_rent_amount)) {
-            $stage1 = $this->buildStage1Lines($context, $agreement, $cycle, (string) $cycle->base_rent_amount, $sourceType, $sourceId);
+        if (($consolidated || $cycle->initial_invoice_id === null) && $this->math->isPositive((string) $cycle->base_rent_amount)) {
+            $stage1 = $this->buildStage1Lines($context, $agreement, $cycle, (string) $cycle->base_rent_amount, $sourceType, $sourceId, $review?->metadata('base_rent_amount') ?? []);
             $lines = $stage1['lines'];
             $sourceLines = $stage1['sourceLines'];
             $lineNumber = count($lines) + 1;
-        } elseif ($cycle->initial_invoice_id === null && $this->math->compare((string) $cycle->base_rent_amount, '0.000000') > 0) {
-            $srcLineId = ($sourceId * 1000) + $lineNumber;
-            $lines[] = new InvoiceLineData(
-                lineNumber: $lineNumber,
-                description: "Base Rental Fee · {$agreement->reference} · ({$periodLabel})",
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: (string) $cycle->base_rent_amount,
-                lineType: InvoiceLineType::Charge,
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-                metadata: [...($review?->metadata('base_rent_amount') ?? []), 'rental_category' => 'base'],
-            );
-            $sourceLines[] = new InvoiceSourceLineData(
-                tenantId: $context->tenantId,
-                organizationUnitId: $context->organizationUnitId,
-                sourceType: $sourceType,
-                sourceId: $sourceId,
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: (string) $cycle->base_rent_amount,
-                sourceLineTotal: (string) $cycle->base_rent_amount,
-                invoicedLineTotal: (string) $cycle->base_rent_amount,
-            );
-            $lineNumber++;
+            $vehicleReference = collect($stage1['referenceFields'])->firstWhere('label', 'Assigned Vehicle(s)');
+            $vehicleNumbers = $vehicleReference === null ? [] : explode(', ', $vehicleReference['value']);
         }
 
         // 2. Excess Kilometers
@@ -2854,6 +2880,12 @@ final class TwoStageInvoicingService
         }
         if (! empty($vehicleNumbers)) {
             $referenceFields[] = ['label' => 'Assigned Vehicle(s)', 'value' => implode(', ', array_unique($vehicleNumbers))];
+        }
+        if ($cycle->customer_agreement_id !== null) {
+            $drivers = $cycle->charts->pluck('driver_name_snapshot')->filter()->reject(fn (string $name): bool => $name === 'Assigned Driver')->unique();
+            if ($drivers->isNotEmpty()) {
+                $referenceFields[] = ['label' => 'Assigned Driver(s)', 'value' => $drivers->implode(', ')];
+            }
         }
 
         return [

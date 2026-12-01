@@ -48,7 +48,7 @@ Phone: +94713525253
         </tr>
     </table>
 
-    <div class="rental-references">
+    <div class="rental-references rental-context">
         @if ($document['supply_period_start'] || $document['supply_period_end'])
             <div><strong>Rental period</strong> {{ $document['supply_period_start'] }} – {{ $document['supply_period_end'] }}</div>
         @elseif ($document['supply_date'])
@@ -67,7 +67,6 @@ Phone: +94713525253
         $showDiscount = collect($document['lines'])->contains(fn ($line) => ! $zeroMoney($line['discount_amount']));
         $showCharge = collect($document['lines'])->contains(fn ($line) => ! $zeroMoney($line['charge_amount']));
         $showTax = collect($document['lines'])->contains(fn ($line) => ! $zeroMoney($line['tax_amount']));
-        $columns = 4 + (int) $showDiscount + (int) $showCharge + (int) $showTax;
         $pricesIncludeTax = ! $zeroMoney($financial_detail['totals']['included_tax']);
     @endphp
     <h2 class="rental-section">{{ $document['kind'] === 'credit_note' ? 'Itemized credits' : $chargeHeading }}</h2>
@@ -96,6 +95,9 @@ Phone: +94713525253
                             <div class="rental-note">Calculated amount before override {{ $line['original_amount']['display'] }}</div>
                         @endif
                         @if ($line['override_reason'])<div class="rental-note">Change reason {{ $line['override_reason'] }}</div>@endif
+                        @foreach ($line['line_deductions'] as $deduction)
+                            <div class="rental-note">Included in line {{ $line['line_number'] }} discount · {{ $deduction['label'] }} ({{ $deduction['amount']['display'] }})</div>
+                        @endforeach
                     </td>
                     <td class="number">{{ $line['quantity']['exact_display'] }} {{ $line['uom'] }}</td>
                     <td class="number">{{ $line['unit_price']['display'] }}</td>
@@ -117,11 +119,6 @@ Phone: +94713525253
                     @endif
                     <td class="number">{{ $line['line_total']['display'] }}</td>
                 </tr>
-                @foreach ($line['line_deductions'] as $deduction)
-                    <tr>
-                        <td colspan="{{ $columns }}" class="rental-note">Included in line {{ $line['line_number'] }} discount · {{ $deduction['label'] }} ({{ $deduction['amount']['display'] }})</td>
-                    </tr>
-                @endforeach
             @endforeach
         </tbody>
     </table>

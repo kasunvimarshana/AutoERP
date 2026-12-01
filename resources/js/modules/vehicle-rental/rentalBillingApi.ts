@@ -46,6 +46,9 @@ export interface RentalBillingDocument {
         phone: string | null;
         address?: string | null;
         email?: string | null;
+        tin?: string | null;
+        vat_registration_number?: string | null;
+        svat_registration_number?: string | null;
     };
     agreement: {
         id: number | null;
