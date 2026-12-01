@@ -381,7 +381,7 @@ final class ReportCatalog
                 $this->col('commercial_km', 'Commercial KM', sort: 'commercial_km'),
                 $this->col('garage_km', 'Garage KM', sort: 'garage_km'),
                 $this->col('status', 'Status', format: 'enum', sort: 'status'),
-            ], ['reference', 'driver_name_snapshot'], ['vehicleUse'], 'starts_at'),
+            ], ['reference', 'driver_name_snapshot', 'vehicleUse.vehicle_label_snapshot'], ['vehicleUse'], 'starts_at', workspaceTimestamps: true),
 
             $this->definition('vehicle-rental.driver-overtime', 'Driver Overtime and Night-Out', 'Vehicle Rental', RunningChart::class, [
                 $this->col('starts_at', 'Date', format: 'date', sort: 'starts_at'),
@@ -393,7 +393,7 @@ final class ReportCatalog
                 $this->col('triple_ot_minutes', 'Triple OT (min)', sort: 'triple_ot_minutes'),
                 $this->col('night_outs', 'Night Outs', sort: 'night_outs'),
                 $this->col('status', 'Status', format: 'enum', sort: 'status'),
-            ], ['reference', 'driver_name_snapshot'], ['vehicleUse'], 'starts_at'),
+            ], ['reference', 'driver_name_snapshot', 'vehicleUse.vehicle_label_snapshot'], ['vehicleUse'], 'starts_at', workspaceTimestamps: true),
 
             $this->definition('vehicle-rental.customer-agreements', 'Customer Rental Agreements', 'Vehicle Rental', CustomerAgreement::class, [
                 $this->col('reference', 'Agreement Ref', sort: 'reference'),
@@ -410,14 +410,14 @@ final class ReportCatalog
             $this->definition('vehicle-rental.owner-agreements', 'Owner Rental Agreements', 'Vehicle Rental', OwnerAgreement::class, [
                 $this->col('reference', 'Agreement Ref', sort: 'reference'),
                 $this->col('owner', 'Supplier/Owner', 'party_name_snapshot'),
-                $this->col('vehicle', 'Vehicle', 'vehicle_registration_snapshot'),
+                new ReportColumn('vehicle', 'Vehicle', value: static fn (OwnerAgreement $agreement): string => $agreement->vehicle_registration_snapshot ?: $agreement->vehicle_number_snapshot),
                 $this->col('agreed_on', 'Agreed On', format: 'date', sort: 'agreed_on'),
                 $this->col('starts_on', 'Starts On', format: 'date', sort: 'starts_on'),
                 $this->col('ends_on', 'Ends On', format: 'date', sort: 'ends_on'),
                 $this->col('basis', 'Basis', format: 'enum', sort: 'basis'),
                 $this->col('currency', 'Currency', 'currency_code_snapshot'),
                 $this->col('status', 'Status', format: 'enum', sort: 'status'),
-            ], ['reference', 'party_name_snapshot', 'vehicle_registration_snapshot'], [], 'starts_on'),
+            ], ['reference', 'party_name_snapshot', 'vehicle_registration_snapshot', 'vehicle_number_snapshot'], [], 'starts_on'),
 
             $this->definition('vehicle-rental.reservations', 'Rental Reservations', 'Vehicle Rental', RentalReservation::class, [
                 $this->col('reservation_number', 'Reservation No', sort: 'reservation_number'),
@@ -426,32 +426,36 @@ final class ReportCatalog
                 $this->col('requested_end_at', 'Requested End', format: 'datetime', sort: 'requested_end_at'),
                 $this->col('rental_mode', 'Driver Mode', format: 'enum', sort: 'rental_mode'),
                 $this->col('billing_cycle', 'Cycle', format: 'enum', sort: 'billing_cycle'),
-                $this->money('estimated_amount', 'Est. Amount'),
-                $this->money('estimated_deposit_amount', 'Est. Deposit'),
+                $this->col('currency', 'Currency', 'currency_code_snapshot'),
+                $this->money('estimated_amount', 'Est. Amount', false),
+                $this->money('estimated_deposit_amount', 'Est. Deposit', false),
                 $this->col('status', 'Status', format: 'enum', sort: 'status'),
-            ], ['reservation_number', 'customer_name_snapshot'], [], 'requested_start_at'),
+            ], ['reservation_number', 'customer_name_snapshot'], [], 'requested_start_at', workspaceTimestamps: true),
 
             $this->definition('vehicle-rental.lease-installments', 'Vehicle Lease Installments', 'Vehicle Rental', VehicleFinanceInstallment::class, [
                 $this->col('installment_number', 'Installment #', sort: 'installment_number'),
                 $this->col('agreement', 'Agreement', 'financeAgreement.agreement_number'),
+                $this->col('vehicle', 'Vehicle', 'financeAgreement.vehicle_label_snapshot'),
+                $this->col('currency', 'Currency', 'financeAgreement.currency_code_snapshot'),
                 $this->col('due_date', 'Due Date', format: 'date', sort: 'due_date'),
-                $this->money('principal_due', 'Principal'),
-                $this->money('interest_due', 'Interest'),
-                $this->money('fee_due', 'Fee'),
-                $this->money('total_due', 'Total Due'),
-                $this->money('paid_amount', 'Paid'),
-                $this->money('balance_due', 'Balance Due'),
+                $this->money('principal_due', 'Principal', false),
+                $this->money('interest_due', 'Interest', false),
+                $this->money('fee_due', 'Fee', false),
+                $this->money('total_due', 'Total Due', false),
+                $this->money('paid_amount', 'Paid', false),
+                $this->money('balance_due', 'Balance Due', false),
                 $this->col('status', 'Status', format: 'enum', sort: 'status'),
-            ], ['financeAgreement.agreement_number'], ['financeAgreement'], 'due_date'),
+            ], ['financeAgreement.agreement_number', 'financeAgreement.vehicle_label_snapshot'], ['financeAgreement'], 'due_date'),
 
             $this->definition('vehicle-rental.expenses', 'Fleet Rental Expenses', 'Vehicle Rental', RentalExpense::class, [
                 $this->col('expense_number', 'Expense No', sort: 'expense_number'),
                 $this->col('expense_date', 'Date', format: 'date', sort: 'expense_date'),
                 $this->col('expense_type', 'Type', format: 'enum', sort: 'expense_type'),
                 $this->col('vehicle', 'Vehicle', 'vehicle_label_snapshot'),
-                $this->money('net_amount', 'Net'),
-                $this->money('tax_amount', 'Tax'),
-                $this->money('gross_amount', 'Gross'),
+                $this->col('currency', 'Currency', 'currency_code_snapshot'),
+                $this->money('net_amount', 'Net', false),
+                $this->money('tax_amount', 'Tax', false),
+                $this->money('gross_amount', 'Gross', false),
                 $this->col('status', 'Status', format: 'enum', sort: 'status'),
             ], ['expense_number', 'vehicle_label_snapshot', 'reference_number'], [], 'expense_date'),
         ];
@@ -466,7 +470,7 @@ final class ReportCatalog
      * @param  array<int, string>  $relations
      * @param  array<string, mixed>  $constraints
      */
-    private function definition(string $key, string $title, string $group, string $model, array $columns, array $search = [], array $relations = [], ?string $dateColumn = null, bool $includeGlobalOrganization = false, array $constraints = []): ReportDefinition
+    private function definition(string $key, string $title, string $group, string $model, array $columns, array $search = [], array $relations = [], ?string $dateColumn = null, bool $includeGlobalOrganization = false, array $constraints = [], bool $workspaceTimestamps = false): ReportDefinition
     {
         return new ReportDefinition(
             key: $key,
@@ -481,6 +485,7 @@ final class ReportCatalog
             defaultSort: $dateColumn !== null && ! str_contains($dateColumn, '.') ? $dateColumn : 'id',
             includeGlobalOrganization: $includeGlobalOrganization,
             constraints: $constraints,
+            workspaceTimestamps: $workspaceTimestamps,
         );
     }
 

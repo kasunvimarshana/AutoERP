@@ -15,23 +15,31 @@ namespace Modules\VehicleRental\Tests;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Modules\Core\Contracts\TimezoneResolverInterface;
+use Modules\Finance\Models\FinanceJournalEntry;
 use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Invoice\Enums\InvoiceType;
+use Modules\Invoice\Models\Invoice;
 use Modules\Payment\Enums\AllocationStatus;
+use Modules\Reporting\Services\ReportService;
 use Modules\Vehicle\Enums\VehicleDocumentStatus;
 use Modules\Vehicle\Enums\VehicleDocumentType;
+use Modules\Vehicle\Models\Vehicle;
 use Modules\Vehicle\Models\VehicleDocument;
-use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Enums\VehicleUseAction;
+use Modules\VehicleRental\Models\VehicleUse;
 use Modules\VehicleRental\Services\FleetUtilizationReportService;
 use Modules\VehicleRental\Services\LesseeOutstandingReportService;
 use Modules\VehicleRental\Services\OwnerDisbursementReportService;
 use Modules\VehicleRental\Services\RentalAuthorization;
+use Modules\VehicleRental\Services\RentalReconciliationReportService;
 use Modules\VehicleRental\Services\RentalRevenueReportService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\VehicleProfitabilityReportService;
 use Modules\VehicleRental\Services\VehicleRevenueLicenseReportService;
 use Modules\VehicleRental\Services\VehicleUseService;
+use Tests\Support\CurrencyFixture;
 use Tests\TestCase;
 
 final class RentalReportsTest extends TestCase
@@ -52,6 +60,11 @@ final class RentalReportsTest extends TestCase
         $this->custodyFixture(function ($context, $use, $facts): void {
             $charts = app(RunningChartService::class);
             $chart = $charts->create($context, (int) $use->id, (int) $use->row_version, $facts);
+            Vehicle::query()->forceCreate([
+                'tenant_id' => $context->tenantId,
+                'vehicle_number' => 'UNRELATED-FLEET-MASTER',
+                'status' => 'active',
+            ]);
             $service = app(FleetUtilizationReportService::class);
             $params = [
                 'start_date' => '2026-09-01',
@@ -63,6 +76,9 @@ final class RentalReportsTest extends TestCase
             $charts->change($context, (int) $chart->id, (int) $chart->row_version, RunningChartAction::Finalize);
             $result = $service->generate($context, $params);
             self::assertSame(50, $result['summary']['total_distance_km']);
+            self::assertSame(1, $result['summary']['total_vehicles']);
+            self::assertSame(1, $result['summary']['owner_leased_count']);
+            self::assertSame(0, $result['summary']['company_owned_count']);
 
             self::assertArrayHasKey('header', $result);
             self::assertArrayHasKey('summary', $result);
@@ -120,6 +136,13 @@ final class RentalReportsTest extends TestCase
                 self::assertSame(1, $result['summary']['active_count']);
                 self::assertSame(0, $result['summary']['expiring_soon_count']);
             });
+            VehicleDocument::query()->where('document_number', 'RL-2026-8899')->firstOrFail()
+                ->forceFill(['status' => VehicleDocumentStatus::Revoked])->save();
+            $missing = $service->generate($context, ['status' => 'missing', 'vehicle_id' => $use->vehicle_id]);
+            self::assertSame(1, $missing['summary']['missing_count']);
+            self::assertSame('missing', $missing['data'][0]['status']);
+            $bounded = $service->generate($context, ['start_date' => '2026-01-01', 'vehicle_id' => $use->vehicle_id]);
+            self::assertSame([], $bounded['data']);
         });
     }
 
@@ -183,7 +206,7 @@ final class RentalReportsTest extends TestCase
             self::assertArrayHasKey('header', $result);
             self::assertArrayHasKey('summary', $result);
             self::assertArrayHasKey('rows', $result);
-            self::assertGreaterThanOrEqual(1, $result['summary']['total_agreements']);
+            self::assertSame(0, $result['summary']['total_agreements']);
         });
     }
 
@@ -221,7 +244,7 @@ final class RentalReportsTest extends TestCase
 
             DB::table('invoice_sources')->insert($scope + [
                 'invoice_id' => $invoiceId,
-                'source_type' => BaseChargeSource::Customer->value,
+                'source_type' => 'vehicle_rental_legacy_charge',
                 'source_id' => 1,
                 'source_document_number' => $agreement->reference,
             ]);
@@ -295,8 +318,7 @@ final class RentalReportsTest extends TestCase
             self::assertArrayHasKey('summary', $ownerData);
             self::assertArrayHasKey('rows', $ownerData);
             self::assertArrayHasKey('wht_ledger', $ownerData);
-            self::assertArrayHasKey('total_gross_payable', $ownerData['summary']);
-            self::assertArrayHasKey('total_wht_amount', $ownerData['summary']);
+            self::assertSame([], $ownerData['summary']['by_currency']);
 
             $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
             $owner = $use->ownerAgreement;
@@ -323,6 +345,7 @@ final class RentalReportsTest extends TestCase
                 'party_id' => $owner->supplier_id,
                 'payment_date' => '2026-09-16',
                 'total_amount' => '1500.000000',
+                'posting_status' => 'posted',
             ]);
             DB::table('payment_allocations')->insert($scope + [
                 'payment_id' => $paymentId,
@@ -344,7 +367,7 @@ final class RentalReportsTest extends TestCase
                 'wht_rate' => 10.0,
             ]);
             self::assertSame('wht_ledger', $whtLedgerData['header']['report_type']);
-            self::assertSame(':3305-000 WHT', $whtLedgerData['header']['account_code']);
+            self::assertSame([], $whtLedgerData['wht_ledger']);
 
             $profitService = app(VehicleProfitabilityReportService::class);
             $profitData = $profitService->generate($context, [
@@ -364,15 +387,9 @@ final class RentalReportsTest extends TestCase
                 'report_type' => 'statement_detail_1',
             ]);
             self::assertSame('statement_detail_1', $detail1Data['header']['report_type']);
-            self::assertNotNull($detail1Data['statement']);
-            self::assertArrayHasKey('balance_bf', $detail1Data['statement']);
-            self::assertArrayHasKey('payables', $detail1Data['statement']);
-            self::assertArrayHasKey('settlements', $detail1Data['statement']);
-            self::assertArrayHasKey('repair_deductions', $detail1Data['statement']);
-            self::assertArrayHasKey('balance_closing', $detail1Data['statement']);
-            self::assertSame(['OWNER-PAYMENT-001'], array_column($detail1Data['statement']['settlements'], 'reference'));
-            self::assertSame('500.00', $detail1Data['statement']['settlements'][0]['amount_raw']);
-            self::assertSame('18/09/2026', $detail1Data['statement']['settlements'][0]['date']);
+            self::assertSame(['OWNER-PAYMENT-001'], array_column($detail1Data['settlements'], 'reference'));
+            self::assertSame('500.000000', $detail1Data['settlements'][0]['amount']);
+            self::assertSame('2026-09-18', $detail1Data['settlements'][0]['date']);
 
             $detail2Data = $ownerService->generate($context, [
                 'start_date' => '2026-09-01',
@@ -380,10 +397,8 @@ final class RentalReportsTest extends TestCase
                 'report_type' => 'statement_detail_2',
             ]);
             self::assertSame('statement_detail_2', $detail2Data['header']['report_type']);
-            self::assertNotNull($detail2Data['statement']);
-            self::assertArrayHasKey('detail_ii_row', $detail2Data['statement']);
-            self::assertArrayHasKey('client_name', $detail2Data['statement']['detail_ii_row']);
-            self::assertArrayHasKey('hire_amount', $detail2Data['statement']['detail_ii_row']);
+            self::assertSame('RENTAL-BILL-001', $detail2Data['rows'][0]['invoice_number']);
+            self::assertSame('2500.000000', $detail2Data['rows'][0]['document_total']);
 
             // Test Rental Revenue - Lessee's All Invoice Listing (Summary)
             $revService = app(RentalRevenueReportService::class);
@@ -392,10 +407,133 @@ final class RentalReportsTest extends TestCase
                 'end_date' => '2026-09-30',
                 'report_type' => 'invoice_listing',
             ]);
-            self::assertSame("Lessee's All Invoice Listing (Summary)", $invoiceListingData['header']['report_title']);
+            self::assertSame('Rental Invoice and Credit Note Listing', $invoiceListingData['header']['report_title']);
             self::assertArrayHasKey('invoices', $invoiceListingData);
             self::assertArrayHasKey('invoice_grand_total', $invoiceListingData['summary']);
         });
+    }
+
+    public function test_posted_reports_reconcile_currency_credit_and_ambiguous_vehicle_attribution(): void
+    {
+        $this->mock(RentalAuthorization::class, function ($mock): void {
+            $mock->shouldReceive('assertReport', 'assert', 'assertUse')->zeroOrMoreTimes();
+        });
+
+        $this->custodyFixture(function ($context, $use): void {
+            $agreement = $use->customerAgreement;
+            $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
+            $vehicle = Vehicle::query()->forceCreate($scope + ['vehicle_number' => 'REPORT-REPLACEMENT', 'status' => 'active']);
+            VehicleUse::query()->forceCreate($scope + [
+                'customer_agreement_id' => $agreement->id,
+                'vehicle_id' => $vehicle->id,
+                'vehicle_label_snapshot' => 'REPORT-REPLACEMENT',
+                'starts_at' => '2026-09-09 00:00:00',
+                'starts_at_input' => '2026-09-09T05:30:00+05:30',
+                'status' => 'returned',
+                'handed_over_at' => '2026-09-09 00:00:00',
+                'returned_at' => '2026-09-10 00:00:00',
+            ]);
+            $currency = CurrencyFixture::create(['code' => 'QZZ', 'decimal_places' => 3]);
+            $records = [
+                ['REPORT-CHARGE', InvoiceType::Rental, InvoiceStatus::Posted, '200.000000', $agreement->currency_id],
+                ['REPORT-CREDIT', InvoiceType::Credit, InvoiceStatus::Posted, '25.000000', $agreement->currency_id],
+                ['REPORT-FOREIGN', InvoiceType::Rental, InvoiceStatus::Posted, '10.125000', $currency],
+                ['REPORT-DRAFT', InvoiceType::Rental, InvoiceStatus::Draft, '777.000000', $currency],
+            ];
+            foreach ($records as [$number, $type, $status, $amount, $currencyId]) {
+                $invoice = Invoice::query()->forceCreate($scope + [
+                    'invoice_number' => $number,
+                    'invoice_type' => $type,
+                    'status' => $status,
+                    'direction' => 'outbound',
+                    'party_type' => 'customer',
+                    'party_id' => $agreement->customer_id,
+                    'invoice_date' => '2026-09-30',
+                    'currency_id' => $currencyId,
+                    'subtotal' => $amount,
+                    'grand_total' => $amount,
+                ]);
+                $invoice->sources()->forceCreate($scope + [
+                    'source_type' => 'vehicle_rental_legacy_charge',
+                    'source_id' => $agreement->id,
+                    'source_document_number' => $agreement->reference,
+                ]);
+                $invoice->balance()->forceCreate($scope + [
+                    'invoice_total' => $amount,
+                    'remaining_amount' => $amount,
+                    'status' => 'unpaid',
+                ]);
+                if ($number === 'REPORT-CHARGE') {
+                    FinanceJournalEntry::query()->forceCreate($scope + [
+                        'source_module' => 'invoice',
+                        'source_type' => 'invoice',
+                        'source_id' => $invoice->id,
+                        'journal_number' => 'JRN-REPORT-CHARGE',
+                        'journal_date' => '2026-09-30',
+                        'status' => 'posted',
+                        'total_debit' => $amount,
+                        'total_credit' => $amount,
+                    ]);
+                }
+            }
+
+            $filters = ['start_date' => '2026-09-30', 'end_date' => '2026-09-30'];
+            $revenue = app(RentalRevenueReportService::class)->generate($context, $filters);
+            self::assertCount(3, $revenue['invoices']);
+            self::assertNull($revenue['summary']['invoice_grand_total']);
+            self::assertSame(['175.000000', '10.125000'], array_column($revenue['summary']['by_currency'], 'net_of_tax'));
+
+            $profitability = app(VehicleProfitabilityReportService::class)->generate($context, $filters);
+            self::assertSame([], $profitability['summary']['by_currency']);
+            self::assertSame(['175.000000', '10.125000'], array_column($profitability['summary']['unattributed_by_currency'], 'customer_revenue'));
+
+            $reconcile = app(RentalReconciliationReportService::class);
+            $trace = $reconcile->generate($context, $filters);
+            self::assertSame(3, $trace['summary']['outbound']);
+            self::assertSame(3, $trace['summary']['exceptions']);
+            self::assertSame('JRN-REPORT-CHARGE', $trace['rows'][0]['journals'][0]['reference']);
+            self::assertSame(['Invoice posting plan reference missing'], $trace['rows'][0]['issues']);
+            self::assertSame(['REPORT-CHARGE', 'REPORT-CREDIT', 'REPORT-FOREIGN'], array_column($reconcile->generate($context, $filters + ['exceptions_only' => true])['rows'], 'invoice_number'));
+        });
+    }
+
+    public function test_shared_rental_catalogue_filters_and_formats_the_same_civil_day(): void
+    {
+        $this->mock(RentalAuthorization::class, function ($mock): void {
+            $mock->shouldReceive('assert', 'assertUse', 'assertChart')->zeroOrMoreTimes();
+        });
+
+        $this->custodyFixture(function ($context, $use, $facts): void {
+            app(RunningChartService::class)->create($context, $use->id, $use->row_version, $facts);
+            $this->mock(TimezoneResolverInterface::class, function ($mock) use ($context): void {
+                $mock->shouldReceive('resolve')->with($context->tenantId, $context->organizationUnitId)->andReturn('Pacific/Honolulu');
+            });
+
+            $reports = app(ReportService::class);
+            $filters = ['date_from' => '2026-09-06', 'date_to' => '2026-09-06', 'search' => $use->vehicle_label_snapshot];
+            foreach (['vehicle-rental.running-chart', 'vehicle-rental.driver-overtime'] as $key) {
+                $result = $reports->run($key, $context->tenantId, $context->organizationUnitId, $filters, 10);
+                self::assertSame(1, $result['meta']['total']);
+                self::assertSame('2026-09-06', $result['data'][0]['starts_at']);
+                $document = $reports->document($key, $context->tenantId, $context->organizationUnitId, $filters);
+                self::assertSame($result['data'], $document->rows);
+            }
+            foreach (['vehicle-rental.expenses', 'vehicle-rental.reservations', 'vehicle-rental.lease-installments'] as $key) {
+                $columns = collect($reports->definition($key)['columns']);
+                self::assertTrue($columns->contains('key', 'currency'));
+                self::assertFalse($columns->where('format', 'money')->contains('summarized', true));
+            }
+        });
+    }
+
+    public function test_incident_report_and_export_require_incident_view_permission(): void
+    {
+        $this->loginFixture([RentalAuthorization::REPORT_VIEW]);
+        $filters = '?start_date=2026-09-01&end_date=2026-09-30';
+
+        $this->getJson(self::ROOT.'/reports/incidents-summary'.$filters)->assertForbidden();
+        $this->getJson(self::ROOT.'/reports/incidents-summary/export/html'.$filters)->assertForbidden();
+        $this->getJson(self::ROOT.'/reports/reconciliation'.$filters)->assertOk();
     }
 
     public function test_reports_http_endpoints_and_print_exports(): void
@@ -427,7 +565,7 @@ final class RentalReportsTest extends TestCase
 
         $revPrint = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
             ->get(self::ROOT.'/reports/rental-revenue/export/print?start_date=2026-09-01&end_date=2026-09-30');
-        $revPrint->assertOk()->assertSee('RENTAL REVENUE', false);
+        $revPrint->assertOk()->assertSee('Rental Revenue', false);
 
         // Test Lessee Outstanding endpoint & print preview
         $outResp = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
@@ -445,21 +583,28 @@ final class RentalReportsTest extends TestCase
 
         $ownerWhtPrint = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
             ->get(self::ROOT.'/reports/owner-disbursements/export/print?start_date=2026-09-01&end_date=2026-09-30&report_type=wht_ledger&wht_rate=10');
-        $ownerWhtPrint->assertOk()->assertSee('3305-000 WHT', false);
+        $ownerWhtPrint->assertOk()->assertSee('Recorded Owner Withholding', false);
 
         // Test Owner Statement Detail I & Detail II print exports
         $ownerDetail1Print = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
             ->get(self::ROOT.'/reports/owner-disbursements/export/print?start_date=2026-09-01&end_date=2026-09-30&report_type=statement_detail_1');
-        $ownerDetail1Print->assertOk()->assertSee('Statement of Accounts - Vehicle Wise (Detail)', false);
+        $ownerDetail1Print->assertOk()->assertSee('Owner Settlement Activity', false);
 
         $ownerDetail2Print = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
             ->get(self::ROOT.'/reports/owner-disbursements/export/print?start_date=2026-09-01&end_date=2026-09-30&report_type=statement_detail_2');
-        $ownerDetail2Print->assertOk()->assertSee('Statement of Accounts - Vehicle Wise (Detail II)', false);
+        $ownerDetail2Print->assertOk()->assertSee('Owner Bill Breakdown', false);
+
+        $query = '?start_date=2026-09-01&end_date=2026-09-30';
+        $this->getJson(self::ROOT.'/reports/reconciliation'.$query)->assertOk()->assertJsonPath('pagination.total', 0);
+        $this->get(self::ROOT.'/reports/reconciliation/export/html'.$query)->assertOk()->assertSee('Rental Document Reconciliation');
+        $pdf = $this->get(self::ROOT.'/reports/reconciliation/export/pdf'.$query)->assertOk();
+        $pdf->assertHeader('content-type', 'application/pdf');
+        self::assertStringStartsWith('%PDF', $pdf->getContent());
 
         // Test Lessee Invoice Listing print export
         $invListingPrint = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
             ->get(self::ROOT.'/reports/rental-revenue/export/print?start_date=2026-09-01&end_date=2026-09-30&report_type=invoice_listing');
-        $invListingPrint->assertOk()->assertSee('Lessee&#039;s All Invoice Listing', false);
+        $invListingPrint->assertOk()->assertSee('Rental Invoice and Credit Note Listing', false);
     }
 
     public function test_reports_accept_empty_optional_query_filters(): void

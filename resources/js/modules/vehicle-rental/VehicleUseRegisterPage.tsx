@@ -11,7 +11,7 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '@/modules/auth/AuthProvider';
 import { hasPermission } from '@/modules/auth/accessControl';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
-import { Button } from '@/shared/components/Button';
+import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
@@ -44,6 +44,7 @@ import {
     type VehicleUseRegisterFilters,
 } from './vehicleUse';
 import { CHART_PERMISSION } from './runningCharts';
+import { RENTAL_REPORTS_PERMISSION } from './rentalReportsApi';
 import { RunningChartsPanel } from './RunningChartsPanel';
 import { VehicleUseHistoryPanel } from './VehicleUseHistoryPanel';
 
@@ -459,6 +460,11 @@ export default function VehicleUseRegisterPage() {
                         <Button type="button" variant="secondary" aria-expanded={selected === row.id} onClick={() => setSelected(selected === row.id ? null : row.id)}>
                             {selected === row.id ? 'Hide details' : 'Review ' + row.vehicle.label}
                         </Button>
+                        {auth && hasPermission(auth, RENTAL_REPORTS_PERMISSION) && hasPermission(auth, CHART_PERMISSION.view) && (
+                            <LinkButton size="sm" variant="secondary" to={`/vehicle-rental/running-chart/report?vehicle_use_id=${row.id}`}>
+                                Running Chart Sheet
+                            </LinkButton>
+                        )}
                         {auth && hasPermission(auth, CHART_PERMISSION.view) && (
                             <Button
                                 type="button"

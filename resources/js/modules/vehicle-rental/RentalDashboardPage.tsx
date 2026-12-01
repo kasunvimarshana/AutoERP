@@ -165,10 +165,10 @@ export default function RentalDashboardPage() {
                         </div>
 
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Fleet Availability</span>
+                            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Active Fleet Outside Custody</span>
                             <div className="mt-2 flex items-baseline justify-between">
                                 <span className="text-2xl font-bold text-slate-900">{m.available_fleet} <span className="text-sm font-normal text-slate-500">/ {m.total_fleet}</span></span>
-                                <span className="text-xs text-slate-500">Vehicles ready</span>
+                                <span className="text-xs text-slate-500">Active vehicles</span>
                             </div>
                         </div>
                     </div>

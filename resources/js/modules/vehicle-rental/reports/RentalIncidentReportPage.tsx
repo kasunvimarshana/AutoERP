@@ -6,6 +6,8 @@
  * Phone: +94713525253
  */
 
+import { VehicleLookupSelect } from '@/modules/vehicle/components/VehicleLookupSelect';
+import type { VehicleSummary } from '@/modules/vehicle/vehicleTypes';
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, LinkButton } from '@/shared/components/Button';
@@ -27,6 +29,7 @@ export default function RentalIncidentReportPage() {
     const today = businessDateInputValue();
     const startOfYear = today.slice(0, 4) + '-01-01';
 
+    const [vehicle, setVehicle] = useState<VehicleSummary | null>(null);
     const [params, setParams] = useState<RentalIncidentReportParams>({
         start_date: startOfYear,
         end_date: today,
@@ -64,7 +67,7 @@ export default function RentalIncidentReportPage() {
         <div className="space-y-6">
             <ContentHeader
                 title="Rental Incident & Damage Risk Report"
-                description="Fleet risk management register, damage event classifications, liability determinations, and photographic evidence audits."
+                description="Recorded rental incidents, review outcomes, and evidence counts."
                 actions={
                     <div className="flex items-center gap-2">
                         <LinkButton
@@ -141,6 +144,10 @@ export default function RentalIncidentReportPage() {
                             { value: 'rejected', label: 'Rejected Claim' },
                         ]}
                     />
+                    <VehicleLookupSelect value={vehicle} onChange={item => {
+                        setVehicle(item);
+                        setParams(filters => ({ ...filters, vehicle_id: item?.id }));
+                    }} />
                     <div className="flex items-end">
                         <Button
                             type="submit"

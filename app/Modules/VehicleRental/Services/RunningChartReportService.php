@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\VehicleRental\Constants\OperationalFields;
@@ -44,6 +45,7 @@ final class RunningChartReportService
      */
     public function generate(AgreementContext $context, array $params): array
     {
+        $this->authorization->assertReport($context);
         $this->authorization->assertChart($context, RunningChartAction::Create, false);
 
         if (empty($params['agreement_id']) && empty($params['vehicle_use_id'])) {
@@ -62,6 +64,10 @@ final class RunningChartReportService
 
         if ($end->lessThan($start)) {
             throw ValidationException::withMessages(['end_date' => ['End date must be on or after start date.']]);
+        }
+
+        if ($start->diffInDays($end->startOfDay()) >= 31) {
+            throw ValidationException::withMessages(['end_date' => ['Select a period of at most 31 calendar days.']]);
         }
 
         $agreementId = (int) ($params['agreement_id'] ?? 0);
@@ -180,78 +186,62 @@ final class RunningChartReportService
 
         // Load all running chart logs in period
         $startUtc = $start->setTimezone(OperationalFields::UTC);
-        $endUtc = $end->setTimezone(OperationalFields::UTC);
 
         $chartQuery = RunningChart::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->whereIn('vehicle_use_id', $useIds)
             ->where('starts_at', '>=', $startUtc->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
-            ->where('starts_at', '<=', $endUtc->format(OperationalFields::DATABASE_TIMESTAMP_FORMAT))
+            ->where('starts_at', '<', OperationalTime::database($end->addMicrosecond()))
             ->whereIn('status', [RunningChartStatus::Draft->value, RunningChartStatus::Finalized->value]);
 
         if ($isOwnerSheet) {
             $chartQuery->whereIn('entry_type', [RunningChartEntryType::Owner->value, RunningChartEntryType::Combined->value]);
-        } else {
+        } elseif (! $isInternalSheet) {
             $chartQuery->whereIn('entry_type', [RunningChartEntryType::Customer->value, RunningChartEntryType::Combined->value]);
         }
 
         $charts = $chartQuery
             ->with(['vehicleUse.vehicle', 'vehicleUse.customerAgreement.customer'])
-            ->orderBy('starts_at')
+            ->orderBy('starts_at')->orderBy('id')
             ->get();
 
         $chartsByDate = $charts->groupBy(fn (RunningChart $chart): string => CarbonImmutable::parse($chart->starts_at)->setTimezone($tz)->toDateString());
 
-        // Toll / Pass outlays
         $chartIds = $charts->pluck('id')->all();
-        $tollExpensesByChart = empty($chartIds) ? collect() : RentalExpense::query()
+        $tollExpenses = RentalExpense::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
-            ->whereIn('running_chart_id', $chartIds)
+            ->where('expense_date', '>=', $startDate)->where('expense_date', '<', $end->addDay()->toDateString())
             ->where('expense_type', RentalExpenseType::Toll)
             ->whereNotIn('status', [RentalExpenseStatus::Rejected, RentalExpenseStatus::Reversed])
-            ->get()
-            ->groupBy('running_chart_id');
-
-        $tollExpensesByDate = empty($useIds) ? collect() : RentalExpense::query()
-            ->forContext($context->tenantId, $context->organizationUnitId)
-            ->whereIn('vehicle_use_id', $useIds)
-            ->whereNull('running_chart_id')
-            ->where('expense_type', RentalExpenseType::Toll)
-            ->where('expense_date', '>=', $start->toDateString())
-            ->where('expense_date', '<=', $end->toDateString())
-            ->whereNotIn('status', [RentalExpenseStatus::Rejected, RentalExpenseStatus::Reversed])
-            ->get()
-            ->groupBy(fn (RentalExpense $e): string => CarbonImmutable::parse($e->expense_date)->toDateString());
+            ->where(fn ($q) => $q->whereIn('running_chart_id', $chartIds)->orWhere(fn ($use) => $use
+                ->whereNull('running_chart_id')->whereIn('vehicle_use_id', $useIds)))
+            ->with('currency')->get();
+        $tollsByDay = $tollExpenses->groupBy(fn (RentalExpense $expense): string => $expense->expense_date->toDateString());
+        $tollTotals = $this->tollTotals($tollExpenses);
 
         $current = $start->copy();
         $endDay = $end->startOfDay();
 
         $rows = [];
         $cumulativeMileage = 0.0;
-        $totalComparativeMileage = 0.0;
         $totalNormalOtMinutes = 0;
         $totalDoubleOtMinutes = 0;
         $totalTripleOtMinutes = 0;
         $totalNightOut = 0;
         $totalGarageKm = 0.0;
-        $totalPass = '0';
 
         while ($current->lessThanOrEqualTo($endDay)) {
             $dateStr = $current->toDateString();
             $dayCharts = $chartsByDate->get($dateStr);
-            $dayToll = $this->math->sum($tollExpensesByDate->get($dateStr, collect())->pluck('gross_amount'));
-            foreach ($dayCharts ?? [] as $dayChart) {
-                $dayToll = $this->math->add($dayToll, $this->math->sum($tollExpensesByChart->get($dayChart->id, collect())->pluck('gross_amount')));
-            }
-            $totalPass = $this->math->add($totalPass, $dayToll);
-            $displayToll = $this->math->isPositive($dayToll) ? $this->math->round($dayToll, 2) : '';
+            $dayTolls = $this->tollTotals($tollsByDay->get($dateStr, collect()));
+            $displayToll = count($tollTotals) > 1 ? $this->tollLabel($dayTolls) : (reset($dayTolls) ?: '');
 
             if ($dayCharts !== null && $dayCharts->isNotEmpty()) {
                 $firstChart = $dayCharts->first();
-                $lastChart = $dayCharts->last();
-
-                $startOdo = $firstChart->start_odometer !== null ? (float) $firstChart->start_odometer : 0.0;
-                $finishOdo = $lastChart->end_odometer !== null ? (float) $lastChart->end_odometer : 0.0;
+                $lastChart = $dayCharts->sortBy('ends_at')->last();
+                $multipleVehicles = $dayCharts->pluck('vehicleUse.vehicle_id')->unique()->count() > 1;
+                $startOdo = $multipleVehicles ? null : $firstChart->start_odometer;
+                $finishOdo = $multipleVehicles ? null : $lastChart->end_odometer;
 
                 // Daily mileage from commercial_km or odometer delta
                 $dayMileage = 0.0;
@@ -264,7 +254,6 @@ final class RunningChartReportService
                 }
 
                 $cumulativeMileage += $dayMileage;
-                $totalComparativeMileage += $dayMileage;
 
                 $firstStart = $firstChart->starts_at ? CarbonImmutable::parse($firstChart->starts_at)->setTimezone($tz) : null;
                 $lastEnd = $lastChart->ends_at ? CarbonImmutable::parse($lastChart->ends_at)->setTimezone($tz) : null;
@@ -273,7 +262,7 @@ final class RunningChartReportService
                 $offTime = $lastEnd ? $lastEnd->format('h:i A') : '';
 
                 if ($firstStart && $lastEnd && $lastEnd->toDateString() !== $firstStart->toDateString()) {
-                    $offTime .= ' (+1)';
+                    $offTime .= ' (+'.(int) $firstStart->startOfDay()->diffInDays($lastEnd->startOfDay()).')';
                 }
 
                 $normMin = (int) $dayCharts->sum('normal_ot_minutes');
@@ -289,7 +278,7 @@ final class RunningChartReportService
                 $totalGarageKm += $dayGarage;
 
                 $dayTotalOtHours = ($normMin + $doubleMin + $tripleMin) / 60.0;
-                $otType = $current->isSunday() ? 'D' : ($doubleMin > 0 ? 'D' : ($normMin > 0 ? 'N' : ''));
+                $otType = implode('/', array_keys(array_filter(['N' => $normMin, 'D' => $doubleMin, 'T' => $tripleMin])));
 
                 $isReplacementDay = false;
                 $replacementRemark = '';
@@ -323,8 +312,8 @@ final class RunningChartReportService
                 $rows[] = [
                     'date' => $current->format('d/m/Y'),
                     'raw_date' => $dateStr,
-                    'start_odometer' => $startOdo > 0 ? number_format($startOdo, 0, '.', '') : '0',
-                    'finish_odometer' => $finishOdo > 0 ? number_format($finishOdo, 0, '.', '') : '0',
+                    'start_odometer' => $startOdo === null ? '' : $this->math->round($startOdo, 0),
+                    'finish_odometer' => $finishOdo === null ? '' : $this->math->round($finishOdo, 0),
                     'comparative_mileage' => (int) round($dayMileage),
                     'cumulative_mileage' => (int) round($cumulativeMileage),
                     'on_time' => $onTime,
@@ -351,10 +340,10 @@ final class RunningChartReportService
                     'comparative_mileage' => 0,
                     'cumulative_mileage' => (int) round($cumulativeMileage),
                     'on_time' => '',
-                    'off_time' => '12:00 AM',
+                    'off_time' => '',
                     'lessee' => '',
                     'ot_hours' => '',
-                    'ot_type' => $current->isSunday() ? 'D' : '',
+                    'ot_type' => '',
                     'night_out' => '',
                     'pass' => $displayToll,
                     'garage_km' => '',
@@ -410,7 +399,7 @@ final class RunningChartReportService
             ],
             'rows' => $rows,
             'summary' => [
-                'total_comparative_mileage' => (int) round($totalComparativeMileage),
+                'total_comparative_mileage' => $finalCumulative,
                 'final_cumulative_mileage' => $finalCumulative,
                 'total_normal_ot_hours' => number_format($totalNormalOtHours, 2, '.', ''),
                 'total_double_ot_hours' => number_format($totalDoubleOtHours, 2, '.', ''),
@@ -418,7 +407,9 @@ final class RunningChartReportService
                 'total_ot_hours' => number_format($totalOtHours, 2, '.', ''),
                 'total_night_out' => $totalNightOut,
                 'total_garage_km' => (int) round($totalGarageKm),
-                'total_pass' => $this->math->round($totalPass, 2),
+                'total_pass' => count($tollTotals) > 1 ? $this->tollLabel($tollTotals) : (reset($tollTotals) ?: '0.00'),
+                'pass_by_currency' => (object) $tollTotals,
+                'draft_chart_count' => $charts->where('status', RunningChartStatus::Draft)->count(),
                 'included_km' => (int) round($includedKm),
                 'excess_km' => $excessKm,
             ],
@@ -426,5 +417,25 @@ final class RunningChartReportService
                 'software_provider' => 'Software Provided by : AutoERP Computer Systems',
             ],
         ];
+    }
+
+    /** @param Collection<int, RentalExpense> $expenses */
+    private function tollTotals(Collection $expenses): array
+    {
+        $totals = [];
+        foreach ($expenses->groupBy(fn (RentalExpense $expense) => $expense->currency?->code ?? '') as $code => $group) {
+            $totals[$code] = $this->math->roundToCurrency(
+                $this->math->sum($group->pluck('gross_amount')),
+                $group->first()->currency?->decimal_places ?? 2,
+            );
+        }
+        ksort($totals);
+
+        return $totals;
+    }
+
+    private function tollLabel(array $totals): string
+    {
+        return implode(' / ', array_map(fn ($code, $amount) => ($code ?: 'Unknown currency').' '.$amount, array_keys($totals), $totals));
     }
 }

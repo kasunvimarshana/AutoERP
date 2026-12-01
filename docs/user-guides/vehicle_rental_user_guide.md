@@ -975,28 +975,25 @@ For accidents, collisions, or police reports:
 
 ## 11. Fleet Reports & Matrix Sheets
 
-Navigate to **Vehicle Rental** > **Reports & Matrix Sheet** (`/vehicle-rental/reports`) to access business intelligence reports organized into three core operational areas:
+Open **Vehicle Rental > Reports & Matrix Sheet**. Choose a report, apply the filters, and use **Print Preview** or **Download PDF**. Exports use the generated date range and filters.
 
-### 11.1 Fleet Operations & Compliance Reports
-- **Fleet Utilization & Status Report** (`/vehicle-rental/reports/fleet-utilization`): Live asset availability, current custody, period distance, and utilization rates across company vs leased fleet.
-- **Vehicle Revenue Licence Expire Report** (`/vehicle-rental/reports/revenue-licenses`): Regulatory compliance countdown with expiry warnings for revenue licences, fitness certificates, and insurance policies.
-- **Running Chart 31-Day Matrix Sheet** (`/vehicle-rental/running-chart/report`): Official daily trip sheet ledger.
-- **Vehicle Availability Query** (`/vehicle-rental/vehicles/available`): High-speed availability query across planned dispatches.
+### 11.1 Fleet operations and compliance
 
-### 11.2 Commercial Revenue & Receivables Aging
-- **Rental Revenue & Commercial Billing Summary** (`/vehicle-rental/reports/rental-revenue`): Revenue totals segmented by base rent, excess km, overtime, and toll recoveries.
-- **Lessee's Outstanding Age Analysis** (`/vehicle-rental/reports/lessee-outstanding`): Customer aging analysis grouped by client, contract, and vehicle with 30/60/90+ day aging buckets.
+- **Fleet Utilization** shows days in actual custody and distance from finalized charts. The custody status is measured at the period end or current time, whichever comes first. Use **Vehicle Availability** to decide whether a vehicle can be dispatched.
+- **Revenue Licence Expiry** shows valid, expiring, expired, and missing road revenue licences. Select **Missing Licences** without expiry-date filters to find vehicles that need a licence record.
+- **Running Chart Sheet** shows up to 31 calendar days. Choose a customer or owner agreement, or open **Running Chart Sheet** from a vehicle assignment in the Vehicle Use Register. Use **Generate Sheet**, then **Print Sheet** or **Download PDF**.
 
-### 11.3 Supplier Payables & Vehicle Unit Economics
-- **Vehicle Owner Disbursement & Payables Ledger** (`/vehicle-rental/reports/owner-disbursements`): Owner lease payouts, usage revenue share, maintenance deductions, and 10% statutory WHT deductions.
-- **Fleet Vehicle Profitability & Unit Economics** (`/vehicle-rental/reports/vehicle-profitability`): Asset-level profit and loss statements comparing customer revenue against owner payouts, fuel, maintenance, and per-km profitability.
-- **Incidents & Risk Register Summary** (`/vehicle-rental/reports/incidents-summary`): Risk analysis across accident frequencies and vehicle maintenance downtimes.
+### 11.2 Revenue and receivables
 
-### 11.4 Exporting the 31-Day Running Chart Matrix Sheet
-1. Open **Running Chart 31-Day Matrix Sheet**.
-2. Select **Customer Agreement**, **Start Date**, **End Date**, and **Sheet Mode** (Lessee Sheet vs Owner Sheet).
-3. Click **Generate Matrix Sheet**.
-4. Click **Print** or **Export PDF / Excel** to produce the official corporate trip log with cumulative odometers and chauffeur sign-offs.
+- **Rental Revenue** shows posted customer charges and credits by invoice date and currency. Use **Invoices and Credits** to see individual documents.
+- **Lessee Outstanding** groups open invoices by customer and currency. Age buckets start at the invoice date. The contractual due date appears on the invoice row. If historical evidence is incomplete, the report explains why it cannot calculate a reliable as-of balance.
+
+### 11.3 Owner payables, profitability, and reconciliation
+
+- **Owner Disbursements** shows current balances for bills in the selected invoice-date range. **Payment Allocations** uses allocation dates and can include payments on older bills. **Recorded Withholding** shows stored amounts and bill references.
+- **Fleet Vehicle Profitability** reports by vehicle and currency. Review **Unattributed amounts** when document evidence covers several vehicles.
+- **Rental Document Reconciliation** traces customer and owner documents through rental sources, payments, balances, and posted Finance entries. Use **Exceptions only** to review mismatches and missing links.
+- **Rental Incident and Damage Risk** shows recorded evidence, review status, and attachment counts. Incident-view permission is required.
 
 ---
 

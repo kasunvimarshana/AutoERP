@@ -198,23 +198,33 @@ Phone: +94713525253
             <div class="val">{{ $summary['total_lessees_count'] }}</div>
         </div>
         <div class="kpi-box">
-            <div class="lbl">Overdue Invoices</div>
+            <div class="lbl">Open Invoices</div>
             <div class="val">{{ $summary['total_invoices_count'] }}</div>
         </div>
-        <div class="kpi-box">
-            <div class="lbl">Total Invoiced</div>
-            <div class="val">{{ number_format((float) $summary['grand_total_original_amount'], 2) }}</div>
-        </div>
-        <div class="kpi-box">
-            <div class="lbl">Total Outstanding</div>
-            <div class="val" style="color: #b91c1c;">{{ number_format((float) $summary['grand_total_balance_amount'], 2) }}</div>
-        </div>
     </div>
+
+    <p>Age is measured from the invoice date. Totals use document currency.</p>
+    @if ($summary['by_currency'] !== [])
+        <table class="data-table" style="margin-bottom: 10px;">
+            <thead><tr><th>Currency</th><th>Invoiced</th><th>Outstanding</th><th>0–30 days</th><th>31–60 days</th><th>61–90 days</th><th>91+ days</th></tr></thead>
+            <tbody>
+                @foreach ($summary['by_currency'] as $total)
+                    <tr>
+                        <td>{{ $total['currency_code'] ?: 'Unknown' }}</td>
+                        <td>{{ $total['original_amount'] }}</td><td>{{ $total['balance_amount'] }}</td>
+                        @foreach ($total['buckets'] as $amount)
+                            <td>{{ $amount }}</td>
+                        @endforeach
+                    </tr>
+                @endforeach
+            </tbody>
+        </table>
+    @endif
 
     @forelse($groups as $grp)
     <div class="lessee-block">
         <div class="lessee-header">
-            <div><strong>{{ $grp['lessee_code'] }}</strong> {{ $grp['lessee_name'] }}</div>
+            <div><strong>{{ $grp['lessee_code'] }}</strong> {{ $grp['lessee_name'] }} · {{ $grp['currency_code'] ?: 'Unknown currency' }}</div>
             <div style="font-weight: normal; font-size: 9px;">
                 @if($grp['phone']) Tel: {{ $grp['phone'] }} @endif
                 @if($grp['contact_person']) &nbsp;|&nbsp; Contact: {{ $grp['contact_person'] }} @endif
@@ -224,32 +234,32 @@ Phone: +94713525253
             <thead>
                 <tr>
                     <th style="width: 10%;">Txn. Type</th>
-                    <th style="width: 10%; text-align: center;">Date</th>
+                    <th style="width: 10%; text-align: center;">Invoice / due date</th>
                     <th style="width: 15%;">Debit Note / Invoice No</th>
                     <th style="width: 25%;">Agreement / Period</th>
                     <th style="width: 12%;">Vehicle No</th>
                     <th style="width: 13%; text-align: right;">Original Amount</th>
                     <th style="width: 13%; text-align: right;">Balance Amount</th>
-                    <th style="width: 8%; text-align: center;">No of Days</th>
+                    <th style="width: 8%; text-align: center;">Invoice age</th>
                 </tr>
             </thead>
             <tbody>
                 @foreach($grp['invoices'] as $inv)
                 <tr>
                     <td>{{ $inv['txn_type'] }}</td>
-                    <td class="align-center">{{ $inv['invoice_date'] }}</td>
+                    <td class="align-center">{{ $inv['invoice_date'] }} @if ($inv['due_date'])<br>{{ $inv['due_date'] }}@endif</td>
                     <td style="font-weight: 700;">{{ $inv['invoice_number'] }}</td>
-                    <td>{{ $inv['agreement_duration'] }}</td>
+                    <td>{{ $inv['agreement_reference'] }} @if ($inv['agreement_duration'] !== $inv['agreement_reference'])<br>{{ $inv['agreement_duration'] }}@endif</td>
                     <td style="font-weight: 600;">{{ $inv['vehicle_no'] }}</td>
-                    <td class="align-right">{{ number_format((float) $inv['original_amount'], 2) }}</td>
-                    <td class="align-right" style="font-weight: 700;">{{ number_format((float) $inv['balance_amount'], 2) }}</td>
+                    <td class="align-right">{{ $inv['original_amount'] }}</td>
+                    <td class="align-right" style="font-weight: 700;">{{ $inv['balance_amount'] }}</td>
                     <td class="align-center">{{ $inv['age_days'] }}</td>
                 </tr>
                 @endforeach
                 <tr class="subtotal-row">
                     <td colspan="5" style="text-align: right; text-transform: uppercase;">Subtotal for {{ $grp['lessee_name'] }}:</td>
-                    <td class="align-right">{{ number_format((float) $grp['subtotal_original_amount'], 2) }}</td>
-                    <td class="align-right" style="color: #b91c1c;">{{ number_format((float) $grp['subtotal_balance_amount'], 2) }}</td>
+                    <td class="align-right">{{ $grp['subtotal_original_amount'] }}</td>
+                    <td class="align-right" style="color: #b91c1c;">{{ $grp['subtotal_balance_amount'] }}</td>
                     <td></td>
                 </tr>
             </tbody>
@@ -260,19 +270,6 @@ Phone: +94713525253
         No outstanding customer balances found as of {{ $header['as_of_date'] }}.
     </div>
     @endforelse
-
-    @if(count($groups) > 0)
-    <table class="data-table" style="margin-top: 10px;">
-        <tbody>
-            <tr class="grand-total-row">
-                <td colspan="5" style="text-align: right; width: 72%;">GRAND TOTAL OUTSTANDING:</td>
-                <td class="align-right" style="width: 13%;">{{ number_format((float) $summary['grand_total_original_amount'], 2) }}</td>
-                <td class="align-right" style="width: 13%; color: #b91c1c;">{{ number_format((float) $summary['grand_total_balance_amount'], 2) }}</td>
-                <td style="width: 8%;"></td>
-            </tr>
-        </tbody>
-    </table>
-    @endif
 
     <div class="report-footer">
         <div>Software Provided by : AutoERP Rent A Car System</div>

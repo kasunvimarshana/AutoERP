@@ -50,6 +50,7 @@ final readonly class ReportDefinition
         public ?string $dateFilterHint = null,
         public ?Closure $prepareRows = null,
         public array $excludedFilterKeys = [],
+        public bool $workspaceTimestamps = false,
     ) {}
 
     public function column(string $key): ?ReportColumn

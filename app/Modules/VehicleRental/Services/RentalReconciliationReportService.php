@@ -1,0 +1,188 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * @author Kasun Vimarshana <kasunvmail@gmail.com>
+ * Phone: +94713525253
+ */
+
+namespace Modules\VehicleRental\Services;
+
+use Illuminate\Database\Eloquent\Builder;
+use Modules\Core\Services\DecimalMath;
+use Modules\Finance\Enums\FinanceAccountRoleCode;
+use Modules\Finance\Enums\JournalStatus;
+use Modules\Finance\Models\FinanceJournalEntry;
+use Modules\Invoice\Constants\InvoiceFinanceSource;
+use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceType;
+use Modules\Invoice\Services\InvoiceBalanceCalculator;
+use Modules\Tenant\Models\TenantModel;
+use Modules\VehicleRental\Data\AgreementContext;
+
+final class RentalReconciliationReportService
+{
+    public function __construct(
+        private readonly RentalAuthorization $authorization,
+        private readonly RentalReportDocuments $documents,
+        private readonly RentalCalendar $calendar,
+        private readonly InvoiceBalanceCalculator $balances,
+        private readonly DecimalMath $math,
+    ) {}
+
+    public function generate(AgreementContext $context, array $params, bool $export = false): array
+    {
+        $this->authorization->assertReport($context);
+
+        $start = $params['start_date'];
+        $end = $params['end_date'];
+        $side = $params['direction'] ?? null;
+        $exceptions = (bool) ($params['exceptions_only'] ?? false);
+        $page = $export ? 1 : (int) ($params['page'] ?? 1);
+        $pageSize = 50;
+        $query = $this->documents->inPeriod($this->documents->posted($context), 'invoice_date', $start, $end)
+            ->when($side !== null, fn (Builder $q) => $q->where('direction', $side));
+
+        $rows = [];
+        $counts = ['inbound' => 0, 'outbound' => 0];
+        $exceptionCount = 0;
+        $pageCount = 0;
+        foreach ($this->batches($this->documents->rows($context, $query, withSettlements: true, withPosting: true)) as $batch) {
+            $journals = FinanceJournalEntry::query()
+                ->where('tenant_id', $context->tenantId)
+                ->where('organization_unit_id', $context->organizationUnitId)
+                ->where('source_module', InvoiceFinanceSource::MODULE)
+                ->where('source_type', InvoiceFinanceSource::POSTING_TYPE)
+                ->whereIn('source_id', array_column($batch, 'invoice_id'))
+                ->where('status', JournalStatus::Posted)
+                ->with('lines.ledgerEntry')->orderBy('journal_number')->get()->groupBy('source_id');
+
+            foreach ($batch as $row) {
+                $entries = $journals->get($row['invoice_id']) ?? collect();
+                $row['journals'] = $entries->map(fn (FinanceJournalEntry $journal): array => [
+                    'reference' => $journal->journal_number,
+                    'date' => $journal->journal_date->toDateString(),
+                    'debit' => $journal->total_debit,
+                    'credit' => $journal->total_credit,
+                ])->all();
+                $row['issues'] = $this->issues($row);
+                $row['gl_control_amount'] = null;
+                $expectedJournal = $entries->firstWhere('journal_number', $row['posting_reference']);
+                if ($expectedJournal !== null && $row['posting_lines'] !== null) {
+                    [$row['gl_control_amount'], $controlIssues] = $this->controlAccount($row, $expectedJournal);
+                    $row['issues'] = [...$row['issues'], ...$controlIssues];
+                }
+                unset($row['posting_lines'], $row['posting_totals']);
+                $counts[$row['direction']]++;
+                $exceptionCount += $row['issues'] === [] ? 0 : 1;
+                if ($exceptions && $row['issues'] === []) {
+                    continue;
+                }
+
+                $pageCount++;
+                if ($export || ($pageCount > ($page - 1) * $pageSize && $pageCount <= $page * $pageSize)) {
+                    $rows[] = $row;
+                }
+            }
+        }
+
+        return [
+            'header' => [
+                'company_name' => TenantModel::query()->find($context->tenantId)?->name ?? config('app.name', 'AutoERP'),
+                'report_title' => 'Rental Document Reconciliation',
+                'duration' => $start.' to '.$end,
+                'start_date' => $start,
+                'end_date' => $end,
+                'report_date' => $this->calendar->today($context)->format('d/m/Y'),
+            ],
+            'summary' => ['outbound' => $counts['outbound'], 'inbound' => $counts['inbound'], 'exceptions' => $exceptionCount],
+            'pagination' => ['page' => $page, 'per_page' => $pageSize, 'total' => $pageCount],
+            'rows' => $rows,
+        ];
+    }
+
+    private function batches(iterable $rows): iterable
+    {
+        $batch = [];
+        foreach ($rows as $row) {
+            $batch[] = $row;
+            if (count($batch) === 200) {
+                yield $batch;
+                $batch = [];
+            }
+        }
+        if ($batch !== []) {
+            yield $batch;
+        }
+    }
+
+    private function controlAccount(array $row, FinanceJournalEntry $journal): array
+    {
+        $outbound = $row['direction'] === InvoiceDirection::Outbound->value;
+        $role = $outbound ? FinanceAccountRoleCode::Receivable : FinanceAccountRoleCode::Payable;
+        $journalLines = $journal->lines->keyBy('line_number');
+        $actual = '0.000000';
+        $issues = [];
+        foreach ($row['posting_lines'] as $index => $planLine) {
+            $line = $journalLines->get($index + 1);
+            $ledger = $line?->ledgerEntry;
+            if ($ledger === null || $ledger->account_id !== $line->account_id
+                || $this->math->compare($ledger->debit, $planLine['debit']) !== 0
+                || $this->math->compare($ledger->credit, $planLine['credit']) !== 0) {
+                $issues['ledger'] = 'Posted ledger lines differ from the invoice posting plan';
+            }
+            if ($ledger !== null && $planLine['role'] === $role->value) {
+                $net = $outbound ? $this->math->sub($ledger->debit, $ledger->credit) : $this->math->sub($ledger->credit, $ledger->debit);
+                $actual = $this->math->add($actual, $net);
+            }
+        }
+        if ($this->math->compare($row['document_total'], $actual) !== 0) {
+            $issues['control'] = 'Document total differs from the GL control movement';
+        }
+
+        return [$actual, array_values($issues)];
+    }
+
+    private function issues(array $row): array
+    {
+        $issues = [];
+        if (($row['agreement']['id'] ?? null) === null) {
+            $issues[] = 'Agreement source unresolved';
+        }
+        if ($row['outstanding'] === null) {
+            $issues[] = 'Balance record missing';
+        } else {
+            $expected = $this->balances->remainingAmount($row['document_total'], $row['paid_amount'], $row['credit_amount']);
+            if ($this->math->compare($expected, $row['outstanding']) !== 0) {
+                $issues[] = 'Stored balance differs from settled document amount';
+            }
+            $cash = $this->math->sum(array_column($row['settlements'], 'amount'));
+            if ($row['invoice_type'] !== InvoiceType::Credit->value && $this->math->compare($cash, $row['paid_amount']) !== 0) {
+                $issues[] = 'Active posted payment allocations differ from recorded payments';
+            }
+        }
+        if ($row['journals'] !== [] && $row['posting_reference'] === null) {
+            $issues[] = 'Invoice posting plan reference missing';
+        }
+        if ($row['journals'] === [] && ! $this->math->isZero($row['document_total'])) {
+            $issues[] = 'Posted journal missing';
+        }
+        if ($row['posting_reference'] !== null
+            && ! in_array($row['posting_reference'], array_column($row['journals'], 'reference'), true)) {
+            $issues[] = 'Recorded posting reference differs from posted journal';
+        }
+        $debit = $this->math->sum(array_column($row['journals'], 'debit'));
+        $credit = $this->math->sum(array_column($row['journals'], 'credit'));
+        if ($this->math->compare($debit, $credit) !== 0) {
+            $issues[] = 'Journal debits and credits differ';
+        }
+        if ($row['journals'] !== [] && $row['posting_totals'] !== null
+            && ($this->math->compare($debit, $row['posting_totals']['debit']) !== 0
+                || $this->math->compare($credit, $row['posting_totals']['credit']) !== 0)) {
+            $issues[] = 'Posted journal totals differ from the invoice posting plan';
+        }
+
+        return $issues;
+    }
+}

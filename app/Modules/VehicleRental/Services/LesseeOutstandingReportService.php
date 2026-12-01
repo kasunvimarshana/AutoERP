@@ -23,6 +23,7 @@ use Modules\Invoice\Enums\InvoiceType;
 use Modules\Payment\Contracts\HistoricalReceivableBalancesInterface;
 use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Models\CustomerAgreement;
 
 final class LesseeOutstandingReportService
 {
@@ -32,6 +33,8 @@ final class LesseeOutstandingReportService
         private readonly RentalBillingDocumentService $documents,
         private readonly HistoricalReceivableBalancesInterface $historicalBalances,
         private readonly TimezoneResolverInterface $timezones,
+        private readonly RentalInvoiceQuery $rentalInvoices,
+        private readonly RentalReportDocuments $money,
     ) {}
 
     /**
@@ -54,13 +57,19 @@ final class LesseeOutstandingReportService
         $agingBucket = $params['aging_bucket'] ?? 'all';
         $liveStatuses = [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid, InvoiceStatus::Paid];
 
-        $invoices = $this->documents->baseRentalInvoiceQuery($context)
+        $agreement = $selectedAgreementId === null ? null : CustomerAgreement::query()
+            ->forContext($context->tenantId, $context->organizationUnitId)->find($selectedAgreementId);
+        $scope = $agreement === null ? $this->documents->baseRentalInvoiceQuery($context) : $this->rentalInvoices->forAgreement($context, $agreement);
+        if ($selectedAgreementId !== null && $agreement === null) {
+            $scope->whereKey([]);
+        }
+        $invoices = $scope
             ->where('invoices.direction', InvoiceDirection::Outbound)
             ->where('invoices.party_type', 'customer')
             ->where('invoices.invoice_type', '!=', InvoiceType::Credit)
-            ->where('invoices.invoice_date', '<=', $date)
+            ->where('invoices.invoice_date', '<', $asOfDate->addDay()->toDateString())
             ->when($selectedCustomerId !== null, fn (Builder $query) => $query->where('invoices.party_id', $selectedCustomerId))
-            ->with(['balance', 'customer.contacts', 'documentSnapshot', 'sources'])
+            ->with(['balance', 'customer.contacts', 'documentSnapshot', 'sources', 'currency'])
             ->select('invoices.*');
 
         if ($date < $today) {
@@ -90,99 +99,128 @@ final class LesseeOutstandingReportService
                 ->whereRelation('balance', 'remaining_amount', '>', 0);
         }
 
-        $rawInvoices = $invoices->orderBy('invoices.invoice_date')->orderBy('invoices.invoice_number')->orderBy('invoices.id')->get();
-        $contexts = $this->documents->bulkLoadRentalContexts($context, $rawInvoices);
+        $batches = $invoices->lazyById(200, 'invoices.id', 'id')->chunk(200);
 
         $groups = [];
-        $grandTotalOriginal = '0.00';
-        $grandTotalBalance = '0.00';
+        $totals = [];
+        $customers = [];
         $totalInvoicesCount = 0;
 
-        foreach ($rawInvoices as $inv) {
-            $rental = $contexts[$inv->id] ?? [];
-            $agreement = $rental['agreement'] ?? null;
-            if ($selectedAgreementId !== null && ($agreement['id'] ?? null) !== $selectedAgreementId) {
-                continue;
-            }
+        foreach ($batches as $batch) {
+            $rawInvoices = $batch->collect();
+            $contexts = $this->documents->bulkLoadRentalContexts($context, $rawInvoices);
+            foreach ($rawInvoices as $inv) {
+                $rental = $contexts[$inv->id] ?? [];
+                $agreement = $rental['agreement'] ?? null;
+                if ($selectedAgreementId !== null && ($agreement['id'] ?? null) !== $selectedAgreementId) {
+                    continue;
+                }
 
-            $invoiceDate = $inv->invoice_date->startOfDay();
-            $ageDays = (int) $invoiceDate->diffInDays($asOfDate);
-            $bucket = match (true) {
-                $ageDays <= 30 => '0_30',
-                $ageDays <= 60 => '31_60',
-                $ageDays <= 90 => '61_90',
-                default => '90_plus',
-            };
-            if ($agingBucket !== 'all' && $agingBucket !== $bucket) {
-                continue;
-            }
+                $invoiceDate = $inv->invoice_date->startOfDay();
+                $ageDays = (int) $invoiceDate->diffInDays($asOfDate);
+                $bucket = match (true) {
+                    $ageDays <= 30 => '0_30',
+                    $ageDays <= 60 => '31_60',
+                    $ageDays <= 90 => '61_90',
+                    default => '90_plus',
+                };
+                if ($agingBucket !== 'all' && $agingBucket !== $bucket) {
+                    continue;
+                }
 
-            $snapshot = $inv->documentSnapshot;
-            $from = $snapshot?->supply_period_start?->toDateString() ?? ($agreement['starts_on'] ?? null);
-            $until = $snapshot?->supply_period_end?->toDateString() ?? ($agreement['ends_on'] ?? null);
-            $agreementRef = $agreement['reference'] ?? '-';
-            $periodLabel = $from !== null && $until !== null
-                ? CarbonImmutable::parse($from)->format('d/m/Y').' To '.CarbonImmutable::parse($until)->format('d/m/Y')
-                : $agreementRef;
+                $snapshot = $inv->documentSnapshot;
+                $from = $snapshot?->supply_period_start?->toDateString() ?? ($agreement['starts_on'] ?? null);
+                $until = $snapshot?->supply_period_end?->toDateString() ?? ($agreement['ends_on'] ?? null);
+                $agreementRef = $agreement['reference'] ?? '-';
+                $periodLabel = $from !== null && $until !== null
+                    ? CarbonImmutable::parse($from)->format('d/m/Y').' To '.CarbonImmutable::parse($until)->format('d/m/Y')
+                    : $agreementRef;
 
-            $customer = $inv->customer;
-            $primaryContact = $customer?->contacts->first();
-            $customerId = (int) $inv->party_id;
-            if (! isset($groups[$customerId])) {
-                $groups[$customerId] = [
-                    'customer_id' => $customerId,
-                    'lessee_code' => ($inv->party_code_snapshot ?: $customer?->code) ?? 'CUST',
-                    'lessee_name' => ($inv->party_name_snapshot ?: $customer?->name) ?? 'Customer',
-                    'phone' => $primaryContact?->phone ?? $customer?->phone ?? $inv->party_phone_snapshot ?? '',
-                    'contact_person' => $primaryContact?->name ?? '',
-                    'subtotal_original_amount' => '0.00',
-                    'subtotal_balance_amount' => '0.00',
-                    'invoices' => [],
+                $customer = $inv->customer;
+                $primaryContact = $customer?->contacts->first();
+                $customerId = (int) $inv->party_id;
+                $currency = $inv->currency_code_snapshot ?: ($inv->currency?->code ?? '');
+                $precision = $inv->currency?->decimal_places ?? 2;
+                $groupKey = $customerId.'|'.$currency;
+                $customers[$customerId] = true;
+                if (! isset($groups[$groupKey])) {
+                    $groups[$groupKey] = [
+                        'customer_id' => $customerId,
+                        'currency_code' => $currency,
+                        'precision' => $precision,
+                        'lessee_code' => ($inv->party_code_snapshot ?: $customer?->code) ?? 'CUST',
+                        'lessee_name' => ($inv->party_name_snapshot ?: $customer?->name) ?? 'Customer',
+                        'phone' => $primaryContact?->phone ?? $customer?->phone ?? $inv->party_phone_snapshot ?? '',
+                        'contact_person' => $primaryContact?->name ?? '',
+                        'subtotal_original_amount' => '0.00',
+                        'subtotal_balance_amount' => '0.00',
+                        'invoices' => [],
+                    ];
+                }
+
+                $originalAmount = $inv->grand_total;
+                $balanceAmount = (string) ($inv->historical_balance ?? $inv->balance->remaining_amount);
+
+                $groups[$groupKey]['subtotal_original_amount'] = $this->math->add($groups[$groupKey]['subtotal_original_amount'], $originalAmount);
+                $groups[$groupKey]['subtotal_balance_amount'] = $this->math->add($groups[$groupKey]['subtotal_balance_amount'], $balanceAmount);
+
+                $groups[$groupKey]['invoices'][] = [
+                    'invoice_id' => $inv->id,
+                    'txn_type' => 'Invoice',
+                    'invoice_date' => $invoiceDate->format('d/m/Y'),
+                    'due_date' => $inv->due_date?->toDateString(),
+                    'aging_bucket' => $bucket,
+                    'raw_invoice_date' => $invoiceDate->toDateString(),
+                    'invoice_number' => $inv->invoice_number,
+                    'agreement_duration' => $periodLabel,
+                    'agreement_reference' => $agreementRef,
+                    'vehicle_no' => ($rental['report_vehicle']['registration_number'] ?? null) ?: '-',
+                    'original_amount' => $this->money->display($originalAmount, $precision),
+                    'balance_amount' => $this->money->display($balanceAmount, $precision),
+                    'age_days' => $ageDays,
                 ];
+
+                $totals[$currency] ??= ['currency_code' => $currency, 'precision' => $precision, 'original' => '0', 'balance' => '0',
+                    'buckets' => array_fill_keys(['0_30', '31_60', '61_90', '90_plus'], '0')];
+                $totals[$currency]['original'] = $this->math->add($totals[$currency]['original'], $originalAmount);
+                $totals[$currency]['balance'] = $this->math->add($totals[$currency]['balance'], $balanceAmount);
+                $totals[$currency]['buckets'][$bucket] = $this->math->add($totals[$currency]['buckets'][$bucket], $balanceAmount);
+                $totalInvoicesCount++;
             }
-
-            $originalAmount = $this->math->round($inv->grand_total, 2);
-            $balanceAmount = $this->math->round((string) ($inv->historical_balance ?? $inv->balance->remaining_amount), 2);
-
-            $groups[$customerId]['subtotal_original_amount'] = $this->math->add($groups[$customerId]['subtotal_original_amount'], $originalAmount, 2);
-            $groups[$customerId]['subtotal_balance_amount'] = $this->math->add($groups[$customerId]['subtotal_balance_amount'], $balanceAmount, 2);
-
-            $groups[$customerId]['invoices'][] = [
-                'invoice_id' => $inv->id,
-                'txn_type' => 'Invoice',
-                'invoice_date' => $invoiceDate->format('d/m/Y'),
-                'raw_invoice_date' => $invoiceDate->toDateString(),
-                'invoice_number' => $inv->invoice_number,
-                'agreement_duration' => $periodLabel,
-                'agreement_reference' => $agreementRef,
-                'vehicle_no' => ($rental['vehicle']['registration_number'] ?? null) ?: '-',
-                'original_amount' => $originalAmount,
-                'balance_amount' => $balanceAmount,
-                'age_days' => $ageDays,
-            ];
-
-            $grandTotalOriginal = $this->math->add($grandTotalOriginal, $originalAmount, 2);
-            $grandTotalBalance = $this->math->add($grandTotalBalance, $balanceAmount, 2);
-            $totalInvoicesCount++;
         }
 
         $lesseeGroups = array_values($groups);
-        usort($lesseeGroups, static fn (array $left, array $right): int => strcasecmp($left['lessee_name'], $right['lessee_name']));
+        foreach ($lesseeGroups as &$group) {
+            foreach (['subtotal_original_amount', 'subtotal_balance_amount'] as $field) {
+                $group[$field] = $this->money->display($group[$field], $group['precision']);
+            }
+            usort($group['invoices'], static fn (array $a, array $b): int => [$a['raw_invoice_date'], $a['invoice_number']] <=> [$b['raw_invoice_date'], $b['invoice_number']]);
+        }
+        unset($group);
+        usort($lesseeGroups, static fn (array $a, array $b): int => [$a['lessee_name'], $a['customer_id'], $a['currency_code']] <=> [$b['lessee_name'], $b['customer_id'], $b['currency_code']]);
+        ksort($totals);
+        $currencySummaries = array_values(array_map(fn (array $total): array => [
+            'currency_code' => $total['currency_code'],
+            'original_amount' => $this->money->display($total['original'], $total['precision']),
+            'balance_amount' => $this->money->display($total['balance'], $total['precision']),
+            'buckets' => array_map(fn (string $amount) => $this->money->display($amount, $total['precision']), $total['buckets']),
+        ], $totals));
         $tenantName = TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP');
 
         return [
             'header' => [
                 'company_name' => $tenantName,
                 'system_title' => 'INTEGRATED RENT A CAR SYSTEM',
-                'report_title' => "Lessee's Outstanding Age Analysis - 2 as at ".$asOfDate->format('d/m/Y'),
+                'report_title' => "Lessee's Outstanding Age Analysis as at ".$asOfDate->format('d/m/Y'),
                 'as_of_date' => $asOfDate->toDateString(),
                 'generated_at' => now()->toIso8601String(),
             ],
             'summary' => [
-                'total_lessees_count' => count($lesseeGroups),
+                'total_lessees_count' => count($customers),
                 'total_invoices_count' => $totalInvoicesCount,
-                'grand_total_original_amount' => $grandTotalOriginal,
-                'grand_total_balance_amount' => $grandTotalBalance,
+                'grand_total_original_amount' => count($currencySummaries) === 1 ? $currencySummaries[0]['original_amount'] : null,
+                'grand_total_balance_amount' => count($currencySummaries) === 1 ? $currencySummaries[0]['balance_amount'] : null,
+                'by_currency' => $currencySummaries,
             ],
             'groups' => $lesseeGroups,
         ];

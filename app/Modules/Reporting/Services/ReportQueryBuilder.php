@@ -13,16 +13,21 @@ declare(strict_types=1);
 namespace Modules\Reporting\Services;
 
 use BackedEnum;
+use Carbon\CarbonImmutable;
+use DateTimeInterface;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Schema;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Reporting\DTOs\ReportColumn;
 use Modules\Reporting\DTOs\ReportDefinition;
 use Modules\Reporting\DTOs\ReportFilter;
 
 final class ReportQueryBuilder
 {
+    public function __construct(private readonly TimezoneResolverInterface $timezones) {}
+
     /**
      * @param  array<string, mixed>  $input
      * @return Builder<Model>
@@ -61,7 +66,7 @@ final class ReportQueryBuilder
         }
 
         $this->applySearch($query, (string) ($input['search'] ?? ''), $definition->search);
-        $this->applyDateRange($query, $definition, $input);
+        $this->applyDateRange($query, $definition, $input, $tenantId, $organizationUnitId);
         $this->applyFilters($query, $definition, (array) ($input['filters'] ?? []));
         $this->applySort($query, $definition, $input);
 
@@ -100,8 +105,15 @@ final class ReportQueryBuilder
     {
         $values = [];
 
+        $timezone = $definition->workspaceTimestamps
+            ? $this->timezones->resolve((int) data_get($row, 'tenant_id'), data_get($row, 'organization_unit_id'))
+            : null;
         foreach ($definition->columns as $column) {
-            $values[$column->key] = $this->format($this->value($row, $column), $column->format);
+            $value = $this->value($row, $column);
+            if ($timezone !== null && $value instanceof DateTimeInterface && in_array($column->format, ['date', 'datetime'], true)) {
+                $value = CarbonImmutable::instance($value)->setTimezone($timezone);
+            }
+            $values[$column->key] = $this->format($value, $column->format);
             if ($column->hrefPath !== null) {
                 $values[$column->key.'_url'] = data_get($row, $column->hrefPath);
             }
@@ -130,9 +142,25 @@ final class ReportQueryBuilder
     /**
      * @param  array<string, mixed>  $input
      */
-    private function applyDateRange(Builder $query, ReportDefinition $definition, array $input): void
+    private function applyDateRange(Builder $query, ReportDefinition $definition, array $input, int $tenantId, ?int $organizationUnitId): void
     {
         if ($definition->dateColumn === null) {
+            return;
+        }
+
+        if ($definition->workspaceTimestamps) {
+            $from = $input['date_from'] ?? null;
+            $to = $input['date_to'] ?? null;
+            if ($from !== null || $to !== null) {
+                $timezone = $this->timezones->resolve($tenantId, $organizationUnitId);
+                if ($from) {
+                    $query->where($definition->dateColumn, '>=', CarbonImmutable::parse($from, $timezone)->startOfDay()->utc()->toDateTimeString());
+                }
+                if ($to) {
+                    $query->where($definition->dateColumn, '<', CarbonImmutable::parse($to, $timezone)->startOfDay()->addDay()->utc()->toDateTimeString());
+                }
+            }
+
             return;
         }
 
@@ -204,6 +232,9 @@ final class ReportQueryBuilder
         }
 
         $query->orderBy($sortBy, $direction);
+        if ($definition->group === 'Vehicle Rental' && $sortBy !== $query->getModel()->getQualifiedKeyName()) {
+            $query->orderBy($query->getModel()->getQualifiedKeyName(), $direction);
+        }
     }
 
     private function whereLike(Builder $query, string $field, string $search, string $boolean): void
@@ -255,12 +286,12 @@ final class ReportQueryBuilder
             return (bool) $value;
         }
 
-        if ($format === 'date' && method_exists($value, 'toDateString')) {
-            return $value->toDateString();
+        if ($format === 'date' && ($value instanceof DateTimeInterface)) {
+            return $value->format('Y-m-d');
         }
 
-        if ($format === 'datetime' && method_exists($value, 'toDateTimeString')) {
-            return $value->toDateTimeString();
+        if ($format === 'datetime' && ($value instanceof DateTimeInterface)) {
+            return $value->format('Y-m-d H:i:s');
         }
 
         return $value;

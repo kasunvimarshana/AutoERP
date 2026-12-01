@@ -1670,7 +1670,8 @@ final class TwoStageInvoicingService
 
         $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
         $party = $cycle->customerAgreement?->customer ?? $cycle->ownerAgreement?->supplier;
-        $currencyCode = $cycle->customerAgreement?->currency?->code ?? $cycle->ownerAgreement?->currency?->code ?? 'USD';
+        $currencyCode = $agreement?->currency_code_snapshot ?? $agreement?->currency?->code ?? '';
+        $timezone = $this->calendar->timezone($context);
 
         $driverAmount = $this->math->sum($cycle->items
             ->filter(fn ($it) => in_array($it->category, [BillingCycleItemCategory::DriverSalary, BillingCycleItemCategory::DriverAllowance], true))
@@ -1705,10 +1706,11 @@ final class TwoStageInvoicingService
                 'period_from' => $cycle->period_from?->format('d/m/Y'),
                 'period_until' => $cycle->period_until?->format('d/m/Y'),
                 'currency' => $currencyCode,
+                'currency_precision' => $agreement?->currency?->decimal_places ?? 2,
             ],
             'party' => [
-                'name' => $party?->display_name ?? $party?->name ?? 'Commercial Client',
-                'code' => $party?->code ?? $party?->customer_number ?? '—',
+                'name' => $agreement?->party_name_snapshot ?: ($party?->display_name ?? $party?->name ?? 'Commercial Client'),
+                'code' => $agreement?->party_code_snapshot ?? $party?->code ?? $party?->customer_number ?? '—',
                 'phone' => $party?->phone ?? '—',
                 'address' => $party?->billing_address ?? $party?->address ?? '—',
             ],
@@ -1754,16 +1756,16 @@ final class TwoStageInvoicingService
             'vehicle_attributions' => $preview['vehicle_attributions'] ?? [],
             'driver_attributions' => $preview['driver_attributions'] ?? [],
             'charts' => $cycle->charts->map(fn (BillingCycleChart $c) => [
-                'reference' => $c->runningChart?->reference ?? "Chart #{$c->running_chart_id}",
-                'starts_at' => $c->starts_at?->format('d/m/Y H:i'),
-                'ends_at' => $c->ends_at?->format('d/m/Y H:i'),
+                'reference' => $c->runningChart?->reference ?? 'Chart unavailable',
+                'starts_at' => $c->starts_at?->setTimezone($timezone)->format('d/m/Y H:i'),
+                'ends_at' => $c->ends_at?->setTimezone($timezone)->format('d/m/Y H:i'),
                 'commercial_km' => $c->commercial_km,
                 'normal_ot_minutes' => $c->normal_ot_minutes,
                 'double_ot_minutes' => $c->double_ot_minutes,
                 'triple_ot_minutes' => $c->triple_ot_minutes,
                 'night_outs' => $c->night_outs,
                 'driver_name' => $c->driver_name_snapshot,
-                'vehicle_number' => $c->vehicle?->registration_number ?? $c->vehicle?->vehicle_number ?? "Vehicle #{$c->vehicle_id}",
+                'vehicle_number' => $c->vehicle?->registration_number ?? $c->vehicle?->vehicle_number ?? 'Vehicle unavailable',
                 'is_replacement' => (bool) $c->is_replacement,
             ])->all(),
             'items' => $preview['line_items'] ?? [],

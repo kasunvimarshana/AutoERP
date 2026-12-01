@@ -38,10 +38,10 @@ final class VehicleRevenueLicenseReportRequest extends TenantScopedRequest
     public function rules(): array
     {
         return [
-            'start_date' => ['nullable', 'date'],
-            'end_date' => ['nullable', 'date'],
-            'status' => ['nullable', 'string', 'in:all,expired,expiring_soon,active'],
-            'vehicle_id' => ['nullable', 'integer'],
+            'start_date' => ['nullable', 'date_format:Y-m-d'],
+            'end_date' => ['nullable', 'date_format:Y-m-d', ...($this->filled('start_date') ? ['after_or_equal:start_date'] : [])],
+            'status' => ['nullable', 'string', 'in:all,expired,expiring_soon,active,missing'],
+            'vehicle_id' => ['nullable', 'integer', 'min:1'],
         ];
     }
 

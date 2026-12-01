@@ -119,7 +119,7 @@ describe('RentalRunningChartReportPage', () => {
                 start_date: expect.any(String),
                 end_date: expect.any(String),
                 sheet_mode: 'lessee',
-            });
+            }, expect.any(AbortSignal));
             expect(screen.getByText('RUNNING CHART FOR LESSEE - Monthly Basis Vehicles')).toBeInTheDocument();
             expect(screen.getByText('Lanka Industrial Corp')).toBeInTheDocument();
             expect(screen.getByText('WP-CAB-1234')).toBeInTheDocument();
@@ -153,7 +153,7 @@ describe('RentalRunningChartReportPage', () => {
                 start_date: expect.any(String),
                 end_date: expect.any(String),
                 sheet_mode: 'lessee',
-            });
+            }, expect.any(AbortSignal));
             expect(screen.getByText('Lanka Industrial Corp')).toBeInTheDocument();
         });
     });
@@ -197,7 +197,7 @@ describe('RentalRunningChartReportPage', () => {
                 start_date: expect.any(String),
                 end_date: expect.any(String),
                 sheet_mode: 'owner',
-            });
+            }, expect.any(AbortSignal));
             expect(screen.getByText("RUNNING CHART FOR VEHICLE OWNER - Monthly Basis Vehicles - With Lessee's Detail")).toBeInTheDocument();
             expect(screen.getByText('Manohara Kudahetty')).toBeInTheDocument();
             expect(screen.getByText('Unilever Sri Lanka Ltd')).toBeInTheDocument();

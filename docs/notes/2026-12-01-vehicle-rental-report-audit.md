@@ -1,0 +1,27 @@
+# Vehicle Rental report audit findings
+
+- **Author** Kasun Vimarshana
+- **Email** <kasunvmail@gmail.com>
+- **Phone** +94713525253
+
+## Scope
+
+The audit followed Rental report routes and permissions, source relationships and business dates, calculation and attribution rules, React screens, and PDF, print, and HTML outputs. It also inspected the seven Rental entries in the shared Reporting catalogue, the dashboard metrics, and direct and cycle billing statements. The source review used the active models, migrations, and workflow tests and cross-checked the December 1 operational and financial audit records.
+
+| Status | Report or path | Finding and disposition |
+| --- | --- | --- |
+| Resolved | Rental Revenue and Invoice Listing | The summary counted unposted charge assessments and expense records, while the listing omitted credits and recalculated mileage using quantity times rate. Both views now use posted documents, signed credits, stored line amounts, invoice dates, and currency totals. |
+| Resolved | Owner Disbursements | The report generated withholding references, assumed a 10 percent rate, mixed charge estimates with payables, and could select the first agreement for statement detail. The report now reads posted bills, recorded withholding, and active allocations of posted payments. Select the owner, agreement, or vehicle to narrow scope. It shows current balances for period bills and uses the allocation date for settlements. |
+| Resolved | Vehicle Profitability | Base and usage charges could be duplicated across replacements, and undisclosed equal splits could drop rounding remainders. Posted documents are assigned only when physical evidence resolves one vehicle. Ambiguous amounts remain visible by currency. Approved gross direct expense amounts and finalized Running Chart distances are independent evidence. |
+| Resolved | Lessee Outstanding | The report added different currencies, treated invoice-age bands as overdue categories, and could reject an agreement-filtered historical report due to unrelated invoice history. It now groups by customer and currency, displays due dates, and scopes historical coverage to the selected agreement. |
+| Resolved | Fleet Utilization and dashboard | Historical status and odometer could come from records after the period. The dashboard estimate could subtract custody for vehicles outside its active fleet. Report status now uses the applicable evidence cutoff. Company ownership and owner supply require recorded coverage. The dashboard counts active fleet vehicles outside physical custody and the availability query remains the dispatch entry point. |
+| Resolved | Vehicle Revenue Licence Expiry | Pending and revoked documents could appear valid. Expiry bounds were inconsistent and missing licences were absent from the counts and filter. The report now distinguishes those records and scopes current owner coverage to the civil date. |
+| Resolved | Running Chart Sheet and incident summary | The matrix inferred overtime from Sundays, assumed midnight for idle rows, mixed toll currencies, and lacked a clear route from internal assignments. Incident report queries fetched attachment records to count them and could disclose evidence with report permission alone. |
+| Resolved | Shared Reporting catalogue | Date filters and output could use UTC for timestamp-backed Rental records. Reservation, lease-installment, and expense registers could add amounts across currencies. Date filters and display now share the civil calendar, and financial rows carry currency without a combined total. |
+| Resolved | Billing statements | Direct statements could use missing line properties and classify driver overtime as salary. Print totals used floating-point rounding and omitted triple overtime from a driver amount. Statements now use recorded invoice lines and currency precision. Direct statements show a vehicle only when the source resolves one and omit unsupported custody attributions. |
+| Resolved | Rental Document Reconciliation | The new report traces both document directions from agreement source through active posted payment allocations and current balance to the original invoice posting plan, journal, and GL entries. The exception view retains missing or contradictory evidence. |
+| Decision required | Incident liability and insurance recovery | The incident schema stores factual evidence. It has no governed link to a commercial liability decision, insurance settlement, or approved allocation. Expense allocations cannot establish incident liability by matching dates or vehicles. |
+| Decision required | Vehicle allocation and full statutory profitability | A posting that spans more than one vehicle needs an approved attribution rule or line-level evidence. The report keeps this amount visible without redistributing it. Allocated bank finance, depreciation, and overhead require Finance-owned policy and evidence. |
+| Verification gap | Historical close and deployment | The reconciliation is a posted-document and current-balance trace. Closed-period control balances, full payment-journal and FX tie-outs, reversals, high-volume exports, staging browser acceptance, and backup/restore evidence remain release checks. |
+
+The financial reports retain each document currency. No conversion convention or new financial record was introduced. See the [change record](../changes/2026-12-01-vehicle-rental-report-audit.md) for the verification results and modified paths.

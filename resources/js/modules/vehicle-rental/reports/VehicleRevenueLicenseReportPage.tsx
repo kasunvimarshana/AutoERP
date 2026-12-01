@@ -6,6 +6,8 @@
  * Phone: +94713525253
  */
 
+import { VehicleLookupSelect } from '@/modules/vehicle/components/VehicleLookupSelect';
+import type { VehicleSummary } from '@/modules/vehicle/vehicleTypes';
 import React, { useState } from 'react';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
@@ -22,6 +24,7 @@ import {
 import { useRentalReport } from './useRentalReport';
 
 export default function VehicleRevenueLicenseReportPage() {
+    const [vehicle, setVehicle] = useState<VehicleSummary | null>(null);
     const [params, setParams] = useState<VehicleRevenueLicenseReportParams>({
         start_date: '',
         end_date: '',
@@ -115,11 +118,16 @@ export default function VehicleRevenueLicenseReportPage() {
                         placeholder={null}
                         options={[
                             { value: 'all', label: 'All Fleet Licences' },
+                            { value: 'missing', label: 'Missing Licences' },
                             { value: 'expired', label: 'Expired Licences Only' },
                             { value: 'expiring_soon', label: 'Expiring Within 30 Days' },
                             { value: 'active', label: 'Valid Licences' },
                         ]}
                     />
+                    <VehicleLookupSelect value={vehicle} onChange={item => {
+                        setVehicle(item);
+                        setParams(filters => ({ ...filters, vehicle_id: item?.id }));
+                    }} />
                     <div className="flex items-end">
                         <Button
                             type="submit"
@@ -155,6 +163,10 @@ export default function VehicleRevenueLicenseReportPage() {
                         <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Valid Licences</div>
                             <div className="mt-1 text-2xl font-bold text-emerald-900">{data.summary.active_count}</div>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+                            <div className="text-[11px] font-semibold uppercase text-slate-700">Missing Licences</div>
+                            <div className="mt-1 text-2xl font-bold text-slate-900">{data.summary.missing_count}</div>
                         </div>
                     </div>
 

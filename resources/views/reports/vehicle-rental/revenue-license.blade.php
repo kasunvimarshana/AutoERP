@@ -217,6 +217,10 @@ Phone: +94713525253
             <div class="lbl">Valid Licences</div>
             <div class="val" style="color: #15803d;">{{ $summary['active_count'] }}</div>
         </div>
+        <div class="kpi-box">
+            <div class="lbl">Missing Licences</div>
+            <div class="val">{{ $summary['missing_count'] }}</div>
+        </div>
     </div>
 
     <table class="data-table">

@@ -41,7 +41,7 @@ export const nestedChartHistory = (useId: number, chart: number, page: number, s
 export const listChartRegister = (filters: ChartRegisterFilters, page: number, signal?: AbortSignal) => apiClient.get<ApiCollection<ChartRegisterRow>>(CHART_API, { params: { ...filters, page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
 
 export interface RunningChartReportParams {
-    agreement_id: number;
+    agreement_id?: number;
     agreement_kind?: AgreementKind | null;
     start_date: string;
     end_date: string;
@@ -99,6 +99,8 @@ export interface RunningChartReportData {
         total_night_out: number;
         total_garage_km: number;
         total_pass: string;
+        pass_by_currency?: Record<string, string>;
+        draft_chart_count?: number;
         included_km: number;
         excess_km: number;
     };
@@ -112,7 +114,7 @@ export const fetchRunningChartReport = (params: RunningChartReportParams, signal
 
 export const getRunningChartReportExportUrl = (params: RunningChartReportParams, format: 'pdf' | 'print' | 'html') => {
     const query = new URLSearchParams({
-        agreement_id: String(params.agreement_id),
+        ...(params.agreement_id ? { agreement_id: String(params.agreement_id) } : {}),
         ...(params.agreement_kind ? { agreement_kind: params.agreement_kind } : {}),
         start_date: params.start_date,
         end_date: params.end_date,
@@ -127,7 +129,7 @@ export const exportRunningChartReport = (
     format: 'pdf' | 'print' | 'html',
     previewWindow?: Window | null,
 ) => {
-    const filename = `running-chart-${params.agreement_id}-${params.start_date}-to-${params.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`;
+    const filename = `running-chart-${params.agreement_id ?? params.vehicle_use_id}-${params.start_date}-to-${params.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`;
     return exportReportBlob({
         url: `/api/v1/vehicle-rental/reports/running-chart-sheet/export/${format}`,
         params: { ...params },

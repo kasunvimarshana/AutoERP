@@ -38,7 +38,7 @@ final class RunningChartReportTest extends TestCase
         $this->mock(RentalAuthorization::class, function ($mock): void {
             $mock->shouldReceive('assert')->zeroOrMoreTimes();
             $mock->shouldReceive('assertUse')->zeroOrMoreTimes();
-            $mock->shouldReceive('assertChart')->zeroOrMoreTimes();
+            $mock->shouldReceive('assertChart', 'assertReport')->zeroOrMoreTimes();
         });
 
         $this->custodyFixture(function ($context, $use, $facts): void {

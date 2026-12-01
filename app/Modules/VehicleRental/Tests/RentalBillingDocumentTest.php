@@ -688,7 +688,7 @@ final class RentalBillingDocumentTest extends TestCase
 
         // Test statement route
         $statementRes = $this->get("/api/v1/vehicle-rental/billing/documents/{$invoiceId}/statement?format=html");
-        $statementRes->assertOk();
+        $statementRes->assertOk()->assertSee('Stage 1 Base Rent')->assertSee('25000.00');
 
         // 2. Update Draft
         $updateRes = $this->putJson("/api/v1/vehicle-rental/billing/documents/{$invoiceId}", [
@@ -1683,6 +1683,20 @@ final class RentalBillingDocumentTest extends TestCase
         $this->assertEqualsWithDelta(50000.0, (float) $doc['financial_breakdown']['base_rent_amount'], 0.01);
         $this->assertEqualsWithDelta(5000.0, (float) $doc['financial_breakdown']['wht_withheld'], 0.01);
         $this->assertEqualsWithDelta(45000.0, (float) $doc['financial_breakdown']['grand_total'], 0.01);
+        $period = '?start_date=2026-09-30&end_date=2026-09-30&report_type=wht_ledger&wht_rate=99';
+        $this->getJson('/api/v1/vehicle-rental/reports/owner-disbursements'.$period)->assertOk()->assertJsonCount(0, 'wht_ledger');
+        FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $billId): void {
+            $bill = Invoice::query()->findOrFail($billId);
+            $statuses = app(InvoiceStatusService::class);
+            $bill = $statuses->transitionIfVersion($bill, InvoiceStatus::Approved, $bill->row_version, $context->actorId);
+            $statuses->transitionIfVersion($bill, InvoiceStatus::Posted, $bill->row_version, $context->actorId);
+        });
+        $this->getJson('/api/v1/vehicle-rental/reports/owner-disbursements'.$period)
+            ->assertOk()->assertJsonPath('wht_ledger.0.invoice_number', $doc['invoice_number'])
+            ->assertJsonPath('wht_ledger.0.amount', '5000.000000');
+        $this->getJson('/api/v1/vehicle-rental/reports/reconciliation?start_date=2026-09-30&end_date=2026-09-30&direction=inbound')
+            ->assertOk()->assertJsonPath('rows.0.gl_control_amount', '45000.000000')->assertJsonPath('summary.exceptions', 0);
     }
 
     public function test_document_detail_and_statement_driver_amount_breakdown_without_addition_double_counting(): void

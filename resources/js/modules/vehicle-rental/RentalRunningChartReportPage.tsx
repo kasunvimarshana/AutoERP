@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Button } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
@@ -33,6 +33,11 @@ export default function RentalRunningChartReportPage() {
     const today = businessDateInputValue();
     const firstDayOfMonth = today.slice(0, 8) + '01';
     const kindParam = searchParams.get('agreement_kind');
+    const [linkedUse] = useState(() => {
+        const id = Number(searchParams.get('vehicle_use_id'));
+        return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+    });
+    const request = useRef<AbortController | null>(null);
     const linkedKind = kindParam === AgreementKind.Customer || kindParam === AgreementKind.Owner ? kindParam : undefined;
 
     const [agreement, setAgreement] = useState<NamedResource | null>(null);
@@ -58,7 +63,7 @@ export default function RentalRunningChartReportPage() {
         }
         try {
             await exportRunningChartReport({
-                agreement_id: report.header.agreement_id,
+                agreement_id: report.header.agreement_id || undefined,
                 agreement_kind: report.header.agreement_kind,
                 start_date: report.header.start_date,
                 end_date: report.header.end_date,
@@ -92,43 +97,52 @@ export default function RentalRunningChartReportPage() {
                     .catch(() => {
                         // ignore prefetch error
                     });
-                void loadReport(parsed, startDate, endDate, sheetMode, linkedKind);
+                void loadReport(parsed, startDate, endDate, sheetMode, linkedKind, linkedUse);
             }
+        } else if (linkedUse) {
+            void loadReport(undefined, startDate, endDate, sheetMode, undefined, linkedUse);
         }
+        return () => request.current?.abort();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    async function loadReport(id: number, start: string, end: string, mode: 'lessee' | 'owner', kind?: AgreementKind) {
-        if (!id || !start || !end) return;
+    async function loadReport(id: number | undefined, start: string, end: string, mode: 'lessee' | 'owner', kind?: AgreementKind, useId?: number) {
+        if ((!id && !useId) || !start || !end) return;
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        setReport(null);
         setLoading(true);
         setError(null);
         try {
             const data = await fetchRunningChartReport({
-                agreement_id: id,
+                ...(id ? { agreement_id: id } : {}),
+                ...(useId ? { vehicle_use_id: useId } : {}),
                 ...(kind ? { agreement_kind: kind } : {}),
                 start_date: start,
                 end_date: end,
                 sheet_mode: mode,
-            });
+            }, controller.signal);
+            if (controller.signal.aborted) return;
             setReport(data);
             setSearchParams({
-                agreement_id: String(id),
+                ...(id ? { agreement_id: String(id) } : {}),
+                ...(useId ? { vehicle_use_id: String(useId) } : {}),
                 ...(data.header.agreement_kind ? { agreement_kind: data.header.agreement_kind } : {}),
                 start_date: start,
                 end_date: end,
                 sheet_mode: mode,
             });
         } catch (err) {
-            setError(toApiError(err));
-            setReport(null);
+            if (!controller.signal.aborted) setError(toApiError(err));
         } finally {
-            setLoading(false);
+            if (!controller.signal.aborted) setLoading(false);
         }
     }
 
     function handleGenerate(e: FormEvent) {
         e.preventDefault();
-        if (!agreement?.id) {
+        if (!agreement?.id && !linkedUse) {
             return;
         }
         if (startDate && endDate && endDate < startDate) {
@@ -141,7 +155,7 @@ export default function RentalRunningChartReportPage() {
             ));
             return;
         }
-        void loadReport(agreement.id, startDate, endDate, sheetMode, agreementKind);
+        void loadReport(agreement?.id, startDate, endDate, sheetMode, agreement?.id ? agreementKind : undefined, linkedUse);
     }
 
     return (
@@ -166,7 +180,7 @@ export default function RentalRunningChartReportPage() {
                             }
                         }}
                     />
-                    {sheetMode === 'owner' && (
+                    {sheetMode === 'owner' && !linkedUse && (
                         <Select
                             label="Agreement Source"
                             value={agreementKind}
@@ -181,7 +195,7 @@ export default function RentalRunningChartReportPage() {
                             }}
                         />
                     )}
-                    <div className={sheetMode === 'owner' ? '' : 'sm:col-span-2'}>
+                    {!linkedUse && <div className={sheetMode === 'owner' ? '' : 'sm:col-span-2'}>
                         <LookupSelect
                             label={agreementKind === AgreementKind.Owner ? 'Owner Agreement' : 'Customer Agreement'}
                             placeholder={agreementKind === AgreementKind.Owner ? 'Search agreement or owner...' : 'Search agreement or customer...'}
@@ -193,7 +207,8 @@ export default function RentalRunningChartReportPage() {
                             minSearchLength={0}
                             error={error?.fields.agreement_id?.[0]}
                         />
-                    </div>
+                    </div>}
+                    {linkedUse && <p className="self-center text-sm text-slate-700">{report?.header.agreement_vehicle_number ?? 'Selected vehicle assignment'}</p>}
                     <Input
                         label="Period start date"
                         type="date"
@@ -211,7 +226,7 @@ export default function RentalRunningChartReportPage() {
                         error={error?.fields.end_date?.[0]}
                     />
                     <div>
-                        <Button type="submit" loading={loading} disabled={!agreement} className="w-full">
+                        <Button type="submit" loading={loading} disabled={!agreement && !linkedUse} className="w-full">
                             Generate Sheet
                         </Button>
                     </div>
@@ -226,6 +241,11 @@ export default function RentalRunningChartReportPage() {
                 <div className="space-y-4">
                     {/* Toolbar */}
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+                        {(report.summary.draft_chart_count ?? 0) > 0 && (
+                            <p role="status" className="mb-2 text-sm text-amber-900">
+                                This sheet includes {report.summary.draft_chart_count} draft entries.
+                            </p>
+                        )}
                         <div>
                             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Official Document</span>
                             <h2 className="text-lg font-bold text-slate-900">

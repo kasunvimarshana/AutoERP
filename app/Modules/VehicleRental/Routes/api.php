@@ -232,6 +232,9 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
         Route::get('running-chart-sheet', [RunningChartReportController::class, 'show']);
         Route::get('running-chart-sheet/export/{format}', [RunningChartReportController::class, 'export'])->whereIn('format', ['pdf', 'print', 'html']);
 
+        Route::get('reconciliation', [RentalReportsController::class, 'reconciliation']);
+        Route::get('reconciliation/export/{format}', [RentalReportsController::class, 'exportReconciliation'])->whereIn('format', ['pdf', 'print', 'html']);
+
         Route::get('fleet-utilization', [RentalReportsController::class, 'fleetUtilization']);
         Route::get('fleet-utilization/export/{format}', [RentalReportsController::class, 'exportFleetUtilization'])->whereIn('format', ['pdf', 'print', 'html']);
 

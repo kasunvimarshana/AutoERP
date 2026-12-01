@@ -251,6 +251,9 @@ Phone: +94713525253
     @endif
 
     <!-- Header Section -->
+    @if ($summary['draft_chart_count'] > 0)
+        <p>This sheet includes {{ $summary['draft_chart_count'] }} draft entries.</p>
+    @endif
     <table class="chart-header-table">
         <tr>
             <td style="width: 65%;">

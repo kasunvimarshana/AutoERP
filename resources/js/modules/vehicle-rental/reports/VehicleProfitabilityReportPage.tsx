@@ -1,266 +1,30 @@
 /**
- * AutoERP Enterprise System
- *
  * @author Kasun Vimarshana <kasunvmail@gmail.com>
- *
  * Phone: +94713525253
  */
 
-import React, { useState } from 'react';
-import { Button, LinkButton } from '@/shared/components/Button';
-import { ContentHeader } from '@/shared/components/ContentHeader';
-import { Panel } from '@/shared/components/Panel';
-import { Input } from '@/shared/components/Input';
+import { useState } from 'react';
 import { Select } from '@/shared/components/Select';
-import { ErrorAlert } from '@/shared/components/ErrorAlert';
-import { toApiError } from '@/shared/api/apiError';
+import { VehicleLookupSelect } from '@/modules/vehicle/components/VehicleLookupSelect';
+import type { VehicleSummary } from '@/modules/vehicle/vehicleTypes';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
-import {
-    exportRentalReport,
-    fetchVehicleProfitabilityReport,
-    VehicleProfitabilityReportParams,
-} from '../rentalReportsApi';
-import { useRentalReport } from './useRentalReport';
+import { fetchVehicleProfitabilityReport, type VehicleProfitabilityReportParams } from '../rentalReportsApi';
+import { FinancialReportPage } from './FinancialReportPage';
 
 export default function VehicleProfitabilityReportPage() {
     const today = businessDateInputValue();
-    const startOfMonth = today.slice(0, 7) + '-01';
+    const [vehicle, setVehicle] = useState<VehicleSummary | null>(null);
+    const initial: VehicleProfitabilityReportParams = { start_date: today.slice(0, 8) + '01', end_date: today, ownership_type: 'all' };
 
-    const [params, setParams] = useState<VehicleProfitabilityReportParams>({
-        start_date: startOfMonth,
-        end_date: today,
-        ownership_type: 'all',
-    });
-
-    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(params, fetchVehicleProfitabilityReport);
-    const pendingFilters = hasPendingFilters(params);
-    const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
-
-    const handleExport = async (format: 'print' | 'pdf') => {
-        setBusyExport(format);
-        const preview = format === 'print' ? window.open('', '_blank') : null;
-        if (preview) {
-            preview.document.title = 'Preparing report…';
-            preview.document.body.textContent = 'Preparing report…';
-        }
-        try {
-            await exportRentalReport('vehicle-profitability', { ...appliedFilters }, format, preview, `vehicle-profitability-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
-        } catch (e) {
-            preview?.close();
-            setError(toApiError(e));
-        } finally {
-            setBusyExport(null);
-        }
-    };
-
-    const handleSubmit = (e: React.FormEvent) => {
-        e.preventDefault();
-        run(params);
-    };
-
-    return (
-        <div className="space-y-6">
-            <ContentHeader
-                title="Fleet Vehicle Profitability & Unit Economics Report"
-                description="Vehicle-level profit & loss, direct operating costs (owner lease, fuel, maintenance, tolls), gross margins, and per-kilometer economics."
-                actions={
-                    <div className="flex items-center gap-2">
-                        <LinkButton
-                            to="/vehicle-rental/reports"
-                            variant="secondary"
-                            size="sm"
-                        >
-                            &larr; Reports Hub
-                        </LinkButton>
-                        {data && (
-                            <>
-                                <Button
-                                    type="button"
-                                    variant="secondary"
-                                    disabled={busyExport !== null || pendingFilters}
-                                    loading={busyExport === 'print'}
-                                    onClick={() => void handleExport('print')}
-                                >
-                                    Print Preview
-                                </Button>
-                                <Button
-                                    type="button"
-                                    disabled={busyExport !== null || pendingFilters}
-                                    loading={busyExport === 'pdf'}
-                                    onClick={() => void handleExport('pdf')}
-                                >
-                                    Download PDF
-                                </Button>
-                            </>
-                        )}
-                    </div>
-                }
-            />
-
-            {/* Filter Parameter Form */}
-            <Panel title="Report Period & Scope">
-                <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 items-end">
-                    <Input
-                        type="date"
-                        label="Period From"
-                        value={params.start_date}
-                        onChange={e => setParams(p => ({ ...p, start_date: e.target.value }))}
-                        required
-                    />
-                    <Input
-                        type="date"
-                        label="Period Until"
-                        value={params.end_date}
-                        onChange={e => setParams(p => ({ ...p, end_date: e.target.value }))}
-                        required
-                    />
-                    <Select
-                        label="Ownership Scope"
-                        value={params.ownership_type}
-                        onChange={e => setParams(p => ({ ...p, ownership_type: e.target.value as VehicleProfitabilityReportParams['ownership_type'] }))}
-                        placeholder={null}
-                        options={[
-                            { value: 'all', label: 'Entire Fleet (Company & Leased)' },
-                            { value: 'company', label: 'Company Owned Fleet Only' },
-                            { value: 'owner_leased', label: 'Owner Leased Fleet Only' },
-                        ]}
-                    />
-                    <div className="flex items-end">
-                        <Button
-                            type="submit"
-                            disabled={loading}
-                            loading={loading}
-                            className="w-full"
-                        >
-                            Calculate Profitability
-                        </Button>
-                    </div>
-                </form>
-            </Panel>
-
-            <ErrorAlert error={error} inline />
-            {data && pendingFilters && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
-
-            {data && (
-                <>
-                    <p className="text-sm text-slate-600">
-                        Gross margin is rental revenue less direct costs. Per-kilometre amounts divide revenue or costs by distance from finalized Running Charts. Agreement-level base rent can appear on more than one vehicle, and amounts use their source currencies.
-                    </p>
-                    {/* KPI Metrics */}
-                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
-                        <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">Fleet Revenue</div>
-                            <div className="mt-1 text-xl font-bold text-blue-900">
-                                {Number(data.summary.fleet_total_revenue).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </div>
-                        </div>
-                        <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-rose-700">Direct Costs</div>
-                            <div className="mt-1 text-xl font-bold text-rose-900">
-                                {Number(data.summary.fleet_total_direct_costs).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </div>
-                        </div>
-                        <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Gross Margin</div>
-                            <div className="mt-1 text-xl font-bold text-emerald-900">
-                                {Number(data.summary.fleet_gross_margin).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </div>
-                        </div>
-                        <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">Margin %</div>
-                            <div className="mt-1 text-2xl font-bold text-blue-900">{data.summary.fleet_margin_percentage}%</div>
-                        </div>
-                        <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-700">Distance Driven</div>
-                            <div className="mt-1 text-2xl font-bold text-slate-900">{data.summary.fleet_total_distance_km.toLocaleString()} km</div>
-                        </div>
-                        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Fleet Evaluated</div>
-                            <div className="mt-1 text-2xl font-bold text-slate-900">{data.summary.total_vehicles_evaluated}</div>
-                        </div>
-                    </div>
-
-                    {/* Report Table */}
-                    <Panel title={`Fleet Unit Economics Breakdown (${data.rows.length} Vehicles)`}>
-                        <div className="overflow-x-auto">
-                            <table className="w-full text-left text-xs">
-                                <thead>
-                                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                                        <th className="py-2.5 px-3 font-semibold">Vehicle</th>
-                                        <th className="py-2.5 px-3 font-semibold">Ownership</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Revenue</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Owner Lease</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Fuel</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Maint.</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Toll/Other</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Direct Costs</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Gross Margin</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Margin %</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Distance</th>
-                                        <th className="py-2.5 px-3 font-semibold text-right">Cost/KM</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-100">
-                                    {data.rows.map(row => (
-                                        <tr key={row.vehicle_id} className="hover:bg-slate-50/80">
-                                            <td className="py-2.5 px-3 font-semibold text-slate-900">
-                                                {row.registration_number}
-                                                <div className="text-[10px] text-slate-400 font-normal">{row.vehicle_make_model}</div>
-                                            </td>
-                                            <td className="py-2.5 px-3">
-                                                <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                                    row.ownership_type === 'Owner Leased'
-                                                        ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                                                        : 'bg-slate-100 text-slate-700'
-                                                }`}>
-                                                    {row.ownership_type}
-                                                </span>
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right font-mono text-slate-800">
-                                                {Number(row.customer_revenue).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right font-mono text-slate-600">
-                                                {Number(row.owner_lease_cost).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right font-mono text-slate-600">
-                                                {Number(row.fuel_cost).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right font-mono text-slate-600">
-                                                {Number(row.maintenance_cost).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right font-mono text-slate-600">
-                                                {(Number(row.toll_cost) + Number(row.other_cost)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right font-mono font-medium text-slate-900">
-                                                {Number(row.total_direct_costs).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right font-mono font-bold">
-                                                <span className={Number(row.gross_margin) >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
-                                                    {Number(row.gross_margin).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                                </span>
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right font-semibold">
-                                                <span className={row.margin_percentage >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
-                                                    {row.margin_percentage}%
-                                                </span>
-                                            </td>
-                                            <td className="py-2.5 px-3 text-right text-slate-700">{row.distance_km.toLocaleString()} km</td>
-                                            <td className="py-2.5 px-3 text-right font-mono text-slate-600">{row.cost_per_km}</td>
-                                        </tr>
-                                    ))}
-                                    {data.rows.length === 0 && (
-                                        <tr>
-                                            <td colSpan={12} className="py-8 text-center text-slate-400">
-                                                No vehicle profitability records match the selected scope.
-                                            </td>
-                                        </tr>
-                                    )}
-                                </tbody>
-                            </table>
-                        </div>
-                    </Panel>
-                </>
-            )}
-        </div>
-    );
+    return <FinancialReportPage endpoint="vehicle-profitability" title="Fleet Vehicle Profitability"
+        initialFilters={initial} fetchReport={fetchVehicleProfitabilityReport} renderFilters={(filters, update) => <>
+            <Select label="Ownership scope" value={filters.ownership_type} placeholder={null}
+                options={[{ value: 'all', label: 'Entire fleet' }, { value: 'company', label: 'Company owned' }, { value: 'owner_leased', label: 'Owner leased' }]}
+                onChange={event => update(current => ({ ...current, ownership_type: event.target.value as VehicleProfitabilityReportParams['ownership_type'] }))} />
+            <VehicleLookupSelect value={vehicle} onChange={item => {
+                setVehicle(item);
+                update(current => ({ ...current, vehicle_id: item?.id }));
+            }} />
+        </>}
+    />;
 }

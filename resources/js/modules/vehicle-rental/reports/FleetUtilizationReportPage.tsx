@@ -6,6 +6,8 @@
  * Phone: +94713525253
  */
 
+import { VehicleLookupSelect } from '@/modules/vehicle/components/VehicleLookupSelect';
+import type { VehicleSummary } from '@/modules/vehicle/vehicleTypes';
 import React, { useState } from 'react';
 import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
@@ -26,6 +28,7 @@ export default function FleetUtilizationReportPage() {
     const today = businessDateInputValue();
     const startOfMonth = today.slice(0, 7) + '-01';
 
+    const [vehicle, setVehicle] = useState<VehicleSummary | null>(null);
     const [params, setParams] = useState<FleetUtilizationReportParams>({
         start_date: startOfMonth,
         end_date: today,
@@ -133,11 +136,15 @@ export default function FleetUtilizationReportPage() {
                         options={[
                             { value: 'all', label: 'All Statuses' },
                             { value: 'in_custody', label: 'In Custody' },
-                            { value: 'available', label: 'Available / Idle' },
+                            { value: 'available', label: 'Idle in this report' },
                             { value: 'planned', label: 'Planned' },
                         ]}
                         placeholder={null}
                     />
+                    <VehicleLookupSelect value={vehicle} onChange={item => {
+                        setVehicle(item);
+                        setParams(filters => ({ ...filters, vehicle_id: item?.id }));
+                    }} />
                     <div className="flex items-end">
                         <Button
                             type="submit"
@@ -161,7 +168,7 @@ export default function FleetUtilizationReportPage() {
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Total Fleet</div>
                             <div className="mt-1 text-2xl font-bold text-slate-900">{data.summary.total_vehicles}</div>
-                            <div className="mt-1 text-[11px] text-slate-500">Active fleet assets</div>
+                            <div className="mt-1 text-[11px] text-slate-500">Fleet assets in scope</div>
                         </div>
                         <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">In Custody</div>
@@ -169,8 +176,9 @@ export default function FleetUtilizationReportPage() {
                             <div className="mt-1 text-[11px] text-blue-600">On active rental trip</div>
                         </div>
                         <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Available / Idle</div>
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Idle in this report</div>
                             <div className="mt-1 text-2xl font-bold text-emerald-900">{data.summary.available_count}</div>
+                            <div className="mt-1 text-xs text-slate-600">{data.summary.planned_count} planned</div>
                             <div className="mt-1 text-[11px] text-emerald-600">Ready in garage</div>
                         </div>
                         <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
@@ -193,8 +201,11 @@ export default function FleetUtilizationReportPage() {
                     {/* Report Table */}
                     <Panel title={`Fleet Custody & Utilization (${data.rows.length} Vehicles)`}>
                         <p className="mb-3 text-sm text-slate-600">
-                            Utilization is the share of report days with physical custody. Each workspace calendar day counts once per vehicle, from actual handover to return. Distance comes from finalized Running Charts that start in the report period.
+                            Utilization is the share of report days with physical custody. Each workspace calendar day counts once per vehicle, from actual handover to return. Status uses the end of the report period or the current time, whichever comes first. Distance comes from finalized Running Charts that start in the period.
                         </p>
+                        {data.summary.unverified_supply_count > 0 && <p className="text-sm text-amber-800">
+                            {data.summary.unverified_supply_count} vehicles have rental activity with unverified supply.
+                        </p>}
                         <div className="overflow-x-auto">
                             <table className="w-full text-left text-xs">
                                 <thead>

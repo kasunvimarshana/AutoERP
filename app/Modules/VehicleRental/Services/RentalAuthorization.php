@@ -191,11 +191,7 @@ class RentalAuthorization
 
     public function assertReport(AgreementContext $context): void
     {
-        if (! $this->access->can($context->actorId, $context->tenantId, self::REPORT_VIEW)
-            && ! $this->access->can($context->actorId, $context->tenantId, self::DASHBOARD_VIEW)
-            && ! $this->access->can($context->actorId, $context->tenantId, self::CUSTOMER_VIEW)
-            && ! $this->access->can($context->actorId, $context->tenantId, self::USE_VIEW)
-            && ! $this->access->can($context->actorId, $context->tenantId, self::CHART_VIEW)) {
+        if (! $this->access->can($context->actorId, $context->tenantId, self::REPORT_VIEW)) {
             throw new AuthorizationException('This Rental action requires report viewing permission.');
         }
     }

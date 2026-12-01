@@ -12,6 +12,7 @@ import { useAuth } from '@/modules/auth/AuthProvider';
 import { LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Panel } from '@/shared/components/Panel';
+import { INCIDENT_PERMISSION } from './incidentEvidence';
 import { agreementPermissions } from './agreements';
 import { CHART_PERMISSION } from './runningCharts';
 import { FINANCE_PERMISSION } from './vehicleFinanceApi';
@@ -106,10 +107,15 @@ export default function RentalReportsPage() {
             reports: [
                 {
                     title: 'Vehicle Owner Disbursement & Payables Ledger',
-                    description: 'Lessor settlements, monthly base lease entitlements, usage revenue sharing, toll/fuel deductions, and withholding tax (WHT) ledger statements.',
+                    description: 'Posted owner bills, recorded withholding, and allocated payments.',
                     to: '/vehicle-rental/reports/owner-disbursements',
                     badge: 'Lessor Payables',
                     badgeColor: 'bg-blue-100 text-blue-800 border-blue-200',
+                },
+                {
+                    title: 'Rental Document Reconciliation',
+                    description: 'Trace customer and owner documents through agreement sources, payment allocations, balances, and posted journals.',
+                    to: '/vehicle-rental/reports/reconciliation',
                 },
                 {
                     title: 'Fleet Vehicle Profitability & Unit Economics',
@@ -120,8 +126,9 @@ export default function RentalReportsPage() {
                 },
                 {
                     title: 'Rental Incident & Damage Risk Report',
-                    description: 'Fleet risk management register, damage event classifications, liability determinations, and photographic evidence audits.',
+                    description: 'Recorded incidents, review outcomes, and evidence counts.',
                     to: '/vehicle-rental/reports/incidents-summary',
+                    permission: INCIDENT_PERMISSION.view,
                     badge: 'Risk & Claims',
                     badgeColor: 'bg-rose-100 text-rose-800 border-rose-200',
                 },

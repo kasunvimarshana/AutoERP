@@ -125,6 +125,7 @@ const RentalRunningChartReportPage = lazy(() => import("@/modules/vehicle-rental
 const RentalReportsPage = lazy(() => import("@/modules/vehicle-rental/RentalReportsPage"));
 const FleetUtilizationReportPage = lazy(() => import("@/modules/vehicle-rental/reports/FleetUtilizationReportPage"));
 const VehicleRevenueLicenseReportPage = lazy(() => import("@/modules/vehicle-rental/reports/VehicleRevenueLicenseReportPage"));
+const RentalReconciliationReportPage = lazy(() => import("@/modules/vehicle-rental/reports/RentalReconciliationReportPage"));
 const RentalRevenueReportPage = lazy(() => import("@/modules/vehicle-rental/reports/RentalRevenueReportPage"));
 const LesseeOutstandingReportPage = lazy(() => import("@/modules/vehicle-rental/reports/LesseeOutstandingReportPage"));
 const OwnerDisbursementReportPage = lazy(() => import("@/modules/vehicle-rental/reports/OwnerDisbursementReportPage"));
@@ -1185,11 +1186,12 @@ const appRouter = createBrowserRouter(
                         <Route path={RENTAL_REPORTS_PATH} element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalReportsPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/fleet-utilization" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><FleetUtilizationReportPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/revenue-licenses" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><VehicleRevenueLicenseReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/reconciliation" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalReconciliationReportPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/rental-revenue" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalRevenueReportPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/lessee-outstanding" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><LesseeOutstandingReportPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/owner-disbursements" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><OwnerDisbursementReportPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/vehicle-profitability" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><VehicleProfitabilityReportPage /></PermissionRoute>} />
-                        <Route path="/vehicle-rental/reports/incidents-summary" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalIncidentReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/incidents-summary" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><PermissionRoute permission={INCIDENT_PERMISSION.view}><RentalIncidentReportPage /></PermissionRoute></PermissionRoute>} />
                         <Route
                             path="/vehicle-service/jobs"
                             element={<VehicleServiceJobListPage />}

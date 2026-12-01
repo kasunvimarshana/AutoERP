@@ -41,6 +41,7 @@ describe('RentalReportsPage', () => {
         // 3. Supplier Payables & Financial Performance
         expect(screen.getByText('Supplier Payables & Financial Performance')).toBeInTheDocument();
         expect(screen.getByText('Vehicle Owner Disbursement & Payables Ledger')).toBeInTheDocument();
+        expect(screen.getByText('Rental Document Reconciliation')).toBeInTheDocument();
         expect(screen.getByText('Fleet Vehicle Profitability & Unit Economics')).toBeInTheDocument();
         expect(screen.getByText('Rental Incident & Damage Risk Report')).toBeInTheDocument();
     });
@@ -53,6 +54,7 @@ describe('RentalReportsPage', () => {
 
         expect(screen.getByRole('link', { name: /Rental Revenue/ })).toHaveAttribute('href', '/vehicle-rental/reports/rental-revenue');
         expect(screen.queryByRole('link', { name: /Open Running Chart Sheet/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: /Rental Incident & Damage Risk Report/ })).not.toBeInTheDocument();
         expect(screen.queryByRole('link', { name: /Vehicle Availability Query/ })).not.toBeInTheDocument();
         expect(screen.queryByRole('link', { name: /Customer Agreements & Base Rent Billing/ })).not.toBeInTheDocument();
     });

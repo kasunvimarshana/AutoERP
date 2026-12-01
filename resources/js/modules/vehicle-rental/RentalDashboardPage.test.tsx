@@ -79,7 +79,7 @@ describe('RentalDashboardPage', () => {
         expect(screen.getByText('12')).toBeInTheDocument();
         expect(screen.getByText('Due Finance Installments')).toBeInTheDocument();
         expect(screen.getByText('3')).toBeInTheDocument();
-        expect(screen.getByText('Fleet Availability')).toBeInTheDocument();
+        expect(screen.getByText('Active Fleet Outside Custody')).toBeInTheDocument();
 
         // Check recent running chart
         expect(screen.getByText('RC-202611-0001')).toBeInTheDocument();

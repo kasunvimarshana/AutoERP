@@ -12,6 +12,8 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
+use Illuminate\Database\Eloquent\Builder;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Vehicle\Enums\VehicleStatus;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Enums\AgreementStatus;
@@ -32,6 +34,8 @@ use Modules\VehicleRental\Models\VehicleUse;
 
 final class RentalDashboardService
 {
+    public function __construct(private readonly RentalFleetCoverage $coverage, private readonly TimezoneResolverInterface $timezones) {}
+
     public function getSummary(int $tenantId, ?int $organizationUnitId): array
     {
         $activeCustomerAgreements = CustomerAgreement::query()
@@ -50,7 +54,7 @@ final class RentalDashboardService
             ->forTenant($tenantId)
             ->when($organizationUnitId !== null, fn ($q) => $q->where('organization_unit_id', $organizationUnitId))
             ->where('status', VehicleUseStatus::InCustody->value)
-            ->count();
+            ->distinct()->count('vehicle_id');
 
         $plannedUses = VehicleUse::query()
             ->forTenant($tenantId)
@@ -88,22 +92,22 @@ final class RentalDashboardService
             ->where('status', IncidentStatus::Recorded->value)
             ->count();
 
-        $totalFleetVehicles = Vehicle::query()
-            ->where('tenant_id', $tenantId)
-            ->when(
-                $organizationUnitId === null,
-                fn ($q) => $q->whereNull('organization_unit_id'),
-                fn ($q) => $q->where(fn ($sub) => $sub->whereNull('organization_unit_id')->orWhere('organization_unit_id', $organizationUnitId)),
-            )
-            ->where('status', VehicleStatus::Active)
-            ->count();
-        $availableFleetVehicles = max(0, $totalFleetVehicles - $vehiclesInCustody);
+        $now = $this->timezones->now($tenantId, $organizationUnitId);
+        $today = $now->toDateString();
+        $company = $this->coverage->company($tenantId, $now, $now->addSecond())->select('vehicle_id');
+        $leases = $this->coverage->leases($tenantId, $organizationUnitId, $today, $today)->select('vehicle_id');
+        $activeFleet = Vehicle::query()->forTenant($tenantId, $organizationUnitId)->where('status', VehicleStatus::Active)
+            ->where(fn (Builder $q) => $q->whereIn('id', $company)->orWhereIn('id', $leases));
+        $totalFleetVehicles = (clone $activeFleet)->count();
+        $physicalCustody = VehicleUse::query()->forTenant($tenantId)
+            ->where('status', VehicleUseStatus::InCustody)->select('vehicle_id');
+        $availableFleetVehicles = $activeFleet->whereNotIn('id', $physicalCustody)->count();
 
         $recentRunningCharts = RunningChart::query()
             ->forTenant($tenantId)
             ->when($organizationUnitId !== null, fn ($q) => $q->where('organization_unit_id', $organizationUnitId))
             ->with(['vehicleUse.vehicle', 'vehicleUse.customerAgreement'])
-            ->latest('ends_at')
+            ->latest('ends_at')->latest('id')
             ->limit(5)
             ->get()
             ->map(fn (RunningChart $c) => [

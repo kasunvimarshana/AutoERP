@@ -227,8 +227,9 @@ Phone: +94713525253
             <div class="kpi-value">{{ $summary['in_custody_count'] }}</div>
         </div>
         <div class="kpi-card">
-            <div class="kpi-title">Available / Idle</div>
+            <div class="kpi-title">Idle in this report</div>
             <div class="kpi-value">{{ $summary['available_count'] }}</div>
+            <div>{{ $summary['planned_count'] }} planned</div>
         </div>
         <div class="kpi-card">
             <div class="kpi-title">Fleet Utilization</div>
@@ -298,7 +299,10 @@ Phone: +94713525253
         </tfoot>
     </table>
 
-    <p>Utilization is the share of report days with physical custody. Each workspace calendar day counts once per vehicle, from actual handover to return. Distance comes from finalized Running Charts that start in the report period.</p>
+    <p>Utilization is the share of report days with physical custody. Each workspace calendar day counts once per vehicle, from actual handover to return. Status uses the period end or current time, whichever comes first. Distance comes from finalized Running Charts that start in the period.</p>
+    @if (($summary['unverified_supply_count'] ?? 0) > 0)
+        <p>{{ $summary['unverified_supply_count'] }} vehicles have rental activity with unverified supply.</p>
+    @endif
 
     <div class="footer-branding">
         <div>{{ $footer['software_provider'] }}</div>

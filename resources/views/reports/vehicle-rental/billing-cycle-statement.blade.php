@@ -255,13 +255,16 @@ Phone: +94713525253
     </style>
 </head>
 <body class="mode-{{ $mode ?? 'screen' }}">
+@php
+    $decimalMath = app(\Modules\Core\Services\DecimalMath::class);
+    $money = static fn ($value) => $decimalMath->roundToCurrency((string) ($value ?? '0'), $agreement['currency_precision'] ?? 2);
+@endphp
 
 @if (($mode ?? 'screen') === 'screen')
 <div class="screen-toolbar">
     <div class="title">Rental Billing Statement · {{ $header['cycle_number'] }}</div>
     <div class="actions">
         <button type="button" onclick="window.print()">Print Statement</button>
-        <a href="?format=pdf" class="primary" target="_blank">Download PDF</a>
     </div>
 </div>
 @endif
@@ -305,6 +308,9 @@ Phone: +94713525253
             <td>
                 <span class="info-label">Agreement & Billing Period</span>
                 <div class="info-val">Agreement Ref: {{ $agreement['reference'] }}</div>
+                @if (!empty($agreement['vehicle_number']))
+                    <div>Vehicle {{ $agreement['vehicle_number'] }}</div>
+                @endif
                 <div>Contract Term: {{ $agreement['starts_on'] }} to {{ $agreement['ends_on'] }}</div>
                 <div><strong>Billing Cycle Period:</strong> {{ $agreement['period_from'] }} – {{ $agreement['period_until'] }}</div>
                 <div>Strategy: {{ $header['finalization_mode'] === 'supplementary_invoice' ? 'Mode A (Supplementary Usage)' : 'Mode B (Consolidated Revision)' }}</div>
@@ -348,9 +354,9 @@ Phone: +94713525253
                 <td class="text-right">{{ number_format((float) $va['normal_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ number_format((float) $va['double_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ $va['night_outs'] }}</td>
-                <td class="text-right">{{ number_format((float) $va['allocated_base_rent'], 2) }}</td>
-                <td class="text-right">{{ number_format((float) $va['allocated_ot_amount'] + (float) $va['allocated_night_out_amount'], 2) }}</td>
-                <td class="text-right font-bold">{{ number_format((float) $va['subtotal'], 2) }}</td>
+                <td class="text-right">{{ $money($va['allocated_base_rent']) }}</td>
+                <td class="text-right">{{ $money($decimalMath->sum([$va['allocated_ot_amount'], $va['allocated_night_out_amount']])) }}</td>
+                <td class="text-right font-bold">{{ $money($va['subtotal']) }}</td>
             </tr>
             @endforeach
         </tbody>
@@ -387,9 +393,9 @@ Phone: +94713525253
                 <td class="text-right">{{ number_format((float) $da['normal_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ number_format((float) $da['double_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ $da['night_outs'] }}</td>
-                <td class="text-right">{{ number_format((float) $da['normal_ot_amount'] + (float) $da['double_ot_amount'], 2) }}</td>
-                <td class="text-right">{{ number_format((float) $da['night_out_amount'], 2) }}</td>
-                <td class="text-right font-bold">{{ number_format((float) $da['total_earnings'], 2) }}</td>
+                <td class="text-right">{{ $money($decimalMath->sum([$da['normal_ot_amount'], $da['double_ot_amount'], $da['triple_ot_amount'] ?? '0'])) }}</td>
+                <td class="text-right">{{ $money($da['night_out_amount']) }}</td>
+                <td class="text-right font-bold">{{ $money($da['total_earnings']) }}</td>
             </tr>
             @endforeach
         </tbody>
@@ -461,9 +467,9 @@ Phone: +94713525253
                 <td class="font-bold">{{ ucwords(str_replace('_', ' ', $item['category'])) }}</td>
                 <td>{{ $item['description'] }}</td>
                 <td class="text-right">{{ number_format((float) $item['quantity'], 2) }}</td>
-                <td class="text-right">{{ number_format((float) $item['unit_rate'], 2) }}</td>
+                <td class="text-right">{{ $money($item['unit_rate']) }}</td>
                 <td class="text-right font-bold" style="{{ $item['item_type'] === 'deduction' ? 'color:#dc2626;' : '' }}">
-                    {{ $item['item_type'] === 'deduction' ? '-' : '' }}{{ number_format((float) $item['amount'], 2) }}
+                    {{ $item['item_type'] === 'deduction' ? '-' : '' }}{{ $money($item['amount']) }}
                 </td>
             </tr>
             @endforeach
@@ -495,7 +501,7 @@ Phone: +94713525253
                 <td>{{ $r['previous_vehicle'] ?: ($r['previous_driver'] ?: '—') }}</td>
                 <td>{{ $r['new_vehicle'] ?: ($r['new_driver'] ?: '—') }}</td>
                 <td>{{ $r['reason'] }}</td>
-                <td class="text-right">{{ number_format((float) $r['financial_delta'], 2) }}</td>
+                <td class="text-right">{{ $money($r['financial_delta']) }}</td>
             </tr>
             @endforeach
         </tbody>
@@ -525,7 +531,7 @@ Phone: +94713525253
                             <td>Stage 1 Base Rent</td>
                             <td class="font-bold">{{ $invoices['initial']['number'] }}</td>
                             <td>{{ $invoices['initial']['date'] }}</td>
-                            <td class="text-right">{{ number_format((float) $invoices['initial']['total'], 2) }}</td>
+                            <td class="text-right">{{ $money($invoices['initial']['total']) }}</td>
                             <td>{{ ucfirst($invoices['initial']['status']) }}</td>
                         </tr>
                         @endif
@@ -534,7 +540,7 @@ Phone: +94713525253
                             <td>Stage 2 Supplementary</td>
                             <td class="font-bold">{{ $invoices['supplementary']['number'] }}</td>
                             <td>{{ $invoices['supplementary']['date'] }}</td>
-                            <td class="text-right">{{ number_format((float) $invoices['supplementary']['total'], 2) }}</td>
+                            <td class="text-right">{{ $money($invoices['supplementary']['total']) }}</td>
                             <td>{{ ucfirst($invoices['supplementary']['status']) }}</td>
                         </tr>
                         @endif
@@ -543,7 +549,7 @@ Phone: +94713525253
                             <td>Stage 2 Consolidated</td>
                             <td class="font-bold">{{ $invoices['final']['number'] }}</td>
                             <td>{{ $invoices['final']['date'] }}</td>
-                            <td class="text-right">{{ number_format((float) $invoices['final']['total'], 2) }}</td>
+                            <td class="text-right">{{ $money($invoices['final']['total']) }}</td>
                             <td>{{ ucfirst($invoices['final']['status']) }}</td>
                         </tr>
                         @endif
@@ -559,67 +565,67 @@ Phone: +94713525253
                 <table class="financial-summary-table">
                     <tr>
                         <td>Base Rental Amount:</td>
-                        <td class="text-right font-bold">{{ number_format((float) $financials['base_rent_amount'], 2) }}</td>
+                        <td class="text-right font-bold">{{ $money($financials['base_rent_amount']) }}</td>
                     </tr>
-                    @if (!empty($financials['driver_amount']) && (float) $financials['driver_amount'] > 0)
+                    @if (!empty($financials['driver_amount']) && $decimalMath->isPositive((string) ($financials['driver_amount'] ?? '0')))
                     <tr>
                         <td>Dedicated Driver Services / Allowance:</td>
-                        <td class="text-right">{{ number_format((float) $financials['driver_amount'], 2) }}</td>
+                        <td class="text-right">{{ $money($financials['driver_amount']) }}</td>
                     </tr>
                     @endif
-                    @if ((float) $financials['excess_km_amount'] > 0)
+                    @if ($decimalMath->isPositive((string) ($financials['excess_km_amount'] ?? '0')))
                     <tr>
                         <td>Excess Distance Charges:</td>
-                        <td class="text-right">{{ number_format((float) $financials['excess_km_amount'], 2) }}</td>
+                        <td class="text-right">{{ $money($financials['excess_km_amount']) }}</td>
                     </tr>
                     @endif
-                    @if ((float) $financials['overtime_amount'] > 0)
+                    @if ($decimalMath->isPositive((string) ($financials['overtime_amount'] ?? '0')))
                     <tr>
                         <td>Driver Overtime (Normal, Double & Holiday/Triple):</td>
-                        <td class="text-right">{{ number_format((float) $financials['overtime_amount'], 2) }}</td>
+                        <td class="text-right">{{ $money($financials['overtime_amount']) }}</td>
                     </tr>
                     @endif
-                    @if ((float) $financials['night_out_amount'] > 0)
+                    @if ($decimalMath->isPositive((string) ($financials['night_out_amount'] ?? '0')))
                     <tr>
                         <td>Driver Night-Out Allowances:</td>
-                        <td class="text-right">{{ number_format((float) $financials['night_out_amount'], 2) }}</td>
+                        <td class="text-right">{{ $money($financials['night_out_amount']) }}</td>
                     </tr>
                     @endif
-                    @if ((float) $financials['tolls_amount'] > 0)
+                    @if ($decimalMath->isPositive((string) ($financials['tolls_amount'] ?? '0')))
                     <tr>
                         <td>Highway Tolls:</td>
-                        <td class="text-right">{{ number_format((float) $financials['tolls_amount'], 2) }}</td>
+                        <td class="text-right">{{ $money($financials['tolls_amount']) }}</td>
                     </tr>
                     @endif
-                    @if ((float) $financials['additions_amount'] > 0)
+                    @if ($decimalMath->isPositive((string) ($financials['additions_amount'] ?? '0')))
                     <tr>
                         <td>Ad-Hoc Additions (Fuel/Salaries/Charges):</td>
-                        <td class="text-right">{{ number_format((float) $financials['additions_amount'], 2) }}</td>
+                        <td class="text-right">{{ $money($financials['additions_amount']) }}</td>
                     </tr>
                     @endif
-                    @if ((float) $financials['deductions_amount'] > 0)
+                    @if ($decimalMath->isPositive((string) ($financials['deductions_amount'] ?? '0')))
                     <tr>
                         <td>Less: Contract Deductions & Rebates:</td>
-                        <td class="text-right" style="color: #dc2626;">-{{ number_format((float) $financials['deductions_amount'], 2) }}</td>
+                        <td class="text-right" style="color: #dc2626;">-{{ $money($financials['deductions_amount']) }}</td>
                     </tr>
                     @endif
                     <tr class="total-row">
                         <td>Total Billed Net Amount:</td>
-                        <td class="text-right">{{ $agreement['currency'] }} {{ number_format((float) $financials['total_billed_amount'], 2) }}</td>
+                        <td class="text-right">{{ $agreement['currency'] }} {{ $money($financials['total_billed_amount']) }}</td>
                     </tr>
                     <tr>
                         <td>Total Settled Payments:</td>
-                        <td class="text-right font-bold" style="color: #166534;">{{ $agreement['currency'] }} {{ number_format((float) $financials['total_paid_amount'], 2) }}</td>
+                        <td class="text-right font-bold" style="color: #166534;">{{ $agreement['currency'] }} {{ $money($financials['total_paid_amount']) }}</td>
                     </tr>
                     @if (bccomp($financials['unposted_amount'] ?? '0', '0', 6) > 0)
                     <tr>
                         <td>Unposted Balance:</td>
-                        <td class="text-right">{{ $agreement['currency'] }} {{ $financials['unposted_amount'] }}</td>
+                        <td class="text-right">{{ $agreement['currency'] }} {{ $money($financials['unposted_amount']) }}</td>
                     </tr>
                     @endif
                     <tr class="balance-row">
                         <td>{{ $financials['balance_label'] ?? 'Posted balance due' }}</td>
-                        <td class="text-right">{{ $agreement['currency'] }} {{ number_format((float) $financials['balance_due'], 2) }}</td>
+                        <td class="text-right">{{ $agreement['currency'] }} {{ $money($financials['balance_due']) }}</td>
                     </tr>
                 </table>
             </td>

@@ -70,7 +70,7 @@
    - 7.3 [Complete General Ledger Double-Entry Posting Matrix](#73-complete-general-ledger-double-entry-posting-matrix)
 8. [Enterprise Reporting Suite](#8-enterprise-reporting-suite)
    - 8.1 [Telematics Statement of Account (HTML, Print, PDF)](#81-telematics-statement-of-account-html-print-pdf)
-   - 8.2 [The 8 Core Analytical Reports](#82-the-8-core-analytical-reports)
+   - 8.2 [Rental reports and shared catalogue](#82-rental-reports-and-shared-catalogue)
 9. [Frontend Workspaces & UI/UX Standards](#9-frontend-workspaces--uiux-standards)
    - 9.1 [Frontend Architecture & Component Hierarchy](#91-frontend-architecture--component-hierarchy)
    - 9.2 [Dedicated Invoices and Owner Bills Workspace](#92-dedicated-invoices-and-owner-bills-workspace)
@@ -1163,45 +1163,27 @@ Below are the exact standard GL journal entries generated across all 8 commercia
 
 ## 8. Enterprise Reporting Suite
 
-AutoERP includes **8 enterprise analytical reports** plus dedicated **Telematics Statements**. Every report supports interactive web filtering, **PDF Download**, **Print View**, and **HTML Export**.
+The Rental workspace includes nine reports with PDF, print, and HTML output. The shared Reporting catalogue also provides seven Rental registers.
 
-### 8.1 Telematics Statement of Account (HTML, Print, PDF)
+### 8.1 Billing statements
 
-Accessible at `GET /api/v1/vehicle-rental/billing/documents/{id}/statement`:
-- Rendered via [`billing-cycle-statement.blade.php`](file:///d:/project-new/AutoERP/resources/views/reports/vehicle-rental/billing-cycle-statement.blade.php).
-- Displays comprehensive operational telemetry:
-  - Total Trips Count, Commercial Kilometers Run
-  - Multi-tier Overtime Breakdown: Normal OT (1.5x), Double OT (2.0x), Triple OT (3.0x)
-  - Night-Out Counts, Expressway Toll Summaries
-  - Assigned Physical Vehicles (Registration, Make, Model, Custody Days)
-  - Assigned Chauffeurs (Name, Employee Number, Duty Shift Hours)
-  - Complete Itemized Financial Breakdown (Gross Base, Usage, WHT, Deductions, Paid, Balance Due)
+Open a billing document or billing cycle to review its statement. The statement shows the recorded lines, charge breakdown, posted balance, unposted amount, and linked invoices. Cycle statements include Running Chart evidence and vehicle and driver attribution where available.
 
-### 8.2 The 8 Core Analytical Reports
+### 8.2 Rental reports and shared catalogue
 
-```
-Reports Directory: app/Modules/VehicleRental/Services/
-├── FleetUtilizationReportService.php          # Daily fleet operational utilization %
-├── VehicleRevenueLicenseReportService.php     # Revenue license, insurance & fitness alerts
-├── RentalRevenueReportService.php             # Periodic revenue breakdown by customer
-├── LesseeOutstandingReportService.php         # AR aging (Current, 30, 60, 90+ days)
-├── OwnerDisbursementReportService.php         # Detail I & II Lessor settlement statements
-├── VehicleProfitabilityReportService.php      # Dual-sided vehicle P&L analysis
-├── RentalIncidentReportService.php            # Damage, repair costs & insurance claims
-└── RunningChartReportService.php              # 31-day physical trip log matrix & fleet print
-```
+| Report | Basis |
+| --- | --- |
+| Fleet Utilization | Distinct workspace dates touched by actual custody, and period distance from finalized Running Charts. Status uses period end or current time, whichever comes first. Fleet membership uses recorded ownership, owner supply, or rental activity. Use the availability query for dispatch decisions. |
+| Vehicle Revenue Licence Expiry | Effective revenue licence documents and dated expiry alerts. Missing licences can be filtered separately. |
+| Rental Revenue | Current posted customer invoices, debit notes, and credits selected by invoice date, with agreement totals and a document listing. |
+| Lessee Outstanding | Open receivables by invoice age, due date, and document currency. Historical balances require verifiable dated settlement evidence. |
+| Owner Disbursements | Posted bills and credits, bill breakdowns, active allocations of posted payments, and recorded withholding. Bill date and allocation date drive their respective views. |
+| Vehicle Profitability | Posted rental revenue and owner charges, approved direct expenses, and distance from finalized charts. Each currency is shown separately. Documents with ambiguous vehicle attribution remain visible in the unattributed totals. |
+| Incidents Summary | Factual incident records, review results, and evidence counts. This report requires incident-view permission. |
+| Running Chart Sheet | Up to 31 calendar days in customer, owner, or company fleet format. Open a vehicle assignment for a sheet covering that assignment. |
+| Rental Document Reconciliation | Scoped customer and owner document trace with agreement sources, active posted payment allocations, current balances, and GL control entries. Use the exception filter to review incomplete or inconsistent evidence. |
 
-1. **Fleet Utilization Report:** Computes total active fleet days, days under customer lease, days in workshop maintenance, and fleet utilization rate ($$\frac{\text{Rented Days}}{\text{Total Available Days}} \times 100$$).
-2. **Revenue Licenses & Regulatory Compliance Report:** Monitors expiry dates for road revenue licenses, comprehensive insurance policies, fitness certificates, and emission test certificates. Displays alert status badges (`Valid`, `Expiring Soon (<= 30 days)`, `Expired`).
-3. **Rental Revenue Report:** Detailed periodic revenue ledger itemizing base rent, excess km, overtime, tolls, gross revenue, taxes, and net earnings grouped by customer account.
-4. **Lessee Outstanding Report:** Comprehensive Accounts Receivable aging schedule for corporate rental customers, showing total invoiced, total payments received, credits allocated, unapplied advances, aging buckets, and net collectible balances.
-5. **Owner Disbursement Report (Detail I & II):** Statement of earnings and disbursements for vehicle owners. Detail I summarizes gross hire, overtime earnings, and net payable. Detail II lists discrete deductions, maintenance recoveries, WHT amounts, and disbursement cheque numbers.
-6. **Vehicle Profitability Report:** Dual-sided financial performance analysis per physical vehicle registration:
-   $$\text{Revenue} = \text{Customer Base Rent} + \text{Customer Usage Charges} + \text{Expense Recoveries}$$
-   $$\text{Direct Cost} = \text{Owner Lease Rent} + \text{Owner Usage} + \text{Fleet Maintenance} + \text{Bank Finance Interest}$$
-   $$\text{Net Profit} = \text{Revenue} - \text{Direct Cost} \quad \text{and} \quad \text{Profit Margin \%}$$
-7. **Damage Incidents Summary Report:** Overview of accidents, damage claims, third-party liability, estimated vs actual repair costs, and insurance settlement statuses.
-8. **Running Chart Sheet Report:** 31-day operational trip sheet matrix for a specific vehicle and month. Supports customer rentals, owner sourcing agreements, and **company fleet internal operations** (generating the official Company Fleet Running Sheet without requiring an agreement ID).
+In **Reporting**, the Vehicle Rental group contains Daily Running Chart, Driver Overtime and Night-Out, Customer Rental Agreements, Owner Rental Agreements, Rental Reservations, Vehicle Lease Installments, and Fleet Rental Expenses. Timestamp filters use workspace calendar dates. Financial register rows include their currency.
 
 ---
 
@@ -1235,7 +1217,7 @@ App Routing
   ├── /vehicle-rental/expenses           -> RentalExpensesPage.tsx (RentalExpenseEditorModal.tsx)
   ├── /vehicle-rental/incidents          -> IncidentRegisterPage.tsx (IncidentAttachmentsPanel.tsx)
   ├── /vehicle-rental/finance            -> VehicleFinancePage.tsx (VehicleFinanceEditor.tsx)
-  └── /vehicle-rental/reports/*          -> RentalReportsPage.tsx (7 sub-report pages)
+  └── /vehicle-rental/reports/*          -> RentalReportsPage.tsx (8 sub-report pages)
 ```
 
 ### 9.2 Dedicated Invoices and Owner Bills Workspace
@@ -1472,6 +1454,8 @@ All routes are prefixed with `/api/v1/vehicle-rental`, require tenant authentica
 | `POST` | `/billing/documents/{id}/cancel` | `vehicle-rental.customer-agreements.bill` / `owner-agreements.bill` | Cancel invoice & bidirectionally restore source billing cycles |
 | `POST` | `/owner-settlement-bill` | `vehicle-rental.owner-agreements.bill` | Generate itemized owner settlement AP bill (10% WHT & deductions) |
 | **Analytical Reports & Telematics Exports** | | | |
+| `GET` | `/reports/reconciliation` | `vehicle-rental.reports.view` | Posted customer and owner document trace with payment, balance, and GL exceptions |
+| `GET` | `/reports/reconciliation/export/{format}` | `vehicle-rental.reports.view` | Full filtered reconciliation export in PDF, print, or HTML |
 | `GET` | `/reports/running-chart-sheet` | `vehicle-rental.reports.view` | 31-day running chart matrix sheet (customer, owner, or fleet) |
 | `GET` | `/reports/running-chart-sheet/export/{format}` | `vehicle-rental.reports.view` | Export running chart sheet (format = `pdf` / `print` / `html`) |
 | `GET` | `/reports/fleet-utilization` | `vehicle-rental.reports.view` | Fleet utilization rate % report |

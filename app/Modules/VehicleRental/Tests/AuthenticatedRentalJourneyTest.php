@@ -185,6 +185,13 @@ final class AuthenticatedRentalJourneyTest extends TestCase
         $payment = $this->postJson($path.'/allocations', ['expected_version' => $payment['row_version'],
             'allocations' => [['invoice_id' => $invoice['id'], 'allocated_amount' => '300', 'allocation_date' => '2026-09-09', 'allocation_method' => 'specific_invoice']],
         ])->assertOk()->assertJsonPath('data.allocated_amount', '300.000000')->json('data');
+        $this->getJson(self::ROOT.'/reports/reconciliation?start_date=2026-09-09&end_date=2026-09-09')
+            ->assertOk()
+            ->assertJsonPath('summary.outbound', 1)
+            ->assertJsonPath('summary.exceptions', 0)
+            ->assertJsonPath('rows.0.gl_control_amount', '300.000000')
+            ->assertJsonPath('rows.0.paid_amount', '300.000000')
+            ->assertJsonPath('rows.0.outstanding', '0.000000');
         $this->getJson($url)->assertOk()->assertJsonPath('data.remaining_to_receive', '0.000000');
         $refund = [
             'expected_version' => $payment['row_version'],

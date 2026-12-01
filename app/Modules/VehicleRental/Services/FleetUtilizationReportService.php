@@ -20,10 +20,8 @@ use Modules\Core\Services\DecimalMath;
 use Modules\Tenant\Models\TenantModel;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Data\AgreementContext;
-use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\VehicleUseStatus;
-use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Models\RunningChart;
 use Modules\VehicleRental\Models\VehicleUse;
 
@@ -33,6 +31,8 @@ final class FleetUtilizationReportService
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
         private readonly RentalCalendar $calendar,
+        private readonly RentalReportDistance $distance,
+        private readonly RentalFleetCoverage $coverage,
     ) {}
 
     /**
@@ -61,6 +61,7 @@ final class FleetUtilizationReportService
         $end = $lastDay->addDay();
         $periodDays = (int) $start->diffInDays($end);
         $today = $this->calendar->now($context);
+        $statusAt = min($today, $end->subMicrosecond());
         $startUtc = OperationalTime::database($start);
         $endUtc = OperationalTime::database($end);
         $ownershipFilter = (string) ($params['ownership_type'] ?? 'all');
@@ -75,17 +76,10 @@ final class FleetUtilizationReportService
             ->orderBy('vehicle_number')
             ->get();
 
-        // Query owner agreements covering period
-        $ownerAgreements = OwnerAgreement::query()
-            ->forContext($context->tenantId, $context->organizationUnitId)
-            ->whereIn('vehicle_id', $vehicles->modelKeys())
-            ->where('starts_on', '<=', $endDate)
-            ->where(fn (Builder $q) => $q->whereNull('ends_on')->orWhere('ends_on', '>=', $startDate))
-            ->whereIn('status', [AgreementStatus::Active->value, AgreementStatus::Closed->value])
-            ->where(fn (Builder $q) => $q->whereNull('closed_on')->orWhere('closed_on', '>=', $startDate))
-            ->latest('starts_on')->latest('id')
-            ->get()
-            ->groupBy('vehicle_id');
+        $company = $this->coverage->company($context->tenantId, $start, $end)
+            ->whereIn('vehicle_id', $vehicles->modelKeys())->pluck('vehicle_id')->flip();
+        $ownerAgreements = $this->coverage->leases($context->tenantId, $context->organizationUnitId, $startDate, $endDate)
+            ->whereIn('vehicle_id', $vehicles->modelKeys())->latest('starts_on')->latest('id')->get()->unique('vehicle_id')->keyBy('vehicle_id');
 
         // Query vehicle uses in period
         $vehicleUses = VehicleUse::query()
@@ -117,16 +111,17 @@ final class FleetUtilizationReportService
         $totalDistance = '0.000';
         $totalInCustody = 0;
         $totalAvailable = 0;
+        $totalPlanned = 0;
         $totalCompanyOwned = 0;
         $totalOwnerLeased = 0;
         $totalCustodyDays = 0;
 
         foreach ($vehicles as $vehicle) {
-            $vehicleOwnerAgreements = $ownerAgreements->get($vehicle->id) ?? collect();
-            $activeOwnerAgreement = $vehicleOwnerAgreements->first();
+            $activeOwnerAgreement = $ownerAgreements->get($vehicle->id);
             $isOwnerLeased = $activeOwnerAgreement !== null;
 
-            if ($ownershipFilter === 'company' && $isOwnerLeased) {
+            $isCompany = ! $isOwnerLeased && $company->has($vehicle->id);
+            if ($ownershipFilter === 'company' && ! $isCompany) {
                 continue;
             }
             if ($ownershipFilter === 'owner_leased' && ! $isOwnerLeased) {
@@ -134,8 +129,13 @@ final class FleetUtilizationReportService
             }
 
             $uses = $vehicleUses->get($vehicle->id) ?? collect();
-            $inCustodyUse = $uses->firstWhere('status', VehicleUseStatus::InCustody);
-            $plannedUse = $uses->firstWhere('status', VehicleUseStatus::Planned);
+            if (! $isOwnerLeased && ! $isCompany && $uses->isEmpty() && ! $charts->has($vehicle->id)) {
+                continue;
+            }
+            $inCustodyUse = $uses->first(fn (VehicleUse $use): bool => $use->handed_over_at !== null && $use->handed_over_at <= $statusAt
+                && ($use->returned_at === null || $use->returned_at > $statusAt));
+            $plannedUse = $uses->first(fn (VehicleUse $use): bool => $use->status === VehicleUseStatus::Planned
+                && ($use->ends_at === null || $use->ends_at > $statusAt));
 
             if ($inCustodyUse !== null) {
                 $statusKey = 'in_custody';
@@ -147,8 +147,8 @@ final class FleetUtilizationReportService
                 $activeUse = $plannedUse;
             } else {
                 $statusKey = 'available';
-                $statusLabel = 'Available / Idle';
-                $activeUse = $uses->last();
+                $statusLabel = 'Idle in this report';
+                $activeUse = null;
             }
 
             if ($custodyFilter !== 'all' && $custodyFilter !== $statusKey) {
@@ -160,30 +160,27 @@ final class FleetUtilizationReportService
 
             // Compute distance from charts
             $vehicleCharts = $charts->get($vehicle->id) ?? collect();
-            $vehicleDistance = '0.000';
-            foreach ($vehicleCharts as $c) {
-                if ($c->commercial_km !== null) {
-                    $vehicleDistance = $this->math->add($vehicleDistance, (string) $c->commercial_km, 3);
-                } elseif ($c->start_odometer !== null && $c->end_odometer !== null) {
-                    $diff = $this->math->sub((string) $c->end_odometer, (string) $c->start_odometer, 3);
-                    if ($this->math->compare($diff, '0', 3) > 0) {
-                        $vehicleDistance = $this->math->add($vehicleDistance, $diff, 3);
-                    }
-                }
-            }
-            $lastOdometer = $vehicleCharts->last(fn (RunningChart $chart) => $chart->end_odometer !== null)?->end_odometer
-                ?? $activeUse?->return_odometer
-                ?? $activeUse?->handover_odometer
-                ?? $vehicle->odometer_reading
-                ?? '0';
+            $vehicleDistance = $this->distance->total($vehicleCharts);
+            $lastChart = $vehicleCharts->last(fn (RunningChart $chart) => $chart->ends_at <= $statusAt && $chart->end_odometer !== null);
+            $lastReturn = $uses->filter(fn (VehicleUse $use) => $use->returned_at !== null && $use->returned_at <= $statusAt
+                && $use->return_odometer !== null)->sortBy('returned_at')->last();
+            $lastHandover = $uses->filter(fn (VehicleUse $use) => $use->handed_over_at !== null && $use->handed_over_at <= $statusAt
+                && $use->handover_odometer !== null)->sortBy('handed_over_at')->last();
+            $observations = collect([
+                [$lastChart?->ends_at, $lastChart?->end_odometer],
+                [$lastReturn?->returned_at, $lastReturn?->return_odometer],
+                [$lastHandover?->handed_over_at, $lastHandover?->handover_odometer],
+            ])->filter(fn (array $observation) => $observation[0] !== null)->sortBy(0);
+            $lastOdometer = $observations->last()[1] ?? ($statusAt === $today ? $vehicle->odometer_reading : null);
 
             $customerName = $activeUse?->customerAgreement?->party_name_snapshot ?? '-';
             $agreementRef = $activeUse?->customerAgreement?->reference ?? '-';
-            $driverName = $vehicleCharts->last()?->driver_name_snapshot ?? '-';
+            $driverName = $activeUse === null ? '-' : ($vehicleCharts->last(fn (RunningChart $chart) => $chart->vehicle_use_id === $activeUse->id
+                && $chart->starts_at <= $statusAt)?->driver_name_snapshot ?? '-');
 
             if ($isOwnerLeased) {
                 $totalOwnerLeased++;
-            } else {
+            } elseif ($isCompany) {
                 $totalCompanyOwned++;
             }
 
@@ -191,6 +188,8 @@ final class FleetUtilizationReportService
                 $totalInCustody++;
             } elseif ($statusKey === 'available') {
                 $totalAvailable++;
+            } else {
+                $totalPlanned++;
             }
 
             $totalDistance = $this->math->add($totalDistance, $vehicleDistance, 3);
@@ -200,15 +199,15 @@ final class FleetUtilizationReportService
                 'vehicle_id' => $vehicle->id,
                 'registration_number' => $vehicle->registration_number ?? $vehicle->vehicle_number,
                 'vehicle_make_model' => trim(($vehicle->make?->name ?? '').' '.($vehicle->model?->name ?? '')) ?: 'N/A',
-                'ownership_type' => $isOwnerLeased ? 'Owner Leased' : 'Company Owned',
-                'owner_name' => $isOwnerLeased ? $activeOwnerAgreement->party_name_snapshot : 'Internal Fleet',
+                'ownership_type' => $isOwnerLeased ? 'Owner Leased' : ($isCompany ? 'Company Owned' : 'Supply unverified'),
+                'owner_name' => $isOwnerLeased ? $activeOwnerAgreement->party_name_snapshot : ($isCompany ? 'Internal Fleet' : '-'),
                 'owner_agreement_number' => $activeOwnerAgreement?->reference ?? '-',
                 'custody_status' => $statusLabel,
                 'status_key' => $statusKey,
                 'current_customer' => $customerName,
                 'current_agreement' => $agreementRef,
                 'current_driver' => $driverName,
-                'current_odometer' => number_format((float) $lastOdometer, 0, '.', ''),
+                'current_odometer' => $lastOdometer === null ? '-' : $this->math->round((string) $lastOdometer, 0),
                 'period_distance_km' => (int) round((float) $vehicleDistance),
                 'days_in_custody' => $daysInCustody,
                 'utilization_rate' => $utilizationRate,
@@ -229,6 +228,7 @@ final class FleetUtilizationReportService
                 'start_date' => $startDate,
                 'end_date' => $endDate,
                 'report_date' => $today->format('d/m/Y'),
+                'status_at' => $statusAt->toIso8601String(),
             ],
             'filters' => [
                 'ownership_type' => $ownershipFilter,
@@ -238,8 +238,10 @@ final class FleetUtilizationReportService
                 'total_vehicles' => $totalEvaluated,
                 'company_owned_count' => $totalCompanyOwned,
                 'owner_leased_count' => $totalOwnerLeased,
+                'unverified_supply_count' => $totalEvaluated - $totalCompanyOwned - $totalOwnerLeased,
                 'in_custody_count' => $totalInCustody,
                 'available_count' => $totalAvailable,
+                'planned_count' => $totalPlanned,
                 'average_utilization_rate' => $averageUtilization,
                 'total_distance_km' => (int) round((float) $totalDistance),
             ],
