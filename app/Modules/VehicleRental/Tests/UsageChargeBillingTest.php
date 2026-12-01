@@ -274,6 +274,12 @@ final class UsageChargeBillingTest extends TestCase
                 $invoice = $service->create($kind, $ctx, $chart->id, $this->input($agreement, $chart, $component));
                 $this->assertSame($amount, $invoice->grand_total);
                 $this->assertSame('1.000000', $invoice->sourceLines->sole()->invoiced_quantity);
+                $this->assertSame(match ($component) {
+                    UsageChargeComponent::NormalOvertime => '24.500000',
+                    UsageChargeComponent::DoubleOvertime => '1.000000',
+                    UsageChargeComponent::TripleOvertime => '0.500000',
+                    UsageChargeComponent::NightOut => '2.000000',
+                }, $invoice->lines->sole()->quantity);
                 $this->assertSame('2026-09-07', $invoice->documentSnapshot->supply_period_start->toDateString());
                 $this->assertSame('2026-09-08', $invoice->documentSnapshot->supply_period_end->toDateString());
                 $this->assertSame(InvoiceStatus::Draft, $invoice->status);

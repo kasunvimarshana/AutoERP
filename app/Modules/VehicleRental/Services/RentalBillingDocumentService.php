@@ -23,6 +23,7 @@ use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Invoice\Constants\InvoicePermission;
+use Modules\Invoice\Contracts\InvoicePaymentMethodProviderInterface;
 use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
 use Modules\Invoice\Enums\InvoiceDirection;
@@ -78,8 +79,11 @@ final class RentalBillingDocumentService
         private readonly InvoiceBalanceService $balanceService,
         private readonly TwoStageInvoicingService $invoicingService,
         private readonly InvoiceFinancialPresentation $financialPresentation,
+        private readonly InvoicePaymentMethodProviderInterface $paymentMethods,
+        private readonly RentalChargeDocuments $chargeDocuments,
         private readonly BaseRentPreview $baseRentPreview,
         private readonly RentalDriverPricing $driverPricing,
+        private readonly RentalAirConditioningPricing $airConditioningPricing,
         private readonly OwnerSettlementBillingService $ownerSettlementBillingService,
         private readonly TenantEntitlementService $entitlements,
         private readonly ?TimezoneResolverInterface $timezoneResolver = null,
@@ -224,7 +228,10 @@ final class RentalBillingDocumentService
             $code = $invoice->currency_code_snapshot ?? $invoice->currency?->code;
             $currencyKey = $invoice->currency_id ?? $code ?? '';
             $bucket = &$byCurrency[$side][$currencyKey];
-            $bucket ??= ['currency_code' => $code] + ($side === InvoiceDirection::Outbound->value ? $outbound : $inbound) + $defaults;
+            $bucket ??= [
+                'currency_code' => $code,
+                'decimal_places' => $invoice->currency?->decimal_places,
+            ] + ($side === InvoiceDirection::Outbound->value ? $outbound : $inbound) + $defaults;
             $remaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due);
             if (! in_array($invoice->status->value, $settlementStatuses, true)) {
                 $counts[$side]['draft_count'] = ($counts[$side]['draft_count'] ?? 0) + 1;
@@ -241,7 +248,7 @@ final class RentalBillingDocumentService
             } else {
                 $bucket['total_gross_billed'] = $this->math->add($bucket['total_gross_billed'], (string) $invoice->subtotal);
                 $bucket['total_net_paid'] = $this->math->add($bucket['total_net_paid'], $paid);
-                $withheld = $this->math->sum($invoice->adjustments->where('adjustment_type', AdjustmentType::Withholding)->pluck('amount'));
+                $withheld = $this->financialPresentation->withholdingDeducted($invoice);
                 $bucket['total_wht_withheld'] = $this->math->add($bucket['total_wht_withheld'], $withheld);
             }
 
@@ -289,6 +296,7 @@ final class RentalBillingDocumentService
                 'lines' => fn ($query) => $query->orderBy('line_number'),
                 'adjustments',
                 'sources',
+                'documentSnapshot',
             ])
             ->findOrFail($invoiceId);
 
@@ -367,6 +375,7 @@ final class RentalBillingDocumentService
             'subtotal' => $this->math->mul($line->quantity, $line->unit_price),
             'tax_total' => $this->financialPresentation->ordinaryTaxForLine($line),
             'included_tax' => $this->financialPresentation->inclusiveTaxForLine($line),
+            'tax_components' => $this->financialPresentation->ordinaryTaxComponents($line),
             'grand_total' => (string) $line->line_total,
             'charge_amount' => (string) $line->charge_amount,
             'deductions' => $line->metadata['rental_line_deductions'] ?? [],
@@ -388,10 +397,20 @@ final class RentalBillingDocumentService
         $financialBreakdown['balance_due'] = $balanceDue;
 
         $baseItem = $this->formatDocumentItem($invoice, $rentalContext);
+        $snapshot = $invoice->documentSnapshot;
+        $customer = $invoice->direction === InvoiceDirection::Outbound;
         $canViewInvoice = $this->access->can($context->actorId, $context->tenantId, InvoicePermission::VIEW)
             && $this->entitlements->featureEnabled($context->tenantId, TenantFeature::INVOICE);
 
         return array_merge($baseItem, [
+            'party' => [
+                ...$baseItem['party'],
+                'address' => $customer ? $snapshot?->buyer_address : $snapshot?->seller_address,
+                'email' => $customer ? $snapshot?->buyer_email : $snapshot?->seller_email,
+            ],
+            'supply_date' => $snapshot?->supply_date?->toDateString(),
+            'supply_period_start' => $snapshot?->supply_period_start?->toDateString(),
+            'supply_period_end' => $snapshot?->supply_period_end?->toDateString(),
             'lines' => $lines,
             'adjustments' => $adjustments,
             'payments' => $payments,
@@ -482,6 +501,8 @@ final class RentalBillingDocumentService
                 'unposted_amount' => $unposted ? $remaining : '0.000000',
                 'balance_due' => $posted ? $remaining : '0.000000',
                 'balance_label' => match (true) {
+                    $unposted => 'Posted balance',
+                    ! $posted => 'Closed balance',
                     $invoice->invoice_type === InvoiceType::Credit => 'Remaining credit',
                     $this->math->isNegative($remaining) => 'Overpayment balance',
                     $invoice->direction === InvoiceDirection::Outbound => 'Posted amount due from customer',
@@ -502,20 +523,45 @@ final class RentalBillingDocumentService
             'vehicle_attributions' => [],
             'driver_attributions' => [],
             'charts' => [],
-            'items' => $invoice->lines->map(fn (InvoiceLine $l) => [
-                'id' => $l->id,
-                'item_type' => 'charge',
+            'items' => $invoice->lines->map(fn (InvoiceLine $line) => [
+                'id' => $line->id,
+                'item_type' => $invoice->invoice_type === InvoiceType::Credit ? 'credit' : 'charge',
                 'category' => 'rental_service',
-                'description' => $l->description,
-                'quantity' => (string) $l->quantity,
-                'unit_rate' => (string) $l->unit_price,
-                'amount' => $l->line_total,
-                'formula' => $l->metadata['rental_formula'] ?? null,
+                'description' => $line->description,
+                'quantity' => (string) $line->quantity,
+                'unit' => $line->uom_code_snapshot ?? $line->uom_name_snapshot ?? $line->metadata['rental_unit'] ?? null,
+                'unit_rate' => (string) $line->unit_price,
+                'amount' => (string) $line->line_total,
+                'formula' => $line->metadata['rental_formula'] ?? null,
+                'discount_amount' => (string) $line->discount_amount,
+                'charge_amount' => (string) $line->charge_amount,
+                'tax_amount' => $this->financialPresentation->ordinaryTaxForLine($line),
+                'included_tax' => $this->financialPresentation->inclusiveTaxForLine($line),
+                'deductions' => $line->metadata['rental_line_deductions'] ?? [],
                 'vehicle_id' => null,
                 'vehicle_number' => null,
                 'driver_employee_id' => null,
                 'driver_name' => null,
             ])->all(),
+            'document_adjustments' => $invoice->adjustments->sortBy('id')->map(fn (InvoiceAdjustment $adjustment): array => [
+                'name' => $adjustment->name,
+                'description' => $adjustment->description,
+                'type' => $adjustment->adjustment_type->value,
+                'amount' => $adjustment->effect === AdjustmentEffect::Decrease
+                    ? $this->math->sub('0', $adjustment->amount)
+                    : (string) $adjustment->amount,
+            ])->values()->all(),
+            'document_payments' => $invoice->party_id === null ? [] : $this->paymentMethods->settledAllocationsForInvoice(
+                (int) $invoice->id,
+                (int) $invoice->tenant_id,
+                $invoice->organization_unit_id,
+                $invoice->direction,
+                $invoice->party_type,
+                (int) $invoice->party_id,
+            ),
+            'document_credits' => $this->financialPresentation->credits($invoice),
+            'document_credit_note' => $invoice->invoice_type === InvoiceType::Credit,
+            'document_payment_heading' => $isCustomerInvoice ? 'Payments received' : 'Disbursements to owner',
             'reassignments' => [],
         ];
     }
@@ -538,14 +584,33 @@ final class RentalBillingDocumentService
 
         return [
             ...$components,
-            'deductions_amount' => $this->math->add($invoice->discount_total, $totals['withholding']),
+            'deductions_amount' => $this->documentDeductions($invoice),
             'net_subtotal' => $totals['net_before_tax'],
             'tax_amount' => $totals['ordinary_tax'],
-            'wht_withheld' => $this->math->abs($totals['withholding']),
+            'wht_withheld' => $this->math->sub('0', $totals['withholding']),
             'maintenance_deductions' => $this->math->sum($ownerDeductions->pluck('amount')),
             'grand_total' => (string) $invoice->grand_total,
             'paid_total' => (string) $invoice->paid_total,
         ];
+    }
+
+    private function documentDeductions(Invoice $invoice): string
+    {
+        // The stored discount header includes line allowances and the unsigned
+        // amounts of discounts, credits, and withholding at document level.
+        $deductions = (string) $invoice->discount_total;
+        foreach ($invoice->adjustments as $adjustment) {
+            $type = $adjustment->adjustment_type;
+            if (in_array($type, [AdjustmentType::Discount, AdjustmentType::CreditNote, AdjustmentType::Withholding], true)) {
+                $deductions = $this->math->sub($deductions, $adjustment->amount);
+            }
+            if (! in_array($type, [AdjustmentType::Withholding, AdjustmentType::Tax], true)
+                && $adjustment->effect === AdjustmentEffect::Decrease) {
+                $deductions = $this->math->add($deductions, $adjustment->amount);
+            }
+        }
+
+        return $deductions;
     }
 
     private function documentLineComponent(InvoiceLine $line): string
@@ -673,71 +738,21 @@ final class RentalBillingDocumentService
                 $this->balanceService->cancel($refreshed);
             }
 
-            // Void underlying base & usage charges if unposted invoice was cancelled via Billing Cockpit
-            foreach ($refreshed->sources as $source) {
-                $st = (string) $source->source_type;
-                $sid = (int) $source->source_id;
-
-                if ($st === BaseChargeSource::Customer->value) {
-                    $charge = CustomerBaseCharge::query()
-                        ->where('tenant_id', $context->tenantId)
-                        ->where('id', $sid)
-                        ->whereNull('voided_at')
-                        ->lockForUpdate()
-                        ->first();
-                    if ($charge) {
-                        $charge->forceFill([
-                            'voided_at' => now(),
-                            'voided_by' => $context->actorId,
-                            'void_reason' => $reason,
-                            'row_version' => $charge->row_version + 1,
-                        ])->save();
-                    }
-                } elseif ($st === BaseChargeSource::Owner->value) {
-                    $charge = OwnerBaseCharge::query()
-                        ->where('tenant_id', $context->tenantId)
-                        ->where('id', $sid)
-                        ->whereNull('voided_at')
-                        ->lockForUpdate()
-                        ->first();
-                    if ($charge) {
-                        $charge->forceFill([
-                            'voided_at' => now(),
-                            'voided_by' => $context->actorId,
-                            'void_reason' => $reason,
-                            'row_version' => $charge->row_version + 1,
-                        ])->save();
-                    }
-                } elseif ($st === UsageChargeSource::Customer->value) {
-                    $charge = CustomerUsageCharge::query()
-                        ->where('tenant_id', $context->tenantId)
-                        ->where('id', $sid)
-                        ->whereNull('voided_at')
-                        ->lockForUpdate()
-                        ->first();
-                    if ($charge) {
-                        $charge->forceFill([
-                            'voided_at' => now(),
-                            'voided_by' => $context->actorId,
-                            'void_reason' => $reason,
-                            'row_version' => $charge->row_version + 1,
-                        ])->save();
-                    }
-                } elseif ($st === UsageChargeSource::Owner->value) {
-                    $charge = OwnerUsageCharge::query()
-                        ->where('tenant_id', $context->tenantId)
-                        ->where('id', $sid)
-                        ->whereNull('voided_at')
-                        ->lockForUpdate()
-                        ->first();
-                    if ($charge) {
-                        $charge->forceFill([
-                            'voided_at' => now(),
-                            'voided_by' => $context->actorId,
-                            'void_reason' => $reason,
-                            'row_version' => $charge->row_version + 1,
-                        ])->save();
-                    }
+            // A standalone base-rent document owns the charge created with it.
+            // Usage assessments and sources adopted by a settlement have separate correction workflows.
+            $source = $refreshed->sources->count() === 1 ? $refreshed->sources->first() : null;
+            $baseSource = BaseChargeSource::forKind($kind)->value;
+            if ($source?->source_type === $baseSource) {
+                $model = $kind === AgreementKind::Customer ? CustomerBaseCharge::class : OwnerBaseCharge::class;
+                $charge = $model::query()->forContext($context->tenantId, $context->organizationUnitId)
+                    ->whereNull('voided_at')
+                    ->lockForUpdate()
+                    ->find($source->source_id);
+                if ($charge !== null) {
+                    $this->chargeDocuments->void($charge, $baseSource, $context, [
+                        'expected_charge_version' => $charge->row_version,
+                        'reason' => $reason,
+                    ]);
                 }
             }
 
@@ -801,19 +816,12 @@ final class RentalBillingDocumentService
             $balanceStatus = 'unpaid';
         }
 
-        $whtAmount = '0.000000';
+        $whtAmount = $this->financialPresentation->withholdingDeducted($invoice);
         $maintenanceAmount = '0.000000';
-        if ($invoice->relationLoaded('adjustments')) {
-            foreach ($invoice->adjustments as $adj) {
-                $adjType = $adj->adjustment_type instanceof AdjustmentType ? $adj->adjustment_type->value : (string) $adj->adjustment_type;
-                if ($adjType === AdjustmentType::Withholding->value) {
-                    $whtAmount = $adj->effect === AdjustmentEffect::Decrease
-                        ? $this->math->add($whtAmount, $adj->amount)
-                        : $this->math->sub($whtAmount, $adj->amount);
-                } elseif ($adj->source_adjustment_type === OwnerSettlementBillingService::EXPENSE_DEDUCTION_SOURCE
-                    && $adj->effect === AdjustmentEffect::Decrease) {
-                    $maintenanceAmount = $this->math->add($maintenanceAmount, (string) $adj->amount);
-                }
+        foreach ($invoice->adjustments as $adj) {
+            if ($adj->source_adjustment_type === OwnerSettlementBillingService::EXPENSE_DEDUCTION_SOURCE
+                && $adj->effect === AdjustmentEffect::Decrease) {
+                $maintenanceAmount = $this->math->add($maintenanceAmount, (string) $adj->amount);
             }
         }
 
@@ -857,7 +865,7 @@ final class RentalBillingDocumentService
             'credit_total' => (string) ($invoice->credit_total ?? $invoice->balance?->credit_allocated_amount ?? '0.000000'),
             'balance_due' => $balanceDue,
             'wht_amount' => $whtAmount,
-            'deductions_total' => $this->math->sub($invoice->discount_total, $whtAmount),
+            'deductions_total' => $this->documentDeductions($invoice),
             'maintenance_deductions' => $maintenanceAmount,
             'gross_amount' => $grossAmount,
             'notes' => $invoice->notes,
@@ -1394,7 +1402,7 @@ final class RentalBillingDocumentService
         if ($this->math->compare($normalAmt, '0.000000') > 0) {
             $lines[] = [
                 'line_number' => $lineNum++,
-                'description' => "Driver Overtime · Normal (1.5x) · {$normalOtHours} hrs @ {$normalOtRate}/hr",
+                'description' => "Driver Overtime · Normal · {$normalOtHours} hrs @ {$normalOtRate}/hr",
                 'quantity' => '1.000000',
                 'unit_price' => $normalAmt,
                 'discount_amount' => '0.000000',
@@ -1405,7 +1413,7 @@ final class RentalBillingDocumentService
         if ($this->math->compare($doubleAmt, '0.000000') > 0) {
             $lines[] = [
                 'line_number' => $lineNum++,
-                'description' => "Driver Overtime · Double (2.0x) · {$doubleOtHours} hrs @ {$doubleOtRate}/hr",
+                'description' => "Driver Overtime · Double · {$doubleOtHours} hrs @ {$doubleOtRate}/hr",
                 'quantity' => '1.000000',
                 'unit_price' => $doubleAmt,
                 'discount_amount' => '0.000000',
@@ -1416,7 +1424,7 @@ final class RentalBillingDocumentService
         if ($this->math->compare($tripleAmt, '0.000000') > 0) {
             $lines[] = [
                 'line_number' => $lineNum++,
-                'description' => "Driver Overtime · Triple (3.0x) · {$tripleOtHours} hrs @ {$tripleOtRate}/hr",
+                'description' => "Driver Overtime · Triple · {$tripleOtHours} hrs @ {$tripleOtRate}/hr",
                 'quantity' => '1.000000',
                 'unit_price' => $tripleAmt,
                 'discount_amount' => '0.000000',
@@ -1448,6 +1456,21 @@ final class RentalBillingDocumentService
 
         // Additions
         $additionsAmount = '0.000000';
+        foreach ($charts as $chart) {
+            $charge = $this->airConditioningPricing->forChart($chart, $agreement->terms ?? []);
+            if ($charge === null) {
+                continue;
+            }
+            $additionsAmount = $this->math->add($additionsAmount, $charge['amount']);
+            $lines[] = [
+                'line_number' => $lineNum++,
+                'description' => $charge['label'].' · '.$charge['formula'],
+                'quantity' => $charge['distance'],
+                'unit_price' => $charge['rate'],
+                'discount_amount' => '0.000000',
+                'line_total' => $charge['amount'],
+            ];
+        }
         $additions = is_array($input['additions'] ?? null) ? $input['additions'] : [];
         foreach ($additions as $addition) {
             $addAmt = isset($addition['amount']) && is_numeric($addition['amount']) ? (string) $addition['amount'] : '0.000000';

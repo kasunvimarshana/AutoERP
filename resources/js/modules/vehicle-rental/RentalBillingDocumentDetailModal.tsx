@@ -285,6 +285,8 @@ export function RentalBillingDocumentDetailModal({
                                     <span>Phone: <span className="text-slate-700">{detail.party.phone}</span></span>
                                 )}
                             </div>
+                            {detail.party.address && <div className="text-xs text-slate-700">{detail.party.address}</div>}
+                            {detail.party.email && <div className="text-xs text-slate-700">{detail.party.email}</div>}
                         </div>
 
                         <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-2">
@@ -298,6 +300,19 @@ export function RentalBillingDocumentDetailModal({
                                         {detail.agreement?.reference ?? 'Direct Billing'}
                                     </span>
                                 </div>
+                                {(detail.supply_period_start || detail.supply_period_end) ? (
+                                    <div>
+                                        <span className="text-slate-500">Rental period</span>{' '}
+                                        <span className="font-medium text-slate-800">
+                                            {[detail.supply_period_start, detail.supply_period_end].filter(Boolean).join(' to ')}
+                                        </span>
+                                    </div>
+                                ) : detail.supply_date && (
+                                    <div>
+                                        <span className="text-slate-500">Supply date</span>{' '}
+                                        <span className="font-medium text-slate-800">{detail.supply_date}</span>
+                                    </div>
+                                )}
                                 <div>
                                     <span className="text-slate-500">Vehicle:</span>{' '}
                                     <span className="font-medium text-slate-800">
@@ -335,13 +350,13 @@ export function RentalBillingDocumentDetailModal({
                                     </div>
                                 </div>
                                 <div className="p-2.5 rounded-lg bg-white border border-indigo-100/80">
-                                    <div className="text-2xs text-slate-500 font-medium">Normal OT (1.5x)</div>
+                                    <div className="text-2xs text-slate-500 font-medium">Normal OT</div>
                                     <div className="font-mono font-bold text-slate-900 text-sm mt-0.5">
                                         {detail.telematics.normal_ot_hours} hrs
                                     </div>
                                 </div>
                                 <div className="p-2.5 rounded-lg bg-white border border-indigo-100/80">
-                                    <div className="text-2xs text-slate-500 font-medium">Double OT (2.0x)</div>
+                                    <div className="text-2xs text-slate-500 font-medium">Double OT</div>
                                     <div className="font-mono font-bold text-slate-900 text-sm mt-0.5">
                                         {detail.telematics.double_ot_hours} hrs
                                     </div>
@@ -420,6 +435,11 @@ export function RentalBillingDocumentDetailModal({
                                                     {Number(line.included_tax ?? 0) !== 0 && (
                                                         <div>Included <MoneyDisplay value={line.included_tax} currency={currency} /></div>
                                                     )}
+                                                    {line.tax_components?.map((tax, index) => (
+                                                        <div key={index} className="text-2xs text-slate-500">
+                                                            {tax.label}{tax.fixed ? '' : ` ${Number(tax.rate)}%`} · <MoneyDisplay value={tax.amount} currency={currency} />{tax.included && ' included'}
+                                                        </div>
+                                                    ))}
                                                 </td>
                                                 <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900"><MoneyDisplay value={line.grand_total} currency={currency} /></td>
                                             </tr>

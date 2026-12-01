@@ -171,7 +171,7 @@ export function RentalQuotationPreviewModal({
                         <div className="flex-1">
                             <p className="font-semibold text-blue-950">Quotation estimate</p>
                             <p className="mt-1 text-xs text-blue-800">
-                                This quotation simulates prorated custody days, multi-tier overtime (1.5x / 2.0x / 3.0x), excess mileage, tolls, additions, and statutory taxes.
+                                This quotation estimates prorated custody, overtime at the selected rates, excess mileage, tolls, adjustments, and tax.
                                 Review and adjust the estimate here. The invoice workflow calculates the draft from the agreement and its billing inputs.
                             </p>
                         </div>
@@ -256,7 +256,7 @@ export function RentalQuotationPreviewModal({
                                 onChange={e => setExcessKm(e.target.value)}
                             />
                             <Input
-                                label="Normal OT Hours (1.5x)"
+                                label="Normal OT Hours"
                                 type="number"
                                 step="0.1"
                                 min="0"
@@ -265,7 +265,7 @@ export function RentalQuotationPreviewModal({
                                 onChange={e => setNormalOtHours(e.target.value)}
                             />
                             <Input
-                                label="Double OT Hours (2.0x)"
+                                label="Double OT Hours"
                                 type="number"
                                 step="0.1"
                                 min="0"
@@ -274,7 +274,7 @@ export function RentalQuotationPreviewModal({
                                 onChange={e => setDoubleOtHours(e.target.value)}
                             />
                             <Input
-                                label="Triple OT Hours (3.0x)"
+                                label="Triple OT Hours"
                                 type="number"
                                 step="0.1"
                                 min="0"

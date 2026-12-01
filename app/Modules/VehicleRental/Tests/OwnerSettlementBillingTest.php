@@ -38,11 +38,13 @@ use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
+use Modules\VehicleRental\Models\OwnerUsageCharge;
 use Modules\VehicleRental\Models\RentalExpense;
 use Modules\VehicleRental\Models\RentalExpenseAllocation;
 use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
+use Modules\VehicleRental\Services\RentalBillingDocumentService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
 use Modules\VehicleRental\Services\UsageChargeBilling;
@@ -855,6 +857,26 @@ final class OwnerSettlementBillingTest extends TestCase
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Overtime - Normal')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Night-Out Allowance')));
             $this->assertSame('750.000000', $bill->lines()->where('description', 'like', 'Air Conditioning Differential%')->sole()->line_total);
+            $overtime = $bill->lines->sole('description', 'Driver Overtime - Normal');
+            $this->assertSame('2.000000', $overtime->quantity);
+            $this->assertSame('300.000000', $overtime->unit_price);
+            $this->assertSame('600.000000', $overtime->line_total);
+
+            if ($assessMileage) {
+                app(RentalBillingDocumentService::class)->cancelDocument(
+                    $context, $bill->id, $bill->row_version, 'Replace the settlement draft',
+                );
+                $this->assertNull(OwnerUsageCharge::query()->findOrFail($assessment['assessment']['id'])->voided_at);
+                $replacement = $settlementService->generateOwnerSettlementBill($context, $ownerAg->id, [
+                    'start_date' => '2026-09-01',
+                    'end_date' => '2026-09-30',
+                    'wht_rate' => '10.000000',
+                    'invoice_date' => '2026-09-30',
+                ]);
+                $this->assertSame($bill->grand_total, $replacement->grand_total);
+                $this->assertTrue($replacement->sources()->where('source_type', UsageChargeSource::Owner->value)
+                    ->where('source_id', $assessment['assessment']['id'])->exists());
+            }
         });
     }
 }

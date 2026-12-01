@@ -107,6 +107,12 @@ Phone: +94713525253
                             @unless ($zeroMoney($line['included_tax']))
                                 <div class="rental-note">Included {{ $line['included_tax']['display'] }}</div>
                             @endunless
+                            @foreach ($line['tax_components'] as $tax)
+                                <div class="rental-note">
+                                    {{ $tax['label'] }}@unless ($tax['fixed']) {{ $tax['rate'] }}%@endunless
+                                    · {{ $tax['amount']['display'] }}{{ $tax['included'] ? ' included' : '' }}
+                                </div>
+                            @endforeach
                         </td>
                     @endif
                     <td class="number">{{ $line['line_total']['display'] }}</td>

@@ -468,8 +468,16 @@ Phone: +94713525253
                 <td>
                     {{ $item['description'] }}
                     @if (!empty($item['formula']))<div>{{ $item['formula'] }}</div>@endif
+                      @foreach (['discount_amount' => 'Line allowance', 'charge_amount' => 'Additional line charge', 'tax_amount' => 'Tax', 'included_tax' => 'Tax included in rate'] as $field => $label)
+                          @if (isset($item[$field]) && !$decimalMath->isZero($item[$field]))
+                              <div>{{ $label }} {{ $money($item[$field]) }}</div>
+                          @endif
+                      @endforeach
+                      @foreach ($item['deductions'] ?? [] as $deduction)
+                          <div>Included in line allowance · {{ $deduction['label'] }} ({{ $money($deduction['amount']) }})</div>
+                      @endforeach
                 </td>
-                <td class="text-right">{{ rtrim(rtrim($decimalMath->normalize((string) $item['quantity']), '0'), '.') }}</td>
+                  <td class="text-right">{{ rtrim(rtrim($decimalMath->normalize((string) $item['quantity']), '0'), '.') }} {{ $item['unit'] ?? '' }}</td>
                 <td class="text-right">{{ rtrim(rtrim($decimalMath->normalize((string) $item['unit_rate']), '0'), '.') }}</td>
                 <td class="text-right font-bold" style="{{ $item['item_type'] === 'deduction' ? 'color:#dc2626;' : '' }}">
                     {{ $item['item_type'] === 'deduction' ? '-' : '' }}{{ $money($item['amount']) }}
@@ -479,6 +487,44 @@ Phone: +94713525253
         </tbody>
     </table>
     @endif
+
+      @if (!empty($document_adjustments))
+          <div class="section-title"><span>Document adjustments</span></div>
+          <table class="data-table">
+              <thead><tr><th scope="col">Adjustment</th><th scope="col">Type</th><th scope="col" class="text-right">Amount</th></tr></thead>
+              <tbody>
+                  @foreach ($document_adjustments as $adjustment)
+                      <tr>
+                          <td>{{ $adjustment['name'] }} @if ($adjustment['description'])<div>{{ $adjustment['description'] }}</div>@endif</td>
+                          <td>{{ ucwords(str_replace('_', ' ', $adjustment['type'])) }}</td>
+                          <td class="text-right">{{ $money($adjustment['amount']) }}</td>
+                      </tr>
+                  @endforeach
+              </tbody>
+          </table>
+      @endif
+      @if (!empty($document_payments))
+          <div class="section-title"><span>{{ $document_payment_heading }}</span></div>
+          <table class="data-table">
+              <thead><tr><th scope="col">Payment reference</th><th scope="col">Applied on</th><th scope="col">Method</th><th scope="col" class="text-right">Applied amount</th></tr></thead>
+              <tbody>
+                  @foreach ($document_payments as $payment)
+                      <tr><td>{{ $payment['number'] }}</td><td>{{ $payment['date'] }}</td><td>{{ $payment['method'] }}</td><td class="text-right">{{ $money($payment['amount']) }}</td></tr>
+                  @endforeach
+              </tbody>
+          </table>
+      @endif
+      @if (!empty($document_credits))
+          <div class="section-title"><span>{{ $document_credit_note ? 'Credit applied to documents' : 'Applied credits' }}</span></div>
+          <table class="data-table">
+              <thead><tr><th scope="col">Document reference</th><th scope="col" class="text-right">Applied amount</th></tr></thead>
+              <tbody>
+                  @foreach ($document_credits as $credit)
+                      <tr><td>{{ $credit['label'] }}</td><td class="text-right">{{ $money($credit['amount']) }}</td></tr>
+                  @endforeach
+              </tbody>
+          </table>
+      @endif
 
     <!-- Fleet Substitutions & Driver Reassignment History -->
     @if (!empty($reassignments) && count($reassignments) > 0)
@@ -637,7 +683,7 @@ Phone: +94713525253
                     </tr>
                     @if ($decimalMath->isPositive((string) ($financials['total_credit_amount'] ?? '0')))
                     <tr>
-                        <td>Credits applied</td>
+                          <td>{{ !empty($document_credit_note) ? 'Credit used' : 'Credits applied' }}</td>
                         <td class="text-right">{{ $agreement['currency'] }} {{ $money($financials['total_credit_amount']) }}</td>
                     </tr>
                     @endif

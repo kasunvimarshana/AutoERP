@@ -282,6 +282,11 @@ final class InvoicePrintService
                 'discount_amount' => $this->money($line->discount_amount, $currency),
                 'tax_amount' => $this->money($showsFinancialDetail ? $this->financialPresentation->ordinaryTaxForLine($line) : $line->tax_amount, $currency),
                 'included_tax' => $showsFinancialDetail ? $this->money($this->financialPresentation->inclusiveTaxForLine($line), $currency) : null,
+                'tax_components' => $showsFinancialDetail ? array_map(fn (array $tax): array => [
+                    ...$tax,
+                    'rate' => rtrim(rtrim($this->formatDecimal($tax['rate'], DecimalMath::SCALE), '0'), '.'),
+                    'amount' => $this->money($tax['amount'], $currency),
+                ], $this->financialPresentation->ordinaryTaxComponents($line)) : [],
                 'charge_amount' => $this->money($line->charge_amount, $currency),
                 'line_total' => $this->money($line->line_total, $currency),
             ])

@@ -199,9 +199,13 @@ final class RentalBillingDocumentTest extends TestCase
             ->assertJsonPath('data.deductions_total', '0.000000')
             ->assertJsonPath('data.financial_breakdown.deductions_amount', '0.000000');
         $this->get("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}/statement?format=print")
-            ->assertOk()->assertSee(['Withholding deducted', '-1000.00', 'Posted amount payable to owner']);
+            ->assertOk()
+            ->assertSee(['Withholding deducted', '-1000.00', 'Posted amount payable to owner', $disbursement->payment_number])
+            ->assertDontSee([$receipt->payment_number, $credit->invoice_number]);
         $this->get("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}/statement?format=print")
-            ->assertOk()->assertSee(['9.375', 'Posted amount due from customer'])->assertDontSee('Withholding deducted');
+            ->assertOk()
+            ->assertSee(['9.375', 'Posted amount due from customer', 'Customer service discount', $receipt->payment_number, $credit->invoice_number])
+            ->assertDontSee(['Withholding deducted', $disbursement->payment_number]);
         foreach ([$customerLinks, $ownerLinks] as $links) {
             $pdf = $this->get($links['pdf_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
             $this->assertStringStartsWith('%PDF', $pdf->getContent());
@@ -209,6 +213,8 @@ final class RentalBillingDocumentTest extends TestCase
         }
         $lines = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}")->assertOk()
             ->assertJsonPath('data.balance_due', '20300.000000')
+            ->assertJsonPath('data.supply_period_start', '2026-09-01')
+            ->assertJsonPath('data.supply_period_end', '2026-09-30')
             ->assertJsonPath('data.payments.0.applied', true)
             ->assertJsonPath('data.credits.0.label', $credit->invoice_number)
             ->assertJsonPath('data.document_totals.line_discounts', '-200.000000')
@@ -1202,8 +1208,9 @@ final class RentalBillingDocumentTest extends TestCase
         $rowVersion = 1;
         $cycleId = 0;
         $initialInvId = 0;
+        $initialVersion = 0;
 
-        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, &$suppInvoiceId, &$rowVersion, &$cycleId, &$initialInvId): void {
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, &$suppInvoiceId, &$rowVersion, &$cycleId, &$initialInvId, &$initialVersion): void {
             $customerData['starts_on'] = '2026-09-01';
             $customerData['agreed_on'] = '2026-09-01';
             $customerData['terms']['base_rate'] = '30000.000000';
@@ -1221,6 +1228,7 @@ final class RentalBillingDocumentTest extends TestCase
             $this->assertNotNull($cycle->initial_invoice_id);
             $cycleId = $cycle->id;
             $initialInvId = $cycle->initial_invoice_id;
+            $initialVersion = $cycle->initialInvoice->row_version;
 
             // Add ad-hoc charge of 5,000 so supplementary invoice will be issued
             $invoicing->addItem($context, $cycle->id, [
@@ -1244,6 +1252,11 @@ final class RentalBillingDocumentTest extends TestCase
             $rowVersion = (int) $suppInvoice->row_version;
         });
 
+        $this->postJson("/api/v1/vehicle-rental/billing/documents/{$initialInvId}/cancel", [
+            'expected_version' => $initialVersion,
+            'reason' => 'Attempt release before the supplementary draft',
+        ])->assertConflict();
+
         // Cancel supplementary invoice outside withTenantExecutionContext
         $cancelRes = $this->postJson("/api/v1/vehicle-rental/billing/documents/{$suppInvoiceId}/cancel", [
             'expected_version' => $rowVersion,
@@ -1263,6 +1276,8 @@ final class RentalBillingDocumentTest extends TestCase
             $this->assertSame(BillingFinalizationMode::SupplementaryInvoice, $cycle->finalization_mode);
 
             $initialInv = Invoice::findOrFail($initialInvId);
+            $this->assertSame(InvoiceStatus::Draft, $initialInv->status);
+            $this->assertSame($initialInv->grand_total, $initialInv->balance_due);
             $this->assertSame((string) $initialInv->grand_total, (string) $cycle->total_billed_amount);
 
             // Verify Stage 2 can now be successfully finalized again
@@ -1622,6 +1637,11 @@ final class RentalBillingDocumentTest extends TestCase
             'period_until' => '2026-09-02',
             'custody_days' => 3,
         ])->assertUnprocessable()->assertJsonValidationErrors('custody_days');
+        $this->postJson('/api/v1/vehicle-rental/billing/quotation-preview', [
+            'customer_agreement_id' => $custAgId,
+            'excess_km_rate' => '1e2',
+            'additions' => [['description' => 'Test amount', 'amount' => '10.0000001']],
+        ])->assertUnprocessable()->assertJsonValidationErrors(['excess_km_rate', 'additions.0.amount']);
         $this->assertSame($initialInvoiceCount, Invoice::query()->where('tenant_id', $context->tenantId)->count());
     }
 

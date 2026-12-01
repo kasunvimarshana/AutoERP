@@ -226,7 +226,7 @@ describe('RentalInvoicesAndBillsPage', () => {
             data: [mockArDoc],
             meta: { current_page: 1, last_page: 1, per_page: 25, total: 1, from: 1, to: 1 },
         }).mockResolvedValueOnce({
-            data: [mockApDoc],
+            data: [{ ...mockApDoc, currency: { id: 2, code: 'JPY', symbol: '¥', decimal_places: 0 } }],
             meta: { current_page: 1, last_page: 1, per_page: 25, total: 1, from: 1, to: 1 },
         });
 
@@ -247,8 +247,9 @@ describe('RentalInvoicesAndBillsPage', () => {
             );
             expect(screen.getByText('BILL-2026-0002')).toBeInTheDocument();
             expect(screen.getByText('Kamal Silva (Owner)')).toBeInTheDocument();
-            expect(screen.getByText('Gross Rent Billed (AP)')).toBeInTheDocument();
+            expect(screen.getByText('Owner Charges at Stated Rates')).toBeInTheDocument();
             expect(screen.getByText('Withholding Tax')).toBeInTheDocument();
+            expect(screen.getByText(/^(JP)?¥60,000$/u)).toBeInTheDocument();
         });
     });
 

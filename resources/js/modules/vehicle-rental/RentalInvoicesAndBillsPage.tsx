@@ -334,7 +334,7 @@ export default function RentalInvoicesAndBillsPage() {
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                     <div className="p-4 rounded-xl border border-slate-200 bg-white shadow-2xs">
                         <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                            Gross Rent Billed (AP)
+                            Owner Charges at Stated Rates
                         </div>
                         <div className="mt-2 text-xl font-bold font-mono text-slate-900">
                             {summary ? <RentalBillingSummaryMoney summary={summary?.owner_ap} metric="total_gross_billed" /> : '-'}
@@ -445,7 +445,7 @@ export default function RentalInvoicesAndBillsPage() {
                                 <th className="py-3 px-4">{tab === 'ar' ? 'Customer' : 'Vehicle Owner'}</th>
                                 <th className="py-3 px-4">Agreement Ref</th>
                                 <th className="py-3 px-4">Vehicle</th>
-                                {tab === 'ap' && <th className="py-3 px-4 text-right">Gross Rent</th>}
+                                {tab === 'ap' && <th className="py-3 px-4 text-right">Charges at Stated Rates</th>}
                                 {tab === 'ap' && <th className="py-3 px-4 text-right">Withholding</th>}
                                 <th className="py-3 px-4 text-right">{tab === 'ar' ? 'Grand Total' : 'Net Payable'}</th>
                                 <th className="py-3 px-4 text-right">Paid</th>
@@ -493,27 +493,27 @@ export default function RentalInvoicesAndBillsPage() {
                                     </td>
                                     {tab === 'ap' && (
                                         <td className="py-3 px-4 text-right font-mono text-slate-700">
-                                            <MoneyDisplay value={doc.gross_amount} />
+                                            <MoneyDisplay value={doc.gross_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                         </td>
                                     )}
                                     {tab === 'ap' && (
                                         <td className="py-3 px-4 text-right font-mono text-amber-700">
                                             {Number(doc.wht_amount) > 0 ? (
-                                                <>- <MoneyDisplay value={doc.wht_amount} /></>
+                                                <>- <MoneyDisplay value={doc.wht_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} /></>
                                             ) : (
                                                 '-'
                                             )}
                                         </td>
                                     )}
                                     <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
-                                        <MoneyDisplay value={doc.grand_total} />
+                                        <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                     </td>
                                     <td className="py-3 px-4 text-right font-mono font-medium text-emerald-600">
-                                        <MoneyDisplay value={doc.paid_total} />
+                                        <MoneyDisplay value={doc.paid_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                     </td>
                                     <td className="py-3 px-4 text-right font-mono font-bold">
                                         <span className={Number(doc.balance_due) > 0 ? 'text-rose-600' : 'text-slate-400'}>
-                                            <MoneyDisplay value={doc.balance_due} />
+                                            <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
                                         </span>
                                     </td>
                                     <td className="py-3 px-4 text-center">

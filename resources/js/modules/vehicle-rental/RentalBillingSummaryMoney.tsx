@@ -21,7 +21,7 @@ export function RentalBillingSummaryMoney({ summary, metric }: {
             {summary.by_currency.map(row => (
                 <div key={row.currency_code ?? 'unknown'} className="flex flex-wrap items-baseline gap-x-2">
                     <span className="text-xs font-medium text-slate-600">{row.currency_code ?? 'Currency unavailable'}</span>
-                    <MoneyDisplay value={row[metric]} currency={row.currency_code ?? ''} />
+                    <MoneyDisplay value={row[metric]} currency={row.currency_code ?? ''} decimalPlaces={row.decimal_places ?? undefined} />
                 </div>
             ))}
         </div>

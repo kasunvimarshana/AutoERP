@@ -216,6 +216,9 @@ final class BaseRentBillingTest extends TestCase
             $this->assertSame('-11.000000', $presentation['withholding']);
             $this->assertSame('-10.000000', $presentation['included_tax']);
             $this->assertSame('0.000000', $presentation['recorded_total_difference']);
+            $this->assertSame([
+                ['label' => 'INC', 'rate' => '10.000000', 'amount' => '10.000000', 'included' => true, 'fixed' => false],
+            ], app(InvoiceFinancialPresentation::class)->ordinaryTaxComponents($invoice->lines->sole()));
             $plan = collect($invoice->postingPlan->lines)->keyBy('role');
             $this->assertSame('100.000000', $plan['rental_revenue']['credit']);
             $this->assertSame('10.000000', $plan['tax_payable']['credit']);

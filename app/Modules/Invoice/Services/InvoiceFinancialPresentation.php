@@ -10,6 +10,7 @@ use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
+use Modules\Invoice\Models\InvoiceAdjustment;
 use Modules\Invoice\Models\InvoiceCreditAllocation;
 use Modules\Invoice\Models\InvoiceLine;
 
@@ -30,17 +31,15 @@ final class InvoiceFinancialPresentation
         $priceSubtotal = $this->math->sum($invoice->lines->map(fn (InvoiceLine $line): string => $this->math->mul($line->quantity, $line->unit_price)));
         $linesBeforeTax = $this->math->sub($this->math->sum($invoice->lines->pluck('line_total')), $lineTax);
         $adjustmentsBeforeTax = '0.000000';
-        $withholding = '0.000000';
+        $withholding = $this->math->sub('0', $this->withholdingDeducted($invoice));
         foreach ($invoice->adjustments as $adjustment) {
             $signed = $adjustment->effect === AdjustmentEffect::Decrease
                 ? $this->math->sub('0', (string) $adjustment->amount)
                 : (string) $adjustment->amount;
-            if ($adjustment->adjustment_type === AdjustmentType::Withholding) {
-                $withholding = $this->math->add($withholding, $signed);
-            } elseif ($adjustment->adjustment_type === AdjustmentType::Tax) {
+            if ($adjustment->adjustment_type === AdjustmentType::Tax) {
                 // The header stores tax adjustment magnitudes. The document uses their signed effect.
                 $ordinaryTax = $this->math->add($ordinaryTax, $this->math->sub($signed, $adjustment->amount));
-            } else {
+            } elseif ($adjustment->adjustment_type !== AdjustmentType::Withholding) {
                 $adjustmentsBeforeTax = $this->math->add($adjustmentsBeforeTax, $signed);
             }
         }
@@ -68,6 +67,18 @@ final class InvoiceFinancialPresentation
         ];
     }
 
+    public function withholdingDeducted(Invoice $invoice): string
+    {
+        $invoice->loadMissing('adjustments');
+
+        return $invoice->adjustments->where('adjustment_type', AdjustmentType::Withholding)->reduce(
+            fn (string $total, InvoiceAdjustment $adjustment): string => $adjustment->effect === AdjustmentEffect::Decrease
+                ? $this->math->add($total, $adjustment->amount)
+                : $this->math->sub($total, $adjustment->amount),
+            '0.000000',
+        );
+    }
+
     public function ordinaryTaxForLine(InvoiceLine $line): string
     {
         $withholding = $line->metadata[InvoiceTaxMetadata::WITHHOLDING_AMOUNT] ?? null;
@@ -85,6 +96,21 @@ final class InvoiceFinancialPresentation
             ->reject(fn (array $tax): bool => (bool) ($tax[InvoiceTaxMetadata::IS_WITHHOLDING] ?? false));
 
         return $this->math->sum($taxes->pluck(InvoiceTaxMetadata::TAX_AMOUNT));
+    }
+
+    /** @return list<array{label: string, rate: string, amount: string, included: bool, fixed: bool}> */
+    public function ordinaryTaxComponents(InvoiceLine $line): array
+    {
+        return collect($line->tax_snapshot ?? [])
+            ->reject(fn (array $tax): bool => (bool) ($tax[InvoiceTaxMetadata::IS_WITHHOLDING] ?? false))
+            ->filter(fn (array $tax): bool => isset($tax['tax_name'], $tax['rate'], $tax[InvoiceTaxMetadata::TAX_AMOUNT]))
+            ->map(fn (array $tax): array => [
+                'label' => (string) $tax['tax_name'],
+                'rate' => (string) $tax['rate'],
+                'amount' => (string) $tax[InvoiceTaxMetadata::TAX_AMOUNT],
+                'included' => ($tax[InvoiceTaxMetadata::CALCULATION_METHOD] ?? null) === InvoiceTaxMetadata::CALCULATION_METHOD_INCLUSIVE,
+                'fixed' => ($tax[InvoiceTaxMetadata::CALCULATION_METHOD] ?? null) === 'fixed',
+            ])->values()->all();
     }
 
     /** @return list<array{label: string, amount: string}> */

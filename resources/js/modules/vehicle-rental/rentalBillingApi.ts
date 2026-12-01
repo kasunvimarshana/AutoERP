@@ -44,6 +44,8 @@ export interface RentalBillingDocument {
         name: string;
         code: string;
         phone: string | null;
+        address?: string | null;
+        email?: string | null;
     };
     agreement: {
         id: number | null;
@@ -76,6 +78,7 @@ export interface RentalBillingLine {
     subtotal: string;
     tax_total: string;
     included_tax?: string;
+    tax_components?: Array<{ label: string; rate: string; amount: string; included: boolean; fixed: boolean }>;
     grand_total: string;
     line_type: string;
     charge_amount?: string;
@@ -140,6 +143,9 @@ export interface RentalFinancialBreakdown {
 }
 
 export interface RentalBillingDetail extends RentalBillingDocument {
+    supply_date?: string | null;
+    supply_period_start?: string | null;
+    supply_period_end?: string | null;
     lines: RentalBillingLine[];
     adjustments: RentalBillingAdjustment[];
     payments: RentalBillingPayment[];
@@ -177,7 +183,7 @@ export type RentalBillingMoneyMetric = 'total_invoiced' | 'total_collected' | 't
 export type RentalBillingSummarySide = Partial<Record<RentalBillingMoneyMetric, string | null>> & {
     overdue_count: number;
     draft_count?: number;
-    by_currency?: Array<Partial<Record<RentalBillingMoneyMetric, string>> & { currency_code: string | null }>;
+    by_currency?: Array<Partial<Record<RentalBillingMoneyMetric, string>> & { currency_code: string | null; decimal_places?: number | null }>;
 };
 
 export interface RentalBillingSummary {

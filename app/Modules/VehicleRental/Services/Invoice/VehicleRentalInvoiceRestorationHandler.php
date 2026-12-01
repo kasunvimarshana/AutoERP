@@ -17,6 +17,8 @@ use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Contracts\InvoiceSourceRestorationHandlerInterface;
 use Modules\Invoice\Data\InvoiceSourceRestorationContext;
+use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Invoice\Models\Invoice;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\BillingFinalizationMode;
@@ -27,6 +29,7 @@ use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\RentalExpenseAllocation;
 use Modules\VehicleRental\Models\VehicleFinanceInstallment;
 use Modules\VehicleRental\Models\VehicleFinanceStatusHistory;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class VehicleRentalInvoiceRestorationHandler implements InvoiceSourceRestorationHandlerInterface
 {
@@ -68,6 +71,19 @@ final class VehicleRentalInvoiceRestorationHandler implements InvoiceSourceResto
             ->get();
 
         foreach ($cycles as $cycle) {
+            if ($cycle->initial_invoice_id === $context->invoiceId) {
+                $dependentIds = array_filter([$cycle->supplementary_invoice_id, $cycle->final_invoice_id]);
+                if ($dependentIds !== [] && Invoice::query()
+                    ->where('tenant_id', $context->tenantId)
+                    ->where('organization_unit_id', $context->organizationUnitId)
+                    ->whereKey($dependentIds)
+                    ->whereNotIn('status', [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed])
+                    ->lockForUpdate()
+                    ->first(['id']) !== null) {
+                    throw new ConflictHttpException('Release the supplementary or final billing document before releasing its provisional invoice.');
+                }
+            }
+
             if ($cycle->supplementary_invoice_id === $context->invoiceId) {
                 $cycle->supplementary_invoice_id = null;
                 $cycle->status = BillingCycleStatus::Stage2Attached;

@@ -39,7 +39,11 @@ use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\AgreementStatus;
+use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
+use Modules\VehicleRental\Enums\MileagePolicy;
+use Modules\VehicleRental\Enums\UsageChargeComponent;
+use Modules\VehicleRental\Enums\UsageChargeSource;
 use Modules\VehicleRental\Models\Agreement;
 use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
@@ -85,14 +89,20 @@ final class RentalChargeDocuments
         if (! $customer) {
             $this->ownerSettlements->assertNoLiveSettlement($context, $agreement->id, $from, $until);
         }
+        $quantity = self::WHOLE_CHARGE;
+        $unitPrice = (string) $charge->amount;
+        $metadata = ['rental_category' => 'base'];
+        if ($sourceType === UsageChargeSource::forKind($kind)->value) {
+            [$quantity, $unitPrice, $metadata] = $this->usageLine($charge);
+        }
         $source = new CreateInvoiceData(tenantId: $context->tenantId, organizationUnitId: $context->organizationUnitId,
             invoiceType: $customer ? InvoiceType::Sales : InvoiceType::Purchase, direction: $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound,
             invoiceDate: $data['invoice_date'], dueDate: $data['due_date'] ?? null, currencyId: $agreement->currency_id, exchangeRate: $data['exchange_rate'],
             partyType: $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value,
             partyId: $customer ? $agreement->customer_id : $agreement->supplier_id, createdBy: $context->actorId,
-            supplyPeriodStart: $charge->calculation['supply_from'] ?? $charge->period_from, supplyPeriodEnd: $charge->calculation['supply_until'] ?? $charge->period_until,
-            lines: [new InvoiceLineData(lineNumber: self::FIRST_LINE, description: $description, quantity: self::WHOLE_CHARGE,
-                unitPrice: $charge->amount, lineType: InvoiceLineType::Service, sourceLineType: $sourceType, sourceLineId: $charge->id)],
+            supplyPeriodStart: $from, supplyPeriodEnd: $until,
+            lines: [new InvoiceLineData(lineNumber: self::FIRST_LINE, description: $description, quantity: $quantity,
+                unitPrice: $unitPrice, lineType: InvoiceLineType::Service, sourceLineType: $sourceType, sourceLineId: $charge->id, metadata: $metadata)],
             sources: [new InvoiceSourceData(tenantId: $context->tenantId, organizationUnitId: $context->organizationUnitId, sourceType: $sourceType, sourceId: $charge->id,
                 sourceDocumentNumber: $agreement->reference, sourceDocumentDate: $charge->period_from, sourceSubtotal: $charge->amount, sourceGrandTotal: $charge->amount)],
             sourceLines: [new InvoiceSourceLineData(tenantId: $context->tenantId, organizationUnitId: $context->organizationUnitId, sourceType: $sourceType, sourceId: $charge->id,
@@ -102,6 +112,28 @@ final class RentalChargeDocuments
         return $this->invoices->create($this->factory->prepare($source,
             $customer ? FinancePostingProfileCode::CustomerRentalInvoice : FinancePostingProfileCode::SupplierRentalInvoice,
             $customer ? FinanceAccountRoleCode::RentalRevenue : FinanceAccountRoleCode::RentalExpense));
+    }
+
+    /** @return array{string, string, array<string, string>} */
+    private function usageLine(RentalCharge $charge): array
+    {
+        $calculation = $charge->calculation;
+        $component = UsageChargeComponent::tryFrom((string) $charge->component);
+        $rate = (string) ($calculation['rate'] ?? '0');
+        [$quantity, $category, $unit] = match (true) {
+            $charge->component === MileagePolicy::COMPONENT => [(string) ($calculation['excess_km'] ?? '0'), BillingCycleItemCategory::ExcessKm, 'km'],
+            $component === UsageChargeComponent::NightOut => [(string) ($calculation['quantity'] ?? '0'), BillingCycleItemCategory::NightOut, 'nights'],
+            $component !== null => [$this->math->div((string) ($calculation['quantity'] ?? '0'), $component->denominator()), BillingCycleItemCategory::Overtime, 'hours'],
+            default => ['0', null, ''],
+        };
+        $metadata = ['rental_category' => $category?->value ?? 'usage'];
+        // Pooled reconciliations and fractional hours can produce a different extension.
+        if ($this->math->isPositive($quantity)
+            && $this->math->compare($this->math->mul($quantity, $rate), (string) $charge->amount) === 0) {
+            return [$quantity, $rate, [...$metadata, 'rental_unit' => $unit]];
+        }
+
+        return [self::WHOLE_CHARGE, (string) $charge->amount, $metadata];
     }
 
     /** @param list<int> $chargeIds */

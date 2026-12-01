@@ -1235,7 +1235,7 @@ final class TwoStageInvoicingService
 
         $party = $agreement?->party;
         $tripsCount = $cycle->charts->count();
-        $commercialKm = (string) $cycle->charts->sum('commercial_km');
+        $commercialKm = $this->math->sum($cycle->charts->pluck('commercial_km')->map(fn ($amount): string => (string) ($amount ?? '0')));
         $normalOtMinutes = (int) $cycle->charts->sum('normal_ot_minutes');
         $doubleOtMinutes = (int) $cycle->charts->sum('double_ot_minutes');
         $tripleOtMinutes = (int) $cycle->charts->sum('triple_ot_minutes');
@@ -1824,6 +1824,8 @@ final class TwoStageInvoicingService
                 'label' => 'Driver Overtime · '.$label,
                 'amount' => OvertimeCalculator::price($this->math, $minutes, $rate),
                 'formula' => $minutes.' minutes × '.$rate.'/hour ÷ 60',
+                'hours' => $this->math->div($minutes, OvertimeCalculator::MINUTES_PER_HOUR),
+                'rate' => $rate,
             ];
         }
         if ($this->math->compare($this->math->sum(array_column($charges, 'amount')), (string) $cycle->overtime_amount) !== 0) {
@@ -2647,15 +2649,22 @@ final class TwoStageInvoicingService
             }
 
             $srcLineId = ($sourceId * 1000) + $lineNumber;
+            $hours = $charge['hours'] ?? '0';
+            $rate = $charge['rate'] ?? '0';
+            $usesAgreedRate = $this->math->compare($this->math->mul($hours, $rate), $amount) === 0;
             $lines[] = new InvoiceLineData(
                 lineNumber: $lineNumber,
                 description: $charge['label'],
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: $amount,
+                quantity: $usesAgreedRate ? $hours : self::WHOLE_CHARGE,
+                unitPrice: $usesAgreedRate ? $rate : $amount,
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                metadata: [...($review?->metadata($key, $charge['formula']) ?? ['rental_formula' => $charge['formula']]), 'rental_category' => BillingCycleItemCategory::Overtime->value],
+                metadata: [
+                    ...($review?->metadata($key, $charge['formula']) ?? ['rental_formula' => $charge['formula']]),
+                    'rental_category' => BillingCycleItemCategory::Overtime->value,
+                    'rental_unit' => $usesAgreedRate ? 'hours' : null,
+                ],
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,

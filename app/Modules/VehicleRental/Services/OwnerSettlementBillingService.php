@@ -720,11 +720,17 @@ final class OwnerSettlementBillingService
             ];
         }
         array_push($charges,
-            ['key' => 'mileage', 'component' => 'mileage', 'label' => 'Excess Mileage Charge', 'amount' => $excessKmAmount, 'formula' => $excessKm.' km above the included allowance × '.$excessRate.'/km'],
-            ['key' => 'ot:normal', 'component' => 'normal', 'label' => 'Driver Overtime - Normal', 'amount' => $normalAmt, 'formula' => ($unassessedNormal ?? 0).' minutes × '.$normalOtRate.'/hour ÷ 60'],
-            ['key' => 'ot:double', 'component' => 'double', 'label' => 'Driver Overtime - Double', 'amount' => $doubleAmt, 'formula' => ($unassessedDouble ?? 0).' minutes × '.$doubleOtRate.'/hour ÷ 60'],
-            ['key' => 'ot:triple', 'component' => 'triple', 'label' => 'Driver Overtime - Triple', 'amount' => $tripleAmt, 'formula' => ($unassessedTriple ?? 0).' minutes × '.$tripleOtRate.'/hour ÷ 60'],
-            ['key' => 'night-out', 'component' => 'night', 'label' => 'Driver Night-Out Allowance', 'amount' => $nightOutAmount, 'formula' => ($unassessedNights ?? 0).' nights × '.$nightOutRate.'/night'],
+            ['key' => 'mileage', 'component' => 'mileage', 'label' => 'Excess Mileage Charge', 'amount' => $excessKmAmount,
+                'quantity' => $excessKm, 'rate' => $excessRate, 'unit' => 'km',
+                'formula' => $excessKm.' km above the included allowance × '.$excessRate.'/km'],
+            ['key' => 'night-out', 'component' => 'night', 'label' => 'Driver Night-Out Allowance', 'amount' => $nightOutAmount,
+                'quantity' => (string) ($unassessedNights ?? 0), 'rate' => $nightOutRate, 'unit' => 'nights',
+                'formula' => ($unassessedNights ?? 0).' nights × '.$nightOutRate.'/night'],
+            ...$this->overtimeLines([
+                'normal' => [$unassessedNormal ?? 0, $normalOtRate, $normalAmt],
+                'double' => [$unassessedDouble ?? 0, $doubleOtRate, $doubleAmt],
+                'triple' => [$unassessedTriple ?? 0, $tripleOtRate, $tripleAmt],
+            ]),
             ...$acCharges,
             ...$cycleCharges,
         );
@@ -791,15 +797,24 @@ final class OwnerSettlementBillingService
             $lineNumber = count($lines) + 1;
             $sourceLineId = $periodLineBase + $lineNumber;
             $description = Str::limit($charge['label'], 255, '');
+            $quantity = $charge['quantity'] ?? '0';
+            $rate = $charge['rate'] ?? '0';
+            $measured = $this->math->compare($this->math->mul($quantity, $rate), $amount) === 0;
+            $quantity = $measured ? $quantity : self::WHOLE_CHARGE;
+            $unitPrice = $measured ? $rate : $amount;
             $lines[] = new InvoiceLineData(
                 lineNumber: $lineNumber,
                 description: $description,
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: $amount,
+                quantity: $quantity,
+                unitPrice: $unitPrice,
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $sourceLineId,
-                metadata: [...$review->metadata($charge['key'], $formula), 'rental_category' => $component],
+                metadata: [
+                    ...$review->metadata($charge['key'], $formula),
+                    'rental_category' => $component,
+                    'rental_unit' => $measured ? $charge['unit'] : null,
+                ],
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
@@ -817,8 +832,8 @@ final class OwnerSettlementBillingService
             $previewLines[] = [
                 'line_number' => $lineNumber,
                 'description' => $description,
-                'quantity' => self::WHOLE_CHARGE,
-                'unit_price' => $amount,
+                'quantity' => $quantity,
+                'unit_price' => $unitPrice,
                 'discount_amount' => '0.000000',
                 'line_total' => $amount,
                 'formula' => $charge['formula'] ?? null,
@@ -830,7 +845,7 @@ final class OwnerSettlementBillingService
         $review->assertCurrent();
         $agreementAdjustments = $agreementAdjustments->reject(fn (AgreementAdjustment $adjustment): bool => in_array($adjustment->id, $omittedAdjustments, true));
         $manualVariance = $this->applyLineOverrides($lines, $sourceLines, $previewLines, $lineOverrides);
-        $grossPayable = $this->math->sum(array_column($lines, 'unitPrice'));
+        $grossPayable = $this->math->sum(array_column($previewLines, 'line_total'));
         $basePayable = $componentAmounts['base'] ?? '0.000000';
         $driverSalaryAmount = $componentAmounts['driver'] ?? '0.000000';
         $adjustmentAdditions = $componentAmounts['adjustment'] ?? '0.000000';
@@ -1140,7 +1155,26 @@ final class OwnerSettlementBillingService
         ];
     }
 
-    /** Each settlement line is one assessed charge. Preserve its original source amount. */
+    private function overtimeLines(array $tiers): array
+    {
+        $lines = [];
+        foreach ($tiers as $tier => [$minutes, $rate, $amount]) {
+            $lines[] = [
+                'key' => 'ot:'.$tier,
+                'component' => $tier,
+                'label' => 'Driver Overtime - '.ucfirst($tier),
+                'amount' => $amount,
+                'quantity' => $this->math->div($minutes, OvertimeCalculator::MINUTES_PER_HOUR),
+                'rate' => $rate,
+                'unit' => 'hours',
+                'formula' => $minutes.' minutes × '.$rate.'/hour ÷ 60',
+            ];
+        }
+
+        return $lines;
+    }
+
+    /** Preserve the original source amount when a reviewer changes an extension. */
     private function applyLineOverrides(array &$lines, array &$sourceLines, array &$previewLines, array $overrides): string
     {
         $variance = '0.000000';
@@ -1148,27 +1182,29 @@ final class OwnerSettlementBillingService
             $index = (int) $override['line_number'] - 1;
             $line = $lines[$index] ?? null;
             $source = $sourceLines[$index] ?? null;
+            $original = $previewLines[$index]['generated_amount'] ?? null;
             if ($line === null || $source === null
-                || ! hash_equals(hash('sha256', $line->description.'|'.$line->unitPrice), $override['original_key'])) {
+                || ! hash_equals(hash('sha256', $line->description.'|'.$original), $override['original_key'])) {
                 throw new ConflictHttpException('One of the overridden charges changed. Review the current itemized charges before continuing.');
             }
             if (($previewLines[$index]['can_override'] ?? true) === false) {
                 throw ValidationException::withMessages(['line_overrides' => ['Authorized agreement adjustments must be corrected through their own workflow.']]);
             }
             $amount = $this->math->normalize((string) $override['amount']);
-            $variance = $this->math->add($variance, $this->math->sub($amount, $line->unitPrice));
+            $variance = $this->math->add($variance, $this->math->sub($amount, $previewLines[$index]['line_total']));
 
             $lines[$index] = new InvoiceLineData(
                 lineNumber: $line->lineNumber,
                 description: $line->description,
-                quantity: $line->quantity,
+                quantity: self::WHOLE_CHARGE,
                 unitPrice: $amount,
                 lineType: $line->lineType,
                 sourceLineType: $line->sourceLineType,
                 sourceLineId: $line->sourceLineId,
                 metadata: [
                     ...($line->metadata ?? []),
-                    'rental_original_amount' => $line->unitPrice,
+                    'rental_unit' => null,
+                    'rental_original_amount' => $original,
                     'rental_override_reason' => $override['reason'],
                 ],
             );
@@ -1186,6 +1222,7 @@ final class OwnerSettlementBillingService
                 invoicedLineTotal: $amount,
             );
             $previewLines[$index]['unit_price'] = $amount;
+            $previewLines[$index]['quantity'] = self::WHOLE_CHARGE;
             $previewLines[$index]['line_total'] = $amount;
             $previewLines[$index]['override_reason'] = $override['reason'];
         }
