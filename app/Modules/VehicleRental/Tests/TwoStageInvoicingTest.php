@@ -62,6 +62,7 @@ use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\BaseRentBilling;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
+use Modules\VehicleRental\Services\RentalBillingDocumentService;
 use Modules\VehicleRental\Services\RentalExpenseService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
@@ -128,6 +129,23 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertSame($document['grand_total'], $invoice->grand_total);
             $this->assertSame($document['ordinary_tax'], $invoice->tax_total);
             $this->assertSame($document['lines'][0]['line_total'], $invoice->lines()->sole()->line_total);
+            $source = $invoice->sources()->sole();
+            $this->assertSame('10000.000000', $source->source_subtotal);
+            $this->assertSame('1000.000000', $source->source_adjustment_total);
+            $this->assertSame('9900.000000', $source->source_grand_total);
+
+            $advance = $billing->createCycle(AgreementKind::Customer, $context, $agreement->id, [
+                'period_from' => '2026-10-01', 'period_until' => '2026-10-31', 'invoice_date' => '2026-10-01',
+                'issue_initial_invoice' => true,
+            ]);
+            $this->assertSame('12000.000000', $advance->total_billed_amount);
+            $this->assertSame('2000.000000', $advance->tax_amount);
+            $billing->addItem($context, $advance->id, [
+                'item_type' => 'addition', 'category' => 'other', 'description' => 'Service charge', 'unit_rate' => '100',
+            ], $advance->row_version);
+            $this->assertSame('12000.000000', $advance->refresh()->total_billed_amount);
+            $this->assertSame('10100.000000', $advance->net_subtotal);
+            $this->assertSame('12000.000000', $billing->getCycleStatementData($context, $advance->id)['financials']['total_billed_amount']);
         });
     }
 
@@ -306,11 +324,13 @@ final class TwoStageInvoicingTest extends TestCase
                 'invoice_date' => '2026-09-01',
             ]);
 
+            $this->assertSame(1, $invoicing->previewFinalStage($context, $cycle->id)['unattached_chart_count']);
             // Attach running chart
             $cycle = $invoicing->attachRunningCharts($context, $cycle->id, [$chart->id], (int) $cycle->row_version);
 
             $this->assertSame(BillingCycleStatus::Stage2Attached, $cycle->status);
             $this->assertCount(1, $cycle->charts);
+            $this->assertSame(0, $invoicing->previewFinalStage($context, $cycle->id)['unattached_chart_count']);
 
             // Excess KM: 1500 total - 1000 free = 500 excess * 100 = 50,000
             $this->assertEqualsWithDelta(50000.0, (float) $cycle->excess_km_amount, 0.01);
@@ -319,6 +339,15 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertEqualsWithDelta(5000.0, (float) $cycle->overtime_amount, 0.01);
             // Night out: 1 * 1000 = 1,000
             $this->assertEqualsWithDelta(1000.0, (float) $cycle->night_out_amount, 0.01);
+
+            $cycle = $invoicing->finalize($context, $cycle->id, ['invoice_date' => '2026-09-30'], $cycle->row_version);
+            $supplement = $cycle->supplementaryInvoice;
+            app(InvoiceStatusService::class)->transition($supplement, InvoiceStatus::Cancelled, $context->actorId, 'Correct the attached charts');
+            $invoicing->attachRunningCharts($context, $cycle->id, [], $cycle->refresh()->row_version);
+
+            $history = app(RentalBillingDocumentService::class)->getDocumentDetail($context, $supplement->id);
+            $this->assertSame('1500.000000', $history['telematics']['commercial_km']);
+            $this->assertSame(1, $history['telematics']['trips_count']);
         });
     }
 

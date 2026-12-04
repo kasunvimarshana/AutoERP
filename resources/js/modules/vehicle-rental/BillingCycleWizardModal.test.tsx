@@ -15,6 +15,7 @@ import * as agreementApi from './agreementApi';
 vi.mock('./agreementApi', () => ({
     createBillingCycle: vi.fn(),
     getBillingCycle: vi.fn(),
+    getEligibleCycleCharts: vi.fn(),
     attachCycleCharts: vi.fn(),
     addCycleItem: vi.fn(),
     removeCycleItem: vi.fn(),
@@ -109,6 +110,40 @@ describe('BillingCycleWizardModal', () => {
                 }),
             );
         });
+    });
+
+    it('starts a complete customer invoice with finalized chart selection and no advance draft', async () => {
+        const cycle = {
+            ...mockExistingCycle,
+            status: 'draft',
+            billing_mode: 'with_running_chart',
+            finalization_mode: 'consolidated_revision',
+            initial_invoice: null,
+        };
+        const chart: agreementApi.EligibleRunningChart = {
+            id: 31, reference: 'RC-031', starts_at: '2026-09-10T08:00:00Z', ends_at: '2026-09-10T12:00:00Z',
+            commercial_km: '150', normal_ot_minutes: 20, double_ot_minutes: 0, night_outs: 0,
+            driver_name: 'Rental driver', driver_reference: 'DRV-01', vehicle_number: 'RV-001', vehicle_label: 'RV-001',
+            is_replacement: false, is_attached: false, is_already_finalized: false,
+        };
+        vi.mocked(agreementApi.createBillingCycle).mockResolvedValue(cycle);
+        vi.mocked(agreementApi.getEligibleCycleCharts).mockResolvedValue([
+            chart, { ...chart, id: 32, reference: 'RC-032', is_already_finalized: true },
+        ]);
+
+        render(
+            <BillingCycleWizardModal open onClose={vi.fn()} kind={AgreementKind.Customer} agreement={mockAgreement} startWithCompleteInvoice />,
+        );
+        fireEvent.click(screen.getByRole('button', { name: /Initialize Billing Cycle/i }));
+
+        expect(await screen.findByRole('button', { name: 'Save Chart Selection (1)' })).toBeInTheDocument();
+        expect(agreementApi.createBillingCycle).toHaveBeenCalledWith(AgreementKind.Customer, mockAgreement.id, expect.objectContaining({
+            billing_mode: 'with_running_chart',
+            finalization_mode: 'consolidated_revision',
+            issue_initial_invoice: false,
+        }));
+        expect(agreementApi.getEligibleCycleCharts).toHaveBeenCalledWith(cycle.id);
+        expect(agreementApi.attachCycleCharts).not.toHaveBeenCalled();
     });
 
     it('recalculates excluded charges before finalizing the reviewed cycle', async () => {

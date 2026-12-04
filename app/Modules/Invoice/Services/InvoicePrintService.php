@@ -182,6 +182,9 @@ final class InvoicePrintService
                     ? $invoice->invoice_date->format('d M Y')
                     : $this->dateString($invoice->invoice_date),
                 'due_date' => $this->dateString($invoice->due_date),
+                'due_date_display' => $invoice->due_date instanceof DateTimeInterface
+                    ? $invoice->due_date->format('d M Y')
+                    : $this->dateString($invoice->due_date),
                 'invoice_type' => $this->label($this->enumValue($invoice->invoice_type)),
                 'direction' => $this->label($this->enumValue($invoice->direction)),
                 'status' => $this->label($this->enumValue($invoice->status)),

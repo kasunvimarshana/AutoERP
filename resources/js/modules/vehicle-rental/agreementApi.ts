@@ -477,6 +477,9 @@ export interface BillingCycleDocumentPreview {
     kind: 'sales' | 'purchase' | 'credit';
     invoice_date: string;
     due_date: string | null;
+    period_from?: string | null;
+    period_until?: string | null;
+    references?: Array<{ label: string; value: string }>;
     charges: string;
     line_allowances: string;
     included_tax: string;
@@ -491,6 +494,8 @@ export interface BillingCycleDocumentPreview {
         unit: string | null;
         unit_price: string;
         formula: string | null;
+        original_amount?: string | null;
+        override_reason?: string | null;
         discount_amount: string;
         allowances: Array<{ label: string; amount: string; reason?: string | null }>;
         ordinary_tax: string;
@@ -530,6 +535,7 @@ export interface BillingCyclePreview {
     initial_invoice?: { id: number; invoice_number: string; invoice_date?: string; status?: string; grand_total: string; paid_total: string; credit_total?: string; balance_due: string } | null;
     gross_delta_amount: string;
     charts_count: number;
+    unattached_chart_count?: number;
     items_count: number;
     vehicle_attributions?: VehicleAttribution[];
     driver_attributions?: DriverAttribution[];

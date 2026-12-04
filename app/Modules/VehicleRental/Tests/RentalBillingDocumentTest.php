@@ -111,7 +111,7 @@ final class RentalBillingDocumentTest extends TestCase
                     'reference' => 'PRINT-CUSTOMER-AGREEMENT',
                     'starts_on' => '2026-09-01',
                     'terms' => ['base_rate' => '30000', 'included_km' => '100', 'excess_km_rate' => '10',
-                        'normal_ot_rate' => '4', 'double_ot_rate' => '6', 'triple_ot_rate' => '8', 'night_out_rate' => '25'],
+                        'normal_ot_rate' => '60', 'double_ot_rate' => '6', 'triple_ot_rate' => '8', 'night_out_rate' => '25'],
                 ]));
                 $customer = $agreements->change(AgreementKind::Customer, $context, $customer->id, $customer->row_version, AgreementAction::Activate);
                 $owner = $agreements->create(AgreementKind::Owner, $context, array_replace($ownerData, [
@@ -132,7 +132,7 @@ final class RentalBillingDocumentTest extends TestCase
                 $charts = app(RunningChartService::class);
                 $chart = $charts->create($context, $use->id, $use->row_version, [
                     'reference' => 'CUSTOMER-PRINT-CHART', 'starts_at' => '2026-09-05T08:00:00+00:00', 'ends_at' => '2026-09-06T18:00:00+00:00',
-                    'entry_type' => 'customer', 'commercial_km' => '130', 'normal_ot_minutes' => 75,
+                    'entry_type' => 'customer', 'commercial_km' => '130', 'normal_ot_minutes' => 5,
                     'double_ot_minutes' => 120, 'triple_ot_minutes' => 30, 'night_outs' => 1,
                 ]);
                 $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize);
@@ -154,7 +154,7 @@ final class RentalBillingDocumentTest extends TestCase
                     $invoicing->addItem($context, $cycle->id, $item, $cycle->row_version);
                     $cycle->refresh();
                 }
-                $customerInvoice = $invoicing->finalize($context, $cycle->id, ['invoice_date' => '2026-09-30'], $cycle->row_version)->supplementaryInvoice;
+                $customerInvoice = $invoicing->finalize($context, $cycle->id, ['invoice_date' => '2026-09-30', 'due_date' => '2026-10-15'], $cycle->row_version)->supplementaryInvoice;
                 $ownerBill = app(OwnerSettlementBillingService::class)->generateOwnerSettlementBill($context, $owner->id, [
                     'start_date' => '2026-09-01',
                     'end_date' => '2026-09-30',
@@ -210,9 +210,9 @@ final class RentalBillingDocumentTest extends TestCase
         $creditLinks = $this->postJson("/api/v1/invoices/{$credit->id}/signed-print")->assertOk()->json('data');
         $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Adjusted invoice', 'Credit remaining', 'Credit applied to documents', $customerInvoice->invoice_number]);
         $this->get($customerLinks['print_url'])->assertOk()
-            ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', 'Customer service discount',
+            ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Due 15 Oct 2026', 'Customer driver service', 'Customer service discount',
                 'Excess Mileage Charge', 'Driver Overtime', 'Triple', 'Driver Night-Out Allowance', 'Additional service fee',
-                'Assigned Vehicle(s)', 'CUSTOMER-PRINT-CHART', '9.375', '0.001234', $receipt->payment_number, $credit->invoice_number, '20,646.001234'])
+                'Assigned Vehicle(s)', 'CUSTOMER-PRINT-CHART', '5 minutes', '9.375', '0.001234', $receipt->payment_number, $credit->invoice_number, '20,646.001234'])
             ->assertDontSee(['PRINT-OWNER-AGREEMENT', $disbursement->payment_number, 'Statutory Withholding Tax Deduction']);
         $this->get($ownerLinks['print_url'])->assertOk()
             ->assertSee(['Vehicle Owner Bill', 'PRINT-OWNER-AGREEMENT', 'Statutory Withholding Tax Deduction (5%)', $disbursement->payment_number, '14,000.00'])
@@ -254,6 +254,10 @@ final class RentalBillingDocumentTest extends TestCase
         $driverLine = collect($lines)->firstWhere('description', 'Customer driver service');
         $this->assertSame('600.000000', $driverLine['grand_total']);
         $this->assertSame('9.375000', $driverLine['unit_price']);
+        $normalOvertime = collect($lines)->first(fn (array $line): bool => str_contains($line['description'], 'Normal'));
+        $this->assertSame('minutes', $normalOvertime['unit']);
+        $this->assertSame('5.000000', $normalOvertime['quantity']);
+        $this->assertSame('1.000000', $normalOvertime['unit_price']);
     }
 
     public function test_billing_review_routes_apply_only_selected_lines_and_hide_unused_sections(): void

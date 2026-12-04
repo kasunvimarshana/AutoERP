@@ -154,6 +154,7 @@ export function RentalInvoiceCreateModal({
                 }}
                 kind={AgreementKind.Customer}
                 agreement={agreement}
+                startWithCompleteInvoice
                 onCycleUpdated={() => {
                     if (onInvoiceCreated) {
                         onInvoiceCreated();
@@ -217,7 +218,7 @@ export function RentalInvoiceCreateModal({
 
                     <p className="text-xs text-slate-600">
                         {mode === 'cycle'
-                            ? 'Aggregates vehicle usage, running charts, excess kilometers, driver overtime, night allowances, and recurring rent into a formal two-stage billing cycle invoice.'
+                            ? 'Review agreement rent, driver services, finalized mileage and overtime, additional charges, and allowances before creating the invoice draft.'
                             : 'Generates an immediate advance invoice for fixed contract base rent for a defined calendar period without finalizing running charts.'}
                     </p>
 

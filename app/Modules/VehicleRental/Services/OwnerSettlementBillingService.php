@@ -81,6 +81,7 @@ final class OwnerSettlementBillingService
     public const EXPENSE_DEDUCTION_SOURCE = 'vehicle_rental_owner_expense_deduction';
 
     public function __construct(
+        private readonly RentalUsagePricing $usagePricing,
         private readonly DecimalMath $math,
         private readonly RentalAuthorization $authorization,
         private readonly InvoiceCreationService $invoiceService,
@@ -224,6 +225,10 @@ final class OwnerSettlementBillingService
                 ['label' => 'Settlement Period', 'value' => $start->format('d/m/Y').' To '.$end->format('d/m/Y')],
                 ['label' => 'Gross Lease Payable', 'value' => (string) $grossPayable],
             ];
+            $drivers = $facts['charts']->pluck('driver_name_snapshot')->filter()->unique();
+            if ($drivers->isNotEmpty()) {
+                $referenceFields[] = ['label' => 'Assigned Driver(s)', 'value' => $drivers->implode(', ')];
+            }
             if ($hasWht) {
                 $referenceFields[] = ['label' => 'Withholding deducted', 'value' => '-'.(string) $whtAmount];
             }
@@ -268,6 +273,7 @@ final class OwnerSettlementBillingService
                         sourceDocumentNumber: $this->settlementReference($agreement, $start),
                         sourceDocumentDate: $invoiceDate,
                         sourceSubtotal: $facts['charge_subtotal'],
+                        sourceAdjustmentTotal: $facts['total_deductions'],
                         sourceGrandTotal: $netPayable,
                     ),
                     ...$facts['base_charges']->map(fn (RentalCharge $charge): InvoiceSourceData => $this->assessedSource($context, $charge, BaseChargeSource::Owner->value))->all(),
@@ -552,6 +558,9 @@ final class OwnerSettlementBillingService
                             'key' => 'ac:'.$c->id,
                             'component' => 'additional',
                             'label' => $ac['label'],
+                            'quantity' => $ac['distance'],
+                            'rate' => $ac['rate'],
+                            'unit' => 'km',
                             'amount' => $ac['amount'],
                             'formula' => $ac['formula'],
                         ];
@@ -634,7 +643,7 @@ final class OwnerSettlementBillingService
                 ->where('organization_unit_id', $context->organizationUnitId)
                 ->whereIn('status', [RentalExpenseStatus::Approved, RentalExpenseStatus::Allocated])
                 ->where('currency_id', $agreement->currency_id)
-                ->where('expense_date', '<=', $endDate))
+                ->where('expense_date', '<=', min($endDate, $invoiceDate)))
             ->with('expense')
             ->orderBy('id')
             ->when($lockExpenseAllocations, fn (Builder $query) => $query->lockForUpdate())
@@ -678,7 +687,7 @@ final class OwnerSettlementBillingService
                 'quantity' => $agreement->basis === RentalBasis::Daily ? (string) ((int) $start->diffInDays($end->startOfDay()) + 1) : null,
                 'rate' => $agreement->basis === RentalBasis::Daily ? ($agreement->terms['base_rate'] ?? null) : null,
                 'unit' => 'days',
-                'formula' => 'Agreement rental rate for the covered calendar days.',
+                'formula' => isset($basePreview) ? $this->baseRentPreview->describe($basePreview) : 'Recorded base lease rent for the covered period.',
                 'can_exclude' => $unbilledOwnerCycles->isEmpty(),
             ];
         }
@@ -693,7 +702,9 @@ final class OwnerSettlementBillingService
             'formula' => $driver['formula'],
         ];
         foreach ($usageCharges as $charge) {
+            $measurement = $this->usagePricing->assessed($charge);
             $charges[] = [
+                ...$measurement,
                 'key' => 'usage:'.$charge->id,
                 'component' => match ($charge->component) {
                     MileagePolicy::COMPONENT => 'mileage',
@@ -705,7 +716,6 @@ final class OwnerSettlementBillingService
                 },
                 'label' => $charge->calculation['description'] ?? 'Assessed usage ('.$charge->period_from.' to '.$charge->period_until.')',
                 'amount' => (string) $charge->amount,
-                'formula' => 'Amount recorded on the agreement usage charge.',
                 'can_exclude' => false,
             ];
         }
@@ -824,6 +834,7 @@ final class OwnerSettlementBillingService
                 'description' => $description,
                 'quantity' => $quantity,
                 'unit_price' => $unitPrice,
+                'unit' => $measured ? ($charge['unit'] ?? null) : null,
                 'discount_amount' => '0.000000',
                 'line_total' => $amount,
                 'formula' => $charge['formula'] ?? null,
@@ -1187,14 +1198,11 @@ final class OwnerSettlementBillingService
         $lines = [];
         foreach ($tiers as $tier => [$minutes, $rate, $amount]) {
             $lines[] = [
+                ...$this->usagePricing->overtime($minutes, $rate, $amount),
                 'key' => 'ot:'.$tier,
                 'component' => $tier,
                 'label' => 'Driver Overtime - '.ucfirst($tier),
                 'amount' => $amount,
-                'quantity' => $this->math->div($minutes, OvertimeCalculator::MINUTES_PER_HOUR),
-                'rate' => $rate,
-                'unit' => 'hours',
-                'formula' => $minutes.' minutes × '.$rate.'/hour ÷ 60',
             ];
         }
 
@@ -1250,6 +1258,7 @@ final class OwnerSettlementBillingService
             );
             $previewLines[$index]['unit_price'] = $amount;
             $previewLines[$index]['quantity'] = self::WHOLE_CHARGE;
+            $previewLines[$index]['unit'] = null;
             $previewLines[$index]['line_total'] = $amount;
             $previewLines[$index]['override_reason'] = $override['reason'];
         }

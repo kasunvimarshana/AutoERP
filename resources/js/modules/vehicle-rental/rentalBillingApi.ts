@@ -442,6 +442,7 @@ export interface RentalOwnerBillPreview {
     wht_rate: string;
     uses_configured_withholding?: boolean;
     lines: Array<RentalQuotationLine & {
+        unit?: string | null;
         original_key?: string;
         generated_amount?: string;
         can_override?: boolean;

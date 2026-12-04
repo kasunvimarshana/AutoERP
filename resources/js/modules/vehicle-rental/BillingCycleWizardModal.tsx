@@ -47,6 +47,7 @@ interface Props {
     kind: AgreementKind;
     agreement: Agreement;
     cycle?: BillingCycle | null;
+    startWithCompleteInvoice?: boolean;
     onCycleUpdated?: (cycle: BillingCycle) => void;
 }
 
@@ -66,6 +67,7 @@ export function BillingCycleWizardModal({
     kind,
     agreement,
     cycle: initialCycle,
+    startWithCompleteInvoice = false,
     onCycleUpdated,
 }: Props) {
     const [currentCycle, setCurrentCycle] = useState<BillingCycle | null>(initialCycle ?? null);
@@ -79,9 +81,9 @@ export function BillingCycleWizardModal({
     const today = businessDateInputValue();
     const [periodFrom, setPeriodFrom] = useState(agreement.starts_on ?? today);
     const [periodUntil, setPeriodUntil] = useState(agreement.ends_on ?? today);
-    const [billingMode, setBillingMode] = useState('without_running_chart');
-    const [finalizationMode, setFinalizationMode] = useState('supplementary_invoice');
-    const [issueInitialInvoice, setIssueInitialInvoice] = useState(true);
+    const [billingMode, setBillingMode] = useState(startWithCompleteInvoice ? 'with_running_chart' : 'without_running_chart');
+    const [finalizationMode, setFinalizationMode] = useState(startWithCompleteInvoice ? 'consolidated_revision' : 'supplementary_invoice');
+    const [issueInitialInvoice, setIssueInitialInvoice] = useState(!startWithCompleteInvoice);
     const [useExistingBase, setUseExistingBase] = useState(false);
     const [exchangeRate, setExchangeRate] = useState('1');
     const [invoiceDate, setInvoiceDate] = useState(today);
@@ -182,17 +184,14 @@ export function BillingCycleWizardModal({
         return Array.from(map.entries()).map(([id, label]) => ({ id, label }));
     }, [preview]);
 
-    async function loadCandidates(cycleId: number) {
+    async function loadCandidates(cycleId: number, preselect = false) {
         setCandidateLoading(true);
         try {
             const list = await getEligibleCycleCharts(cycleId);
             setCandidateCharts(list);
-            const attached = new Set(list.filter(c => c.is_attached).map(c => c.id));
-            if (attached.size > 0) {
-                setSelectedChartIds(attached);
-            }
-        } catch {
-            // graceful fallback
+            setSelectedChartIds(new Set(list.filter(c => preselect ? !c.is_already_finalized : c.is_attached).map(c => c.id)));
+        } catch (err) {
+            setError(toApiError(err));
         } finally {
             setCandidateLoading(false);
         }
@@ -237,6 +236,10 @@ export function BillingCycleWizardModal({
             setFeedback(`Billing Cycle ${created.cycle_number} created successfully.`);
             if (onCycleUpdated) {
                 onCycleUpdated(created);
+            }
+            if (startWithCompleteInvoice && created.billing_mode === 'with_running_chart') {
+                setActiveTab('charts');
+                await loadCandidates(created.id, true);
             }
         } catch (err) {
             setError(toApiError(err));
@@ -423,8 +426,8 @@ export function BillingCycleWizardModal({
                                 value={billingMode}
                                 onChange={e => setBillingMode(e.target.value)}
                                 options={[
-                                    { value: 'without_running_chart', label: 'Provisional Base Rent Invoicing (Without Running Charts)' },
-                                    { value: 'with_running_chart', label: 'Direct Consolidated Invoicing (With Running Charts)' },
+                                    { value: 'without_running_chart', label: 'Agreement charges without running charts' },
+                                    { value: 'with_running_chart', label: 'Agreement charges and finalized running charts' },
                                 ]}
                                 required
                             />
@@ -563,9 +566,9 @@ export function BillingCycleWizardModal({
                                         </div>
                                     </div>
                                     <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-xs">
-                                        <span className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Final Net Total</span>
+                                        <span className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Document Total</span>
                                         <div className="mt-1 font-bold text-blue-700">
-                                            <MoneyDisplay value={currentCycle.total_billed_amount || currentCycle.base_rent_amount} currency={cur} />
+                                            <MoneyDisplay value={currentCycle.total_billed_amount} currency={cur} />
                                         </div>
                                     </div>
                                 </div>
@@ -1084,6 +1087,11 @@ export function BillingCycleWizardModal({
                                         )}
 
                                         <form onSubmit={handleFinalize} className="space-y-4">
+                                            {!!preview?.unattached_chart_count && (
+                                                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900" role="status">
+                                                    {preview.unattached_chart_count} finalized customer {preview.unattached_chart_count === 1 ? 'chart is' : 'charts are'} outside this calculation. Review the Charts tab before issuing the invoice.
+                                                </div>
+                                            )}
                                             {preview && (
                                                 <RentalLineReview
                                                     lines={preview.review_lines ?? []}

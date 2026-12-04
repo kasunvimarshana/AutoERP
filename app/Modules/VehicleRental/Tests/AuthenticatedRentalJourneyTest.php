@@ -357,6 +357,8 @@ final class AuthenticatedRentalJourneyTest extends TestCase
         $payment = $this->postJson($depositUrl.'/allocate', $depositAllocation + [
             'expected_version' => $payment['row_version'],
         ])->assertOk()->assertJsonPath('data.allocated_amount', '300.000000')->json('data');
+        $this->get(self::ROOT."/billing/documents/{$invoice['id']}/statement?format=print")
+            ->assertOk()->assertSee(['Security deposit applied', $payment['payment_number']]);
 
         $allocation = $this->getJson($paymentPath.'/allocations')
             ->assertOk()

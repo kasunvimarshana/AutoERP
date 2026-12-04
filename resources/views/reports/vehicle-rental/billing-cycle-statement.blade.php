@@ -521,7 +521,10 @@ Phone: +94713525253
               <thead><tr><th scope="col">Payment reference</th><th scope="col">Applied on</th><th scope="col">Method</th><th scope="col" class="text-right">Applied amount</th></tr></thead>
               <tbody>
                   @foreach ($document_payments as $payment)
-                      <tr><td>{{ $payment['number'] }}</td><td>{{ $payment['date'] }}</td><td>{{ $payment['method'] }}</td><td class="text-right">{{ $money($payment['amount']) }}</td></tr>
+                      <tr>
+                          <td>{{ $payment['number'] }}@if (!empty($payment['description']))<br>{{ $payment['description'] }}@endif</td>
+                          <td>{{ $payment['date'] }}</td><td>{{ $payment['method'] }}</td><td class="text-right">{{ $money($payment['amount']) }}</td>
+                      </tr>
                   @endforeach
               </tbody>
           </table>

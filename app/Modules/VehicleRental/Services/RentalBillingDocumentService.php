@@ -654,23 +654,29 @@ final class RentalBillingDocumentService
 
     private function documentTelematics(AgreementContext $context, Invoice $invoice): ?array
     {
-        $source = $invoice->sources->first(fn ($row): bool => in_array($row->source_type, [
-            'vehicle_rental_billing_cycle_supplementary', 'vehicle_rental_billing_cycle_consolidated',
-        ], true));
-        $charts = $source === null ? collect() : BillingCycle::query()
-            ->forContext($context->tenantId, $context->organizationUnitId)
-            ->with('charts.vehicle')
-            ->find($source->source_id)?->charts ?? collect();
-        $vehicles = $charts->pluck('vehicle');
-        if ($source === null) {
-            $chartIds = $invoice->sources->where('source_type', OwnerSettlementBillingService::CHART_SOURCE_TYPE)->pluck('source_id');
-            if ($chartIds->isNotEmpty()) {
-                $charts = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
-                    ->with('vehicleUse.vehicle')
-                    ->whereKey($chartIds->all())
-                    ->get();
-                $vehicles = $charts->pluck('vehicleUse.vehicle');
-            }
+        $customer = $invoice->direction === InvoiceDirection::Outbound;
+        $chartTypes = $customer ? [RentalInvoiceQuery::CUSTOMER_CYCLE_CHART]
+            : [RentalInvoiceQuery::OWNER_CYCLE_CHART, OwnerSettlementBillingService::CHART_SOURCE_TYPE];
+        $chartIds = $invoice->sources->whereIn('source_type', $chartTypes)->pluck('source_id')->unique();
+        if ($chartIds->isNotEmpty()) {
+            $charts = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
+                ->with('vehicleUse.vehicle')
+                ->whereKey($chartIds->all())->orderBy('id')->get();
+            $vehicles = $charts->pluck('vehicleUse.vehicle');
+        } else {
+            // Older invoices did not store chart source IDs. A reopened cycle can have different charts.
+            $source = $invoice->sources->first(fn ($row): bool => in_array($row->source_type, [
+                'vehicle_rental_billing_cycle_supplementary', 'vehicle_rental_billing_cycle_consolidated',
+                'vehicle_rental_billing_cycle_credit_note',
+            ], true));
+            $charts = $source === null ? collect() : BillingCycle::query()
+                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->where('status', BillingCycleStatus::Finalized)
+                ->where($source->source_type === 'vehicle_rental_billing_cycle_consolidated'
+                    ? 'final_invoice_id' : 'supplementary_invoice_id', $invoice->id)
+                ->with('charts.vehicle')
+                ->find($source->source_id)?->charts ?? collect();
+            $vehicles = $charts->pluck('vehicle');
         }
 
         if ($charts->isEmpty()) {

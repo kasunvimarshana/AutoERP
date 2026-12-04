@@ -39,11 +39,9 @@ use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\AgreementStatus;
-use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleMode;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\MileagePolicy;
-use Modules\VehicleRental\Enums\UsageChargeComponent;
 use Modules\VehicleRental\Enums\UsageChargeSource;
 use Modules\VehicleRental\Models\Agreement;
 use Modules\VehicleRental\Models\AgreementAdjustment;
@@ -70,6 +68,7 @@ final class RentalChargeDocuments
         private readonly OwnerSettlementBillingService $ownerSettlements,
         private readonly RentalInvoiceQuery $rentalInvoices,
         private readonly RentalAuthorization $authorization,
+        private readonly RentalUsagePricing $usagePricing,
     ) {}
 
     public function issue(AgreementKind $kind, AgreementContext $context, Agreement $agreement, RentalCharge $charge, string $sourceType, string $description, array $data): Invoice
@@ -150,17 +149,9 @@ final class RentalChargeDocuments
     /** @return array{string, string, array<string, string>} */
     private function usageLine(RentalCharge $charge): array
     {
-        $calculation = $charge->calculation;
-        $component = UsageChargeComponent::tryFrom((string) $charge->component);
-        $rate = (string) ($calculation['rate'] ?? '0');
-        [$quantity, $category, $unit] = match (true) {
-            $charge->component === MileagePolicy::COMPONENT => [(string) ($calculation['excess_km'] ?? '0'), BillingCycleItemCategory::ExcessKm, 'km'],
-            $component === UsageChargeComponent::NightOut => [(string) ($calculation['quantity'] ?? '0'), BillingCycleItemCategory::NightOut, 'nights'],
-            $component !== null => [$this->math->div((string) ($calculation['quantity'] ?? '0'), $component->denominator()), BillingCycleItemCategory::Overtime, 'hours'],
-            default => ['0', null, ''],
-        };
-        $metadata = ['rental_category' => $category?->value ?? 'usage'];
-        // Pooled reconciliations and fractional hours can produce a different extension.
+        ['quantity' => $quantity, 'rate' => $rate, 'unit' => $unit, 'formula' => $formula, 'category' => $category] =
+            $this->usagePricing->assessed($charge);
+        $metadata = ['rental_category' => $category, 'rental_formula' => $formula];
         if ($this->math->isPositive($quantity)
             && $this->math->compare($this->math->mul($quantity, $rate), (string) $charge->amount) === 0) {
             return [$quantity, $rate, [...$metadata, 'rental_unit' => $unit]];

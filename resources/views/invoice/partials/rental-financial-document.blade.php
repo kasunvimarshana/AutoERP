@@ -16,7 +16,7 @@ Phone: +94713525253
             <td class="rental-status">
                 <strong>{{ $document['status'] }}</strong>
                 <div>{{ $financial_detail['is_unposted'] ? 'Document date' : 'Issued' }} {{ $document['invoice_date_display'] }}</div>
-                @if ($document['due_date'])<div>Due {{ $document['due_date'] }}</div>@endif
+                @if ($document['due_date'])<div>Due {{ $document['due_date_display'] }}</div>@endif
                 @if ($document['currency']['code'])<div>Currency {{ $document['currency']['code'] }}</div>@endif
             </td>
         </tr>
@@ -74,11 +74,11 @@ Phone: +94713525253
     @if ($pricesIncludeTax)
         <p class="rental-note">Tax shown as included is already part of the unit rate.</p>
     @endif
-    <table class="rental-ledger rental-lines">
+    <table class="rental-ledger rental-lines {{ $showTax ? 'rental-lines--tax' : '' }}">
         <thead>
             <tr>
                 <th scope="col">Description</th>
-                <th scope="col" class="number">Qty</th>
+                <th scope="col" class="number">Quantity</th>
                 <th scope="col" class="number">Unit rate</th>
                 @if ($showDiscount)<th scope="col" class="number">{{ $hasOffsets ? 'Offset' : 'Discount' }}</th>@endif
                 @if ($showCharge)<th scope="col" class="number">Other charge</th>@endif
@@ -147,18 +147,23 @@ Phone: +94713525253
     @endif
 
     @if ($financial_detail['payments'])
+        <div @class(['rental-settlement' => count($financial_detail['payments']) + count($financial_detail['credits']) <= 4])>
         <h2 class="rental-section">{{ $paymentHeading }}{{ $financial_detail['credits'] ? ' and credits applied' : '' }}</h2>
-        <table class="rental-ledger">
+        <table class="rental-ledger rental-payments">
             <thead><tr><th scope="col">{{ $financial_detail['credits'] ? 'Payment or credit reference' : 'Payment reference' }}</th><th scope="col">Applied on</th><th scope="col">Method</th><th scope="col" class="number">Applied amount</th></tr></thead>
             <tbody>
                 @foreach ($financial_detail['payments'] as $payment)
-                    <tr><td>{{ $payment['number'] }}</td><td>{{ $payment['date'] }}</td><td>{{ $payment['method'] }}</td><td class="number">{{ $payment['amount']['display'] }}</td></tr>
+                    <tr>
+                        <td>{{ $payment['number'] }}@if (!empty($payment['description']))<div class="rental-note">{{ $payment['description'] }}</div>@endif</td>
+                        <td>{{ $payment['date'] }}</td><td>{{ $payment['method'] }}</td><td class="number">{{ $payment['amount']['display'] }}</td>
+                    </tr>
                 @endforeach
                 @foreach ($financial_detail['credits'] as $credit)
                     <tr><td>{{ $credit['label'] }}</td><td>—</td><td>Credit</td><td class="number">{{ $credit['amount']['display'] }}</td></tr>
                 @endforeach
             </tbody>
         </table>
+        </div>
     @elseif ($financial_detail['credits'])
         <h2 class="rental-section">{{ $document['kind'] === 'credit_note' ? 'Credit applied to documents' : 'Applied credits' }}</h2>
         <table class="rental-ledger">
@@ -185,8 +190,7 @@ Phone: +94713525253
                 @endunless
             @endforeach
             @if (!$zeroMoney($financial_detail['totals']['document_adjustments_before_tax'])
-                || !$zeroMoney($financial_detail['totals']['ordinary_tax'])
-                || !$zeroMoney($financial_detail['totals']['withholding']))
+                || !$zeroMoney($financial_detail['totals']['ordinary_tax']))
                 <tr><th scope="row">Line subtotal before tax</th><td class="number">{{ $financial_detail['totals']['lines_before_tax']['display'] }}</td></tr>
             @endif
             @unless ($zeroMoney($financial_detail['totals']['document_adjustments_before_tax']))

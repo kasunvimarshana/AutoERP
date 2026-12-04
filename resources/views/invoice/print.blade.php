@@ -311,6 +311,10 @@ Phone: +94713525253
     </div>
 @endif
 
+@if (isset($financial_detail) && $isPdf)
+    <div class="rental-print-identity">{{ $layout['name'] }} · {{ $document['invoice_number'] }}</div>
+@endif
+
 <main class="sheet">
     @if (isset($financial_detail) && ($layout['view_template'] ?? '') === 'invoice.layouts.rental-customer')
         @include('invoice.layouts.rental-customer')
