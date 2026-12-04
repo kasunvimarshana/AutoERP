@@ -287,6 +287,11 @@ final class RentalExpenseService
         array $input,
     ): Invoice {
         return DB::transaction(function () use ($allocation, $context, $input): Invoice {
+            // Serialize standalone and cycle billing on the same customer agreement.
+            $agreement = $allocation->target_customer_agreement_id === null ? null : CustomerAgreement::query()
+                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->lockForUpdate()
+                ->findOrFail($allocation->target_customer_agreement_id);
             $expense = RentalExpense::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->lockForUpdate()
@@ -315,16 +320,11 @@ final class RentalExpenseService
                 throw ValidationException::withMessages(['allocation' => ['Only confirmed allocations on an allocated expense can be billed.']]);
             }
 
-            if ($lockedAlloc->target_customer_agreement_id === null) {
+            if ($agreement === null || $lockedAlloc->target_customer_agreement_id !== $agreement->id) {
                 throw ValidationException::withMessages([
-                    'allocation' => ['This allocation does not target a customer agreement.'],
+                    'allocation' => ['This allocation does not target the selected customer agreement.'],
                 ]);
             }
-
-            $agreement = CustomerAgreement::query()
-                ->forContext($context->tenantId, $context->organizationUnitId)
-                ->lockForUpdate()
-                ->findOrFail($lockedAlloc->target_customer_agreement_id);
 
             if (isset($input['expected_agreement_version']) && $agreement->row_version !== (int) $input['expected_agreement_version']) {
                 throw new ConflictHttpException('This agreement changed. Reload before billing.');

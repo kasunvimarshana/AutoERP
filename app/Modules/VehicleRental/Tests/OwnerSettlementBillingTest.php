@@ -758,16 +758,20 @@ final class OwnerSettlementBillingTest extends TestCase
 
     public static function ownerUsageScenarios(): array
     {
-        return ['all raw chart components' => [false], 'mileage fully covered and assessed separately' => [true]];
+        return [
+            'all raw chart components' => [false, false],
+            'mileage fully covered and assessed separately' => [true, false],
+            'adopted owner cycle preserves measured components' => [false, true],
+        ];
     }
 
     #[DataProvider('ownerUsageScenarios')]
-    public function test_owner_settlement_billing_itemizes_remaining_running_chart_components(bool $assessMileage): void
+    public function test_owner_settlement_billing_itemizes_remaining_running_chart_components(bool $assessMileage, bool $adoptCycle): void
     {
         [$context, $customerData, $ownerData] = $this->fixture();
         $this->grant($context, array_keys(RentalAuthorization::descriptions()));
 
-        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData, $assessMileage): void {
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData, $assessMileage, $adoptCycle): void {
             $ownerData['starts_on'] = '2026-09-01';
             $ownerData['ends_on'] = '2026-09-30';
             $ownerData['agreed_on'] = '2026-09-01';
@@ -820,6 +824,14 @@ final class OwnerSettlementBillingTest extends TestCase
             ]);
             $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize, ['reason' => 'Trip complete']);
 
+            if ($adoptCycle) {
+                $billing = app(TwoStageInvoicingService::class);
+                $cycle = $billing->createCycle(AgreementKind::Owner, $context, $ownerAg->id, [
+                    'period_from' => '2026-09-01', 'period_until' => '2026-09-30', 'billing_mode' => 'with_running_chart',
+                ]);
+                $billing->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
+            }
+
             if ($assessMileage) {
                 $usage = app(UsageChargeBilling::class);
                 $quote = $usage->previewMileage(AgreementKind::Owner, $context, $chart->id);
@@ -852,7 +864,8 @@ final class OwnerSettlementBillingTest extends TestCase
             // Assert itemized lines: Base Rent, Driver Allowance, Excess KM, Normal OT, Night Out
             $lineDescriptions = $bill->lines->pluck('description')->all();
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Gross Vehicle Lease Rent')));
-            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Lessor Driver Services & Allowance')));
+            $driver = $adoptCycle ? 'Agreed Driver Rate' : 'Lessor Driver Services & Allowance';
+            $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, $driver)));
             $this->assertSame(! $assessMileage, collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Excess Mileage Charge')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Overtime - Normal')));
             $this->assertTrue(collect($lineDescriptions)->contains(fn ($d) => str_contains($d, 'Driver Night-Out Allowance')));

@@ -85,7 +85,7 @@ export interface RentalBillingLine {
     grand_total: string;
     line_type: string;
     charge_amount?: string;
-    deductions?: Array<{ label: string; amount: string }>;
+    deductions?: Array<{ label: string; amount: string; reason?: string | null; offset?: boolean }>;
     formula?: string | null;
     generated_amount?: string | null;
     override_reason?: string | null;

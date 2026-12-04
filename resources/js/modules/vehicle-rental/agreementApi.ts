@@ -385,6 +385,7 @@ export interface BillingCycle {
     id: number;
     cycle_number: string;
     customer_agreement_id?: number | null;
+    customer_base_charge_id?: number | null;
     owner_agreement_id?: number | null;
     period_from: string;
     period_until: string;
@@ -472,9 +473,43 @@ export interface EligibleRunningChart {
     is_already_finalized: boolean;
 }
 
+export interface BillingCycleDocumentPreview {
+    kind: 'sales' | 'purchase' | 'credit';
+    invoice_date: string;
+    due_date: string | null;
+    charges: string;
+    line_allowances: string;
+    included_tax: string;
+    subtotal_before_tax: string;
+    ordinary_tax: string;
+    withholding: string;
+    grand_total: string;
+    lines: Array<{
+        line_number: number;
+        description: string;
+        quantity: string;
+        unit: string | null;
+        unit_price: string;
+        formula: string | null;
+        discount_amount: string;
+        allowances: Array<{ label: string; amount: string; reason?: string | null }>;
+        ordinary_tax: string;
+        line_total: string;
+    }>;
+}
+
+interface BillingCycleDocumentOptions {
+    finalization_mode?: string;
+    invoice_date?: string;
+    due_date?: string | null;
+}
+
 export interface BillingCyclePreview {
     cycle_id: number;
     preview_token?: string;
+    document_preview_token?: string;
+    document_preview?: BillingCycleDocumentPreview | null;
+    document_preview_errors?: Record<string, string[]>;
     review_lines?: import('./rentalBillingApi').RentalReviewLine[];
     cycle_number: string;
     status: string;
@@ -492,7 +527,7 @@ export interface BillingCyclePreview {
     net_subtotal: string;
     tax_amount: string;
     total_billed_amount: string;
-    initial_invoice?: { id: number; invoice_number: string; invoice_date?: string; status?: string; grand_total: string; paid_total: string; balance_due: string } | null;
+    initial_invoice?: { id: number; invoice_number: string; invoice_date?: string; status?: string; grand_total: string; paid_total: string; credit_total?: string; balance_due: string } | null;
     gross_delta_amount: string;
     charts_count: number;
     items_count: number;
@@ -554,6 +589,8 @@ export const createBillingCycle = (kind: AgreementKind, agreementId: number, pay
     billing_mode?: string;
     finalization_mode?: string;
     issue_initial_invoice?: boolean;
+    use_existing_base_invoice?: boolean;
+    exchange_rate?: string;
     invoice_date?: string;
     due_date?: string | null;
     notes?: string;
@@ -598,19 +635,21 @@ export const removeCycleItem = (cycleId: number, itemId: number, expectedVersion
         params: { expected_version: expectedVersion },
     });
 
-export const previewCycleFinal = (cycleId: number, choices: import('./rentalBillingApi').RentalLineChoice[] = []) => {
+export const previewCycleFinal = (
+    cycleId: number,
+    choices: import('./rentalBillingApi').RentalLineChoice[] = [],
+    document?: BillingCycleDocumentOptions,
+) => {
     const url = `${AGREEMENT_API}/billing-cycles/${cycleId}/preview`;
-    const request = choices.length
-        ? apiClient.post<ApiResource<BillingCyclePreview>>(url, { line_choices: choices })
+    const request = choices.length || document
+        ? apiClient.post<ApiResource<BillingCyclePreview>>(url, { ...document, line_choices: choices })
         : apiClient.get<ApiResource<BillingCyclePreview>>(url);
     return request.then(r => r.data.data);
 };
 
-export const finalizeBillingCycle = (cycleId: number, payload: {
-    finalization_mode?: string;
-    invoice_date?: string;
-    due_date?: string | null;
+export const finalizeBillingCycle = (cycleId: number, payload: BillingCycleDocumentOptions & {
     preview_token?: string;
+    document_preview_token?: string;
     line_choices?: import('./rentalBillingApi').RentalLineChoice[];
 }, expectedVersion: number) =>
     apiClient.post<ApiResource<BillingCycle>>(`${AGREEMENT_API}/billing-cycles/${cycleId}/finalize`, {

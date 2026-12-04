@@ -19,7 +19,7 @@ import { LoadingState } from '@/shared/components/LoadingState';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { Tabs } from '@/shared/components/Tabs';
-import { compareDecimalStrings, isPositiveDecimal } from '@/shared/utils/decimal';
+import { isPositiveDecimal } from '@/shared/utils/decimal';
 import { businessDateInputValue, formatBusinessDate } from '@/shared/utils/businessDate';
 import { AgreementKind, type Agreement } from './agreements';
 import {
@@ -38,6 +38,7 @@ import {
     type EligibleRunningChart,
 } from './agreementApi';
 import { RentalLineReview, rentalLineChanges } from './RentalLineReview';
+import { RentalCycleDocumentPreview } from './RentalCycleDocumentPreview';
 import type { RentalLineChoice } from './rentalBillingApi';
 
 interface Props {
@@ -81,6 +82,8 @@ export function BillingCycleWizardModal({
     const [billingMode, setBillingMode] = useState('without_running_chart');
     const [finalizationMode, setFinalizationMode] = useState('supplementary_invoice');
     const [issueInitialInvoice, setIssueInitialInvoice] = useState(true);
+    const [useExistingBase, setUseExistingBase] = useState(false);
+    const [exchangeRate, setExchangeRate] = useState('1');
     const [invoiceDate, setInvoiceDate] = useState(today);
     const [dueDate, setDueDate] = useState('');
     const [notes, setNotes] = useState('');
@@ -113,9 +116,12 @@ export function BillingCycleWizardModal({
     const [finalInvoiceDate, setFinalInvoiceDate] = useState(today);
     const [finalDueDate, setFinalDueDate] = useState('');
     const provisionalInvoice = preview?.initial_invoice;
-    const supplementaryCreditNeedsPosting = kind === AgreementKind.Customer && finalizeMode === 'supplementary'
-        && provisionalInvoice?.status !== undefined && ['draft', 'approved'].includes(provisionalInvoice.status)
-        && compareDecimalStrings(preview?.gross_delta_amount ?? '0', '0') < 0;
+    const documentErrors = Object.values(preview?.document_preview_errors ?? {}).flat();
+    const documentOptions = {
+        finalization_mode: finalizeMode,
+        invoice_date: finalInvoiceDate,
+        due_date: finalDueDate || null,
+    };
 
     const prevInitialCycleIdRef = useRef(initialCycle?.id);
     useEffect(() => {
@@ -219,12 +225,15 @@ export function BillingCycleWizardModal({
                 period_until: periodUntil,
                 billing_mode: billingMode,
                 finalization_mode: finalizationMode,
-                issue_initial_invoice: issueInitialInvoice,
-                invoice_date: issueInitialInvoice ? invoiceDate : undefined,
-                due_date: issueInitialInvoice && dueDate ? dueDate : null,
+                issue_initial_invoice: issueInitialInvoice && !useExistingBase,
+                use_existing_base_invoice: useExistingBase || undefined,
+                exchange_rate: useExistingBase ? undefined : exchangeRate,
+                invoice_date: issueInitialInvoice && !useExistingBase ? invoiceDate : undefined,
+                due_date: issueInitialInvoice && !useExistingBase && dueDate ? dueDate : null,
                 notes: notes.trim() || undefined,
             });
             setCurrentCycle(created);
+            setFinalizeMode(created.finalization_mode.startsWith('consolidated') ? 'consolidated' : 'supplementary');
             setFeedback(`Billing Cycle ${created.cycle_number} created successfully.`);
             if (onCycleUpdated) {
                 onCycleUpdated(created);
@@ -318,9 +327,7 @@ export function BillingCycleWizardModal({
         setPreviewLoading(true);
         setError(null);
         try {
-            const data = choices.length
-                ? await previewCycleFinal(currentCycle.id, choices)
-                : await previewCycleFinal(currentCycle.id);
+            const data = await previewCycleFinal(currentCycle.id, choices, documentOptions);
             setPreview(data);
             setReviewIsCurrent(true);
         } catch (err) {
@@ -339,7 +346,7 @@ export function BillingCycleWizardModal({
 
     async function handleFinalize(e: React.FormEvent) {
         e.preventDefault();
-        if (!currentCycle || !preview || (reviewIsCurrent && supplementaryCreditNeedsPosting)) return;
+        if (!currentCycle || !preview || (reviewIsCurrent && documentErrors.length > 0)) return;
         const choices = rentalLineChanges(preview.review_lines ?? [], lineChoices);
         if (!reviewIsCurrent) {
             await loadFinalPreview(choices);
@@ -350,10 +357,9 @@ export function BillingCycleWizardModal({
         setError(null);
         try {
             const updated = await finalizeBillingCycle(currentCycle.id, {
-                finalization_mode: finalizeMode,
-                invoice_date: finalInvoiceDate,
-                due_date: finalDueDate || null,
+                ...documentOptions,
                 preview_token: preview.preview_token,
+                document_preview_token: preview.document_preview_token,
                 ...(choices.length ? { line_choices: choices } : {}),
             }, currentCycle.row_version);
 
@@ -426,6 +432,7 @@ export function BillingCycleWizardModal({
                                 label="Finalization Mode Strategy"
                                 value={finalizationMode}
                                 onChange={e => setFinalizationMode(e.target.value)}
+                                disabled={useExistingBase}
                                 options={[
                                     { value: 'supplementary_invoice', label: 'Mode A: Supplementary Usage Invoice' },
                                     { value: 'consolidated_revision', label: 'Mode B: Consolidated Revision & Credit Note' },
@@ -435,6 +442,24 @@ export function BillingCycleWizardModal({
                         </div>
 
                         <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 space-y-3">
+                            {kind === AgreementKind.Customer && (
+                                <label className="flex items-start gap-2 text-sm text-slate-900">
+                                    <input
+                                        type="checkbox"
+                                        checked={useExistingBase}
+                                        onChange={event => {
+                                            setUseExistingBase(event.target.checked);
+                                            if (event.target.checked) setFinalizationMode('supplementary_invoice');
+                                        }}
+                                        className="mt-1 rounded border-slate-300"
+                                    />
+                                    <span>
+                                        <span className="font-semibold">Use an existing base rent invoice</span>
+                                        <span className="block text-xs text-slate-600">Enter its exact coverage dates to keep the existing invoice and bill the difference separately.</span>
+                                    </span>
+                                </label>
+                            )}
+                            {!useExistingBase && <>
                             <label className="flex items-center gap-2 cursor-pointer text-sm font-semibold text-slate-900">
                                 <input
                                     type="checkbox"
@@ -445,7 +470,7 @@ export function BillingCycleWizardModal({
                                 Issue Initial Base Rent Invoice (Stage 1) Immediately
                             </label>
                             <p className="text-xs text-slate-600">
-                                Generating an initial Stage 1 invoice creates the formal receivable for base rent. Running charts, driver overtime, excess mileage, and deductions can then be attached later to finalize Stage 2.
+                                Create a draft for base rent now and review usage, charges, and allowances before you finalize the cycle.
                             </p>
 
                             {issueInitialInvoice && (
@@ -465,6 +490,14 @@ export function BillingCycleWizardModal({
                                     />
                                 </div>
                             )}
+                            <Input
+                                label="Exchange rate to base currency"
+                                inputMode="decimal"
+                                value={exchangeRate}
+                                onChange={event => setExchangeRate(event.target.value)}
+                                required
+                            />
+                            </>}
                         </div>
 
                         <Textarea
@@ -1020,9 +1053,8 @@ export function BillingCycleWizardModal({
 
                                                 <div className="pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-3">
                                                     <div>
-                                                        <span className="text-xs text-slate-500 font-semibold">{reviewIsCurrent ? 'Reviewed subtotal before tax' : 'Subtotal from last review'}</span>
+                                                        <span className="text-xs text-slate-500 font-semibold">{reviewIsCurrent ? 'Reviewed charges less allowances at stated rates' : 'Subtotal from last review'}</span>
                                                         <div className="text-lg font-bold text-slate-900"><MoneyDisplay value={preview.net_subtotal} currency={cur} /></div>
-                                                        <span className="block text-[11px] text-slate-500">Included charges less included deductions</span>
                                                     </div>
                                                     {preview.initial_invoice && (
                                                         <>
@@ -1032,13 +1064,17 @@ export function BillingCycleWizardModal({
                                                                     <MoneyDisplay value={preview.initial_invoice.grand_total} currency={cur} />
                                                                 </div>
                                                                 {isPositiveDecimal(preview.initial_invoice.paid_total) && (
-                                                                    <div className="text-xs text-slate-600">Paid <MoneyDisplay value={preview.initial_invoice.paid_total} currency={cur} /></div>
+                                                                    <div className="text-xs text-slate-600">Payments applied <MoneyDisplay value={preview.initial_invoice.paid_total} currency={cur} /></div>
                                                                 )}
+                                                                {isPositiveDecimal(preview.initial_invoice.credit_total ?? '0') && (
+                                                                    <div className="text-xs text-slate-600">Credits applied <MoneyDisplay value={preview.initial_invoice.credit_total} currency={cur} /></div>
+                                                                )}
+                                                                <div className="text-xs text-slate-600">Provisional balance <MoneyDisplay value={preview.initial_invoice.balance_due} currency={cur} /></div>
                                                             </div>
                                                             <div>
                                                                 <span className="text-xs text-slate-500 font-semibold">Delta to Settle</span>
                                                                 <div className="text-lg font-bold text-blue-700"><MoneyDisplay value={preview.gross_delta_amount} currency={cur} /></div>
-                                                                <span className="block text-[11px] text-blue-600">Reviewed subtotal less previously billed base rent, before tax</span>
+                                                                <span className="block text-[11px] text-blue-600">Reviewed subtotal less previously billed base rent at stated rates</span>
                                                             </div>
                                                         </>
                                                     )}
@@ -1060,8 +1096,9 @@ export function BillingCycleWizardModal({
                                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                                                 <Select
                                                     label="Finalization Strategy"
+                                                    disabled={submitting || previewLoading || !!currentCycle.customer_base_charge_id}
                                                     value={finalizeMode}
-                                                    onChange={e => setFinalizeMode(e.target.value as 'supplementary' | 'consolidated')}
+                                                    onChange={e => { setFinalizeMode(e.target.value as 'supplementary' | 'consolidated'); setReviewIsCurrent(false); }}
                                                     options={[
                                                         { value: 'supplementary', label: 'Mode A: Supplementary Usage Invoice' },
                                                         { value: 'consolidated', label: 'Mode B: Consolidated Revision & Void Stage 1' },
@@ -1071,16 +1108,18 @@ export function BillingCycleWizardModal({
                                                 <Input
                                                     label="Invoice Date"
                                                     type="date"
+                                                    disabled={submitting || previewLoading}
                                                     value={finalInvoiceDate}
-                                                    onChange={e => setFinalInvoiceDate(e.target.value)}
+                                                    onChange={e => { setFinalInvoiceDate(e.target.value); setReviewIsCurrent(false); }}
                                                     min={kind === AgreementKind.Customer || finalizeMode === 'consolidated' ? provisionalInvoice?.invoice_date : undefined}
                                                     required
                                                 />
                                                 <Input
                                                     label="Due Date"
                                                     type="date"
+                                                    disabled={submitting || previewLoading}
                                                     value={finalDueDate}
-                                                    onChange={e => setFinalDueDate(e.target.value)}
+                                                    onChange={e => { setFinalDueDate(e.target.value); setReviewIsCurrent(false); }}
                                                     min={finalInvoiceDate}
                                                 />
                                             </div>
@@ -1090,18 +1129,29 @@ export function BillingCycleWizardModal({
                                                     ? 'Issue a supplementary invoice or credit for the reviewed difference.'
                                                     : 'Issue one invoice for all reviewed charges and allowances. A draft provisional invoice is voided. A posted provisional invoice is credited and its applied payments are transferred.'}
                                             </p>
-                                            {reviewIsCurrent && supplementaryCreditNeedsPosting && (
-                                                <p className="text-sm text-amber-800" role="status">
-                                                    Post the provisional invoice before issuing a supplementary credit, or select Consolidated Revision. Refresh the review after posting.
-                                                </p>
+                                            {reviewIsCurrent && documentErrors.length > 0 && (
+                                                <ul className="list-disc space-y-1 pl-5 text-sm text-amber-800" role="status">
+                                                    {documentErrors.map(message => <li key={message}>{message}</li>)}
+                                                </ul>
+                                            )}
+                                            {reviewIsCurrent && preview?.document_preview && (
+                                                <RentalCycleDocumentPreview document={preview.document_preview} agreement={agreement} kind={kind} />
+                                            )}
+                                            {reviewIsCurrent && preview?.document_preview === null && (
+                                                <p className="text-sm text-slate-600" role="status">This review has no new charges or allowances to document.</p>
                                             )}
 
                                             <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+                                                {reviewIsCurrent && documentErrors.length > 0 && (
+                                                    <Button type="button" variant="secondary" disabled={previewLoading} onClick={() => void loadFinalPreview(rentalLineChanges(preview?.review_lines ?? [], lineChoices))}>
+                                                        Refresh review
+                                                    </Button>
+                                                )}
                                                 <Button type="button" variant="secondary" onClick={onClose} disabled={submitting}>
                                                     Cancel
                                                 </Button>
-                                                <Button type="submit" variant="primary" loading={submitting || previewLoading} disabled={!preview || (reviewIsCurrent && supplementaryCreditNeedsPosting)}>
-                                                    {reviewIsCurrent ? 'Finalize Cycle & Issue Document' : 'Review selected items'}
+                                                <Button type="submit" variant="primary" loading={submitting || previewLoading} disabled={!preview || submitting || previewLoading || (reviewIsCurrent && documentErrors.length > 0)}>
+                                                    {reviewIsCurrent ? (preview?.document_preview === null ? 'Finalize Cycle' : 'Finalize Cycle & Issue Document') : 'Review selected items'}
                                                 </Button>
                                             </div>
                                         </form>

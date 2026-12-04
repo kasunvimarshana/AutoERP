@@ -65,6 +65,7 @@ Phone: +94713525253
 
     @php
         $showDiscount = collect($document['lines'])->contains(fn ($line) => ! $zeroMoney($line['discount_amount']));
+        $hasOffsets = collect($document['lines'])->pluck('line_deductions')->collapse()->contains('offset', true);
         $showCharge = collect($document['lines'])->contains(fn ($line) => ! $zeroMoney($line['charge_amount']));
         $showTax = collect($document['lines'])->contains(fn ($line) => ! $zeroMoney($line['tax_amount']));
         $pricesIncludeTax = ! $zeroMoney($financial_detail['totals']['included_tax']);
@@ -79,7 +80,7 @@ Phone: +94713525253
                 <th scope="col">Description</th>
                 <th scope="col" class="number">Qty</th>
                 <th scope="col" class="number">Unit rate</th>
-                @if ($showDiscount)<th scope="col" class="number">Discount</th>@endif
+                @if ($showDiscount)<th scope="col" class="number">{{ $hasOffsets ? 'Offset' : 'Discount' }}</th>@endif
                 @if ($showCharge)<th scope="col" class="number">Other charge</th>@endif
                 @if ($showTax)<th scope="col" class="number">{{ $document['tax_label'] }}</th>@endif
                 <th scope="col" class="number">Line total</th>
@@ -96,7 +97,10 @@ Phone: +94713525253
                         @endif
                         @if ($line['override_reason'])<div class="rental-note">Change reason {{ $line['override_reason'] }}</div>@endif
                         @foreach ($line['line_deductions'] as $deduction)
-                            <div class="rental-note">Included in line {{ $line['line_number'] }} discount · {{ $deduction['label'] }} ({{ $deduction['amount']['display'] }})</div>
+                            <div class="rental-note">
+                                {{ $deduction['offset'] ? 'Offset by charge' : 'Included in line discount' }} · {{ $deduction['label'] }} ({{ $deduction['amount']['display'] }})
+                                @if ($deduction['reason']) · {{ $deduction['reason'] }}@endif
+                            </div>
                         @endforeach
                     </td>
                     <td class="number">{{ $line['quantity']['exact_display'] }} {{ $line['uom'] }}</td>
@@ -169,9 +173,9 @@ Phone: +94713525253
 
     <table class="rental-summary">
         <tbody>
-            <tr><th scope="row">{{ $pricesIncludeTax ? 'Charges at stated rates before allowances' : 'Charges before line allowances and tax' }}</th><td class="number">{{ $financial_detail['totals']['price_subtotal']['display'] }}</td></tr>
+            <tr><th scope="row">{{ $hasOffsets ? 'Original allowances before offsets' : ($pricesIncludeTax ? 'Charges at stated rates before allowances' : 'Charges before line allowances and tax') }}</th><td class="number">{{ $financial_detail['totals']['price_subtotal']['display'] }}</td></tr>
             @foreach ([
-                'line_discounts' => 'Line allowances',
+                'line_discounts' => $hasOffsets ? 'Charges offset against credit' : 'Line allowances',
                 'line_charges' => 'Additional line charges',
                 'included_tax' => 'Tax already included in prices',
                 'recorded_line_difference' => 'Recorded line variance',

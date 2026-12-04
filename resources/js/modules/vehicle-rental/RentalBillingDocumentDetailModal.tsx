@@ -416,7 +416,8 @@ export function RentalBillingDocumentDetailModal({
                                                     {line.description}
                                                     {line.deductions?.map((deduction, index) => (
                                                         <p key={index} className="mt-1 text-xs text-slate-600">
-                                                            Included in discount · {deduction.label} (<MoneyDisplay value={deduction.amount} currency={currency} />)
+                                                            {deduction.offset ? 'Offset by charge' : 'Included in discount'} · {deduction.label} (<MoneyDisplay value={deduction.amount} currency={currency} />)
+                                                            {deduction.reason && <> · {deduction.reason}</>}
                                                         </p>
                                                     ))}
                                                     {line.formula && <p className="mt-1 text-xs text-slate-600">{line.formula}</p>}

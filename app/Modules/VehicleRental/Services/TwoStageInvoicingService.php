@@ -16,6 +16,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -23,6 +24,8 @@ use Modules\Core\Services\DecimalMath;
 use Modules\Finance\Enums\FinanceAccountRoleCode;
 use Modules\Finance\Enums\FinancePostingProfileCode;
 use Modules\Hr\Models\HrEmployee;
+use Modules\Hr\Services\EmployeeQueryService;
+use Modules\Invoice\Constants\InvoiceTaxMetadata;
 use Modules\Invoice\DTOs\CreateInvoiceData;
 use Modules\Invoice\DTOs\InvoiceLineData;
 use Modules\Invoice\DTOs\InvoiceSourceData;
@@ -44,6 +47,7 @@ use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\Payment\Services\PaymentAllocationReversalService;
 use Modules\Payment\Services\PaymentAllocationService;
+use Modules\Tax\DTOs\TaxAmountData;
 use Modules\User\Services\UserAccessResolver;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Constants\AgreementFields;
@@ -63,6 +67,10 @@ use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\BillingFinalizationMode;
 use Modules\VehicleRental\Enums\MileagePolicy;
 use Modules\VehicleRental\Enums\RentalBasis;
+use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
+use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
+use Modules\VehicleRental\Enums\RentalExpenseStatus;
+use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\UsageChargeSource;
@@ -79,6 +87,7 @@ use Modules\VehicleRental\Models\CustomerUsageCharge;
 use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Models\OwnerBaseCharge;
 use Modules\VehicleRental\Models\OwnerUsageCharge;
+use Modules\VehicleRental\Models\RentalExpenseAllocation;
 use Modules\VehicleRental\Models\RunningChart;
 use Modules\VehicleRental\Models\VehicleRentalReassignment;
 use Modules\VehicleRental\Models\VehicleUse;
@@ -89,6 +98,8 @@ final class TwoStageInvoicingService
     private const WHOLE_CHARGE = '1.000000';
 
     private const OVERRIDE_PREFIX = 'Charge override [';
+
+    private const RECOVERY_PREFIX = 'Expense recovery [';
 
     public const OVERRIDABLE_CHARGES = [
         'base_rent_amount' => 'Base rent',
@@ -114,6 +125,7 @@ final class TwoStageInvoicingService
         private readonly RentalAirConditioningPricing $airConditioningPricing,
         private readonly OwnerSettlementBillingService $ownerSettlements,
         private readonly RentalChargeDocuments $chargeDocuments,
+        private readonly EmployeeQueryService $employees,
         private readonly UserAccessResolver $access,
     ) {}
 
@@ -149,15 +161,42 @@ final class TwoStageInvoicingService
             if (! $customer) {
                 $this->ownerSettlements->assertNoLiveSettlement($context, $agreementId, $periodFrom, $periodUntil);
             }
-            $baseCharge = $customer ? CustomerBaseCharge::class : OwnerBaseCharge::class;
-            $charges = $baseCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+            $existingBase = ! empty($input['use_existing_base_invoice']);
+            $baseChargeModel = $customer ? CustomerBaseCharge::class : OwnerBaseCharge::class;
+            $baseCharges = $baseChargeModel::query()->forContext($context->tenantId, $context->organizationUnitId)
                 ->where('agreement_id', $agreementId)
                 ->whereNull('voided_at')
                 ->where('period_from', '<=', $periodUntil)
                 ->where('period_until', '>=', $periodFrom)
-                ->pluck('id')
-                ->all();
-            $this->chargeDocuments->assertChargesHaveNoLiveDocuments($context, BaseChargeSource::forKind($kind)->value, $charges);
+                ->get();
+            $baseSource = BaseChargeSource::forKind($kind)->value;
+            $baseCharge = null;
+            $priorInvoice = null;
+            if ($existingBase) {
+                $baseCharge = $baseCharges->count() === 1 ? $baseCharges->first() : null;
+                if (! $customer || $baseCharge === null || $baseCharge->period_from !== $periodFrom || $baseCharge->period_until !== $periodUntil) {
+                    throw ValidationException::withMessages(['use_existing_base_invoice' => ['The cycle dates must exactly match one recorded customer base charge.']]);
+                }
+                $priorInvoices = Invoice::query()
+                    ->where('tenant_id', $context->tenantId)
+                    ->where('organization_unit_id', $context->organizationUnitId)
+                    ->where('invoice_type', InvoiceType::Sales)
+                    ->where('direction', InvoiceDirection::Outbound)
+                    ->where('party_type', InvoicePartyType::Customer)
+                    ->where('party_id', $agreement->customer_id)
+                    ->where('currency_id', $agreement->currency_id)
+                    ->whereNotIn('status', [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed])
+                    ->whereHas('sources', fn (Builder $query) => $query->where('source_type', $baseSource)->where('source_id', $baseCharge->id))
+                    ->has('sources', '=', 1)
+                    ->lockForUpdate()
+                    ->get();
+                if ($priorInvoices->count() !== 1) {
+                    throw ValidationException::withMessages(['use_existing_base_invoice' => ['Select dates with one active customer base rent invoice in the agreement currency.']]);
+                }
+                $priorInvoice = $priorInvoices->sole();
+            } else {
+                $this->chargeDocuments->assertChargesHaveNoLiveDocuments($context, $baseSource, $baseCharges->modelKeys());
+            }
 
             $foreignCol = $customer ? 'customer_agreement_id' : 'owner_agreement_id';
             $overlapExists = BillingCycle::query()
@@ -187,20 +226,28 @@ final class TwoStageInvoicingService
                 default => BillingFinalizationMode::SupplementaryInvoice,
             };
 
-            $preview = $this->baseRentPreview->calculate(
-                $kind,
-                $context,
-                $agreement->id,
-                [
-                    'policy' => BaseRentPolicy::ActualCalendarDays->value,
-                    'expected_version' => (int) $agreement->row_version,
-                    'from' => $periodFrom,
-                    'until' => $periodUntil,
-                ]
-            );
+            if ($priorInvoice !== null) {
+                if (! empty($input['issue_initial_invoice']) || $finalizationMode === BillingFinalizationMode::ConsolidatedRevision) {
+                    throw ValidationException::withMessages(['use_existing_base_invoice' => ['Keep the existing base rent invoice and select supplementary finalization.']]);
+                }
+                $baseRent = (string) $baseCharge->amount;
+                $exchangeRate = (string) $priorInvoice->exchange_rate;
+            } else {
+                $preview = $this->baseRentPreview->calculate(
+                    $kind,
+                    $context,
+                    $agreement->id,
+                    [
+                        'policy' => BaseRentPolicy::ActualCalendarDays->value,
+                        'expected_version' => (int) $agreement->row_version,
+                        'from' => $periodFrom,
+                        'until' => $periodUntil,
+                    ]
+                );
 
-            $baseRent = (string) ($preview['base_rent'] ?? $preview['amount'] ?? '0.000000');
-            $exchangeRate = (string) ($input['exchange_rate'] ?? '1.000000');
+                $baseRent = (string) ($preview['base_rent'] ?? $preview['amount'] ?? '0.000000');
+                $exchangeRate = (string) ($input['exchange_rate'] ?? '1.000000');
+            }
             $cycleNumber = $this->cycleNumberService->next($context, $periodFrom);
 
             $cycle = new BillingCycle;
@@ -212,9 +259,13 @@ final class TwoStageInvoicingService
             } else {
                 $cycle->owner_agreement_id = $agreement->id;
             }
+            if ($priorInvoice !== null) {
+                $cycle->customer_base_charge_id = $baseCharge->id;
+                $cycle->initial_invoice_id = $priorInvoice->id;
+            }
             $cycle->period_from = $periodFrom;
             $cycle->period_until = $periodUntil;
-            $cycle->status = BillingCycleStatus::Draft;
+            $cycle->status = $priorInvoice === null ? BillingCycleStatus::Draft : BillingCycleStatus::Stage1Generated;
             $cycle->billing_mode = $billingMode;
             $cycle->finalization_mode = $finalizationMode;
             $cycle->base_rent_amount = $baseRent;
@@ -233,11 +284,19 @@ final class TwoStageInvoicingService
             $cycle->notes = $input['notes'] ?? null;
             $cycle->created_by = $context->actorId;
             $cycle->row_version = AgreementFields::INITIAL_VERSION;
+            if ($priorInvoice !== null) {
+                $cycle->tax_amount = $priorInvoice->tax_total;
+                $cycle->total_billed_amount = $priorInvoice->grand_total;
+                $cycle->total_paid_amount = $priorInvoice->paid_total;
+            }
             $cycle->save();
 
             if ($billingMode === BillingCycleMode::WithoutRunningChart) {
                 $this->addAgreedDriverCharge($cycle, $agreement, $from, $until);
                 $this->syncAgreementAdjustmentsToCycle($cycle);
+                if ($priorInvoice !== null) {
+                    $cycle->total_billed_amount = $priorInvoice->grand_total;
+                }
                 $cycle->save();
             }
 
@@ -621,6 +680,16 @@ final class TwoStageInvoicingService
             }
             $vehicleId = ! empty($data['vehicle_id']) ? (int) $data['vehicle_id'] : null;
             $driverEmployeeId = ! empty($data['driver_employee_id']) ? (int) $data['driver_employee_id'] : null;
+            if ($vehicleId !== null && ! Vehicle::query()->forTenant($context->tenantId, $context->organizationUnitId)->whereKey($vehicleId)->exists()) {
+                throw ValidationException::withMessages(['vehicle_id' => ['Select a vehicle available to this organization.']]);
+            }
+            if ($driverEmployeeId !== null) {
+                try {
+                    $this->employees->employee($driverEmployeeId, $context->tenantId, $context->organizationUnitId);
+                } catch (ModelNotFoundException) {
+                    throw ValidationException::withMessages(['driver_employee_id' => ['Select an employee available to this organization.']]);
+                }
+            }
 
             $item = new BillingCycleItem;
             $item->tenant_id = $context->tenantId;
@@ -704,7 +773,7 @@ final class TwoStageInvoicingService
         });
     }
 
-    public function previewFinalStage(AgreementContext $context, int $cycleId, array $choices = []): array
+    public function previewFinalStage(AgreementContext $context, int $cycleId, array $choices = [], array $documentOptions = []): array
     {
         $cycle = BillingCycle::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
@@ -719,13 +788,26 @@ final class TwoStageInvoicingService
         $this->authorization->assertBilling($context, $kind);
 
         $review = null;
+        $documentReview = [];
+        $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
         if ($cycle->status !== BillingCycleStatus::Finalized) {
-            [$review] = $this->reviewCycle($cycle, $this->openAgreementAdjustments($cycle)->get(), $choices);
+            [$review, $adjustments, $overtime, $recoveries] = $this->reviewCycle($cycle, $this->openAgreementAdjustments($cycle)->get(), $choices,
+                $this->customerRecoveries($context, $cycle, (string) ($documentOptions['invoice_date'] ?? $this->calendar->today($context)->toDateString())));
+            if ($documentOptions !== []) {
+                try {
+                    $source = $this->prepareFinalDocument($kind, $context, $agreement, $cycle, $documentOptions + ['line_choices' => $choices], $review, $overtime, $adjustments, $recoveries);
+                    $documentReview = [
+                        'document_preview' => $source === null ? null : $this->documentPreview($source),
+                        'document_preview_token' => $this->documentPreviewToken($cycle, $this->finalizationMode($cycle, $documentOptions), $documentOptions, $source),
+                    ];
+                } catch (ValidationException $exception) {
+                    $documentReview = ['document_preview_errors' => $exception->errors()];
+                }
+            }
         } elseif ($choices !== []) {
             throw ValidationException::withMessages(['line_choices' => ['This billing cycle has already been finalized.']]);
         }
 
-        $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
         $terms = $agreement?->terms ?? [];
         $grossDelta = $cycle->initial_invoice_id === null
             ? (string) $cycle->net_subtotal
@@ -1175,6 +1257,7 @@ final class TwoStageInvoicingService
         return [
             'cycle_id' => $cycle->id,
             'cycle_number' => $cycle->cycle_number,
+            ...$documentReview,
             'preview_token' => $this->financialReviewToken($cycle, $cycle->items, $review),
             'review_lines' => $review?->lines ?? [],
             'status' => $cycle->status->value,
@@ -1199,6 +1282,7 @@ final class TwoStageInvoicingService
                 'status' => $cycle->initialInvoice->status->value,
                 'grand_total' => (string) $cycle->initialInvoice->grand_total,
                 'paid_total' => (string) $cycle->initialInvoice->paid_total,
+                'credit_total' => (string) $cycle->initialInvoice->credit_total,
                 'balance_due' => (string) $cycle->initialInvoice->balance_due,
             ] : null,
             'gross_delta_amount' => $grossDelta,
@@ -1228,18 +1312,13 @@ final class TwoStageInvoicingService
 
         $review = $overtime = null;
         if ($cycle->status !== BillingCycleStatus::Finalized) {
-            [$review, , $overtime] = $this->reviewCycle($cycle, $this->openAgreementAdjustments($cycle)->get(), []);
+            [$review, , $overtime] = $this->reviewCycle($cycle, $this->openAgreementAdjustments($cycle)->get(), [],
+                $this->customerRecoveries($context, $cycle, $this->calendar->today($context)->toDateString()));
         }
-        $consolidated = $this->buildConsolidatedLines(
-            $context,
-            $agreement,
-            $cycle,
-            (string) $cycle->net_subtotal,
-            'vehicle_rental_billing_cycle',
-            $cycle->id,
-            $review,
-            $overtime,
-        );
+        $charges = $this->buildFinalChargeLines($context, $agreement, $cycle, 'vehicle_rental_billing_cycle',
+            $cycle->id, $review, $overtime, consolidated: true);
+        $consolidated = $this->applyDeductionsAsDiscounts($charges['lines'], $charges['sourceLines'],
+            $cycle->items->where('item_type', BillingCycleItemType::Deduction), $review);
 
         $linesArray = [];
         foreach ($consolidated['lines'] as $line) {
@@ -1376,6 +1455,10 @@ final class TwoStageInvoicingService
             $this->assertCycleVersion($cycle, $expectedVersion);
 
             $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
+            if ($kind === AgreementKind::Customer) {
+                $customer = $cycle->customerAgreement()->forContext($context->tenantId, $context->organizationUnitId)->lockForUpdate()->firstOrFail();
+                $cycle->setRelation('customerAgreement', $customer);
+            }
             $this->authorization->assertBilling($context, $kind);
 
             if ($cycle->status === BillingCycleStatus::Cancelled) {
@@ -1426,128 +1509,64 @@ final class TwoStageInvoicingService
                 }
             }
 
-            $rawFinalMode = (string) ($data['finalization_mode'] ?? $cycle->finalization_mode->value);
-            $finalizationMode = match ($rawFinalMode) {
-                'consolidated', 'consolidated_revision' => BillingFinalizationMode::ConsolidatedRevision,
-                default => BillingFinalizationMode::SupplementaryInvoice,
-            };
-
+            $finalizationMode = $this->finalizationMode($cycle, $data);
             $agreement = $cycle->customerAgreement ?? $cycle->ownerAgreement;
 
-            $cycle->loadMissing(['items.vehicle', 'items.driver', 'charts.vehicle']);
+            $cycle->loadMissing(['items.vehicle', 'items.driver', 'charts.vehicle', 'charts.runningChart']);
+            if ($cycle->initial_invoice_id !== null) {
+                $initial = $cycle->initialInvoice()->where('tenant_id', $context->tenantId)
+                    ->where('organization_unit_id', $context->organizationUnitId)->lockForUpdate()->firstOrFail();
+                $cycle->setRelation('initialInvoice', $initial);
+            }
             $adjustments = $this->openAgreementAdjustments($cycle)->lockForUpdate()->get();
-            [$review, $openAdjustments, $overtime] = $this->reviewCycle($cycle, $adjustments, $data['line_choices'] ?? []);
+            [$review, $openAdjustments, $overtime, $recoveries] = $this->reviewCycle($cycle, $adjustments, $data['line_choices'] ?? [],
+                $this->customerRecoveries($context, $cycle, (string) ($data['invoice_date'] ?? $this->calendar->today($context)->toDateString()), lock: true));
             if (isset($data['preview_token']) && ! hash_equals($this->financialReviewToken($cycle, $cycle->items, $review), $data['preview_token'])) {
                 throw new ConflictHttpException('The billing calculation changed. Refresh the preview before finalizing.');
             }
-            if ($this->math->isPositive((string) $cycle->tolls_amount)) {
-                throw ValidationException::withMessages(['line_choices' => ['Exclude the previously pooled tolls and record any authorized recovery against the appropriate agreement.']]);
+            $source = $this->prepareFinalDocument($kind, $context, $agreement, $cycle, $data, $review, $overtime, $openAdjustments, $recoveries);
+            if (isset($data['document_preview_token'])
+                && ! hash_equals($this->documentPreviewToken($cycle, $finalizationMode, $data, $source), $data['document_preview_token'])) {
+                throw new ConflictHttpException('The invoice review changed. Review the latest document totals before finalizing.');
             }
 
-            $data['line_review'] = $review;
-            $data['reviewed_overtime'] = $overtime;
             $notes = $review->auditNotes();
             if ($notes !== '') {
                 $cycle->notes = trim(($cycle->notes ?? '')."\n".$notes);
             }
 
-            if ($finalizationMode === BillingFinalizationMode::SupplementaryInvoice) {
-                // If initial_invoice_id is null (issue_initial_invoice was false), base rent was never billed.
-                // Mode A must bill the full net_subtotal.
-                if ($cycle->initial_invoice_id === null) {
-                    $amountToBill = (string) $cycle->net_subtotal;
-                    if ($this->math->isPositive($amountToBill)
-                        || ($this->math->isZero($amountToBill) && $this->math->isPositive((string) $cycle->deductions_amount))) {
-                        $suppInvoice = $this->issueSupplementaryInvoice($kind, $context, $agreement, $cycle, $amountToBill, $data);
-                        $cycle->supplementary_invoice_id = $suppInvoice->id;
-                        $cycle->tax_amount = (string) $suppInvoice->tax_total;
-                        $cycle->total_billed_amount = (string) $suppInvoice->grand_total;
-                    } elseif ($this->math->compare($amountToBill, '0.000000') < 0) {
-                        $absAmount = substr($amountToBill, 1);
-                        $creditNote = $this->issueCreditNoteInvoice($kind, $context, $agreement, $cycle, $absAmount, $data);
-                        $cycle->supplementary_invoice_id = $creditNote->id;
-                        $cycle->tax_amount = $this->math->sub('0', (string) $creditNote->tax_total);
-                        $cycle->total_billed_amount = '0.000000';
-                    }
-                } else {
-                    $deltaAmount = $this->math->sub((string) $cycle->net_subtotal, (string) $cycle->base_rent_amount, 6);
-                    if ($kind === AgreementKind::Customer && ! $this->math->isZero($deltaAmount)) {
-                        $initial = $cycle->initialInvoice()->where('tenant_id', $context->tenantId)
-                            ->where('organization_unit_id', $context->organizationUnitId)->lockForUpdate()->firstOrFail();
-                        [$date] = $this->resolveInvoiceAndDueDate($context, $data);
-                        if ($date < $initial->invoice_date->toDateString()) {
-                            throw ValidationException::withMessages(['invoice_date' => ['The supplementary document date cannot precede the provisional invoice date.']]);
-                        }
-                        if ($this->math->isNegative($deltaAmount) && ! in_array($initial->status->value, $this->invoiceStatusService->settlementStatuses(), true)) {
-                            throw ValidationException::withMessages(['finalization_mode' => ['Post the provisional invoice before issuing a supplementary credit, or use a consolidated invoice.']]);
-                        }
-                        $cycle->setRelation('initialInvoice', $initial);
-                    }
-                    if ($this->math->compare($deltaAmount, '0.000000') > 0) {
-                        $suppInvoice = $this->issueSupplementaryInvoice($kind, $context, $agreement, $cycle, $deltaAmount, $data);
-                        $cycle->supplementary_invoice_id = $suppInvoice->id;
-                        $totalTax = (string) $suppInvoice->tax_total;
-                        $totalBilled = (string) $suppInvoice->grand_total;
-                        if ($cycle->initialInvoice) {
-                            $totalTax = $this->math->add($totalTax, (string) $cycle->initialInvoice->tax_total, 6);
-                            $totalBilled = $this->math->add($totalBilled, (string) $cycle->initialInvoice->grand_total, 6);
-                        }
-                        $cycle->tax_amount = $totalTax;
-                        $cycle->total_billed_amount = $totalBilled;
-                    } elseif ($this->math->compare($deltaAmount, '0.000000') < 0) {
-                        // Mode A Negative Delta (Downtime Rebates / Discounts):
-                        // Issue an authentic Credit Note Invoice for abs($deltaAmount)
-                        $absDelta = substr($deltaAmount, 1);
-                        $creditNote = $this->issueCreditNoteInvoice($kind, $context, $agreement, $cycle, $absDelta, $data);
-                        $cycle->supplementary_invoice_id = $creditNote->id;
-                        $initTotal = $cycle->initialInvoice ? (string) $cycle->initialInvoice->grand_total : '0.000000';
-                        $netBilled = $this->math->sub($initTotal, (string) $creditNote->grand_total, 6);
-                        if ($this->math->compare($netBilled, '0.000000') < 0) {
-                            $netBilled = '0.000000';
-                        }
-                        $cycle->tax_amount = $this->math->sub((string) ($cycle->initialInvoice?->tax_total ?? '0'), (string) $creditNote->tax_total);
-                        $cycle->total_billed_amount = $netBilled;
-
-                        if ($cycle->initialInvoice && in_array($cycle->initialInvoice->status->value, $this->invoiceStatusService->settlementStatuses(), true)) {
-                            $creditNote = $this->postBillingInvoice($context, $creditNote, 'Supplementary rental credit');
-                            $cycle->initialInvoice->refresh();
-                            $initRemaining = (string) ($cycle->initialInvoice->balance?->remaining_amount ?? $cycle->initialInvoice->balance_due ?? '0.000000');
-                            if ($this->math->compare($initRemaining, '0.000000') > 0) {
-                                $creditTotal = (string) $creditNote->grand_total;
-                                $allocAmount = $this->math->compare($creditTotal, $initRemaining) > 0 ? $initRemaining : $creditTotal;
-                                $this->balanceUpdater->allocateCredit($cycle->initialInvoice, 'invoice', $creditNote->id, $allocAmount);
-                            }
-                        }
-                    } else {
-                        if ($this->math->isPositive((string) $cycle->deductions_amount)) {
-                            throw ValidationException::withMessages(['finalization_mode' => ['The new charges and deductions cancel each other out. Use a consolidated invoice to record both.']]);
-                        }
-                        $cycle->tax_amount = $cycle->initialInvoice ? (string) $cycle->initialInvoice->tax_total : '0.000000';
-                        $cycle->total_billed_amount = $cycle->initialInvoice ? (string) $cycle->initialInvoice->grand_total : '0.000000';
-                    }
+            $initial = $cycle->initialInvoice;
+            $document = $source === null ? null : $this->invoiceService->create($source);
+            if ($finalizationMode === BillingFinalizationMode::ConsolidatedRevision) {
+                $cycle->final_invoice_id = $document->id;
+                $cycle->tax_amount = (string) $document->tax_total;
+                $cycle->total_billed_amount = (string) $document->grand_total;
+                if ($initial !== null) {
+                    $this->voidInitialInvoiceAndReallocate($context, $agreement, $cycle, $document);
                 }
             } else {
-                // Mode B: Consolidated revision
-                if ($this->math->isNegative((string) $cycle->net_subtotal)) {
-                    throw ValidationException::withMessages(['finalization_mode' => ['The selected deductions exceed the charges. Use supplementary finalization to issue a credit note.']]);
-                }
-                if ($this->math->isZero((string) $cycle->net_subtotal) && $this->math->isZero((string) $cycle->deductions_amount)) {
-                    throw ValidationException::withMessages(['line_choices' => ['Include at least one billable charge to issue a consolidated document.']]);
-                }
-                $finalInvoice = $this->issueConsolidatedInvoice($kind, $context, $agreement, $cycle, (string) $cycle->net_subtotal, $data);
-                $cycle->final_invoice_id = $finalInvoice->id;
-                $cycle->tax_amount = (string) $finalInvoice->tax_total;
-                $cycle->total_billed_amount = (string) $finalInvoice->grand_total;
-
-                if ($cycle->initial_invoice_id !== null) {
-                    $this->voidInitialInvoiceAndReallocate($context, $agreement, $cycle, $finalInvoice);
+                $cycle->supplementary_invoice_id = $document?->id;
+                $initialTotal = (string) ($initial?->grand_total ?? '0');
+                $initialTax = (string) ($initial?->tax_total ?? '0');
+                if ($document?->invoice_type === InvoiceType::Credit) {
+                    $net = $this->math->sub($initialTotal, (string) $document->grand_total);
+                    $cycle->total_billed_amount = $this->math->isNegative($net) ? '0.000000' : $net;
+                    $cycle->tax_amount = $this->math->sub($initialTax, (string) $document->tax_total);
+                    if ($initial !== null && in_array($initial->status->value, $this->invoiceStatusService->settlementStatuses(), true)) {
+                        $document = $this->postBillingInvoice($context, $document, 'Supplementary rental credit');
+                        $remaining = (string) $initial->refresh()->balance_due;
+                        if ($this->math->isPositive($remaining)) {
+                            $credit = (string) $document->grand_total;
+                            $this->balanceUpdater->allocateCredit($initial, 'invoice', $document->id,
+                                $this->math->compare($credit, $remaining) > 0 ? $remaining : $credit);
+                        }
+                    }
+                } else {
+                    $cycle->total_billed_amount = $this->math->add($initialTotal, (string) ($document?->grand_total ?? '0'));
+                    $cycle->tax_amount = $this->math->add($initialTax, (string) ($document?->tax_total ?? '0'));
                 }
             }
 
-            if (($cycle->final_invoice_id ?? $cycle->supplementary_invoice_id) === null
-                && ($data['line_choices'] ?? []) !== [] && $cycle->initial_invoice_id === null) {
-                throw ValidationException::withMessages(['line_choices' => ['Include at least one billable amount to issue a document.']]);
-            }
             $this->persistReviewedItems($cycle);
 
             // Link any pre-existing authorized agreement adjustments to the finalized billing invoice
@@ -1556,6 +1575,13 @@ final class TwoStageInvoicingService
                 throw ValidationException::withMessages(['cycle' => ['The adjustments result in no supplementary document. Use a consolidated invoice to record the adjustment breakdown.']]);
             }
             if ($targetInvoiceId !== null) {
+                foreach ($recoveries as $allocation) {
+                    $allocation->invoice_id = $targetInvoiceId;
+                    $allocation->status = RentalExpenseAllocationStatus::Invoiced;
+                    $allocation->row_version += 1;
+                    $allocation->updated_by = $context->actorId;
+                    $allocation->save();
+                }
                 foreach ($openAdjustments as $adj) {
                     $adj->invoice_id = $targetInvoiceId;
                     $adj->status = AgreementAdjustmentStatus::Applied;
@@ -1609,7 +1635,7 @@ final class TwoStageInvoicingService
                 throw ValidationException::withMessages(['cycle' => ['Finalized billing cycles cannot be cancelled directly. Cancel the generated billing document instead.']]);
             }
 
-            if ($cycle->initial_invoice_id !== null) {
+            if ($cycle->initial_invoice_id !== null && $cycle->customer_base_charge_id === null) {
                 $initInvoice = Invoice::query()->where('tenant_id', $context->tenantId)->find($cycle->initial_invoice_id);
                 if ($initInvoice && ! in_array($initInvoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true)) {
                     throw ValidationException::withMessages(['cycle' => ["This billing cycle has an active initial invoice ({$initInvoice->invoice_number}). Cancel the invoice instead."]]);
@@ -1772,11 +1798,11 @@ final class TwoStageInvoicingService
         ];
     }
 
-    private function reviewCycle(BillingCycle $cycle, Collection $adjustments, array $choices): array
+    private function reviewCycle(BillingCycle $cycle, Collection $adjustments, array $choices, ?Collection $recoveries = null): array
     {
         $review = new RentalLineReview($this->math, 'billing-cycle:'.$cycle->tenant_id.':'.$cycle->id, $choices);
         $terms = ($cycle->customerAgreement ?? $cycle->ownerAgreement)->terms ?? [];
-        $items = $cycle->items->reject(fn (BillingCycleItem $item): bool => str_starts_with($item->description, 'Adjustment [ADJ-'));
+        $items = $cycle->items->reject(fn (BillingCycleItem $item): bool => Str::startsWith($item->description, ['Adjustment [ADJ-', self::RECOVERY_PREFIX]))->sortBy('id');
         $km = $this->math->sum($cycle->charts->pluck('commercial_km')->map(fn ($amount): string => (string) ($amount ?? '0')));
         $includedKm = $terms['included_km'] ?? $terms['free_km_allowance'] ?? '0';
         $kmRate = $terms['excess_km_rate'] ?? '0';
@@ -1836,11 +1862,37 @@ final class TwoStageInvoicingService
             }
         }
 
+        $selectedRecoveries = new Collection;
+        foreach ($recoveries ?? [] as $recovery) {
+            $expense = $recovery->expense;
+            $label = self::RECOVERY_PREFIX.$expense->expense_number.'] · '.$expense->expense_type->label().' · '.$expense->expense_date->toDateString();
+            $amount = $review->amount('recovery:'.$recovery->id, $label, (string) $recovery->net_amount,
+                'Confirmed customer expense recovery. Excluding it leaves it available for separate billing.', canOverride: false);
+            if ($amount === null) {
+                continue;
+            }
+            $item = new BillingCycleItem;
+            $item->tenant_id = $cycle->tenant_id;
+            $item->billing_cycle_id = $cycle->id;
+            $item->item_type = BillingCycleItemType::Addition;
+            $item->category = match ($expense->expense_type) {
+                RentalExpenseType::Fuel => BillingCycleItemCategory::FuelCharge,
+                RentalExpenseType::Toll => BillingCycleItemCategory::TollCharge,
+                default => BillingCycleItemCategory::Other,
+            };
+            $item->description = $label;
+            $item->quantity = self::WHOLE_CHARGE;
+            $item->unit_rate = $amount;
+            $item->amount = $amount;
+            $selected->push($item->setRelation('vehicle', null)->setRelation('driver', null));
+            $selectedRecoveries->push($recovery);
+        }
+
         $review->assertCurrent();
         $cycle->setRelation('items', $selected);
         $this->recalculateCycleTotals($cycle, $selected);
 
-        return [$review, $selectedAdjustments, $overtime];
+        return [$review, $selectedAdjustments, $overtime, $selectedRecoveries];
     }
 
     private function hasLegacyOverride(Collection $items, string $label): bool
@@ -1884,6 +1936,34 @@ final class TwoStageInvoicingService
         }
 
         return $charges;
+    }
+
+    private function customerRecoveries(AgreementContext $context, BillingCycle $cycle, string $invoiceDate, bool $lock = false): Collection
+    {
+        if ($cycle->customer_agreement_id === null || ! $this->access->can($context->actorId, $context->tenantId, RentalAuthorization::EXPENSE_MANAGE)) {
+            return new Collection;
+        }
+        $cutoff = min($cycle->period_until->toDateString(), $invoiceDate);
+
+        return RentalExpenseAllocation::query()
+            ->where('tenant_id', $cycle->tenant_id)
+            ->where('organization_unit_id', $cycle->organization_unit_id)
+            ->where('target_customer_agreement_id', $cycle->customer_agreement_id)
+            ->where('allocation_type', RentalExpenseAllocationType::CustomerRecovery)
+            ->where('status', RentalExpenseAllocationStatus::Confirmed)
+            ->whereNull('invoice_id')
+            ->where('net_amount', '>', '0')
+            ->where('markup_amount', '0')
+            ->where('withholding_amount', '0')
+            ->whereHas('expense', fn (Builder $query) => $query
+                ->where('organization_unit_id', $cycle->organization_unit_id)
+                ->where('status', RentalExpenseStatus::Allocated)
+                ->where('currency_id', $cycle->currency_id)
+                ->where('expense_date', '<=', $cutoff))
+            ->with('expense')
+            ->orderBy('id')
+            ->when($lock, fn (Builder $query) => $query->lockForUpdate())
+            ->get();
     }
 
     private function openAgreementAdjustments(BillingCycle $cycle): Builder
@@ -2052,142 +2132,238 @@ final class TwoStageInvoicingService
         );
     }
 
-    private function issueSupplementaryInvoice(
-        AgreementKind $kind,
-        AgreementContext $context,
-        $agreement,
-        BillingCycle $cycle,
-        string $deltaAmount,
-        array $input
-    ): Invoice {
-        $customer = $kind === AgreementKind::Customer;
-        $direction = $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound;
-        $partyType = $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value;
-        $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
-        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
-
-        $sourceType = 'vehicle_rental_billing_cycle_supplementary';
-        $sourceId = (int) $cycle->id;
-
-        $itemization = $this->buildFinalChargeLines(
-            $context,
-            $agreement,
-            $cycle,
-            $deltaAmount,
-            $sourceType,
-            $sourceId,
-            $input['line_review'] ?? null,
-            $input['reviewed_overtime'] ?? null,
-        );
-
-        $source = new CreateInvoiceData(
-            tenantId: $context->tenantId,
-            organizationUnitId: $context->organizationUnitId,
-            invoiceType: $customer ? InvoiceType::Sales : InvoiceType::Purchase,
-            direction: $direction,
-            invoiceDate: $invoiceDate,
-            dueDate: $dueDate,
-            currencyId: $agreement->currency_id,
-            exchangeRate: (string) $cycle->exchange_rate,
-            partyType: $partyType,
-            partyId: $partyId,
-            createdBy: $context->actorId,
-            notes: 'Stage 2 Supplementary Usage Invoice · Cycle: '.$cycle->cycle_number,
-            supplyPeriodStart: $cycle->period_from?->toDateString(),
-            supplyPeriodEnd: $cycle->period_until?->toDateString(),
-            lines: $itemization['lines'],
-            sources: [
-                new InvoiceSourceData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceDocumentNumber: $agreement->reference,
-                    sourceDocumentDate: $invoiceDate,
-                    sourceSubtotal: $deltaAmount,
-                    sourceGrandTotal: $deltaAmount,
-                ),
-            ],
-            sourceLines: $itemization['sourceLines'],
-            purchaserReferenceFields: $itemization['referenceFields'],
-        );
-
-        return $this->invoiceService->create(
-            $this->invoiceFactory->prepare(
-                $source,
-                $customer ? FinancePostingProfileCode::CustomerRentalInvoice : FinancePostingProfileCode::SupplierRentalInvoice,
-                $customer ? FinanceAccountRoleCode::RentalRevenue : FinanceAccountRoleCode::RentalExpense,
-            )
-        );
+    private function finalizationMode(BillingCycle $cycle, array $input): BillingFinalizationMode
+    {
+        return match ($input['finalization_mode'] ?? $cycle->finalization_mode->value) {
+            'consolidated', BillingFinalizationMode::ConsolidatedRevision->value => BillingFinalizationMode::ConsolidatedRevision,
+            default => BillingFinalizationMode::SupplementaryInvoice,
+        };
     }
 
-    private function issueConsolidatedInvoice(
+    private function prepareFinalDocument(
         AgreementKind $kind,
         AgreementContext $context,
-        $agreement,
+        Agreement $agreement,
         BillingCycle $cycle,
-        string $totalAmount,
-        array $input
-    ): Invoice {
-        $customer = $kind === AgreementKind::Customer;
-        $direction = $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound;
-        $partyType = $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value;
-        $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
-        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
+        array $input,
+        RentalLineReview $review,
+        array $overtime,
+        Collection $adjustments,
+        Collection $recoveries,
+    ): ?CreateInvoiceData {
+        if ($cycle->billing_mode === BillingCycleMode::WithRunningChart && $cycle->charts->isEmpty()) {
+            throw ValidationException::withMessages(['chart_ids' => ['Attach at least one finalized running chart before finalizing a chart-based billing cycle.']]);
+        }
+        if ($this->math->isPositive((string) $cycle->tolls_amount)) {
+            throw ValidationException::withMessages(['line_choices' => ['Exclude the previously pooled tolls and record any authorized recovery against the appropriate agreement.']]);
+        }
 
-        $sourceType = 'vehicle_rental_billing_cycle_consolidated';
+        $mode = $this->finalizationMode($cycle, $input);
+        $consolidated = $mode === BillingFinalizationMode::ConsolidatedRevision;
+        if ($consolidated && $cycle->customer_base_charge_id !== null && $cycle->initial_invoice_id !== null) {
+            throw ValidationException::withMessages(['finalization_mode' => ['Use supplementary finalization for this cycle to retain its existing base rent invoice.']]);
+        }
+        $initial = $cycle->initialInvoice;
+        $amount = $this->math->sub((string) $cycle->net_subtotal, $consolidated || $initial === null ? '0' : (string) $cycle->base_rent_amount);
+        $isCredit = $this->math->isNegative($amount);
+        if ($consolidated && $isCredit) {
+            throw ValidationException::withMessages(['finalization_mode' => ['The selected deductions exceed the charges. Use supplementary finalization to issue a credit note.']]);
+        }
+        if ($this->math->isZero($amount)) {
+            $hasDeductions = $this->math->isPositive((string) $cycle->deductions_amount);
+            if ($hasDeductions && $initial !== null && ! $consolidated) {
+                throw ValidationException::withMessages(['finalization_mode' => ['The new charges and deductions cancel each other out. Use a consolidated invoice to record both.']]);
+            }
+            if (! $hasDeductions) {
+                if ($consolidated || ($initial === null && ($input['line_choices'] ?? []) !== []) || $adjustments->isNotEmpty()) {
+                    throw ValidationException::withMessages(['line_choices' => ['Include at least one billable amount to issue a document.']]);
+                }
+
+                return null;
+            }
+        }
+
+        [$invoiceDate] = $this->resolveInvoiceAndDueDate($context, $input);
+        if ($initial !== null && ($kind === AgreementKind::Customer || $consolidated) && $invoiceDate < $initial->invoice_date->toDateString()) {
+            throw ValidationException::withMessages(['invoice_date' => ['The new document date cannot precede the provisional invoice date.']]);
+        }
+        if ($initial !== null && $kind === AgreementKind::Customer && $isCredit
+            && ! in_array($initial->status->value, $this->invoiceStatusService->settlementStatuses(), true)) {
+            throw ValidationException::withMessages(['finalization_mode' => ['Post the provisional invoice before issuing a supplementary credit, or use a consolidated invoice.']]);
+        }
+
+        $sourceType = match (true) {
+            $isCredit => 'vehicle_rental_billing_cycle_credit_note',
+            $consolidated => 'vehicle_rental_billing_cycle_consolidated',
+            default => 'vehicle_rental_billing_cycle_supplementary',
+        };
         $sourceId = (int) $cycle->id;
+        $itemization = $this->buildFinalChargeLines($context, $agreement, $cycle, $sourceType, $sourceId, $review, $overtime, $consolidated);
+        if ($isCredit) {
+            $amount = $this->math->sub('0', $amount);
+            $itemization = $this->buildCreditNoteLines($context, $cycle, $sourceType, $itemization, $review);
+        } else {
+            $itemization = array_replace($itemization, $this->applyDeductionsAsDiscounts(
+                $itemization['lines'], $itemization['sourceLines'], $cycle->items->where('item_type', BillingCycleItemType::Deduction), $review,
+            ));
+        }
+        $notes = match (true) {
+            $isCredit => 'Supplementary Rental Credit · '.$cycle->cycle_number,
+            $consolidated => 'Consolidated Rental Invoice · '.$cycle->cycle_number,
+            default => 'Supplementary Rental Invoice · '.$cycle->cycle_number,
+        };
 
-        $itemization = $this->buildConsolidatedLines(
-            $context,
-            $agreement,
-            $cycle,
-            $totalAmount,
-            $sourceType,
-            $sourceId,
-            $input['line_review'] ?? null,
-            $input['reviewed_overtime'] ?? null,
-        );
+        return $this->prepareCycleDocument($kind, $context, $agreement, $cycle, $input, $sourceType, $amount, $itemization, $notes, $isCredit, $adjustments, $recoveries);
+    }
 
-        $source = new CreateInvoiceData(
+    private function documentPreview(CreateInvoiceData $source): array
+    {
+        $calculation = $this->invoiceService->preview($source);
+        $tax = $source->taxCalculation;
+        $ordinaryTax = $this->math->sub($tax->taxAmount, $tax->withholdingAmount);
+        $includedTax = $this->math->sum(collect($tax->lineResults)
+            ->flatMap(fn ($line): array => $line->taxes)
+            ->filter(fn (TaxAmountData $amount): bool => ! $amount->isWithholding
+                && $amount->calculationMethod === InvoiceTaxMetadata::CALCULATION_METHOD_INCLUSIVE)
+            ->pluck('taxAmount'));
+
+        return [
+            'kind' => $source->invoiceType->value,
+            'invoice_date' => $source->invoiceDate,
+            'due_date' => $source->dueDate,
+            'charges' => $this->math->sum(array_map(fn (InvoiceLineData $line): string => $this->math->mul($line->quantity, $line->unitPrice), $source->lines)),
+            'line_allowances' => $this->math->sum(array_column($source->lines, 'discountAmount')),
+            'included_tax' => $includedTax,
+            'subtotal_before_tax' => $this->math->sub($this->math->add($tax->totalAmount, $tax->withholdingAmount), $ordinaryTax),
+            'ordinary_tax' => $ordinaryTax,
+            'withholding' => $tax->withholdingAmount,
+            'grand_total' => $calculation->grandTotal,
+            'lines' => array_map(fn (InvoiceLineData $line): array => [
+                'line_number' => $line->lineNumber,
+                'description' => $line->description,
+                'quantity' => $line->quantity,
+                'unit' => $line->metadata['rental_unit'] ?? null,
+                'unit_price' => $line->unitPrice,
+                'formula' => $line->metadata['rental_formula'] ?? null,
+                'discount_amount' => $line->discountAmount,
+                'allowances' => $line->metadata['rental_line_deductions'] ?? [],
+                'ordinary_tax' => $this->math->sub($line->taxAmount, $line->metadata[InvoiceTaxMetadata::WITHHOLDING_AMOUNT]),
+                'line_total' => $line->lineTotal,
+            ], $source->lines),
+        ];
+    }
+
+    private function documentPreviewToken(BillingCycle $cycle, BillingFinalizationMode $mode, array $input, ?CreateInvoiceData $source): string
+    {
+        $initial = $cycle->initialInvoice;
+
+        return hash('sha256', json_encode([
+            $cycle->id,
+            $cycle->row_version,
+            $mode->value,
+            $input['invoice_date'] ?? null,
+            $input['due_date'] ?? null,
+            $initial?->id,
+            $initial?->row_version,
+            $initial?->status->value,
+            $initial?->balance_due,
+            $initial?->paid_total,
+            $initial?->credit_total,
+            $source,
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    private function prepareCycleDocument(
+        AgreementKind $kind,
+        AgreementContext $context,
+        Agreement $agreement,
+        BillingCycle $cycle,
+        array $input,
+        string $sourceType,
+        string $amount,
+        array $itemization,
+        string $notes,
+        bool $isCredit,
+        Collection $adjustments,
+        ?Collection $recoveries = null,
+        bool $includeCharts = true,
+    ): CreateInvoiceData {
+        $lines = $itemization['lines'];
+        $extension = $this->math->sum(array_map(fn (InvoiceLineData $line): string => $this->math->sub(
+            $this->math->add($this->math->mul($line->quantity, $line->unitPrice), $line->chargeAmount),
+            $line->discountAmount,
+        ), $lines));
+        if ($lines === [] || $this->math->compare($extension, $amount) !== 0) {
+            throw ValidationException::withMessages(['cycle' => ['The itemized lines do not reconcile to the reviewed billing amount. Review the source charges before issuing a document.']]);
+        }
+
+        $customer = $kind === AgreementKind::Customer;
+        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
+        $sources = [new InvoiceSourceData(
             tenantId: $context->tenantId,
             organizationUnitId: $context->organizationUnitId,
-            invoiceType: $customer ? InvoiceType::Sales : InvoiceType::Purchase,
-            direction: $direction,
-            invoiceDate: $invoiceDate,
-            dueDate: $dueDate,
-            currencyId: $agreement->currency_id,
-            exchangeRate: (string) $cycle->exchange_rate,
-            partyType: $partyType,
-            partyId: $partyId,
-            createdBy: $context->actorId,
-            notes: 'Stage 2 Consolidated Revised Rental Invoice · Cycle: '.$cycle->cycle_number,
-            supplyPeriodStart: $cycle->period_from?->toDateString(),
-            supplyPeriodEnd: $cycle->period_until?->toDateString(),
-            lines: $itemization['lines'],
-            sources: [
-                new InvoiceSourceData(
+            sourceType: $sourceType,
+            sourceId: $cycle->id,
+            sourceDocumentNumber: $agreement->reference,
+            sourceDocumentDate: $invoiceDate,
+            sourceSubtotal: $amount,
+            sourceGrandTotal: $amount,
+        )];
+        if ($includeCharts) {
+            foreach ($cycle->charts as $attachment) {
+                $sources[] = new InvoiceSourceData(
                     tenantId: $context->tenantId,
                     organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceDocumentNumber: $agreement->reference,
-                    sourceDocumentDate: $invoiceDate,
-                    sourceSubtotal: $totalAmount,
-                    sourceGrandTotal: $totalAmount,
-                ),
-            ],
+                    sourceType: $customer ? RentalInvoiceQuery::CUSTOMER_CYCLE_CHART : RentalInvoiceQuery::OWNER_CYCLE_CHART,
+                    sourceId: $attachment->running_chart_id,
+                    sourceDocumentNumber: $attachment->runningChart?->reference,
+                );
+            }
+        }
+        foreach ($adjustments as $adjustment) {
+            $sources[] = new InvoiceSourceData(
+                tenantId: $context->tenantId,
+                organizationUnitId: $context->organizationUnitId,
+                sourceType: RentalInvoiceQuery::ADJUSTMENT,
+                sourceId: $adjustment->id,
+                sourceDocumentNumber: $adjustment->reference,
+                sourceSubtotal: (string) $adjustment->amount,
+            );
+        }
+
+        foreach ($recoveries ?? [] as $recovery) {
+            $sources[] = new InvoiceSourceData(
+                tenantId: $context->tenantId,
+                organizationUnitId: $context->organizationUnitId,
+                sourceType: RentalInvoiceQuery::CUSTOMER_RECOVERY,
+                sourceId: $recovery->id,
+                sourceDocumentNumber: $recovery->expense->expense_number,
+                sourceDocumentDate: $recovery->expense->expense_date->toDateString(),
+                sourceSubtotal: (string) $recovery->net_amount,
+            );
+        }
+
+        return $this->invoiceFactory->prepare(new CreateInvoiceData(
+            tenantId: $context->tenantId,
+            organizationUnitId: $context->organizationUnitId,
+            invoiceType: $isCredit ? InvoiceType::Credit : ($customer ? InvoiceType::Sales : InvoiceType::Purchase),
+            direction: $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound,
+            invoiceDate: $invoiceDate,
+            dueDate: $dueDate,
+            currencyId: $cycle->currency_id,
+            exchangeRate: (string) $cycle->exchange_rate,
+            partyType: $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value,
+            partyId: $customer ? $agreement->customer_id : $agreement->supplier_id,
+            createdBy: $context->actorId,
+            notes: $notes,
+            supplyPeriodStart: $cycle->period_from->toDateString(),
+            supplyPeriodEnd: $cycle->period_until->toDateString(),
+            lines: $lines,
+            sources: $sources,
             sourceLines: $itemization['sourceLines'],
             purchaserReferenceFields: $itemization['referenceFields'],
-        );
-
-        return $this->invoiceService->create(
-            $this->invoiceFactory->prepare(
-                $source,
-                $customer ? FinancePostingProfileCode::CustomerRentalInvoice : FinancePostingProfileCode::SupplierRentalInvoice,
-                $customer ? FinanceAccountRoleCode::RentalRevenue : FinanceAccountRoleCode::RentalExpense,
-            )
-        );
+        ), $customer ? FinancePostingProfileCode::CustomerRentalInvoice : FinancePostingProfileCode::SupplierRentalInvoice,
+            $customer ? FinanceAccountRoleCode::RentalRevenue : FinanceAccountRoleCode::RentalExpense);
     }
 
     private function voidInitialInvoiceAndReallocate(
@@ -2303,15 +2479,7 @@ final class TwoStageInvoicingService
         if ($this->math->isPositive($remaining)) {
             $kind = $cycle->customer_agreement_id !== null ? AgreementKind::Customer : AgreementKind::Owner;
             $creditBase = $this->math->add($this->math->sub((string) $initialInvoice->subtotal, (string) $initialInvoice->discount_total), (string) $initialInvoice->charge_total);
-            $creditNote = $this->issueCreditNoteInvoice(
-                $kind,
-                $context,
-                $agreement,
-                $cycle,
-                $creditBase,
-                ['invoice_date' => $correctionDate],
-                'Credit note for provisional invoice '.$initialInvoice->invoice_number.' superseded by '.$finalInvoice->invoice_number,
-            );
+            $creditNote = $this->issueProvisionalCredit($kind, $context, $agreement, $cycle, $initialInvoice, $finalInvoice, $creditBase, $correctionDate);
             if ($this->math->compare((string) $creditNote->grand_total, $remaining) !== 0
                 || $this->math->compare((string) $creditNote->tax_total, (string) $initialInvoice->tax_total) !== 0
                 || $this->math->compare((string) $creditNote->exchange_rate, (string) $initialInvoice->exchange_rate) !== 0) {
@@ -2322,75 +2490,64 @@ final class TwoStageInvoicingService
         }
     }
 
-    private function issueCreditNoteInvoice(
+    private function issueProvisionalCredit(
         AgreementKind $kind,
         AgreementContext $context,
-        $agreement,
+        Agreement $agreement,
         BillingCycle $cycle,
+        Invoice $initial,
+        Invoice $replacement,
         string $amount,
-        array $input,
-        string $notes = ''
+        string $date,
     ): Invoice {
-        $customer = $kind === AgreementKind::Customer;
-        $direction = $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound;
-        $partyType = $customer ? InvoicePartyType::Customer->value : InvoicePartyType::Supplier->value;
-        $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
-        [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
-
         $sourceType = 'vehicle_rental_billing_cycle_credit_note';
-        $sourceId = (int) $cycle->id;
-
-        $itemization = $this->buildCreditNoteLines(
-            $context,
-            $agreement,
-            $cycle,
-            $amount,
-            $sourceType,
-            $sourceId,
-            $notes
-        );
-
-        $source = new CreateInvoiceData(
-            tenantId: $context->tenantId,
-            organizationUnitId: $context->organizationUnitId,
-            invoiceType: InvoiceType::Credit,
-            direction: $direction,
-            invoiceDate: $invoiceDate,
-            dueDate: $dueDate,
-            currencyId: $agreement->currency_id,
-            exchangeRate: (string) $cycle->exchange_rate,
-            partyType: $partyType,
-            partyId: $partyId,
-            createdBy: $context->actorId,
-            notes: $notes ?: 'Credit Note for Billing Cycle: '.$cycle->cycle_number,
-            supplyPeriodStart: $cycle->period_from?->toDateString(),
-            supplyPeriodEnd: $cycle->period_until?->toDateString(),
-            lines: $itemization['lines'],
-            sources: [
-                new InvoiceSourceData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceDocumentNumber: $agreement->reference,
-                    sourceDocumentDate: $invoiceDate,
-                    sourceSubtotal: $amount,
-                    sourceGrandTotal: $amount,
-                ),
+        $lines = [];
+        $sourceLines = [];
+        foreach ($initial->lines()->orderBy('line_number')->get() as $line) {
+            $number = count($lines) + 1;
+            $sourceLineId = ($cycle->id * 1000) + $number;
+            $lines[] = new InvoiceLineData(
+                lineNumber: $number,
+                description: $line->description,
+                quantity: (string) $line->quantity,
+                unitPrice: (string) $line->unit_price,
+                lineType: $line->line_type,
+                itemId: $line->item_id,
+                uomId: $line->uom_id,
+                discountAmount: (string) $line->discount_amount,
+                chargeAmount: (string) $line->charge_amount,
+                sourceLineType: $sourceType,
+                sourceLineId: $sourceLineId,
+                metadata: $line->metadata,
+            );
+            $sourceLines[] = new InvoiceSourceLineData(
+                tenantId: $context->tenantId,
+                organizationUnitId: $context->organizationUnitId,
+                sourceType: $sourceType,
+                sourceId: $cycle->id,
+                sourceLineType: $sourceType,
+                sourceLineId: $sourceLineId,
+                sourceQuantity: (string) $line->quantity,
+                invoicedQuantity: (string) $line->quantity,
+                sourceUnitPrice: (string) $line->unit_price,
+                sourceLineTotal: $this->math->mul($line->quantity, $line->unit_price),
+                invoicedLineTotal: $this->math->sub($this->math->add($this->math->mul($line->quantity, $line->unit_price), $line->charge_amount), $line->discount_amount),
+            );
+        }
+        $notes = 'Credit note for provisional invoice '.$initial->invoice_number.' superseded by '.$replacement->invoice_number;
+        $itemization = [
+            'lines' => $lines,
+            'sourceLines' => $sourceLines,
+            'referenceFields' => [
+                ['label' => 'Agreement Reference', 'value' => $agreement->reference],
+                ['label' => 'Cycle Number', 'value' => $cycle->cycle_number],
+                ['label' => 'Provisional document', 'value' => $initial->invoice_number],
+                ['label' => 'Replacement invoice', 'value' => $replacement->invoice_number],
             ],
-            sourceLines: $itemization['sourceLines'],
-            purchaserReferenceFields: $itemization['referenceFields'],
-        );
+        ];
 
-        $creditNote = $this->invoiceService->create(
-            $this->invoiceFactory->prepare(
-                $source,
-                $customer ? FinancePostingProfileCode::CustomerRentalInvoice : FinancePostingProfileCode::SupplierRentalInvoice,
-                $customer ? FinanceAccountRoleCode::RentalRevenue : FinanceAccountRoleCode::RentalExpense,
-            )
-        );
-
-        return $creditNote;
+        return $this->invoiceService->create($this->prepareCycleDocument($kind, $context, $agreement, $cycle,
+            ['invoice_date' => $date], $sourceType, $amount, $itemization, $notes, true, new Collection, includeCharts: false));
     }
 
     private function postBillingInvoice(AgreementContext $context, Invoice $invoice, string $reason): Invoice
@@ -2513,7 +2670,7 @@ final class TwoStageInvoicingService
                     lineType: InvoiceLineType::Charge,
                     sourceLineType: $sourceType,
                     sourceLineId: $srcLineId,
-                    metadata: ['rental_category' => 'base', 'rental_formula' => "{$vDays} of {$totalCustodyDays} custody days", ...$metadata],
+                    metadata: [...$metadata, 'rental_category' => 'base', 'rental_formula' => "{$vDays} of {$totalCustodyDays} custody days"],
                 );
 
                 $sourceLines[] = new InvoiceSourceLineData(
@@ -2542,16 +2699,21 @@ final class TwoStageInvoicingService
             $targetLabel = $regNo ?: $agreement->reference;
             $lineDesc = "Base Rental Fee · {$targetLabel} · ({$periodLabel})";
             $srcLineId = ($sourceId * 1000) + 1;
+            $dailyRate = (string) ($agreement->terms['base_rate'] ?? '0');
+            $measured = $agreement->basis === RentalBasis::Daily
+                && $this->math->compare($this->math->mul($dailyRate, (int) $cycleDays), $amount) === 0;
+            $quantity = $measured ? (string) (int) $cycleDays : self::WHOLE_CHARGE;
+            $rate = $measured ? $dailyRate : $amount;
 
             $lines[] = new InvoiceLineData(
                 lineNumber: 1,
                 description: $lineDesc,
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: $amount,
+                quantity: $quantity,
+                unitPrice: $rate,
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                metadata: ['rental_category' => 'base', ...$metadata],
+                metadata: ['rental_category' => 'base', ...$metadata, 'rental_unit' => $measured ? 'days' : null],
             );
 
             $sourceLines[] = new InvoiceSourceLineData(
@@ -2561,9 +2723,9 @@ final class TwoStageInvoicingService
                 sourceId: $sourceId,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: $amount,
+                sourceQuantity: $quantity,
+                invoicedQuantity: $quantity,
+                sourceUnitPrice: $rate,
                 sourceLineTotal: $amount,
                 invoicedLineTotal: $amount,
             );
@@ -2596,7 +2758,6 @@ final class TwoStageInvoicingService
         AgreementContext $context,
         $agreement,
         BillingCycle $cycle,
-        string $deltaAmount,
         string $sourceType,
         int $sourceId,
         ?RentalLineReview $review = null,
@@ -2678,11 +2839,13 @@ final class TwoStageInvoicingService
             $hours = $charge['hours'] ?? '0';
             $rate = $charge['rate'] ?? '0';
             $usesAgreedRate = $this->math->compare($this->math->mul($hours, $rate), $amount) === 0;
+            $quantity = $usesAgreedRate ? $hours : self::WHOLE_CHARGE;
+            $unitPrice = $usesAgreedRate ? $rate : $amount;
             $lines[] = new InvoiceLineData(
                 lineNumber: $lineNumber,
                 description: $charge['label'],
-                quantity: $usesAgreedRate ? $hours : self::WHOLE_CHARGE,
-                unitPrice: $usesAgreedRate ? $rate : $amount,
+                quantity: $quantity,
+                unitPrice: $unitPrice,
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
@@ -2699,9 +2862,9 @@ final class TwoStageInvoicingService
                 sourceId: $sourceId,
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: $amount,
+                sourceQuantity: $quantity,
+                invoicedQuantity: $quantity,
+                sourceUnitPrice: $unitPrice,
                 sourceLineTotal: $amount,
                 invoicedLineTotal: $amount,
             );
@@ -2780,11 +2943,7 @@ final class TwoStageInvoicingService
 
         // 6. Ad-hoc Additions
         foreach ($cycle->items->where('item_type', BillingCycleItemType::Addition) as $item) {
-            $veh = $item->vehicle?->registration_number ?? $item->vehicle?->vehicle_number;
-            $drv = $item->driver?->display_name;
-            $attr = array_filter([$veh ? "Vehicle: {$veh}" : null, $drv ? "Driver: {$drv}" : null]);
-            $attrStr = ! empty($attr) ? ' ['.implode(', ', $attr).']' : '';
-            $desc = Str::limit($item->description.$attrStr, 255, '');
+            $desc = Str::limit($this->cycleItemDescription($item), 255, '');
             $srcLineId = ($sourceId * 1000) + $lineNumber;
 
             $quantity = (string) $item->quantity;
@@ -2822,41 +2981,6 @@ final class TwoStageInvoicingService
             $lineNumber++;
         }
 
-        // 7. Apply Ad-hoc Deductions as discounts against charges
-        $deductions = $cycle->items->where('item_type', BillingCycleItemType::Deduction);
-        $applied = $this->applyDeductionsAsDiscounts($lines, $sourceLines, $deductions);
-        $lines = $applied['lines'];
-        $sourceLines = $applied['sourceLines'];
-
-        // Fallback: if lines are empty but deltaAmount > 0
-        if (empty($lines) && $this->math->compare($deltaAmount, '0.000000') > 0) {
-            $srcLineId = ($sourceId * 1000) + 1;
-            $lines[] = new InvoiceLineData(
-                lineNumber: 1,
-                description: $consolidated
-                    ? "Consolidated Revised Rental Invoice · Cycle: {$cycle->cycle_number} · ({$periodLabel})"
-                    : "Supplementary Rental Billing · Cycle: {$cycle->cycle_number} · ({$periodLabel})",
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: $deltaAmount,
-                lineType: InvoiceLineType::Charge,
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-            );
-            $sourceLines[] = new InvoiceSourceLineData(
-                tenantId: $context->tenantId,
-                organizationUnitId: $context->organizationUnitId,
-                sourceType: $sourceType,
-                sourceId: $sourceId,
-                sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: $deltaAmount,
-                sourceLineTotal: $deltaAmount,
-                invoicedLineTotal: $deltaAmount,
-            );
-        }
-
         foreach ($cycle->charts as $c) {
             $vNum = $c->vehicle?->registration_number ?? $c->vehicle?->vehicle_number;
             if ($vNum) {
@@ -2874,18 +2998,22 @@ final class TwoStageInvoicingService
         }
         if ($cycle->initialInvoice !== null) {
             $referenceFields[] = [
-                'label' => $consolidated ? 'Replaces provisional document' : 'Provisional document',
+                'label' => match (true) {
+                    $consolidated => 'Replaces provisional document',
+                    $cycle->customer_base_charge_id !== null => 'Base rent invoice',
+                    default => 'Provisional document',
+                },
                 'value' => $cycle->initialInvoice->invoice_number,
             ];
         }
         if (! empty($vehicleNumbers)) {
             $referenceFields[] = ['label' => 'Assigned Vehicle(s)', 'value' => implode(', ', array_unique($vehicleNumbers))];
         }
-        if ($cycle->customer_agreement_id !== null) {
-            $drivers = $cycle->charts->pluck('driver_name_snapshot')->filter()->reject(fn (string $name): bool => $name === 'Assigned Driver')->unique();
-            if ($drivers->isNotEmpty()) {
-                $referenceFields[] = ['label' => 'Assigned Driver(s)', 'value' => $drivers->implode(', ')];
-            }
+        $drivers = $cycle->charts->pluck('driver_name_snapshot')
+            ->concat($cycle->items->pluck('driver.display_name'))->filter()
+            ->reject(fn (string $name): bool => $name === 'Assigned Driver')->unique();
+        if ($drivers->isNotEmpty()) {
+            $referenceFields[] = ['label' => 'Assigned Driver(s)', 'value' => $drivers->implode(', ')];
         }
 
         return [
@@ -2895,178 +3023,69 @@ final class TwoStageInvoicingService
         ];
     }
 
-    /**
-     * @return array{
-     *     lines: list<InvoiceLineData>,
-     *     sourceLines: list<InvoiceSourceLineData>,
-     *     referenceFields: list<array{label: string, value: string}>
-     * }
-     */
-    private function buildConsolidatedLines(
-        AgreementContext $context,
-        $agreement,
-        BillingCycle $cycle,
-        string $totalAmount,
-        string $sourceType,
-        int $sourceId,
-        ?RentalLineReview $review = null,
-        ?array $overtime = null,
-    ): array {
-        return $this->buildFinalChargeLines(
-            $context, $agreement, $cycle, $totalAmount, $sourceType, $sourceId, $review, $overtime, consolidated: true,
-        );
-    }
-
-    /**
-     * @return array{
-     *     lines: list<InvoiceLineData>,
-     *     sourceLines: list<InvoiceSourceLineData>,
-     *     referenceFields: list<array{label: string, value: string}>
-     * }
-     */
     private function buildCreditNoteLines(
         AgreementContext $context,
-        $agreement,
         BillingCycle $cycle,
-        string $amount,
         string $sourceType,
-        int $sourceId,
-        string $notes = ''
+        array $chargeItemization,
+        RentalLineReview $review,
     ): array {
-        $cycle->loadMissing(['items.vehicle', 'items.driver']);
-        $periodLabel = $cycle->period_from?->format('Y-m-d').' To '.$cycle->period_until?->format('Y-m-d');
         $deductions = $cycle->items->where('item_type', BillingCycleItemType::Deduction);
-
         $lines = [];
         $sourceLines = [];
-        $lineNumber = 1;
-
-        $deductionsSum = '0.000000';
-        foreach ($deductions as $d) {
-            $deductionsSum = $this->math->add($deductionsSum, (string) $d->amount, 6);
-        }
-
-        if ($deductions->isNotEmpty()) {
-            $remainingOffset = '0.000000';
-            if ($this->math->compare($deductionsSum, $amount) > 0) {
-                $remainingOffset = $this->math->sub($deductionsSum, $amount, 6);
-            }
-
-            foreach ($deductions as $item) {
-                $veh = $item->vehicle?->registration_number ?? $item->vehicle?->vehicle_number;
-                $drv = $item->driver?->display_name;
-                $attr = array_filter([$veh ? "Vehicle: {$veh}" : null, $drv ? "Driver: {$drv}" : null]);
-                $attrStr = ! empty($attr) ? ' ['.implode(', ', $attr).']' : '';
-
-                $itemAmount = (string) $item->amount;
-                $lineDiscount = '0.000000';
-                if ($this->math->compare($remainingOffset, '0.000000') > 0) {
-                    $lineDiscount = $this->math->compare($remainingOffset, $itemAmount) >= 0 ? $itemAmount : $remainingOffset;
-                    $remainingOffset = $this->math->sub($remainingOffset, $lineDiscount, 6);
-                }
-
-                $offsetDesc = $this->math->compare($lineDiscount, '0.000000') > 0 ? ' [Offset by usage: '.$lineDiscount.']' : '';
-                $desc = "Credit Adjustment: {$item->description} ({$item->category->value}){$attrStr}{$offsetDesc}";
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $itemAmount,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: $lineDiscount,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $itemAmount,
-                    sourceLineTotal: $itemAmount,
-                    invoicedLineTotal: $this->math->sub($itemAmount, $lineDiscount, 6),
-                );
-                $lineNumber++;
-            }
-
-            if ($this->math->compare($amount, $deductionsSum) > 0) {
-                $remainder = $this->math->sub($amount, $deductionsSum, 6);
-                $srcLineId = ($sourceId * 1000) + $lineNumber;
-                $desc = $notes ?: "Credit Adjustment: Net Difference · ({$periodLabel})";
-
-                $lines[] = new InvoiceLineData(
-                    lineNumber: $lineNumber,
-                    description: $desc,
-                    quantity: self::WHOLE_CHARGE,
-                    unitPrice: $remainder,
-                    lineType: InvoiceLineType::Charge,
-                    discountAmount: '0.000000',
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                );
-                $sourceLines[] = new InvoiceSourceLineData(
-                    tenantId: $context->tenantId,
-                    organizationUnitId: $context->organizationUnitId,
-                    sourceType: $sourceType,
-                    sourceId: $sourceId,
-                    sourceLineType: $sourceType,
-                    sourceLineId: $srcLineId,
-                    sourceQuantity: self::WHOLE_CHARGE,
-                    invoicedQuantity: self::WHOLE_CHARGE,
-                    sourceUnitPrice: $remainder,
-                    sourceLineTotal: $remainder,
-                    invoicedLineTotal: $remainder,
-                );
-            }
-        } else {
-            $desc = $notes ?: "Credit Note · {$agreement->reference} · ({$periodLabel}) · Cycle: {$cycle->cycle_number}";
-            $srcLineId = ($sourceId * 1000) + 1;
-
+        foreach ($deductions as $item) {
+            $number = count($lines) + 1;
+            $sourceLineId = ($cycle->id * 1000) + $number;
+            $description = $this->cycleItemDescription($item);
             $lines[] = new InvoiceLineData(
-                lineNumber: 1,
-                description: $desc,
+                lineNumber: $number,
+                description: Str::limit('Credit Adjustment: '.$description, 255, ''),
                 quantity: self::WHOLE_CHARGE,
-                unitPrice: $amount,
+                unitPrice: (string) $item->amount,
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
+                sourceLineId: $sourceLineId,
+                metadata: [
+                    ...$review->metadata('item:'.$item->id),
+                    'rental_category' => $item->category->value,
+                ],
             );
             $sourceLines[] = new InvoiceSourceLineData(
                 tenantId: $context->tenantId,
                 organizationUnitId: $context->organizationUnitId,
                 sourceType: $sourceType,
-                sourceId: $sourceId,
+                sourceId: $cycle->id,
                 sourceLineType: $sourceType,
-                sourceLineId: $srcLineId,
+                sourceLineId: $sourceLineId,
                 sourceQuantity: self::WHOLE_CHARGE,
                 invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: $amount,
-                sourceLineTotal: $amount,
-                invoicedLineTotal: $amount,
+                sourceUnitPrice: (string) $item->amount,
+                sourceLineTotal: (string) $item->amount,
+                invoicedLineTotal: (string) $item->amount,
             );
         }
 
-        $referenceFields = [
-            ['label' => 'Agreement Reference', 'value' => (string) $agreement->reference],
-            ['label' => 'Cycle Number', 'value' => (string) $cycle->cycle_number],
-            ['label' => 'Credit Reason', 'value' => $notes ?: 'Billing Cycle Adjustment / Downtime Rebate'],
-            ['label' => 'Period', 'value' => $periodLabel],
-        ];
-        if ($cycle->initialInvoice !== null) {
-            $referenceFields[] = ['label' => 'Provisional document', 'value' => $cycle->initialInvoice->invoice_number];
-        }
+        // The credit offsets the positive charges from this review before tax is calculated.
+        // Keep the measured charge descriptions on the credit so its net value is explainable.
+        $offsets = array_map(fn (InvoiceLineData $line): array => [
+            'label' => $line->description.' · '.$line->quantity.' '.($line->metadata['rental_unit'] ?? '').' × '.$line->unitPrice,
+            'remaining' => $this->math->mul($line->quantity, $line->unitPrice),
+            'offset' => true,
+        ], $chargeItemization['lines']);
+        $applied = $this->allocateLineAllowances($lines, $sourceLines, $offsets);
+        $referenceFields = $chargeItemization['referenceFields'];
+        $referenceFields[] = ['label' => 'Credit reason', 'value' => 'Net allowance from the billing cycle'];
 
-        return [
-            'lines' => $lines,
-            'sourceLines' => $sourceLines,
-            'referenceFields' => $referenceFields,
-        ];
+        return [...$applied, 'referenceFields' => $referenceFields];
+    }
+
+    private function cycleItemDescription(BillingCycleItem $item): string
+    {
+        $vehicle = $item->vehicle?->registration_number ?? $item->vehicle?->vehicle_number;
+        $driver = $item->driver?->display_name;
+        $attribution = array_filter([$vehicle ? 'Vehicle: '.$vehicle : null, $driver ? 'Driver: '.$driver : null]);
+
+        return $item->description.($attribution === [] ? '' : ' ['.implode(', ', $attribution).']');
     }
 
     /**
@@ -3075,18 +3094,26 @@ final class TwoStageInvoicingService
      * @param  iterable<BillingCycleItem>  $deductionItems
      * @return array{lines: list<InvoiceLineData>, sourceLines: list<InvoiceSourceLineData>}
      */
-    private function applyDeductionsAsDiscounts(array $lines, array $sourceLines, iterable $deductionItems): array
+    private function applyDeductionsAsDiscounts(array $lines, array $sourceLines, iterable $deductionItems, ?RentalLineReview $review): array
     {
-        $remainingDeductions = '0.000000';
         $deductions = [];
         foreach ($deductionItems as $item) {
             if ($this->math->isPositive($item->amount)) {
-                $remainingDeductions = $this->math->add($remainingDeductions, $item->amount);
-                $deductions[] = ['label' => $item->description, 'remaining' => $item->amount];
+                $deductions[] = [
+                    'label' => $this->cycleItemDescription($item),
+                    'remaining' => $item->amount,
+                    'reason' => $review?->decisions['item:'.$item->id]['reason'] ?? null,
+                ];
             }
         }
 
-        if ($this->math->isZero($remainingDeductions) || empty($lines)) {
+        return $this->allocateLineAllowances($lines, $sourceLines, $deductions);
+    }
+
+    private function allocateLineAllowances(array $lines, array $sourceLines, array $deductions): array
+    {
+        $remainingDeductions = $this->math->sum(array_column($deductions, 'remaining'));
+        if ($this->math->isZero($remainingDeductions) || $lines === []) {
             return ['lines' => $lines, 'sourceLines' => $sourceLines];
         }
 
@@ -3108,7 +3135,12 @@ final class TwoStageInvoicingService
                 while ($this->math->isPositive($leftToAllocate)) {
                     $deduction = $deductions[$deductionIndex];
                     $amount = $this->math->compare($deduction['remaining'], $leftToAllocate) > 0 ? $leftToAllocate : $deduction['remaining'];
-                    $lineDeductions[] = ['label' => $deduction['label'], 'amount' => $amount];
+                    $lineDeductions[] = [
+                        'label' => $deduction['label'],
+                        'amount' => $amount,
+                        'reason' => $deduction['reason'] ?? null,
+                        'offset' => $deduction['offset'] ?? false,
+                    ];
                     $leftToAllocate = $this->math->sub($leftToAllocate, $amount);
                     $deductions[$deductionIndex]['remaining'] = $this->math->sub($deduction['remaining'], $amount);
                     if ($this->math->isZero($deductions[$deductionIndex]['remaining'])) {

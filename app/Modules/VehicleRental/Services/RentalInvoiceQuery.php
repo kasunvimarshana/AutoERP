@@ -35,6 +35,10 @@ final class RentalInvoiceQuery
 
     public const CUSTOMER_RECOVERY = 'vehicle_rental_customer_recovery';
 
+    public const CUSTOMER_CYCLE_CHART = 'vehicle_rental_customer_running_chart';
+
+    public const OWNER_CYCLE_CHART = 'vehicle_rental_owner_cycle_chart';
+
     private const CYCLE_SOURCES = [
         'vehicle_rental_billing_cycle',
         'vehicle_rental_billing_cycle_supplementary',

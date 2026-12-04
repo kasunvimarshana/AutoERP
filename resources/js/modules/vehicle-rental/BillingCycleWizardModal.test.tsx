@@ -149,6 +149,12 @@ describe('BillingCycleWizardModal', () => {
         vi.mocked(agreementApi.previewCycleFinal).mockResolvedValueOnce(review).mockResolvedValueOnce({
             ...review,
             preview_token: 'c'.repeat(64),
+            document_preview_token: 'd'.repeat(64),
+            document_preview: {
+                kind: 'sales', invoice_date: '2026-09-30', due_date: null, charges: '3500',
+                line_allowances: '0', included_tax: '0', subtotal_before_tax: '3500', ordinary_tax: '350',
+                withholding: '0', grand_total: '3850', lines: [],
+            },
             net_subtotal: '48500.000000',
             review_lines: [{ ...review.review_lines[0], amount: null, reason: 'Allowance confirmed' }],
         });
@@ -184,11 +190,14 @@ describe('BillingCycleWizardModal', () => {
         fireEvent.change(screen.getByLabelText('Reason for excluding Excess mileage'), { target: { value: 'Allowance confirmed' } });
         fireEvent.click(screen.getByRole('button', { name: 'Review selected items' }));
         const choices = [{ key: 'b'.repeat(64), amount: null, reason: 'Allowance confirmed' }];
-        expect(agreementApi.previewCycleFinal).toHaveBeenLastCalledWith(25, choices);
+        expect(agreementApi.previewCycleFinal).toHaveBeenLastCalledWith(25, choices, expect.objectContaining({
+            finalization_mode: 'supplementary', invoice_date: expect.any(String),
+        }));
         expect(agreementApi.finalizeBillingCycle).not.toHaveBeenCalled();
+        expect(await screen.findByRole('region', { name: 'Customer Rental Invoice preview' })).toBeInTheDocument();
         fireEvent.click(await screen.findByRole('button', { name: /Finalize Cycle & Issue Document/ }));
         expect(agreementApi.finalizeBillingCycle).toHaveBeenCalledWith(25, expect.objectContaining({
-            preview_token: 'c'.repeat(64), line_choices: choices,
+            preview_token: 'c'.repeat(64), document_preview_token: 'd'.repeat(64), line_choices: choices,
         }), 1);
     });
 });

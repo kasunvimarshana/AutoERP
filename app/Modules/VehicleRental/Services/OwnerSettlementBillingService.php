@@ -51,6 +51,7 @@ use Modules\VehicleRental\Enums\BillingCycleItemType;
 use Modules\VehicleRental\Enums\BillingCycleMode;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\MileagePolicy;
+use Modules\VehicleRental\Enums\RentalBasis;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
@@ -441,28 +442,7 @@ final class OwnerSettlementBillingService
         if ($baseCharges->isEmpty()) {
             foreach ($unbilledOwnerCycles as $oCycle) {
                 $basePayable = $this->math->add($basePayable, (string) $oCycle->base_rent_amount, 6);
-                foreach ([
-                    'Excess mileage' => $oCycle->excess_km_amount,
-                    'Driver overtime' => $oCycle->overtime_amount,
-                    'Night-out allowance' => $oCycle->night_out_amount,
-                    'Tolls' => $oCycle->tolls_amount,
-                ] as $label => $amount) {
-                    if ($this->math->isPositive($amount)) {
-                        $cycleCharges[] = [
-                            'key' => 'cycle:'.$oCycle->id.':'.$label,
-                            'label' => $label.' ('.$oCycle->cycle_number.')',
-                            'amount' => $amount,
-                            'component' => match ($label) {
-                                'Excess mileage' => 'mileage',
-                                'Driver overtime' => 'overtime',
-                                'Night-out allowance' => 'night',
-                                default => 'pooled_toll',
-                            },
-                            'formula' => $label === 'Tolls' ? 'Previously pooled tolls. Exclude this line and record any authorized recovery separately.' : null,
-                            'can_override' => $label !== 'Tolls',
-                        ];
-                    }
-                }
+                array_push($cycleCharges, ...$this->cycleChartCharges($oCycle, $agreement->terms ?? []));
                 foreach ($oCycle->items as $item) {
                     if (str_starts_with($item->description, 'Adjustment [ADJ-')) {
                         continue;
@@ -474,7 +454,11 @@ final class OwnerSettlementBillingService
                         BillingCycleItemCategory::NightOut, BillingCycleItemCategory::NightOutAllowance => 'night',
                         default => 'additional',
                     };
-                    $adjustedItem = ['key' => 'cycle-item:'.$item->id, 'label' => $item->description, 'amount' => (string) $item->amount, 'component' => $component];
+                    $adjustedItem = [
+                        'key' => 'cycle-item:'.$item->id, 'label' => $item->description,
+                        'amount' => (string) $item->amount, 'component' => $component,
+                        'quantity' => (string) $item->quantity, 'rate' => (string) $item->unit_rate,
+                    ];
                     if ($item->item_type === BillingCycleItemType::Addition) {
                         $cycleCharges[] = $adjustedItem;
                     } else {
@@ -691,7 +675,10 @@ final class OwnerSettlementBillingService
                 'component' => 'base',
                 'label' => 'Gross Vehicle Lease Rent ('.$periodLabel.')',
                 'amount' => $basePayable,
-                'formula' => 'Agreement rental rate prorated over the covered calendar days.',
+                'quantity' => $agreement->basis === RentalBasis::Daily ? (string) ((int) $start->diffInDays($end->startOfDay()) + 1) : null,
+                'rate' => $agreement->basis === RentalBasis::Daily ? ($agreement->terms['base_rate'] ?? null) : null,
+                'unit' => 'days',
+                'formula' => 'Agreement rental rate for the covered calendar days.',
                 'can_exclude' => $unbilledOwnerCycles->isEmpty(),
             ];
         }
@@ -700,6 +687,9 @@ final class OwnerSettlementBillingService
             'component' => 'driver',
             'label' => 'Lessor Driver Services & Allowance ('.$periodLabel.')',
             'amount' => $driver['amount'],
+            'quantity' => $driver['days'] ?? null,
+            'rate' => $driver['daily_rate'] ?? null,
+            'unit' => 'days',
             'formula' => $driver['formula'],
         ];
         foreach ($usageCharges as $charge) {
@@ -813,7 +803,7 @@ final class OwnerSettlementBillingService
                 metadata: [
                     ...$review->metadata($charge['key'], $formula),
                     'rental_category' => $component,
-                    'rental_unit' => $measured ? $charge['unit'] : null,
+                    'rental_unit' => $measured ? ($charge['unit'] ?? null) : null,
                 ],
             );
             $sourceLines[] = new InvoiceSourceLineData(
@@ -1152,6 +1142,43 @@ final class OwnerSettlementBillingService
             'financial_breakdown' => $breakdownData,
             'breakdown' => $breakdownData,
             'notes' => 'Pro-forma settlement preview. Gross: '.$facts['gross_payable'].', WHT: '.$facts['wht_amount'].', Net Payable: '.$facts['net_payable'],
+        ];
+    }
+
+    private function cycleChartCharges(BillingCycle $cycle, array $terms): array
+    {
+        $distance = $this->math->sum($cycle->charts->pluck('commercial_km'));
+        $allowance = (string) ($terms['included_km'] ?? $terms['free_km_allowance'] ?? '0');
+        $excess = $this->math->compare($distance, $allowance) > 0 ? $this->math->sub($distance, $allowance) : '0';
+        $nights = (int) $cycle->charts->sum('night_outs');
+        $tiers = [];
+        foreach (['normal', 'double', 'triple'] as $tier) {
+            $minutes = (int) $cycle->charts->sum($tier.'_ot_minutes');
+            $rate = (string) ($terms[$tier.'_ot_rate'] ?? '0');
+            $tiers[$tier] = [$minutes, $rate, OvertimeCalculator::price($this->math, $minutes, $rate)];
+        }
+        $overtime = $this->overtimeLines($tiers);
+        if ($this->math->compare($this->math->sum(array_column($overtime, 'amount')), (string) $cycle->overtime_amount) !== 0) {
+            $overtime = [[
+                'key' => 'cycle:'.$cycle->id.':overtime',
+                'label' => 'Assessed Driver Overtime',
+                'amount' => (string) $cycle->overtime_amount,
+                'component' => 'overtime',
+            ]];
+        }
+
+        return [
+            ['key' => 'cycle:'.$cycle->id.':mileage', 'label' => 'Excess Mileage Charge', 'component' => 'mileage',
+                'amount' => (string) $cycle->excess_km_amount, 'quantity' => $excess, 'rate' => (string) ($terms['excess_km_rate'] ?? '0'),
+                'unit' => 'km', 'formula' => $distance.' recorded km − '.$allowance.' included km'],
+            ...$overtime,
+            ['key' => 'cycle:'.$cycle->id.':night', 'label' => 'Driver Night-Out Allowance', 'component' => 'night',
+                'amount' => (string) $cycle->night_out_amount, 'quantity' => (string) $nights, 'rate' => (string) ($terms['night_out_rate'] ?? '0'),
+                'unit' => 'nights'],
+            ['key' => 'cycle:'.$cycle->id.':tolls', 'label' => 'Tolls', 'component' => 'pooled_toll',
+                'amount' => (string) $cycle->tolls_amount,
+                'formula' => 'Previously pooled tolls. Exclude this line and record any authorized recovery separately.',
+                'can_override' => false],
         ];
     }
 

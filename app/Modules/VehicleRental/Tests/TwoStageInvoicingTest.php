@@ -36,6 +36,7 @@ use Modules\Payment\Services\PaymentAllocationService;
 use Modules\Payment\Services\PaymentCreationService;
 use Modules\Payment\Services\PaymentDocumentLifecycleService;
 use Modules\Payment\Services\PaymentPostingService;
+use Modules\Tax\Services\TaxMasterDataService;
 use Modules\VehicleRental\Constants\RentalConfiguration;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
@@ -43,10 +44,13 @@ use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
 use Modules\VehicleRental\Enums\AgreementAdjustmentType;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\AirConditioningMode;
+use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleItemType;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\BillingFinalizationMode;
+use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
+use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
 use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartAction;
@@ -55,11 +59,14 @@ use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\RentalExpense;
 use Modules\VehicleRental\Services\AgreementService;
+use Modules\VehicleRental\Services\BaseRentBilling;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
+use Modules\VehicleRental\Services\RentalExpenseService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
 use Modules\VehicleRental\Services\VehicleUseService;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Tests\Support\FinancePostingFixture;
 use Tests\TestCase;
 
@@ -67,6 +74,133 @@ final class TwoStageInvoicingTest extends TestCase
 {
     use BuildsRentalFixture;
     use RefreshDatabase;
+
+    public function test_dated_customer_invoice_review_matches_issued_tax_and_rejects_changed_dates(): void
+    {
+        [$context, $data] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $data): void {
+            $taxes = app(TaxMasterDataService::class);
+            $tax = $taxes->saveTax([
+                'tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId,
+                'code' => 'CUSTOMER-TEST-TAX', 'name' => 'Customer test tax', 'tax_type' => 'VAT',
+                'calculation_method' => 'exclusive', 'payable' => true, 'active' => true,
+            ]);
+            $taxes->saveRate($tax, ['rate' => '10', 'effective_from' => '2026-09-01', 'effective_to' => '2026-09-30', 'active' => true]);
+            $taxes->saveRate($tax, ['rate' => '20', 'effective_from' => '2026-10-01', 'effective_to' => null, 'active' => true]);
+            $taxes->saveGroup([
+                'tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId,
+                'code' => 'CUSTOMER-TEST-GROUP', 'name' => 'Customer test group', 'is_default' => true, 'active' => true,
+            ], [['tax_id' => $tax->id, 'sequence' => 1, 'active' => true]]);
+
+            $agreements = app(AgreementService::class);
+            $agreement = $agreements->create(AgreementKind::Customer, $context, array_replace($data, [
+                'starts_on' => '2026-09-01', 'terms' => ['base_rate' => '10000'],
+            ]));
+            $agreement = $agreements->change(AgreementKind::Customer, $context, $agreement->id, $agreement->row_version, AgreementAction::Activate);
+            $billing = app(TwoStageInvoicingService::class);
+            $cycle = $billing->createCycle(AgreementKind::Customer, $context, $agreement->id, [
+                'period_from' => '2026-09-01', 'period_until' => '2026-09-30',
+            ]);
+            $billing->addItem($context, $cycle->id, [
+                'item_type' => 'deduction', 'category' => 'goodwill_discount', 'description' => 'Customer allowance', 'unit_rate' => '1000',
+            ], $cycle->row_version);
+            $cycle->refresh();
+            $options = ['invoice_date' => '2026-09-30', 'due_date' => '2026-10-15', 'finalization_mode' => 'consolidated'];
+            $review = $billing->previewFinalStage($context, $cycle->id, [], $options);
+            $document = $review['document_preview'];
+            $this->assertSame('9000.000000', $document['subtotal_before_tax']);
+            $this->assertSame('900.000000', $document['ordinary_tax']);
+            $this->assertSame('9900.000000', $document['grand_total']);
+            $this->assertSame('Customer allowance', $document['lines'][0]['allowances'][0]['label']);
+            $this->assertDatabaseCount('invoices', 0);
+
+            $tokens = array_intersect_key($review, array_flip(['preview_token', 'document_preview_token']));
+            try {
+                $billing->finalize($context, $cycle->id, array_replace($options, ['invoice_date' => '2026-10-01']) + $tokens, $cycle->row_version);
+                self::fail('The reviewed invoice was issued with a different tax date.');
+            } catch (ConflictHttpException) {
+                $this->assertDatabaseCount('invoices', 0);
+            }
+
+            $invoice = $billing->finalize($context, $cycle->id, $options + $tokens, $cycle->row_version)->finalInvoice;
+            $this->assertSame($document['grand_total'], $invoice->grand_total);
+            $this->assertSame($document['ordinary_tax'], $invoice->tax_total);
+            $this->assertSame($document['lines'][0]['line_total'], $invoice->lines()->sole()->line_total);
+        });
+    }
+
+    public function test_customer_cycle_retains_existing_base_invoice_and_consumes_confirmed_recovery_once(): void
+    {
+        [$context, $data, $owner] = $this->fixture();
+        $this->grant($context, array_keys(RentalAuthorization::descriptions()));
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $data, $owner): void {
+            $agreements = app(AgreementService::class);
+            $agreement = $agreements->create(AgreementKind::Customer, $context, array_replace($data, [
+                'starts_on' => '2026-09-01', 'terms' => ['base_rate' => '10000'],
+            ]));
+            $agreement = $agreements->change(AgreementKind::Customer, $context, $agreement->id, $agreement->row_version, AgreementAction::Activate);
+            $baseInvoice = app(BaseRentBilling::class)->create(AgreementKind::Customer, $context, $agreement->id, [
+                'from' => '2026-09-01', 'until' => '2026-09-30', 'expected_version' => $agreement->row_version,
+                'invoice_date' => '2026-09-01', 'exchange_rate' => '1', 'policy' => BaseRentPolicy::ActualCalendarDays->value,
+            ]);
+            $expenses = app(RentalExpenseService::class);
+            $expense = $expenses->create([
+                'vehicle_id' => $owner['vehicle_id'], 'expense_type' => RentalExpenseType::Toll->value,
+                'expense_date' => '2026-09-12', 'currency_id' => $agreement->currency_id, 'net_amount' => '250',
+            ], $context->tenantId, $context->organizationUnitId, $context->actorId);
+            $expense = $expenses->transition($expense, RentalExpenseStatus::Submitted, $expense->row_version, $context->actorId);
+            $expense = $expenses->transition($expense, RentalExpenseStatus::Approved, $expense->row_version, $context->actorId);
+            $expense = $expenses->transition($expense, RentalExpenseStatus::Allocated, $expense->row_version, $context->actorId, [[
+                'allocation_type' => RentalExpenseAllocationType::CustomerRecovery->value,
+                'target_customer_agreement_id' => $agreement->id, 'net_amount' => '250',
+            ]]);
+            $allocation = $expense->allocations->sole();
+
+            $billing = app(TwoStageInvoicingService::class);
+            $period = ['period_from' => '2026-09-01', 'period_until' => '2026-09-30', 'use_existing_base_invoice' => true];
+            try {
+                $billing->createCycle(AgreementKind::Customer, $context, $agreement->id, array_replace($period, ['period_until' => '2026-09-29']));
+                self::fail('A partially overlapping base rent invoice was adopted.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('use_existing_base_invoice', $exception->errors());
+            }
+            $cycle = $billing->createCycle(AgreementKind::Customer, $context, $agreement->id, $period);
+            $this->assertSame($baseInvoice->id, $cycle->initial_invoice_id);
+            $this->assertSame(BillingCycleStatus::Cancelled, $billing->cancelCycle($context, $cycle->id, $cycle->row_version)->status);
+            $this->assertSame(InvoiceStatus::Draft, $baseInvoice->refresh()->status);
+            $cycle = $billing->createCycle(AgreementKind::Customer, $context, $agreement->id, $period);
+            $earlyReview = $billing->previewFinalStage($context, $cycle->id, [], ['invoice_date' => '2026-09-11']);
+            $this->assertNull($earlyReview['document_preview']);
+
+            $options = ['invoice_date' => '2026-09-30', 'finalization_mode' => 'supplementary'];
+            $review = $billing->previewFinalStage($context, $cycle->id, [], $options);
+            $this->assertSame('250.000000', $review['document_preview']['grand_total']);
+            $this->assertStringContainsString($expense->expense_number, $review['document_preview']['lines'][0]['description']);
+            $tokens = array_intersect_key($review, array_flip(['preview_token', 'document_preview_token']));
+            $cycle = $billing->finalize($context, $cycle->id, $options + $tokens, $cycle->row_version);
+            $supplement = $cycle->supplementaryInvoice;
+            $this->assertSame('250.000000', $supplement->grand_total);
+            $this->assertSame('10250.000000', $cycle->total_billed_amount);
+            $this->assertSame($supplement->id, $allocation->refresh()->invoice_id);
+            $this->assertSame(InvoiceStatus::Draft, $baseInvoice->refresh()->status);
+            $expenseInput = ['expected_allocation_version' => $allocation->row_version, 'invoice_date' => '2026-09-30'];
+            try {
+                $expenses->billAllocation($allocation, $context, $expenseInput);
+                self::fail('An expense already on the supplementary invoice was billed again.');
+            } catch (ConflictHttpException) {
+                $this->assertDatabaseCount('invoices', 2);
+            }
+
+            app(InvoiceStatusService::class)->transition($supplement, InvoiceStatus::Cancelled, $context->actorId, 'Reopen supplementary billing');
+            $this->assertSame(RentalExpenseAllocationStatus::Confirmed, $allocation->refresh()->status);
+            $this->assertNull($allocation->invoice_id);
+            $this->assertSame($baseInvoice->id, $cycle->refresh()->initial_invoice_id);
+            $this->assertSame('250.000000', $billing->previewFinalStage($context, $cycle->id, [], $options)['document_preview']['grand_total']);
+        });
+    }
 
     public function test_two_stage_invoicing_initial_cycle_without_running_charts(): void
     {
@@ -2050,7 +2184,16 @@ final class TwoStageInvoicingTest extends TestCase
             $approved = $status->transition($cycle->initialInvoice, InvoiceStatus::Approved, $context->actorId);
             $status->transition($approved, InvoiceStatus::Posted, $context->actorId);
 
-            // The credit clears the 10,000 provisional invoice and leaves 4,000 available.
+            $invoicing->addItem($context, $cycle->id, [
+                'item_type' => BillingCycleItemType::Addition->value,
+                'category' => BillingCycleItemCategory::DriverAllowance->value,
+                'description' => 'Extra driver hours',
+                'quantity' => '2.000000',
+                'unit_rate' => '500.000000',
+            ], $cycle->row_version);
+            $cycle->refresh();
+
+            // The 14,000 allowances offset 1,000 in services and leave 3,000 after the provisional invoice.
             $finalized = $invoicing->finalize($context, $cycle->id, [
                 'finalization_mode' => BillingFinalizationMode::SupplementaryInvoice->value,
                 'invoice_date' => '2026-09-30',
@@ -2061,13 +2204,18 @@ final class TwoStageInvoicingTest extends TestCase
 
             $creditNote = Invoice::query()->with('lines')->find($finalized->supplementary_invoice_id);
             $this->assertNotNull($creditNote);
-            $this->assertEqualsWithDelta(14000.0, (float) $creditNote->grand_total, 0.01);
+            $this->assertSame('13000.000000', $creditNote->grand_total);
             $this->assertEqualsWithDelta(0.0, (float) $finalized->total_billed_amount, 0.01);
-            $this->assertSame('4000.000000', $creditNote->balance_due);
+            $this->assertSame('3000.000000', $creditNote->balance_due);
             $this->assertSame('0.000000', $finalized->initialInvoice->balance_due);
             $statement = $invoicing->getCycleStatementData($context, $cycle->id);
             $this->assertSame('10000.000000', $statement['financials']['total_credit_amount']);
-            $this->assertSame('4000.000000', $statement['financials']['available_credit_amount']);
+            $this->assertSame('3000.000000', $statement['financials']['available_credit_amount']);
+            $this->assertSame('1000.000000', $creditNote->discount_total);
+            $offset = $creditNote->lines->first()->metadata['rental_line_deductions'][0];
+            $this->assertTrue($offset['offset']);
+            $this->assertStringContainsString('Extra driver hours', $offset['label']);
+            $this->assertSame('1000.000000', $offset['amount']);
 
             // Item descriptions should be preserved on credit note lines
             $lineDescriptions = $creditNote->lines->pluck('description')->join(' ');

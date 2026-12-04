@@ -269,6 +269,8 @@ final class InvoicePrintService
                 'line_deductions' => array_map(fn (array $deduction): array => [
                     'label' => $deduction['label'],
                     'amount' => $this->money($deduction['amount'], $currency, $showsFinancialDetail),
+                    'reason' => $this->nullableString($deduction['reason'] ?? null),
+                    'offset' => (bool) ($deduction['offset'] ?? false),
                 ], $line->metadata['rental_line_deductions'] ?? []),
                 'quantity' => [
                     'raw' => (string) $line->quantity,

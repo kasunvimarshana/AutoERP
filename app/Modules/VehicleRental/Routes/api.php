@@ -274,7 +274,8 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
         Route::delete('{cycle}/items/{item}', [BillingCycleController::class, 'removeItem'])->whereNumber(['cycle', 'item']);
         Route::get('{cycle}/preview', [BillingCycleController::class, 'preview'])->whereNumber('cycle');
         Route::post('{cycle}/preview', [BillingCycleController::class, 'preview'])->whereNumber('cycle');
-        Route::post('{cycle}/finalize', [BillingCycleController::class, 'finalize'])->whereNumber('cycle');
+        Route::post('{cycle}/finalize', [BillingCycleController::class, 'finalize'])
+            ->whereNumber('cycle')->middleware('tenant.feature:'.TenantFeature::INVOICE);
     });
     Route::post('{kind}/agreements/{agreement}/billing-cycles', [BillingCycleController::class, 'store'])
         ->whereIn('kind', array_column(AgreementKind::cases(), 'value'))

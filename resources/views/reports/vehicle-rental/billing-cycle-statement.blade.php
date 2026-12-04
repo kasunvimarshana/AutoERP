@@ -483,7 +483,10 @@ Phone: +94713525253
                           @endif
                       @endforeach
                       @foreach ($item['deductions'] ?? [] as $deduction)
-                          <div>Included in line allowance · {{ $deduction['label'] }} ({{ $money($deduction['amount']) }})</div>
+                          <div>
+                              {{ ($deduction['offset'] ?? false) ? 'Offset by charge' : 'Included in line allowance' }} · {{ $deduction['label'] }} ({{ $money($deduction['amount']) }})
+                              @if (!empty($deduction['reason'])) · {{ $deduction['reason'] }}@endif
+                          </div>
                       @endforeach
                 </td>
                   <td class="text-right">{{ rtrim(rtrim($decimalMath->normalize((string) $item['quantity']), '0'), '.') }} {{ $item['unit'] ?? '' }}</td>

@@ -212,7 +212,7 @@ final class RentalBillingDocumentTest extends TestCase
         $this->get($customerLinks['print_url'])->assertOk()
             ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', 'Customer service discount',
                 'Excess Mileage Charge', 'Driver Overtime', 'Triple', 'Driver Night-Out Allowance', 'Additional service fee',
-                'Assigned Vehicle(s)', '9.375', '0.001234', $receipt->payment_number, $credit->invoice_number, '20,646.001234'])
+                'Assigned Vehicle(s)', 'CUSTOMER-PRINT-CHART', '9.375', '0.001234', $receipt->payment_number, $credit->invoice_number, '20,646.001234'])
             ->assertDontSee(['PRINT-OWNER-AGREEMENT', $disbursement->payment_number, 'Statutory Withholding Tax Deduction']);
         $this->get($ownerLinks['print_url'])->assertOk()
             ->assertSee(['Vehicle Owner Bill', 'PRINT-OWNER-AGREEMENT', 'Statutory Withholding Tax Deduction (5%)', $disbursement->payment_number, '14,000.00'])

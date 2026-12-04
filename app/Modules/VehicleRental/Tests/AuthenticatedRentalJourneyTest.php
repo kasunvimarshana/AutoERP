@@ -46,6 +46,21 @@ final class AuthenticatedRentalJourneyTest extends TestCase
 
     private const FIXTURE_PASSWORD = 'secret-password';
 
+    public function test_billing_cycle_requires_invoice_entitlement_to_issue_a_document(): void
+    {
+        [, $input] = $this->loginFixture();
+        $input['terms']['base_rate'] = '3000';
+        $agreement = $this->activate('customer', $input);
+        $url = self::ROOT.'/customer/agreements/'.$agreement['id'].'/billing-cycles';
+        $period = ['period_from' => '2026-09-07', 'period_until' => '2026-10-06'];
+        $this->postJson($url, $period + ['issue_initial_invoice' => true])->assertForbidden();
+        $cycle = $this->postJson($url, $period)->assertCreated()->json('data');
+        $this->postJson(self::ROOT.'/billing-cycles/'.$cycle['id'].'/finalize', [
+            'expected_version' => $cycle['row_version'], 'invoice_date' => '2026-10-06',
+        ])->assertForbidden();
+        $this->assertDatabaseCount('invoices', 0);
+    }
+
     public function test_authenticated_base_billing_requires_its_permission_and_invoice_entitlement(): void
     {
         $this->postJson(self::ROOT.'/customer/agreements/1/base-charges', [])->assertUnauthorized();
