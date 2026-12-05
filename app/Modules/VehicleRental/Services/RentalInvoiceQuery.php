@@ -39,11 +39,26 @@ final class RentalInvoiceQuery
 
     public const OWNER_CYCLE_CHART = 'vehicle_rental_owner_cycle_chart';
 
-    private const CYCLE_SOURCES = [
+    public const CYCLE_SOURCES = [
         'vehicle_rental_billing_cycle',
         'vehicle_rental_billing_cycle_supplementary',
         'vehicle_rental_billing_cycle_consolidated',
         'vehicle_rental_billing_cycle_credit_note',
+    ];
+
+    private const TYPED_AGREEMENT_SOURCES = [
+        ...self::CYCLE_SOURCES,
+        self::ADJUSTMENT,
+        self::CUSTOMER_RECOVERY,
+        self::CUSTOMER_CYCLE_CHART,
+        self::OWNER_CYCLE_CHART,
+        BaseChargeSource::Customer->value,
+        BaseChargeSource::Owner->value,
+        UsageChargeSource::Customer->value,
+        UsageChargeSource::Owner->value,
+        OwnerSettlementBillingService::SOURCE_TYPE,
+        OwnerSettlementBillingService::CHART_SOURCE_TYPE,
+        OwnerSettlementBillingService::EXPENSE_DEDUCTION_SOURCE,
     ];
 
     /** @return Builder<Invoice> */
@@ -51,8 +66,9 @@ final class RentalInvoiceQuery
     {
         return $this->scoped($context)->where(fn (Builder $invoice) => $invoice
             ->whereHas('sources', fn (Builder $source) => $source
-                ->where('source_type', 'like', 'vehicle_rental_%')
-                ->orWhere('source_type', 'like', 'rental_%'))
+                ->whereColumn('invoice_sources.organization_unit_id', 'invoices.organization_unit_id')
+                ->where(fn (Builder $type) => $type->where('source_type', 'like', 'vehicle_rental_%')
+                    ->orWhere('source_type', 'like', 'rental_%')))
             ->orWhereExists($this->linkedCycles($this->cycles($context))));
     }
 
@@ -80,34 +96,34 @@ final class RentalInvoiceQuery
             ->where(function (Builder $invoice) use ($agreement, $customer, $cycles, $records): void {
                 $invoice->whereExists($this->linkedCycles(clone $cycles))
                     ->orWhereHas('sources', function (Builder $sources) use ($agreement, $customer, $cycles, $records): void {
-                        $sources->where(fn (Builder $q) => $q->whereIn('source_type', self::CYCLE_SOURCES)
-                            ->whereIn('source_id', $cycles->select('id')));
-                        foreach ($records as $sourceType => $record) {
-                            $sources->orWhere(fn (Builder $q) => $q->where('source_type', $sourceType)
-                                ->whereIn('source_id', $record->select('id')));
-                        }
-                        if (! $customer) {
-                            $sources->orWhere(fn (Builder $q) => $q->where('source_type', OwnerSettlementBillingService::SOURCE_TYPE)
-                                ->where('source_id', $agreement->id));
-                        }
+                        $sources->whereColumn('invoice_sources.organization_unit_id', 'invoices.organization_unit_id')
+                            ->where(function (Builder $sources) use ($agreement, $customer, $cycles, $records): void {
+                                $sources->where(fn (Builder $q) => $q->whereIn('source_type', self::CYCLE_SOURCES)
+                                    ->whereIn('source_id', $cycles->select('id')));
+                                foreach ($records as $sourceType => $record) {
+                                    $sources->orWhere(fn (Builder $q) => $q->where('source_type', $sourceType)
+                                        ->whereIn('source_id', $record->select('id')));
+                                }
+                                if (! $customer) {
+                                    $sources->orWhere(fn (Builder $q) => $q->where('source_type', OwnerSettlementBillingService::SOURCE_TYPE)
+                                        ->where('source_id', $agreement->id));
+                                }
 
-                        // Historical Rental sources can have only the exact agreement reference.
-                        $sources->orWhere(fn (Builder $q) => $q
-                            ->where('source_document_number', $agreement->reference)
-                            ->where(fn (Builder $type) => $type->where('source_type', 'like', 'vehicle_rental_%')
-                                ->orWhere('source_type', 'like', 'rental_%'))
-                            ->whereNotIn('source_type', [
-                                ...self::CYCLE_SOURCES,
-                                ...array_keys($records),
-                                BaseChargeSource::Customer->value,
-                                BaseChargeSource::Owner->value,
-                                UsageChargeSource::Customer->value,
-                                UsageChargeSource::Owner->value,
-                                OwnerSettlementBillingService::SOURCE_TYPE,
-                                self::CUSTOMER_RECOVERY,
-                            ]));
+                                // Historical Rental sources can have only the exact agreement reference.
+                                $sources->orWhere(fn (Builder $q) => $q
+                                    ->where('source_document_number', $agreement->reference)
+                                    ->where(fn (Builder $type) => $type->where('source_type', 'like', 'vehicle_rental_%')
+                                        ->orWhere('source_type', 'like', 'rental_%'))
+                                    ->whereNotIn('source_type', self::TYPED_AGREEMENT_SOURCES));
+                            });
                     });
             });
+    }
+
+    public static function isLegacyAgreementSource(string $type): bool
+    {
+        return (str_starts_with($type, 'vehicle_rental_') || str_starts_with($type, 'rental_'))
+            && ! in_array($type, self::TYPED_AGREEMENT_SOURCES, true);
     }
 
     private function scoped(AgreementContext $context, string $model = Invoice::class): Builder

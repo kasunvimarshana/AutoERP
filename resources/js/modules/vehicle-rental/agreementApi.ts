@@ -51,6 +51,7 @@ export const agreementHistory = (kind: AgreementKind, id: number, page: number, 
     apiClient.get<ApiCollection<AgreementHistory>>(`${url(kind)}/${id}/history`, { params: { page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
 
 export interface AgreementFinancialSummary {
+    can_apply_credit: boolean;
     payment_capabilities?: {
         record: boolean;
         allocate: boolean;
@@ -78,7 +79,10 @@ export interface AgreementFinancialSummary {
         total_credit_allocated: string;
         total_remaining_balance: string;
         total_unallocated_credit: string;
+        total_unposted_charges: string;
+        total_unposted_credits: string;
         total_unapplied_advance?: string;
+        party_unapplied_advance?: string | null;
         net_account_balance?: string;
     };
     base_charges: Array<{
@@ -87,7 +91,7 @@ export interface AgreementFinancialSummary {
         until: string;
         amount: string;
         voided_at?: string | null;
-        invoices: Array<{ id: number; invoice_number: string; status: string }>;
+        invoices: Array<{ id: number; number: string; status: string }>;
     }>;
     usage_charges: Array<{
         id: number;
@@ -96,7 +100,7 @@ export interface AgreementFinancialSummary {
         until: string;
         amount: string;
         voided_at?: string | null;
-        invoices: Array<{ id: number; invoice_number: string; status: string }>;
+        invoices: Array<{ id: number; number: string; status: string }>;
     }>;
     allocations: Array<{
         id: number;
@@ -112,6 +116,7 @@ export interface AgreementFinancialSummary {
             expense_number: string;
             expense_type: string;
             expense_date: string;
+            currency_code: string | null;
         };
         invoice?: {
             id: number;
@@ -126,25 +131,28 @@ export interface AgreementFinancialSummary {
         due_date?: string | null;
         invoice_type: string;
         document_kind: string;
+        document_title: string;
         status: string;
         grand_total: string;
         paid_total: string;
         credit_total: string;
         balance_due: string;
         notes?: string | null;
-        currency_id?: number | null;
+        currency_id: number | null;
         currency_code?: string | null;
         exchange_rate?: string;
     }>;
     deposit?: {
         requirement: string | null;
         net_receipts: string;
+        pending_receipts: string;
         remaining: string | null;
         receipts_count: number;
         payments?: Array<{
             id: number;
             row_version: number;
             posting_status: string;
+            document_status: string;
             payment_number: string;
             unapplied_amount: string;
             total_amount: string;
@@ -331,6 +339,7 @@ export const getPaymentReceiptPrintUrl = (paymentId: number) => `/api/v1/payment
 
 export interface FinancialAdjustmentPayload {
     expected_version: number;
+    idempotency_key?: string;
     adjustment_type: 'credit_note' | 'debit_note';
     amount: string;
     reason: string;

@@ -2,12 +2,22 @@
 
 declare(strict_types=1);
 
+/**
+ * AutoERP Enterprise System
+ *
+ * @author Kasun Vimarshana <kasunvmail@gmail.com>
+ *
+ * Phone: +94713525253
+ */
+
 namespace Modules\Invoice\Services;
 
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Constants\InvoiceTaxMetadata;
 use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
+use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceDocumentKind;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Models\InvoiceAdjustment;
@@ -17,6 +27,45 @@ use Modules\Invoice\Models\InvoiceLine;
 final class InvoiceFinancialPresentation
 {
     public function __construct(private readonly DecimalMath $math) {}
+
+    public function documentKind(Invoice $invoice): InvoiceDocumentKind
+    {
+        $snapshotKind = $invoice->documentSnapshot?->document_kind;
+        if ($snapshotKind !== null) {
+            return $snapshotKind;
+        }
+        if ($invoice->invoice_type === InvoiceType::Credit) {
+            return InvoiceDocumentKind::CreditNote;
+        }
+        if ($invoice->invoice_type === InvoiceType::Debit) {
+            return InvoiceDocumentKind::DebitNote;
+        }
+        if ($invoice->direction === InvoiceDirection::Inbound) {
+            return $invoice->invoice_type === InvoiceType::Rental
+                ? InvoiceDocumentKind::OwnerPayableVoucher
+                : InvoiceDocumentKind::PurchaseInvoice;
+        }
+
+        return $invoice->lines->contains(static function (InvoiceLine $line): bool {
+            if (! is_array($line->tax_snapshot)) {
+                return false;
+            }
+            foreach ($line->tax_snapshot as $tax) {
+                if (is_array($tax) && ! (bool) ($tax['is_withholding'] ?? false)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }) ? InvoiceDocumentKind::TaxInvoice : InvoiceDocumentKind::Invoice;
+    }
+
+    public function rentalDocumentKind(Invoice $invoice): InvoiceDocumentKind
+    {
+        $kind = $this->documentKind($invoice);
+
+        return $kind === InvoiceDocumentKind::PurchaseInvoice ? InvoiceDocumentKind::OwnerPayableVoucher : $kind;
+    }
 
     /** @return array<string, string> */
     public function totals(Invoice $invoice): array

@@ -28,6 +28,7 @@ use Modules\Invoice\Enums\InvoicePartyType;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
+use Modules\Invoice\Models\InvoiceSource;
 use Modules\Invoice\Services\InvoiceBalanceService;
 use Modules\Invoice\Services\InvoiceBalanceUpdater;
 use Modules\Invoice\Services\InvoiceCreationService;
@@ -50,7 +51,9 @@ use Modules\VehicleRental\Services\LesseeOutstandingReportService;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RentalChargeDocuments;
 use Modules\VehicleRental\Services\RentalExpenseService;
+use Modules\VehicleRental\Services\RentalInvoiceQuery;
 use Tests\Support\FinancePostingFixture;
+use Tests\Support\OrganizationUnitFixture;
 use Tests\TestCase;
 
 final class AgreementFinancialAdjustmentsTest extends TestCase
@@ -110,18 +113,22 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
             $this->assertSame($customerAg->reference, $result['agreement']['reference']);
             $this->assertCount(2, $result['documents']);
 
-            // Summary checks
-            $this->assertSame('2500.000000', $result['summary']['total_credit_notes']);
-            $this->assertSame('2500.000000', $result['summary']['total_unallocated_credit']);
-            $this->assertSame('5000.000000', $result['summary']['total_debit_notes']);
-            $this->assertSame('5000.000000', $result['summary']['total_invoiced']);
-            $this->assertSame('5000.000000', $result['summary']['total_remaining_balance']);
+            $this->assertSame('2500.000000', $result['summary']['total_unposted_credits']);
+            $this->assertSame('5000.000000', $result['summary']['total_unposted_charges']);
+            $this->assertSame('0.000000', $result['summary']['total_credit_notes']);
+            $this->assertSame('0.000000', $result['summary']['total_unallocated_credit']);
+            $this->assertSame('0.000000', $result['summary']['total_debit_notes']);
+            $this->assertSame('0.000000', $result['summary']['total_invoiced']);
+            $this->assertSame('0.000000', $result['summary']['total_remaining_balance']);
 
             // Post invoices to enable settlement
             $statuses = app(InvoiceStatusService::class);
             if ($debitNote->status === InvoiceStatus::Draft) {
                 $debitNote = $statuses->transition($debitNote, InvoiceStatus::Approved, $context->actorId);
             }
+            $approved = $summaryService->generate(AgreementKind::Customer, $context, $customerAg->id);
+            $this->assertSame('5000.000000', $approved['summary']['total_unposted_charges']);
+            $this->assertSame('0.000000', $approved['summary']['total_remaining_balance']);
             if ($debitNote->status === InvoiceStatus::Approved) {
                 $debitNote = $statuses->transition($debitNote, InvoiceStatus::Posted, $context->actorId);
             }
@@ -169,18 +176,24 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
             return [$c->id, $c->row_version, $o->id, $o->row_version];
         });
 
-        // 2. Post Credit Note to customer agreement via HTTP
-        $creditResp = $this->postJson(self::ROOT.'/customer/agreements/'.$customerAgId.'/financial-adjustments', [
+        $creditPath = self::ROOT.'/customer/agreements/'.$customerAgId.'/financial-adjustments';
+        $creditInput = [
             'expected_version' => $customerVer,
             'adjustment_type' => 'credit_note',
             'amount' => '3500.000000',
             'reason' => 'Customer rebate',
             'invoice_date' => '2026-09-12',
             'exchange_rate' => '1.000000',
-        ])->assertCreated();
+            'idempotency_key' => 'retry-credit-adjustment',
+        ];
+        $creditResp = $this->postJson($creditPath, $creditInput)->assertCreated();
 
         $this->assertSame(InvoiceType::Credit->value, $creditResp->json('data.invoice_type'));
         $this->assertSame('3500.000000', $creditResp->json('data.grand_total'));
+        $this->postJson($creditPath, $creditInput)
+            ->assertCreated()->assertExactJson($creditResp->json());
+        $this->postJson($creditPath, array_replace($creditInput, ['amount' => '3501']))
+            ->assertUnprocessable();
 
         // 3. Post Debit Note to owner agreement via HTTP
         $debitResp = $this->postJson(self::ROOT.'/owner/agreements/'.$ownerAgId.'/financial-adjustments', [
@@ -196,11 +209,70 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
         $this->assertSame('4200.000000', $debitResp->json('data.grand_total'));
 
         // 4. Get Financial Summary via HTTP
-        $summaryResp = $this->getJson(self::ROOT.'/customer/agreements/'.$customerAgId.'/financial-summary')
-            ->assertOk();
+        $this->getJson(self::ROOT.'/customer/agreements/'.$customerAgId.'/financial-summary')
+            ->assertOk()
+            ->assertJsonCount(1, 'data.documents')
+            ->assertJsonPath('data.documents.0.document_title', 'Credit Note')
+            ->assertJsonPath('data.can_apply_credit', false)
+            ->assertJsonPath('data.payment_capabilities.allocate', false)
+            ->assertJsonPath('data.summary.total_credit_notes', '0.000000')
+            ->assertJsonPath('data.summary.total_unposted_credits', '3500.000000');
 
-        $this->assertSame('3500.000000', $summaryResp->json('data.summary.total_credit_notes'));
-        $this->assertCount(1, $summaryResp->json('data.documents'));
+        $this->postJson(self::ROOT.'/owner/agreements/'.$ownerAgId.'/financial-adjustments', [
+            'expected_version' => $ownerVer,
+            'adjustment_type' => 'debit_note',
+            'amount' => '4200.000000',
+            'reason' => 'Invalid debit target and future date',
+            'invoice_date' => '2099-09-14',
+            'exchange_rate' => '1.000000',
+            'target_invoice_id' => $debitResp->json('data.id'),
+        ])->assertUnprocessable()->assertJsonValidationErrors(['invoice_date', 'target_invoice_id']);
+    }
+
+    public function test_agreement_links_require_the_source_identity_and_organization(): void
+    {
+        [$context, $customerData] = $this->loginFixture(null, [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE]);
+        $otherUnit = OrganizationUnitFixture::create([
+            'tenant_id' => $context->tenantId,
+            'code' => 'OTHER',
+            'name' => 'Other unit',
+        ]);
+        [$originalId, $otherId, $creditId] = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $otherUnit): array {
+            $agreements = app(AgreementService::class);
+            $original = $agreements->create(AgreementKind::Customer, $context, $customerData);
+            $original = $agreements->change(AgreementKind::Customer, $context, $original->id, $original->row_version, AgreementAction::Activate);
+            $other = $agreements->create(AgreementKind::Customer, $context, array_replace($customerData, ['reference' => 'AG-OTHER-RENTAL']));
+            $credit = app(RentalChargeDocuments::class)->issueAdjustment(
+                AgreementKind::Customer, $context, $original, 'credit_note', '100', 'Original agreement credit',
+                ['invoice_date' => '2026-09-15', 'exchange_rate' => '1'],
+            );
+
+            foreach ([
+                [RentalInvoiceQuery::CUSTOMER_CYCLE_CHART, $context->organizationUnitId, $other->reference, $other->id],
+                ['vehicle_rental_legacy_charge', $otherUnit, $other->reference, $other->id],
+                ['vehicle_rental_legacy_charge', $otherUnit, 'OTHER-UNIT-SOURCE', $original->id],
+            ] as [$type, $unit, $reference, $sourceId]) {
+                (new InvoiceSource)->forceFill([
+                    'tenant_id' => $context->tenantId,
+                    'organization_unit_id' => $unit,
+                    'invoice_id' => $credit->id,
+                    'source_type' => $type,
+                    'source_id' => $sourceId,
+                    'source_document_number' => $reference,
+                ])->save();
+            }
+
+            return [$original->id, $other->id, $credit->id];
+        });
+
+        $this->getJson(self::ROOT."/customer/agreements/{$originalId}/financial-summary")
+            ->assertOk()->assertJsonCount(1, 'data.documents')->assertJsonPath('data.documents.0.id', $creditId);
+        $this->getJson(self::ROOT."/customer/agreements/{$otherId}/financial-summary")
+            ->assertOk()->assertJsonCount(0, 'data.documents');
+        $this->getJson(self::ROOT."/billing/documents/{$creditId}")
+            ->assertOk()->assertJsonPath('data.agreement.id', $originalId);
+        $this->getJson(self::ROOT.'/billing/documents?search=OTHER-UNIT-SOURCE')
+            ->assertOk()->assertJsonCount(0, 'data');
     }
 
     public function test_unlink_cancelled_invoice_from_expense_allocation(): void
@@ -370,6 +442,9 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
             // Verify target invoice balance extinguished by 4,000 (now 6,000)
             $targetInv->refresh();
             $this->assertEqualsWithDelta(6000.0, (float) $targetInv->balance->remaining_amount, 0.01);
+            $this->assertSame(InvoiceStatus::Paid, $creditNote->status);
+            $this->assertSame('0.000000', $creditNote->balance_due);
+            $this->assertSame('4000.000000', $creditNote->credit_total);
 
             // Verify adjustment references the target invoice
             $adj = AgreementAdjustment::query()->where('customer_agreement_id', $customerAg->id)->first();

@@ -14,7 +14,6 @@ namespace Modules\VehicleRental\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
-use Illuminate\Support\Facades\DB;
 use Modules\Invoice\Http\Resources\InvoiceResource;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Enums\AgreementAction;
@@ -26,7 +25,6 @@ use Modules\VehicleRental\Http\Resources\AgreementResource;
 use Modules\VehicleRental\Services\AgreementFinancialSummaryService;
 use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\BaseRentPreview;
-use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RentalChargeDocuments;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
@@ -35,7 +33,6 @@ final class AgreementController
 {
     public function __construct(
         private readonly AgreementService $agreements,
-        private readonly RentalAuthorization $authorization,
     ) {}
 
     public function destroy(AgreementRequest $request, string $kind, int $agreement): JsonResponse
@@ -97,26 +94,10 @@ final class AgreementController
     public function createFinancialAdjustment(AgreementRequest $request, string $kind, int $agreement, RentalChargeDocuments $documents): JsonResponse
     {
         $context = $request->context();
-        $agreementKind = AgreementKind::from($kind);
-        $this->authorization->assertBilling($context, $agreementKind);
-        $data = $documents->adjustmentInput($request->all());
+        $invoice = $documents->createAdjustment(AgreementKind::from($kind), $context, $agreement, $request->all());
 
-        return DB::transaction(function () use ($agreementKind, $context, $agreement, $data, $documents): JsonResponse {
-            $targetAgreement = $this->agreements->find($agreementKind, $context, $agreement);
-            $lockedAgreement = $targetAgreement->newQuery()->forContext($context->tenantId, $context->organizationUnitId)->lockForUpdate()->findOrFail($targetAgreement->id);
-            $documents->assertAgreement($lockedAgreement, (int) $data['expected_version']);
-
-            $invoice = $documents->issueAdjustment(
-                $agreementKind,
-                $context,
-                $lockedAgreement,
-                $data['adjustment_type'],
-                $data['amount'],
-                $data['reason'],
-                $data,
-            );
-
-            return (new InvoiceResource($invoice))->response()->setStatusCode(Response::HTTP_CREATED);
-        });
+        return (new InvoiceResource($invoice->loadMissing([
+            'lines', 'sources', 'sourceLines', 'adjustments', 'adjustmentAllocations', 'balance', 'postingPlan',
+        ])))->response()->setStatusCode(Response::HTTP_CREATED);
     }
 }

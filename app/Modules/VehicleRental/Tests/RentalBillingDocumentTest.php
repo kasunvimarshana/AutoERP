@@ -251,10 +251,18 @@ final class RentalBillingDocumentTest extends TestCase
                 'Excess Mileage Charge', 'Driver Overtime', 'Triple', 'Driver Night-Out Allowance', 'Agreed owner rebate',
                 'Statutory Withholding Tax Deduction (5%)', $disbursement->payment_number, '15,000.00'])
             ->assertDontSee(['PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', $receipt->payment_number, $credit->invoice_number, 'Internal driver follow-up']);
-        $this->getJson("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}")->assertOk()
+        $ownerDocument = $this->getJson("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}")->assertOk()
+            ->assertJsonPath('data.document_title', 'Owner Payable Voucher')
             ->assertJsonPath('data.wht_amount', '1055.650000')
             ->assertJsonPath('data.deductions_total', '57.350000')
-            ->assertJsonPath('data.financial_breakdown.deductions_amount', '57.350000');
+            ->assertJsonPath('data.financial_breakdown.deductions_amount', '57.350000')->json('data');
+        $this->getJson($this->rentalRoot.'/owner/agreements/'.$ownerDocument['agreement']['id'].'/financial-summary')
+            ->assertOk()
+            ->assertJsonCount(1, 'data.documents')
+            ->assertJsonPath('data.documents.0.id', $ownerBill->id)
+            ->assertJsonPath('data.documents.0.document_title', $ownerDocument['document_title'])
+            ->assertJsonPath('data.summary.total_paid', '5000.000000')
+            ->assertJsonPath('data.summary.total_remaining_balance', $ownerDocument['balance_due']);
         $this->get("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}/statement?format=print")
             ->assertOk()
             ->assertSee(['Withholding deducted', '-1055.65', 'Posted amount payable to owner', $disbursement->payment_number])

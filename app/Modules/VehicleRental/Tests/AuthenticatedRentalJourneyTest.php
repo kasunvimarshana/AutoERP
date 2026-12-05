@@ -184,6 +184,12 @@ final class AuthenticatedRentalJourneyTest extends TestCase
             ->assertJsonPath('data.party.id', $input['party_id'])->assertJsonPath('data.currency.id', $input['currency_id'])->json('data');
         $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.id', $payment['id']);
         $this->getJson($url)->assertOk()->assertJsonPath('data.remaining_to_receive', '0.000000')->assertJsonCount(1, 'data.payments');
+        $financialSummary = self::ROOT.'/customer/agreements/'.$agreement['id'].'/financial-summary';
+        $this->getJson($financialSummary)->assertOk()
+            ->assertJsonPath('data.deposit.net_receipts', '0.000000')
+            ->assertJsonPath('data.deposit.receipts_count', 0)
+            ->assertJsonPath('data.deposit.pending_receipts', '1000.000000')
+            ->assertJsonPath('data.deposit.remaining', '1000.000000');
         $this->withHeader('Idempotency-Key', 'deposit-b')->postJson($url, $payload)->assertConflict();
         $this->postJson($url, $payload + ['party_id' => $input['party_id']])->assertUnprocessable();
         $this->postJson($url, array_replace($payload, ['expected_version' => 1]))->assertConflict();
@@ -194,9 +200,11 @@ final class AuthenticatedRentalJourneyTest extends TestCase
             $payment = $this->postJson($path.'/'.$action, ['expected_version' => $payment['row_version']])->assertOk()->json('data');
         }
         $this->assertSame('posted', $payment['posting_status']);
-        $this->getJson(self::ROOT.'/customer/agreements/'.$agreement['id'].'/financial-summary')
+        $this->getJson($financialSummary)
             ->assertOk()
             ->assertJsonPath('data.deposit.net_receipts', '1000.000000')
+            ->assertJsonPath('data.deposit.pending_receipts', '0.000000')
+            ->assertJsonPath('data.deposit.receipts_count', 1)
             ->assertJsonPath('data.summary.total_unapplied_advance', '0.000000')
             ->assertJsonPath('data.summary.net_account_balance', '0.000000');
         $authenticatedHeaders = $this->defaultHeaders;

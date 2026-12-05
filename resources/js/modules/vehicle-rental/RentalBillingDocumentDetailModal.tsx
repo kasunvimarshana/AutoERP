@@ -221,7 +221,7 @@ export function RentalBillingDocumentDetailModal({
     if (!open) return null;
 
     const title = detail
-        ? `${detail.direction === 'outbound' ? 'Customer Invoice' : 'Vehicle Owner Bill'} · ${detail.invoice_number}`
+        ? `${detail.document_title} · ${detail.invoice_number}`
         : 'Billing Document Details';
     const hasLineDiscounts = detail?.lines.some(line => Number(line.discount_amount) !== 0);
     const hasInclusiveTax = detail?.lines.some(line => Number(line.included_tax ?? 0) !== 0);

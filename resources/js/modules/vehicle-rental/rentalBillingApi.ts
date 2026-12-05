@@ -147,6 +147,7 @@ export interface RentalFinancialBreakdown {
 }
 
 export interface RentalBillingDetail extends RentalBillingDocument {
+    document_title: string;
     supply_date?: string | null;
     supply_period_start?: string | null;
     supply_period_end?: string | null;

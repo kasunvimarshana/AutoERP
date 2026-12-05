@@ -17,7 +17,7 @@ import AgreementsPage from './AgreementsPage';
 import { AgreementKind, AgreementStatus, RentalBasis, DriverMode, TERM_LABELS, type Agreement, type TermKey } from './agreements';
 import { createAgreementSuccessor, listAgreements, transitionAgreement, saveAgreement } from './agreementApi';
 
-const session = vi.hoisted(() => ({ roles: [] as string[], permissions: [] as string[], permissionsLoaded: true }));
+const session = vi.hoisted(() => ({ roles: [] as string[], permissions: [] as string[], permissionsLoaded: true, enabledModules: [] as string[] }));
 vi.mock('@/modules/auth/AuthProvider', () => ({ useAuth: () => session }));
 vi.mock('./agreementApi', () => ({ listAgreements: vi.fn(), transitionAgreement: vi.fn(), saveAgreement: vi.fn(), createAgreementSuccessor: vi.fn(), agreementHistory: vi.fn() }));
 const record: Agreement = {
@@ -30,6 +30,7 @@ const record: Agreement = {
 beforeEach(() => {
     vi.clearAllMocks();
     session.permissions = ['vehicle-rental.customer-agreements.view'];
+    session.enabledModules = [];
     vi.mocked(listAgreements).mockResolvedValue({ data: [record] });
 });
 describe('Rental agreement review', () => {
@@ -37,10 +38,17 @@ describe('Rental agreement review', () => {
         render(<AgreementsPage kind={AgreementKind.Customer} />);
         fireEvent.click(await screen.findByRole('button', { name: 'Review LESSEE-AGREEMENT' }));
         expect(screen.getByRole('heading', { name: /LESSEE-AGREEMENT · Example customer/ })).toBeInTheDocument();
+        expect(screen.queryByRole('tab', { name: 'Financial Position & Notes' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'New agreement' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Edit draft' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Activate' })).not.toBeInTheDocument();
         expect(screen.getAllByText('Not specified')).toHaveLength(Object.keys(TERM_LABELS).length);
+    });
+    it('offers the financial position when Invoicing is enabled', async () => {
+        session.enabledModules = ['invoice'];
+        render(<AgreementsPage kind={AgreementKind.Customer} />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Review LESSEE-AGREEMENT' }));
+        expect(screen.getByRole('tab', { name: 'Financial Position & Notes' })).toBeInTheDocument();
     });
     it('keeps review visible after a stale version is rejected and allows explicit reload', async () => {
         session.permissions.push('vehicle-rental.customer-agreements.manage');

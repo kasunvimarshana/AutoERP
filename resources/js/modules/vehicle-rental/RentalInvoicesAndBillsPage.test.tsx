@@ -134,6 +134,7 @@ const mockApDoc: rentalBillingApi.RentalBillingDocument = {
 
 const mockDetail: rentalBillingApi.RentalBillingDetail = {
     ...mockArDoc,
+    document_title: 'Invoice',
     lines: [
         {
             id: 1,

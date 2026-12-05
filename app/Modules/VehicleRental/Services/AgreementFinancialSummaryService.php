@@ -13,15 +13,21 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Modules\Core\Services\DecimalMath;
+use Modules\Core\Tenancy\TenantFeature;
+use Modules\Invoice\Constants\InvoicePermission;
+use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
+use Modules\Invoice\Services\InvoiceFinancialPresentation;
 use Modules\Invoice\Services\InvoiceSourceService;
+use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Payment\Enums\PaymentType;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Services\PaymentSourceService;
+use Modules\Tenant\Services\TenantEntitlementService;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
@@ -47,6 +53,9 @@ final class AgreementFinancialSummaryService
         private readonly RentalPaymentService $rentalPaymentService,
         private readonly RentalInvoiceQuery $rentalInvoices,
         private readonly UserAccessResolver $access,
+        private readonly InvoiceStatusService $invoiceStatuses,
+        private readonly InvoiceFinancialPresentation $financialPresentation,
+        private readonly TenantEntitlementService $entitlements,
     ) {}
 
     public function generate(AgreementKind $kind, AgreementContext $context, int $agreementId): array
@@ -56,8 +65,9 @@ final class AgreementFinancialSummaryService
 
         $isCustomer = $kind === AgreementKind::Customer;
         $permits = fn (string $permission): bool => $this->access->can($context->actorId, $context->tenantId, $permission);
-        $canViewPayments = $permits(PaymentPermission::PAYMENTS_VIEW);
-        $canPostPayments = $permits(PaymentPermission::PAYMENTS_SUBMIT)
+        $paymentsEnabled = $this->entitlements->featureEnabled($context->tenantId, TenantFeature::PAYMENT);
+        $canViewPayments = $paymentsEnabled && $permits(PaymentPermission::PAYMENTS_VIEW);
+        $canPostPayments = $paymentsEnabled && $permits(PaymentPermission::PAYMENTS_SUBMIT)
             && $permits(PaymentPermission::PAYMENTS_APPROVE) && $permits(PaymentPermission::PAYMENTS_POST);
         $canSelectMethod = $permits(PaymentPermission::METHODS_VIEW);
 
@@ -89,7 +99,7 @@ final class AgreementFinancialSummaryService
         $allocationsQuery = RentalExpenseAllocation::query()
             ->where('tenant_id', $context->tenantId)
             ->where('organization_unit_id', $context->organizationUnitId)
-            ->with(['expense.currency', 'invoice.balance']);
+            ->with(['expense.currency', 'invoice']);
         if ($isCustomer) {
             $allocationsQuery->where('target_customer_agreement_id', $agreement->id)
                 ->where('allocation_type', RentalExpenseAllocationType::CustomerRecovery->value);
@@ -98,14 +108,21 @@ final class AgreementFinancialSummaryService
                 ->where('allocation_type', RentalExpenseAllocationType::OwnerDeduction->value);
         }
         $allocations = $allocationsQuery->orderByDesc('id')->get();
-        $totalAllocations = $this->math->sum($allocations->where('status', RentalExpenseAllocationStatus::Confirmed)->pluck('total_amount')->all());
+        $totalAllocations = $this->math->sum($allocations
+            ->where('status', RentalExpenseAllocationStatus::Confirmed)
+            ->where('expense.currency_id', $agreement->currency_id)
+            ->pluck('total_amount')->all());
 
         // 4. Linked Financial Invoices, Credit Notes, and Debit Notes
         $invoices = $this->rentalInvoices->forAgreement($context, $agreement)
-            ->with(['balance', 'sources', 'lines'])
+            ->with(['balance', 'currency', 'documentSnapshot'])
             ->orderByDesc('invoice_date')
             ->orderByDesc('id')
             ->get();
+        $invoices->filter(fn ($invoice) => $invoice->documentSnapshot === null
+            && $invoice->direction === InvoiceDirection::Outbound
+            && ! in_array($invoice->invoice_type, [InvoiceType::Credit, InvoiceType::Debit], true))
+            ->loadMissing('lines');
 
         $totalInvoiced = '0.000000';
         $totalCreditNotes = '0.000000';
@@ -114,24 +131,34 @@ final class AgreementFinancialSummaryService
         $totalCreditAllocated = '0.000000';
         $totalRemainingBalance = '0.000000';
         $totalUnallocatedCredit = '0.000000';
+        $totalUnpostedCharges = '0.000000';
+        $totalUnpostedCredits = '0.000000';
+        $postedStatuses = $this->invoiceStatuses->settlementStatuses();
 
         $documents = [];
         foreach ($invoices as $inv) {
-            $type = $inv->invoice_type instanceof InvoiceType ? $inv->invoice_type->value : (string) $inv->invoice_type;
+            $type = $inv->invoice_type;
             $grand = (string) $inv->grand_total;
-            $paid = (string) ($inv->paid_total ?? $inv->balance?->paid_amount ?? '0.000000');
-            $credit = (string) ($inv->credit_total ?? $inv->balance?->credit_allocated_amount ?? '0.000000');
-            $rem = (string) ($inv->balance_due ?? $inv->balance?->remaining_amount ?? '0.000000');
+            $paid = (string) ($inv->balance?->paid_amount ?? $inv->paid_total ?? '0.000000');
+            $credit = (string) ($inv->balance?->credit_allocated_amount ?? $inv->credit_total ?? '0.000000');
+            $rem = (string) ($inv->balance?->remaining_amount ?? $inv->balance_due ?? '0.000000');
+            $status = $inv->status;
+            $isPosted = in_array($status->value, $postedStatuses, true);
+            $isUnposted = in_array($status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
 
-            $invStatus = $inv->status instanceof InvoiceStatus ? $inv->status : InvoiceStatus::tryFrom((string) $inv->status);
-            $isActive = ! in_array($invStatus, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true);
-
-            if ($isActive && $inv->currency_id === $agreement->currency_id) {
-                if ($type === InvoiceType::Credit->value) {
+            if ($inv->currency_id === $agreement->currency_id && $isUnposted) {
+                if ($type === InvoiceType::Credit) {
+                    $totalUnpostedCredits = $this->math->add($totalUnpostedCredits, $grand);
+                } else {
+                    $totalUnpostedCharges = $this->math->add($totalUnpostedCharges, $grand);
+                }
+            }
+            if ($inv->currency_id === $agreement->currency_id && $isPosted) {
+                if ($type === InvoiceType::Credit) {
                     $totalCreditNotes = $this->math->add($totalCreditNotes, $grand);
                     $totalUnallocatedCredit = $this->math->add($totalUnallocatedCredit, $rem);
                 } else {
-                    if ($type === InvoiceType::Debit->value) {
+                    if ($type === InvoiceType::Debit) {
                         $totalDebitNotes = $this->math->add($totalDebitNotes, $grand);
                     }
                     $totalInvoiced = $this->math->add($totalInvoiced, $grand);
@@ -141,26 +168,23 @@ final class AgreementFinancialSummaryService
                 }
             }
 
-            $docKind = match ($type) {
-                InvoiceType::Credit->value => 'credit_note',
-                InvoiceType::Debit->value => 'debit_note',
-                default => $inv->document_kind?->value ?? ($isCustomer ? 'invoice' : 'owner_payable_voucher'),
-            };
+            $docKind = $this->financialPresentation->rentalDocumentKind($inv);
 
             $documents[] = [
                 'id' => $inv->id,
                 'invoice_number' => $inv->invoice_number,
                 'invoice_date' => $inv->invoice_date->toDateString(),
                 'due_date' => $inv->due_date?->toDateString(),
-                'invoice_type' => $type,
-                'document_kind' => $docKind,
-                'status' => $inv->status instanceof InvoiceStatus ? $inv->status->value : (string) $inv->status,
+                'invoice_type' => $type->value,
+                'document_kind' => $docKind->value,
+                'document_title' => $docKind->title(),
+                'status' => $status->value,
                 'grand_total' => $grand,
                 'paid_total' => $paid,
                 'credit_total' => $credit,
                 'balance_due' => $rem,
                 'currency_id' => $inv->currency_id,
-                'currency_code' => $inv->currency_code_snapshot,
+                'currency_code' => $inv->currency_code_snapshot ?? $inv->currency?->code,
                 'exchange_rate' => (string) $inv->exchange_rate,
                 'notes' => $inv->notes,
             ];
@@ -169,18 +193,23 @@ final class AgreementFinancialSummaryService
         // 5. Deposit Summary (for customer agreements)
         $depositSummary = null;
         if ($isCustomer && $canViewPayments) {
-            $paymentDocs = $this->paymentSources->documents($context->tenantId, $context->organizationUnitId, PaymentSourceType::RentalAgreementDeposit, $agreement->id);
-            $netDeposit = $this->paymentSources->netReceipts($paymentDocs);
+            $paymentDocs = $this->paymentSources->documents($context->tenantId, $context->organizationUnitId, PaymentSourceType::RentalAgreementDeposit, $agreement->id)
+                ->where('currency_id', $agreement->currency_id)
+                ->values();
+            $postedReceipts = $paymentDocs->where('posting_status', PaymentPostingStatus::Posted);
+            $netDeposit = $this->paymentSources->netReceipts($postedReceipts);
             $requiredDeposit = $agreement->terms['deposit_requirement'] ?? null;
             $depositSummary = [
                 'requirement' => $requiredDeposit,
                 'net_receipts' => $netDeposit,
                 'remaining' => $requiredDeposit !== null ? $this->math->sub((string) $requiredDeposit, $netDeposit) : null,
-                'receipts_count' => $paymentDocs->count(),
+                'pending_receipts' => $this->math->sub($this->paymentSources->netReceipts($paymentDocs), $netDeposit),
+                'receipts_count' => $postedReceipts->count(),
                 'payments' => $paymentDocs->map(fn ($p) => [
                     'id' => $p->id,
                     'row_version' => (int) $p->row_version,
                     'posting_status' => $p->posting_status->value,
+                    'document_status' => $p->document_status->value,
                     'payment_number' => $p->payment_number,
                     'unapplied_amount' => (string) ($p->unapplied_amount ?? $p->unappliedBalance?->unapplied_amount ?? '0.000000'),
                     'total_amount' => (string) $p->total_amount,
@@ -230,12 +259,13 @@ final class AgreementFinancialSummaryService
         return [
             'payment_capabilities' => [
                 'record' => $canPostPayments && $canSelectMethod && $permits(PaymentPermission::PAYMENTS_CREATE),
-                'allocate' => $permits(PaymentPermission::PAYMENTS_ALLOCATE),
+                'allocate' => $paymentsEnabled && $permits(PaymentPermission::PAYMENTS_ALLOCATE),
                 'post_deposit' => $canPostPayments,
                 'refund' => $canPostPayments && $canSelectMethod && $permits(PaymentPermission::PAYMENTS_REFUND),
-                'reverse' => $permits(PaymentPermission::PAYMENTS_REVERSE),
+                'reverse' => $paymentsEnabled && $permits(PaymentPermission::PAYMENTS_REVERSE),
                 'view' => $canViewPayments,
             ],
+            'can_apply_credit' => $permits(InvoicePermission::APPROVE) && $permits(InvoicePermission::POST),
             'agreement' => [
                 'id' => $agreement->id,
                 'reference' => $agreement->reference,
@@ -262,6 +292,8 @@ final class AgreementFinancialSummaryService
                 'total_credit_allocated' => $totalCreditAllocated,
                 'total_remaining_balance' => $totalRemainingBalance,
                 'total_unallocated_credit' => $totalUnallocatedCredit,
+                'total_unposted_charges' => $totalUnpostedCharges,
+                'total_unposted_credits' => $totalUnpostedCredits,
                 'total_unapplied_advance' => $totalUnappliedAdvance,
                 'party_unapplied_advance' => $partyUnappliedAdvance,
                 'net_account_balance' => $netAccountBalance,
@@ -297,6 +329,7 @@ final class AgreementFinancialSummaryService
                     'expense_number' => $a->expense->expense_number,
                     'expense_type' => $a->expense->expense_type->label(),
                     'expense_date' => $a->expense->expense_date->toDateString(),
+                    'currency_code' => $a->expense->currency_code_snapshot ?? $a->expense->currency?->code,
                 ],
                 'invoice' => $a->invoice ? [
                     'id' => $a->invoice->id,

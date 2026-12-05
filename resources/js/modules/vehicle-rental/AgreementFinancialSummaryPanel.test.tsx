@@ -6,10 +6,11 @@
  * Phone: +94713525253
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { AgreementFinancialSummaryPanel } from './AgreementFinancialSummaryPanel';
+import { allocateDeposit } from './depositApi';
 import {
     getAgreementFinancialSummary,
     createAgreementFinancialAdjustment,
@@ -41,6 +42,14 @@ vi.mock('./agreementApi', () => ({
     getPaymentReceiptPrintUrl: vi.fn(id => `/receipt/${id}`),
 }));
 
+vi.mock('./depositApi', () => ({ allocateDeposit: vi.fn() }));
+
+vi.mock('./RentalBillingDocumentDetailModal', () => ({
+    RentalBillingDocumentDetailModal: ({ documentId, onDocumentUpdated }: { documentId: number; onDocumentUpdated: () => void }) => (
+        <button onClick={onDocumentUpdated}>Refresh document {documentId}</button>
+    ),
+}));
+
 const mockAgreement: Agreement = {
     id: 12,
     reference: 'AG-CUST-100',
@@ -59,6 +68,7 @@ const mockAgreement: Agreement = {
 };
 
 const mockSummaryData: AgreementFinancialSummary = {
+    can_apply_credit: true,
     payment_capabilities: { record: true, allocate: true, post_deposit: true, refund: true, reverse: true, view: true },
     agreement: {
         id: 12,
@@ -79,6 +89,8 @@ const mockSummaryData: AgreementFinancialSummary = {
         total_credit_allocated: '1000.000000',
         total_remaining_balance: '15200.000000',
         total_unallocated_credit: '1000.000000',
+        total_unposted_charges: '0.000000',
+        total_unposted_credits: '0.000000',
         total_unapplied_advance: '3000.000000',
         net_account_balance: '11200.000000',
     },
@@ -118,6 +130,7 @@ const mockSummaryData: AgreementFinancialSummary = {
                 expense_number: 'EXP-45',
                 expense_type: 'Toll',
                 expense_date: '2026-09-15',
+                currency_code: 'USD',
             },
             invoice: {
                 id: 88,
@@ -134,7 +147,10 @@ const mockSummaryData: AgreementFinancialSummary = {
             due_date: '2026-09-30',
             invoice_type: 'debit',
             document_kind: 'debit_note',
-            status: 'issued',
+            document_title: 'Debit Note',
+            status: 'posted',
+            currency_id: 1,
+            currency_code: 'USD',
             grand_total: '1200.000000',
             paid_total: '0.000000',
             credit_total: '0.000000',
@@ -145,6 +161,7 @@ const mockSummaryData: AgreementFinancialSummary = {
     deposit: {
         requirement: '5000.000000',
         net_receipts: '5000.000000',
+        pending_receipts: '0.000000',
         remaining: '0.000000',
         receipts_count: 1,
     },
@@ -177,11 +194,94 @@ it('renders financial summary metrics and linked documents', async () => {
     expect(screen.getByText('+ Issue Credit / Debit Note')).toBeInTheDocument();
 });
 
-it('allows issuing an adjustment credit note and reloads summary', async () => {
-    vi.mocked(createAgreementFinancialAdjustment).mockResolvedValue({
-        id: 99,
-        invoice_number: 'CN-0099',
+it('uses the stored document title and refreshes agreement balances after document details change', async () => {
+    vi.mocked(getAgreementFinancialSummary).mockResolvedValue({
+        ...mockSummaryData,
+        documents: [{
+            ...mockSummaryData.documents[0],
+            invoice_type: 'rental',
+            document_kind: 'owner_payable_voucher',
+            document_title: 'Owner Payable Voucher',
+            status: 'approved',
+        }],
     });
+    render(<MemoryRouter><AgreementFinancialSummaryPanel kind={AgreementKind.Owner} agreement={mockAgreement} canManageAdjustments /></MemoryRouter>);
+
+    const number = await screen.findByRole('button', { name: 'INV-0088' });
+    const row = within(number.closest('tr')!);
+    expect(row.getByText('Owner Payable Voucher')).toBeInTheDocument();
+    expect(row.queryByRole('button', { name: 'Pay Bill' })).not.toBeInTheDocument();
+    expect(row.getByText('—')).toBeInTheDocument();
+    fireEvent.click(number);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh document 88' }));
+    await waitFor(() => expect(getAgreementFinancialSummary).toHaveBeenCalledTimes(2));
+});
+
+it('offers only open same-currency documents for targeted credits and clears the target on a debit note', async () => {
+    const original = mockSummaryData.documents[0];
+    vi.mocked(getAgreementFinancialSummary).mockResolvedValue({
+        ...mockSummaryData,
+        documents: [
+            original,
+            { ...original, id: 89, invoice_number: 'FOREIGN', currency_id: 2, currency_code: 'EUR' },
+            { ...original, id: 90, invoice_number: 'DRAFT', status: 'draft' },
+            { ...original, id: 91, invoice_number: 'PAID', status: 'paid', balance_due: '0.000000' },
+            { ...original, id: 92, invoice_number: 'CREDIT', invoice_type: 'credit' },
+        ],
+    });
+    render(<MemoryRouter><AgreementFinancialSummaryPanel kind={AgreementKind.Customer} agreement={mockAgreement} canManageAdjustments /></MemoryRouter>);
+
+    fireEvent.click(await screen.findByRole('button', { name: '+ Issue Credit / Debit Note' }));
+    const target = screen.getByLabelText('Apply Credit to Document (Optional)');
+    expect(within(target).getAllByRole('option')).toHaveLength(2);
+    fireEvent.change(target, { target: { value: '88' } });
+    expect(screen.getByLabelText('Invoice Date')).toHaveAttribute('min', original.invoice_date);
+    fireEvent.change(screen.getByLabelText('Adjustment Type'), { target: { value: 'debit_note' } });
+    expect(target).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Adjustment Type'), { target: { value: 'credit_note' } });
+    expect(screen.getByLabelText('Apply Credit to Document (Optional)')).toHaveValue('');
+});
+
+it('recalculates the deposit cap for the selected receipt and invoice and rejects an excess', async () => {
+    const original = mockSummaryData.documents[0];
+    const summary = {
+        ...mockSummaryData,
+        documents: [original, { ...original, id: 89, invoice_number: 'INV-0089', balance_due: '1000.000000' }],
+        deposit: {
+            ...mockSummaryData.deposit!,
+            payments: [{
+                id: 201, row_version: 2, payment_number: 'DEP-201', posting_status: 'posted', document_status: 'approved',
+                unapplied_amount: '500.123456', total_amount: '950.123456',
+            }, {
+                id: 202, row_version: 4, payment_number: 'DEP-202', posting_status: 'posted', document_status: 'approved',
+                unapplied_amount: '2500.000000', total_amount: '2500.000000',
+            }],
+        },
+    };
+    vi.mocked(getAgreementFinancialSummary).mockResolvedValue(summary);
+    render(<MemoryRouter><AgreementFinancialSummaryPanel kind={AgreementKind.Customer} agreement={mockAgreement} canManageAdjustments /></MemoryRouter>);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Allocate Security Deposit' }));
+    const amount = screen.getByLabelText(/Amount to Allocate/);
+    expect(amount).toHaveValue(500.123456);
+    fireEvent.change(screen.getByLabelText('Deposit Payment Receipt'), { target: { value: '202' } });
+    expect(amount).toHaveValue(1200);
+    fireEvent.change(screen.getByLabelText('Target Outstanding Invoice'), { target: { value: '89' } });
+    expect(amount).toHaveValue(1000);
+    fireEvent.change(amount, { target: { value: '1000.000001' } });
+    const confirm = screen.getByRole('button', { name: 'Confirm Deposit Allocation' });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(amount, { target: { value: '999.999999' } });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(allocateDeposit).toHaveBeenCalledWith(12, {
+        payment_id: 202, expected_version: 4, invoice_id: 89, amount: '999.999999',
+    }));
+});
+
+it('reuses the adjustment request key after an interrupted submission and reloads on success', async () => {
+    vi.mocked(createAgreementFinancialAdjustment)
+        .mockRejectedValueOnce(new Error('Request interrupted'))
+        .mockResolvedValue({ id: 99, invoice_number: 'CN-0099' });
 
     render(
         <MemoryRouter>
@@ -204,7 +304,10 @@ it('allows issuing an adjustment credit note and reloads summary', async () => {
     fireEvent.change(screen.getByLabelText(/Amount/), { target: { value: '2500.00' } });
     fireEvent.change(screen.getByLabelText(/Reason/), { target: { value: 'Breakdown downtime compensation' } });
 
-    fireEvent.click(screen.getByRole('button', { name: /Confirm & Issue Credit Note/ }));
+    const submit = screen.getByRole('button', { name: /Confirm & Issue Credit Note/ });
+    fireEvent.click(submit);
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
 
     await waitFor(() => {
         expect(createAgreementFinancialAdjustment).toHaveBeenCalledWith(
@@ -215,11 +318,15 @@ it('allows issuing an adjustment credit note and reloads summary', async () => {
                 adjustment_type: 'credit_note',
                 amount: '2500.00',
                 reason: 'Breakdown downtime compensation',
+                idempotency_key: expect.any(String),
             }),
         );
     });
 
     expect(await screen.findByText(/Successfully issued Credit Note CN-0099/)).toBeInTheDocument();
+    expect(createAgreementFinancialAdjustment).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(createAgreementFinancialAdjustment).mock.calls[1][2])
+        .toEqual(vi.mocked(createAgreementFinancialAdjustment).mock.calls[0][2]);
 });
 
 it('hides adjustment controls when user lacks manage permissions', async () => {
