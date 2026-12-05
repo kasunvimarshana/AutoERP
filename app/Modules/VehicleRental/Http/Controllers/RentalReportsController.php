@@ -72,7 +72,7 @@ final class RentalReportsController
     {
         $data = $this->revenueLicenseService->generate(
             $request->context(),
-            $request->only(['start_date', 'end_date', 'status', 'vehicle_id']),
+            $request->validated(),
         );
 
         return response()->json($data);
@@ -82,10 +82,11 @@ final class RentalReportsController
     {
         $data = $this->revenueLicenseService->generate(
             $request->context(),
-            $request->only(['start_date', 'end_date', 'status', 'vehicle_id']),
+            $request->validated(),
+            export: true,
         );
 
-        return $this->respondExport('reports.vehicle-rental.revenue-license', 'revenue-licenses', $data, $format, $request, 'portrait');
+        return $this->respondExport('reports.vehicle-rental.revenue-license', 'revenue-licenses', $data, $format, $request);
     }
 
     public function rentalRevenue(RentalRevenueReportRequest $request): JsonResponse

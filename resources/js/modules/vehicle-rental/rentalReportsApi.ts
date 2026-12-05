@@ -7,6 +7,7 @@
  */
 
 import { apiClient } from '@/shared/api/apiClient';
+import type { VehicleStatus } from '@/modules/vehicle/vehicleTypes';
 import { exportReportBlob } from '@/shared/utils/reportExport';
 
 export const RENTAL_REPORTS_PATH = '/vehicle-rental/reports';
@@ -188,7 +189,13 @@ export interface VehicleRevenueLicenseReportParams {
     start_date?: string;
     end_date?: string;
     status?: 'all' | 'expired' | 'expiring_soon' | 'active' | 'missing';
+    evidence?: 'document' | 'legacy' | 'missing_expiry' | 'invalid_dates' | 'future_issue' | 'inactive' | 'no_record';
+    ownership_type?: 'company' | 'owner_leased' | 'unverified';
+    vehicle_status?: VehicleStatus;
+    warning_days?: number | string;
+    search?: string;
     vehicle_id?: number | null;
+    page?: number;
 }
 
 export interface VehicleRevenueLicenseReportData {
@@ -197,8 +204,11 @@ export interface VehicleRevenueLicenseReportData {
         system_title: string;
         report_title: string;
         period_description: string;
+        filter_summary: string[];
         start_date: string | null;
         end_date: string | null;
+        as_of_date: string;
+        warning_days: number;
         generated_at: string;
     };
     summary: {
@@ -211,27 +221,35 @@ export interface VehicleRevenueLicenseReportData {
     data: Array<{
         vehicle_id: number;
         vehicle_no: string;
+        fleet_number: string;
+        vehicle_status: string;
         owner_name: string;
+        owner_agreement: string | null;
         ownership_type: string;
+        issued_date: string | null;
         expire_date: string;
         raw_expire_date: string | null;
+        recorded_expire_date: string | null;
         days_remaining: number | null;
+        days_remaining_label: string;
         document_number: string;
-        status: string;
+        status: Exclude<NonNullable<VehicleRevenueLicenseReportParams['status']>, 'all'>;
         status_label: string;
+        document_status: string | null;
+        evidence: NonNullable<VehicleRevenueLicenseReportParams['evidence']>;
+        evidence_label: string;
     }>;
+    pagination: { page: number; per_page: number; total: number } | null;
 }
 
 export const fetchVehicleRevenueLicenseReport = (params: VehicleRevenueLicenseReportParams, signal?: AbortSignal) =>
     apiClient.get<VehicleRevenueLicenseReportData>('/api/v1/vehicle-rental/reports/revenue-licenses', { params, signal }).then(r => r.data);
 
 export const getVehicleRevenueLicenseReportExportUrl = (params: VehicleRevenueLicenseReportParams, format: 'pdf' | 'print' | 'html') => {
-    const query = new URLSearchParams({
-        ...(params.start_date ? { start_date: params.start_date } : {}),
-        ...(params.end_date ? { end_date: params.end_date } : {}),
-        ...(params.status ? { status: params.status } : {}),
-        ...(params.vehicle_id ? { vehicle_id: String(params.vehicle_id) } : {}),
-    });
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+        if (key !== 'page' && value != null && value !== '') query.set(key, String(value));
+    }
     return `/api/v1/vehicle-rental/reports/revenue-licenses/export/${format}?${query.toString()}`;
 };
 

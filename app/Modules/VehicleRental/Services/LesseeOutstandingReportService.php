@@ -47,7 +47,8 @@ final class LesseeOutstandingReportService
     {
         $this->authorization->assertReport($context);
 
-        $today = $this->timezones->todayDateString($context->tenantId, $context->organizationUnitId);
+        $generatedAt = $this->timezones->now($context->tenantId, $context->organizationUnitId);
+        $today = $generatedAt->toDateString();
         $asOfDate = CarbonImmutable::parse($params['as_of_date'] ?? $today)->startOfDay();
         $date = $asOfDate->toDateString();
         $nextDate = $asOfDate->addDay()->toDateString();
@@ -239,7 +240,7 @@ final class LesseeOutstandingReportService
                 'system_title' => 'INTEGRATED RENT A CAR SYSTEM',
                 'report_title' => "Lessee's Outstanding Age Analysis as at ".$asOfDate->format('d/m/Y'),
                 'as_of_date' => $asOfDate->toDateString(),
-                'generated_at' => now()->toIso8601String(),
+                'generated_at' => $generatedAt->toIso8601String(),
             ],
             'summary' => [
                 'total_lessees_count' => count($customers),

@@ -49,6 +49,7 @@ use Modules\VehicleRental\Services\VehicleProfitabilityReportService;
 use Modules\VehicleRental\Services\VehicleRevenueLicenseReportService;
 use Modules\VehicleRental\Services\VehicleUseService;
 use Tests\Support\CurrencyFixture;
+use Tests\Support\OrganizationUnitFixture;
 use Tests\TestCase;
 
 final class RentalReportsTest extends TestCase
@@ -123,6 +124,7 @@ final class RentalReportsTest extends TestCase
 
     public function test_vehicle_revenue_license_report_generates_and_detects_expiry(): void
     {
+        $this->travelTo(CarbonImmutable::parse('2026-12-05T12:00:00Z'));
         $this->mock(RentalAuthorization::class, function ($mock): void {
             $mock->shouldReceive('assertReport')->zeroOrMoreTimes();
             $mock->shouldReceive('assert')->zeroOrMoreTimes();
@@ -155,6 +157,9 @@ final class RentalReportsTest extends TestCase
             self::assertNotNull($matched);
             self::assertSame('01/05/2026', $matched['expire_date']);
             self::assertSame('RL-2026-8899', $matched['document_number']);
+            $leased = $service->generate($context, ['ownership_type' => 'owner_leased', 'vehicle_id' => $use->vehicle_id]);
+            self::assertSame('Owner Leased', $leased['data'][0]['ownership_type']);
+            self::assertNotEmpty($leased['data'][0]['owner_agreement']);
 
             $this->travelTo(now()->setDate(2026, 3, 1), function () use ($service, $context, $use): void {
                 $invalid = VehicleDocument::query()->forceCreate([
@@ -179,6 +184,130 @@ final class RentalReportsTest extends TestCase
             $bounded = $service->generate($context, ['start_date' => '2026-01-01', 'vehicle_id' => $use->vehicle_id]);
             self::assertSame([], $bounded['data']);
         });
+    }
+
+    public function test_licence_expiry_uses_workspace_dates_and_distinguishes_missing_evidence(): void
+    {
+        $this->travelTo(CarbonImmutable::parse('2026-09-09T20:00:00Z'));
+        [$context] = $this->loginFixture();
+        $this->mock(TimezoneResolverInterface::class, function ($mock) use ($context): void {
+            $mock->shouldReceive('resolve')->with($context->tenantId, $context->organizationUnitId)->andReturn('Asia/Colombo');
+            $mock->shouldReceive('now')->with($context->tenantId, $context->organizationUnitId)
+                ->andReturn(CarbonImmutable::parse('2026-09-10T01:30:00+05:30'));
+        });
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context): void {
+            $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
+            $vehicles = [];
+            $records = [
+                'TODAY' => ['2026-01-01', '2026-09-10', VehicleDocumentStatus::Active],
+                'WARN-LIMIT' => ['2026-01-01', '2026-10-10', VehicleDocumentStatus::Active],
+                'NEXT-DAY' => ['2026-01-01', '2026-10-11', VehicleDocumentStatus::Active],
+                'YESTERDAY' => ['2026-01-01', '2026-09-09', VehicleDocumentStatus::Active],
+                'NO-EXPIRY' => ['2026-08-01', null, VehicleDocumentStatus::Active],
+                'WRONG-DATES' => ['2026-09-01', '2026-08-31', VehicleDocumentStatus::Active],
+                'ISSUED-LATER' => ['2026-09-11', '2026-10-11', VehicleDocumentStatus::Active],
+                'PENDING-RECORD' => ['2026-01-01', '2027-01-01', VehicleDocumentStatus::Pending],
+                'MARKED-EXPIRED' => ['2026-01-01', '2027-01-01', VehicleDocumentStatus::Expired],
+            ];
+            foreach ($records as $number => [$issue, $expiry, $status]) {
+                $vehicle = Vehicle::query()->forceCreate($scope + [
+                    'vehicle_number' => $number,
+                    'status' => $number === 'NO-EXPIRY' ? 'rented' : 'active',
+                    'metadata' => ['revenue_license_expiry' => '2027-01-01'],
+                ]);
+                $vehicles[$number] = $vehicle;
+                $vehicle->documents()->forceCreate($scope + [
+                    'document_type' => VehicleDocumentType::RevenueLicense, 'document_number' => 'LIC-'.$number,
+                    'issued_date' => $issue, 'expiry_date' => $expiry, 'status' => $status,
+                ]);
+            }
+            $vehicles['NO-EXPIRY']->documents()->forceCreate($scope + [
+                'document_type' => VehicleDocumentType::RevenueLicense, 'document_number' => 'OLD-EXPIRED',
+                'issued_date' => '2025-01-01', 'expiry_date' => '2026-05-01', 'status' => VehicleDocumentStatus::Expired,
+            ]);
+            foreach (['LEGACY-LICENCE' => '2026-10-10', 'BAD-LEGACY' => '2026-02-30'] as $number => $expiry) {
+                Vehicle::query()->forceCreate($scope + [
+                    'vehicle_number' => $number, 'status' => 'active', 'metadata' => ['revenue_license_expiry' => $expiry],
+                ]);
+            }
+        });
+
+        $path = self::ROOT.'/reports/revenue-licenses';
+        $report = $this->getJson($path)->assertOk()->assertJsonPath('header.as_of_date', '2026-09-10')
+            ->assertJsonPath('header.warning_days', 30)->json();
+        $rows = collect($report['data'])->keyBy('vehicle_no');
+        foreach ([
+            'TODAY' => ['expiring_soon', 0, 'document'],
+            'WARN-LIMIT' => ['expiring_soon', 30, 'document'],
+            'NEXT-DAY' => ['active', 31, 'document'],
+            'YESTERDAY' => ['expired', -1, 'document'],
+            'NO-EXPIRY' => ['missing', null, 'missing_expiry'],
+            'WRONG-DATES' => ['missing', null, 'invalid_dates'],
+            'ISSUED-LATER' => ['missing', null, 'future_issue'],
+            'PENDING-RECORD' => ['missing', null, 'inactive'],
+            'MARKED-EXPIRED' => ['expired', null, 'document'],
+            'LEGACY-LICENCE' => ['expiring_soon', 30, 'legacy'],
+            'BAD-LEGACY' => ['missing', null, 'invalid_dates'],
+        ] as $vehicle => $expected) {
+            self::assertSame($expected, [$rows[$vehicle]['status'], $rows[$vehicle]['days_remaining'], $rows[$vehicle]['evidence']], $vehicle);
+        }
+        self::assertSame('LIC-NO-EXPIRY', $rows['NO-EXPIRY']['document_number']);
+        self::assertSame('1 day ago', $rows['YESTERDAY']['days_remaining_label']);
+        $this->getJson($path.'?status=expiring_soon&warning_days=0')->assertOk()
+            ->assertJsonPath('header.warning_days', 0)->assertJsonPath('summary.total_vehicles', 1)
+            ->assertJsonPath('data.0.vehicle_no', 'TODAY');
+        $this->getJson($path.'?start_date=2026-10-10&end_date=2026-10-10')->assertOk()
+            ->assertJsonPath('summary.total_vehicles', 2);
+        $query = '?evidence=missing_expiry&vehicle_status=rented&ownership_type=unverified&search=lic-no-expiry';
+        $this->getJson($path.$query)->assertOk()->assertJsonPath('summary.total_vehicles', 1)
+            ->assertJsonPath('data.0.vehicle_no', 'NO-EXPIRY');
+        $this->get($path.'/export/print'.$query)->assertOk()
+            ->assertSee(['LIC-NO-EXPIRY', 'Expiry date missing', '2026-08-01'])->assertDontSee(['OLD-EXPIRED', 'LIC-TODAY']);
+        $this->getJson(self::ROOT.'/reports/lessee-outstanding')->assertOk()
+            ->assertJsonPath('header.as_of_date', '2026-09-10')
+            ->assertJsonPath('header.generated_at', '2026-09-10T01:30:00+05:30');
+    }
+
+    public function test_licence_report_paginates_scoped_rows_and_exports_the_full_filtered_result(): void
+    {
+        [$context] = $this->loginFixture();
+        [$otherTenant] = $this->fixture();
+        $foreignVehicle = $this->withTenantExecutionContext($otherTenant->tenantId, fn () => Vehicle::query()->forceCreate(['tenant_id' => $otherTenant->tenantId, 'vehicle_number' => 'PAGE-TENANT-PRIVATE', 'status' => 'active']));
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context): void {
+            $otherUnit = OrganizationUnitFixture::create(['tenant_id' => $context->tenantId, 'code' => 'LIC-OTHER', 'name' => 'Other licence branch']);
+            for ($i = 1; $i <= 52; $i++) {
+                $vehicle = Vehicle::query()->forceCreate([
+                    'tenant_id' => $context->tenantId, 'vehicle_number' => sprintf('PAGE-LICENCE-%02d', $i), 'status' => 'active',
+                ]);
+                if ($i === 1) {
+                    $vehicle->documents()->forceCreate([
+                        'tenant_id' => $context->tenantId, 'organization_unit_id' => $otherUnit,
+                        'document_type' => VehicleDocumentType::RevenueLicense, 'document_number' => 'HIDDEN-BRANCH-LICENCE',
+                        'expiry_date' => '2027-01-01', 'status' => VehicleDocumentStatus::Active,
+                    ]);
+                }
+            }
+            Vehicle::query()->forceCreate([
+                'tenant_id' => $context->tenantId, 'organization_unit_id' => $otherUnit, 'vehicle_number' => 'PAGE-OTHER-BRANCH', 'status' => 'active',
+            ]);
+        });
+
+        $path = self::ROOT.'/reports/revenue-licenses';
+        $query = '?search=page-&status=missing';
+        $this->getJson($path.$query)->assertOk()->assertJsonPath('pagination.total', 52)->assertJsonCount(50, 'data')
+            ->assertJsonPath('data.0.evidence', 'no_record');
+        $this->getJson($path.$query.'&page=2')->assertOk()->assertJsonPath('pagination.page', 2)->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.vehicle_no', 'PAGE-LICENCE-51')->assertJsonPath('summary.missing_count', 52);
+        $this->get($path.'/export/html'.$query.'&page=2')->assertOk()
+            ->assertSee(['PAGE-LICENCE-01', 'PAGE-LICENCE-52'])->assertDontSee(['PAGE-OTHER-BRANCH', 'HIDDEN-BRANCH-LICENCE', 'PAGE-TENANT-PRIVATE']);
+        $this->getJson($path.'?vehicle_id='.$foreignVehicle->id)->assertOk()->assertJsonCount(0, 'data');
+
+        $invalid = '?warning_days=-1&vehicle_status=ready&ownership_type=invalid&evidence=invalid&start_date=2026-12-02&end_date=2026-12-01&page=0';
+        foreach ([$path, $path.'/export/pdf'] as $url) {
+            $this->getJson($url.$invalid)->assertUnprocessable()
+                ->assertJsonValidationErrors(['warning_days', 'vehicle_status', 'ownership_type', 'evidence', 'end_date', 'page'], 'error.details.fields');
+        }
     }
 
     public function test_fleet_utilization_counts_actual_custody_once_per_civil_day(): void
@@ -712,7 +841,7 @@ final class RentalReportsTest extends TestCase
 
         $licPrint = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
             ->get(self::ROOT.'/reports/revenue-licenses/export/print?status=all');
-        $licPrint->assertOk()->assertSee('Vehicle Revenue Licence Expire Report', false)->assertSee('Print Report');
+        $licPrint->assertOk()->assertSee('Vehicle Revenue Licence Expiry Report', false)->assertSee('Print Report');
 
         // Test Rental Revenue endpoint & print preview
         $revResp = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)

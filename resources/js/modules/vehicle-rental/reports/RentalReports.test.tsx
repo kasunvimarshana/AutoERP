@@ -103,10 +103,13 @@ const mockLicenseData: rentalReportsApi.VehicleRevenueLicenseReportData = {
     header: {
         company_name: 'AutoERP Rentals',
         system_title: 'AutoERP',
-        report_title: 'Vehicle Revenue Licence Report',
+        report_title: 'Vehicle Revenue Licence Expiry Report',
         period_description: 'All Records',
+        filter_summary: ['Any expiry date'],
         start_date: null,
         end_date: null,
+        as_of_date: '2026-09-30',
+        warning_days: 30,
         generated_at: '2026-09-30 10:00:00',
     },
     summary: {
@@ -120,16 +123,26 @@ const mockLicenseData: rentalReportsApi.VehicleRevenueLicenseReportData = {
         {
             vehicle_id: 1,
             vehicle_no: 'WP-CAS-1234',
+            fleet_number: 'FLEET-01',
+            vehicle_status: 'Rented',
             owner_name: 'AutoERP Fleet',
+            owner_agreement: null,
             ownership_type: 'Company Owned',
+            issued_date: '2026-01-01',
             expire_date: '2026-12-31',
             raw_expire_date: '2026-12-31',
+            recorded_expire_date: '2026-12-31',
             days_remaining: 92,
+            days_remaining_label: '92 days',
             document_number: 'LIC-2026-001',
             status: 'active',
             status_label: 'Valid',
+            document_status: 'Active',
+            evidence: 'document',
+            evidence_label: 'Vehicle document',
         },
     ],
+    pagination: { page: 1, per_page: 50, total: 10 },
 };
 
 describe('Rental Reports Suite UI/UX Standards', () => {
@@ -278,14 +291,42 @@ describe('Rental Reports Suite UI/UX Standards', () => {
             </MemoryRouter>
         );
 
-        expect(screen.getByText('Vehicle Revenue Licence Expire Report')).toBeInTheDocument();
-        expect(screen.getByLabelText('Status Filter')).toBeInTheDocument();
+        expect(screen.getByText('Vehicle Revenue Licence Expiry Report')).toBeInTheDocument();
+        expect(screen.getByLabelText('Licence status')).toBeInTheDocument();
 
         await waitFor(() => {
-            expect(screen.getByText('Expired Licences')).toBeInTheDocument();
+            expect(screen.getByText('Expired licences')).toBeInTheDocument();
             expect(screen.getByText('WP-CAS-1234')).toBeInTheDocument();
             expect(screen.getByText('AutoERP Fleet')).toBeInTheDocument();
             expect(screen.getByText('LIC-2026-001')).toBeInTheDocument();
+            expect(screen.getByText('2026-01-01')).toBeInTheDocument();
+            expect(screen.getByText('Record marked active')).toBeInTheDocument();
         });
+    });
+
+    it('applies licence filters together and exports the full filtered result', async () => {
+        const match = { status: 'expiring_soon', warning_days: '0', search: 'FLEET', ownership_type: 'company', evidence: 'document', vehicle_status: 'rented' };
+        vi.mocked(rentalReportsApi.fetchVehicleRevenueLicenseReport)
+            .mockResolvedValueOnce(mockLicenseData)
+            .mockResolvedValueOnce({ ...mockLicenseData, pagination: { page: 1, per_page: 50, total: 51 } })
+            .mockResolvedValueOnce({ ...mockLicenseData, pagination: { page: 2, per_page: 50, total: 51 } });
+        render(<MemoryRouter><VehicleRevenueLicenseReportPage /></MemoryRouter>);
+        await screen.findByText('LIC-2026-001');
+        fireEvent.change(screen.getByLabelText('Licence status'), { target: { value: match.status } });
+        fireEvent.change(screen.getByLabelText('Warning window (days)'), { target: { value: match.warning_days } });
+        fireEvent.change(screen.getByLabelText('Search'), { target: { value: ' FLEET ' } });
+        fireEvent.change(screen.getByLabelText('Ownership'), { target: { value: match.ownership_type } });
+        fireEvent.change(screen.getByLabelText('Evidence'), { target: { value: match.evidence } });
+        fireEvent.change(screen.getByLabelText('Vehicle status'), { target: { value: match.vehicle_status } });
+        expect(screen.getByRole('button', { name: 'Download PDF' })).toBeDisabled();
+        fireEvent.click(screen.getByRole('button', { name: 'Apply Filters' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Next' }));
+        await screen.findByText('Page 2 of 2');
+
+        expect(rentalReportsApi.fetchVehicleRevenueLicenseReport).toHaveBeenLastCalledWith({ ...match, page: 2 }, expect.any(AbortSignal));
+        fireEvent.click(screen.getByRole('button', { name: 'Download PDF' }));
+        expect(rentalReportsApi.exportRentalReport).toHaveBeenCalledWith(
+            'revenue-licenses', match, 'pdf', null, 'revenue-licences-2026-09-30.pdf',
+        );
     });
 });

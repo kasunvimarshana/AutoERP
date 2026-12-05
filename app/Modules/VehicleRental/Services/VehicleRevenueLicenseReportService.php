@@ -5,7 +5,7 @@ declare(strict_types=1);
 /**
  * AutoERP Enterprise System
  *
- * @author Kasun Vimarshana <kasunvmail@gmail.com>
+ * @author Kasun Vimarshana <kasunvimarshana@gmail.com>
  *
  * Phone: +94713525253
  */
@@ -14,150 +14,284 @@ namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Str;
 use Modules\Tenant\Models\TenantModel;
 use Modules\Vehicle\Enums\VehicleDocumentStatus;
 use Modules\Vehicle\Enums\VehicleDocumentType;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\Vehicle\Models\VehicleDocument;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\RentalFleetOwnership;
+use Modules\VehicleRental\Enums\RevenueLicenceEvidence;
+use Modules\VehicleRental\Enums\RevenueLicenceExpiryStatus;
+use Modules\VehicleRental\Models\OwnerAgreement;
 
 final class VehicleRevenueLicenseReportService
 {
+    private const DEFAULT_WARNING_DAYS = 30;
+
+    private const PAGE_SIZE = 50;
+
     public function __construct(
         private readonly RentalCalendar $calendar,
         private readonly RentalAuthorization $authorization,
         private readonly RentalFleetCoverage $coverage,
     ) {}
 
-    /**
-     * @param  array{start_date?: ?string, end_date?: ?string, status?: ?string, vehicle_id?: ?int}  $params
-     * @return array<string, mixed>
-     */
-    public function generate(AgreementContext $context, array $params): array
+    /** @param array<string, mixed> $params Validated report filters. */
+    public function generate(AgreementContext $context, array $params, bool $export = false): array
     {
         $this->authorization->assertReport($context);
 
-        $startDate = ! empty($params['start_date']) ? (string) $params['start_date'] : null;
-        $endDate = ! empty($params['end_date']) ? (string) $params['end_date'] : null;
-        $statusFilter = (string) ($params['status'] ?? 'all');
-        $selectedVehicleId = ! empty($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
-
-        $today = $this->calendar->today($context);
-
-        $from = $startDate === null ? null : CarbonImmutable::parse($startDate, $today->timezone);
-        $through = $endDate === null ? null : CarbonImmutable::parse($endDate, $today->timezone);
-
-        // Query fleet vehicles with documents
-        $vehicles = Vehicle::query()
-            ->forTenant($context->tenantId, $context->organizationUnitId)
-            ->when($selectedVehicleId !== null, fn (Builder $q) => $q->where('id', $selectedVehicleId))
-            ->with(['documents' => function ($docQuery) use ($today) {
-                $docQuery->where('document_type', VehicleDocumentType::RevenueLicense->value)
-                    ->whereIn('status', [VehicleDocumentStatus::Active, VehicleDocumentStatus::Expired])
-                    ->whereNotNull('expiry_date')
-                    ->where(fn (Builder $q) => $q->whereNull('issued_date')->orWhere('issued_date', '<=', $today->toDateString()))
-                    ->orderByDesc('expiry_date')->orderByDesc('issued_date')->orderByDesc('id');
-            }])
-            ->withExists(['documents as has_revenue_license_documents' => fn (Builder $q) => $q->where('document_type', VehicleDocumentType::RevenueLicense)])
-            ->orderBy('vehicle_number')
-            ->get();
-
         $now = $this->calendar->now($context);
-        $company = $this->coverage->company($context->tenantId, $now, $now->addSecond())
-            ->whereIn('vehicle_id', $vehicles->modelKeys())->pluck('vehicle_id')->flip();
-        $ownerAgreements = $this->coverage->leases($context->tenantId, $context->organizationUnitId, $today->toDateString(), $today->toDateString())
-            ->whereIn('vehicle_id', $vehicles->modelKeys())->latest('starts_on')->latest('id')->get()
-            ->unique('vehicle_id')->keyBy('vehicle_id');
+        $today = $now->startOfDay();
+        $date = $today->toDateString();
+        $start = $params['start_date'] ?? null;
+        $end = $params['end_date'] ?? null;
+        $warningDays = (int) ($params['warning_days'] ?? self::DEFAULT_WARNING_DAYS);
+        $status = RevenueLicenceExpiryStatus::tryFrom($params['status'] ?? 'all');
+        $evidence = isset($params['evidence']) ? RevenueLicenceEvidence::from($params['evidence']) : null;
+        $ownership = isset($params['ownership_type']) ? RentalFleetOwnership::from($params['ownership_type']) : null;
+        $vehicleStatus = $params['vehicle_status'] ?? null;
+        $vehicleId = isset($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
+        $search = trim($params['search'] ?? '');
 
+        $vehicles = Vehicle::query()->forTenant($context->tenantId, $context->organizationUnitId)
+            ->select(['id', 'vehicle_number', 'registration_number', 'status', 'metadata'])
+            ->when($vehicleStatus !== null, fn (Builder $query) => $query->where('status', $vehicleStatus))
+            ->when($vehicleId !== null, fn (Builder $query) => $query->whereKey($vehicleId))
+            ->with(['documents' => fn (HasMany $documents) => $documents
+                ->select(['id', 'vehicle_id', 'document_number', 'issued_date', 'expiry_date', 'status'])
+                ->where('document_type', VehicleDocumentType::RevenueLicense)
+                ->where(fn (Builder $scope) => $scope->whereNull('organization_unit_id')
+                    ->orWhere('organization_unit_id', $context->organizationUnitId))
+                ->orderByDesc('expiry_date')->orderByDesc('issued_date')->orderByDesc('id')]);
+
+        $selectedVehicleLabel = null;
         $rows = [];
+        foreach ($vehicles->lazyById(200)->chunk(200) as $chunk) {
+            $ids = $chunk->pluck('id');
+            $company = $this->coverage->company($context->tenantId, $now, $now->addSecond())
+                ->whereIn('vehicle_id', $ids)->pluck('vehicle_id')->flip();
+            $agreements = $this->coverage->leases($context->tenantId, $context->organizationUnitId, $date, $date)
+                ->whereIn('vehicle_id', $ids)
+                ->select(['id', 'vehicle_id', 'reference', 'party_name_snapshot'])
+                ->latest('starts_on')->latest('id')->get()->unique('vehicle_id')->keyBy('vehicle_id');
 
-        foreach ($vehicles as $vehicle) {
-            $regNumber = $vehicle->registration_number ?? $vehicle->vehicle_number;
-            $ownerAgreement = $ownerAgreements->get($vehicle->id);
-            $ownerName = $ownerAgreement?->party_name_snapshot ?? '';
-            $ownershipType = $ownerAgreement !== null ? 'Owner Leased' : ($company->has($vehicle->id) ? 'Company Owned' : 'Supply unverified');
-
-            $doc = $vehicle->documents->first(fn (VehicleDocument $document): bool => $document->status === VehicleDocumentStatus::Active
-                && $document->expiry_date->toDateString() >= $today->toDateString()) ?? $vehicle->documents->first();
-            $expiryDate = $doc?->expiry_date?->toDateString();
-            if ($expiryDate === null && $doc === null && ! $vehicle->has_revenue_license_documents) {
-                $legacy = $vehicle->metadata['revenue_license_expiry'] ?? null;
-                if (is_string($legacy) && preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D', $legacy, $parts)
-                    && checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) {
-                    $expiryDate = $legacy;
+            foreach ($chunk as $vehicle) {
+                /** @var Vehicle $vehicle */
+                $owner = $agreements->get($vehicle->id);
+                $supply = match (true) {
+                    $owner !== null => RentalFleetOwnership::OwnerLeased,
+                    $company->has($vehicle->id) => RentalFleetOwnership::Company,
+                    default => RentalFleetOwnership::Unverified,
+                };
+                if ($vehicleId !== null) {
+                    $selectedVehicleLabel = $vehicle->registration_number ?: $vehicle->vehicle_number;
                 }
-            }
-            $expiryDate = $expiryDate === null ? null : CarbonImmutable::parse($expiryDate, $today->timezone);
+                if ($ownership !== null && $supply !== $ownership) {
+                    continue;
+                }
 
-            if (($from !== null && ($expiryDate === null || $expiryDate < $from))
-                || ($through !== null && ($expiryDate === null || $expiryDate > $through))) {
-                continue;
+                $licence = $this->selectLicence($vehicle, $date);
+                $expiry = $licence['expiry'];
+                if (($evidence !== null && $licence['evidence'] !== $evidence)
+                    || ($start !== null && ($expiry === null || $expiry < $start))
+                    || ($end !== null && ($expiry === null || $expiry > $end))) {
+                    continue;
+                }
+                $row = $this->row($vehicle, $owner, $supply, $licence, $today, $warningDays);
+                if (($status !== null && $row['status'] !== $status->value)
+                    || ($search !== '' && ! $this->matchesSearch($row, $search))) {
+                    continue;
+                }
+                $rows[] = $row;
             }
-
-            if ($expiryDate === null) {
-                $status = 'missing';
-                $statusLabel = $vehicle->has_revenue_license_documents ? 'No eligible licence on file' : 'Missing licence';
-                $daysRemaining = null;
-            } elseif ($expiryDate->lt($today) || $doc?->status === VehicleDocumentStatus::Expired) {
-                $status = 'expired';
-                $statusLabel = 'Expired';
-                $daysRemaining = $expiryDate < $today ? (int) $today->diffInDays($expiryDate, false) : null;
-            } elseif ($today->diffInDays($expiryDate) <= 30) {
-                $status = 'expiring_soon';
-                $statusLabel = 'Expiring Soon';
-                $daysRemaining = (int) $today->diffInDays($expiryDate);
-            } else {
-                $status = 'active';
-                $statusLabel = 'Valid';
-                $daysRemaining = (int) $today->diffInDays($expiryDate);
-            }
-
-            if ($statusFilter !== 'all' && $statusFilter !== $status) {
-                continue;
-            }
-
-            $rows[] = [
-                'vehicle_id' => $vehicle->id,
-                'vehicle_no' => $regNumber,
-                'owner_name' => $ownerName,
-                'ownership_type' => $ownershipType,
-                'expire_date' => $expiryDate?->format('d/m/Y') ?? 'N/A',
-                'raw_expire_date' => $expiryDate?->toDateString(),
-                'days_remaining' => $daysRemaining,
-                'document_number' => $doc?->document_number ?? '-',
-                'status' => $status,
-                'status_label' => $statusLabel,
-            ];
         }
 
-        $counts = array_count_values(array_column($rows, 'status'));
-        $periodDescription = match (true) {
-            $startDate !== null && $endDate !== null => "Expiry from {$startDate} through {$endDate}",
-            $startDate !== null => "Expiry from {$startDate}",
-            $endDate !== null => "Expiry through {$endDate}",
-            default => 'As of '.$today->format('d/m/Y'),
-        };
+        $priority = array_flip(array_column(RevenueLicenceExpiryStatus::cases(), 'value'));
+        usort($rows, static fn (array $a, array $b): int => [$priority[$a['status']], $a['raw_expire_date'], $a['vehicle_no'], $a['vehicle_id']]
+            <=> [$priority[$b['status']], $b['raw_expire_date'], $b['vehicle_no'], $b['vehicle_id']]);
 
-        $tenantName = TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP');
+        $count = count($rows);
+        $counts = array_count_values(array_column($rows, 'status'));
+        $page = min((int) ($params['page'] ?? 1), max(1, (int) ceil($count / self::PAGE_SIZE)));
+        $period = match (true) {
+            $start !== null && $end !== null => "Expiry from {$start} through {$end}",
+            $start !== null => "Expiry from {$start}",
+            $end !== null => "Expiry through {$end}",
+            default => 'Any expiry date',
+        };
+        $filterSummary = array_values(array_filter([
+            $period,
+            $status === null ? null : 'Status '.$status->label(),
+            $evidence === null ? null : 'Evidence '.$evidence->label(),
+            $ownership === null ? null : 'Ownership '.$ownership->label(),
+            $vehicleStatus === null ? null : 'Vehicle status '.Str::headline($vehicleStatus),
+            $search === '' ? null : 'Search '.$search,
+            $vehicleId === null ? null : 'Vehicle '.($selectedVehicleLabel ?? 'outside results'),
+        ]));
 
         return [
             'header' => [
-                'company_name' => $tenantName,
+                'company_name' => TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP'),
                 'system_title' => 'INTEGRATED RENT A CAR SYSTEM',
-                'report_title' => 'Vehicle Revenue Licence Expire Report',
-                'period_description' => $periodDescription,
-                'start_date' => $startDate,
-                'end_date' => $endDate,
-                'generated_at' => now()->toIso8601String(),
+                'report_title' => 'Vehicle Revenue Licence Expiry Report',
+                'period_description' => $period,
+                'filter_summary' => $filterSummary,
+                'start_date' => $start,
+                'end_date' => $end,
+                'as_of_date' => $date,
+                'warning_days' => $warningDays,
+                'generated_at' => $now->toIso8601String(),
             ],
             'summary' => [
-                'total_vehicles' => count($rows),
-                'expired_count' => $counts['expired'] ?? 0,
-                'expiring_soon_count' => $counts['expiring_soon'] ?? 0,
-                'missing_count' => $counts['missing'] ?? 0,
-                'active_count' => $counts['active'] ?? 0,
+                'total_vehicles' => $count,
+                'expired_count' => $counts[RevenueLicenceExpiryStatus::Expired->value] ?? 0,
+                'expiring_soon_count' => $counts[RevenueLicenceExpiryStatus::ExpiringSoon->value] ?? 0,
+                'missing_count' => $counts[RevenueLicenceExpiryStatus::Missing->value] ?? 0,
+                'active_count' => $counts[RevenueLicenceExpiryStatus::Active->value] ?? 0,
             ],
-            'data' => $rows,
+            'pagination' => $export ? null : ['page' => $page, 'per_page' => self::PAGE_SIZE, 'total' => $count],
+            'data' => $export ? $rows : array_slice($rows, ($page - 1) * self::PAGE_SIZE, self::PAGE_SIZE),
         ];
+    }
+
+    /**
+     * @return array{document: ?VehicleDocument, issue: ?string, expiry: ?string, recorded_expiry: ?string, evidence: RevenueLicenceEvidence}
+     */
+    private function selectLicence(Vehicle $vehicle, string $today): array
+    {
+        $expired = $incomplete = $inactive = null;
+        foreach ($vehicle->documents as $document) {
+            $record = $this->documentFacts($document, $today);
+            if ($record['evidence'] === RevenueLicenceEvidence::Document) {
+                if ($document->status === VehicleDocumentStatus::Active && $record['expiry'] >= $today) {
+                    return $record;
+                }
+                $expired ??= $record;
+            } elseif (in_array($record['evidence'], [RevenueLicenceEvidence::MissingExpiry, RevenueLicenceEvidence::InvalidDates], true)) {
+                if ($incomplete === null || $record['issue'] > $incomplete['issue']) {
+                    $incomplete = $record;
+                }
+            } else {
+                $inactive ??= $record;
+            }
+        }
+
+        if ($incomplete !== null && ($expired === null
+            || ($incomplete['document']->status === VehicleDocumentStatus::Active
+                && $expired['issue'] !== null && $incomplete['issue'] > $expired['issue']))) {
+            return $incomplete;
+        }
+        if ($expired !== null || $inactive !== null) {
+            return $expired ?? $inactive;
+        }
+
+        $legacy = $vehicle->metadata['revenue_license_expiry'] ?? null;
+        $expiry = $this->civilDate($legacy);
+        $evidence = match (true) {
+            $expiry !== null => RevenueLicenceEvidence::Legacy,
+            $legacy === null || $legacy === '' => RevenueLicenceEvidence::NoRecord,
+            default => RevenueLicenceEvidence::InvalidDates,
+        };
+
+        return ['document' => null, 'issue' => null, 'expiry' => $expiry, 'recorded_expiry' => $expiry, 'evidence' => $evidence];
+    }
+
+    /**
+     * @return array{document: VehicleDocument, issue: ?string, expiry: ?string, recorded_expiry: ?string, evidence: RevenueLicenceEvidence}
+     */
+    private function documentFacts(VehicleDocument $document, string $today): array
+    {
+        $rawIssue = $document->getRawOriginal('issued_date');
+        $rawExpiry = $document->getRawOriginal('expiry_date');
+        $issue = $this->civilDate($rawIssue, stored: true);
+        $expiry = $this->civilDate($rawExpiry, stored: true);
+        $evidence = match (true) {
+            in_array($document->status, [VehicleDocumentStatus::Pending, VehicleDocumentStatus::Revoked], true) => RevenueLicenceEvidence::Inactive,
+            $issue !== null && $issue > $today => RevenueLicenceEvidence::FutureIssue,
+            ($rawIssue !== null && $issue === null) || ($rawExpiry !== null && $expiry === null)
+                || ($issue !== null && $expiry !== null && $expiry < $issue) => RevenueLicenceEvidence::InvalidDates,
+            $expiry === null => RevenueLicenceEvidence::MissingExpiry,
+            default => RevenueLicenceEvidence::Document,
+        };
+
+        return [
+            'document' => $document,
+            'issue' => $issue,
+            'expiry' => $evidence === RevenueLicenceEvidence::Document ? $expiry : null,
+            'recorded_expiry' => $expiry,
+            'evidence' => $evidence,
+        ];
+    }
+
+    private function civilDate(mixed $value, bool $stored = false): ?string
+    {
+        // SQLite may store a date-cast field with a midnight suffix.
+        if ($stored && is_string($value) && str_ends_with($value, ' 00:00:00')) {
+            $value = substr($value, 0, -9);
+        }
+
+        return is_string($value) && preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D', $value, $parts)
+            && checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1]) ? $value : null;
+    }
+
+    private function row(Vehicle $vehicle, ?OwnerAgreement $owner, RentalFleetOwnership $ownership, array $licence, CarbonImmutable $today, int $warningDays): array
+    {
+        $document = $licence['document'];
+        $expiry = $licence['expiry'];
+        $expiresOn = $expiry === null ? null : CarbonImmutable::parse($expiry, $today->timezone);
+        $days = $expiresOn === null ? null : (int) $today->diffInDays($expiresOn, false);
+        $status = match (true) {
+            $days === null => RevenueLicenceExpiryStatus::Missing,
+            $days < 0 || $document?->status === VehicleDocumentStatus::Expired => RevenueLicenceExpiryStatus::Expired,
+            $days <= $warningDays => RevenueLicenceExpiryStatus::ExpiringSoon,
+            default => RevenueLicenceExpiryStatus::Active,
+        };
+        if ($status === RevenueLicenceExpiryStatus::Expired && $days >= 0) {
+            $days = null;
+        }
+        $daysLabel = match ($days) {
+            null => '—',
+            0 => 'Today',
+            -1 => '1 day ago',
+            1 => '1 day',
+            default => $days < 0 ? abs($days).' days ago' : $days.' days',
+        };
+
+        return [
+            'vehicle_id' => $vehicle->id,
+            'vehicle_no' => $vehicle->registration_number ?: $vehicle->vehicle_number,
+            'fleet_number' => $vehicle->vehicle_number,
+            'vehicle_status' => Str::headline($vehicle->status->value),
+            'owner_name' => $owner?->party_name_snapshot ?? '',
+            'owner_agreement' => $owner?->reference,
+            'ownership_type' => $ownership->label(),
+            'document_number' => $document?->document_number ?: '-',
+            'issued_date' => $licence['issue'],
+            'expire_date' => $expiresOn?->format('d/m/Y') ?? 'N/A',
+            'raw_expire_date' => $expiry,
+            'recorded_expire_date' => $licence['recorded_expiry'],
+            'days_remaining' => $days,
+            'days_remaining_label' => $daysLabel,
+            'status' => $status->value,
+            'status_label' => $status->label(),
+            'document_status' => $document === null ? null : ucfirst($document->status->value),
+            'evidence' => $licence['evidence']->value,
+            'evidence_label' => $licence['evidence']->label(),
+        ];
+    }
+
+    private function matchesSearch(array $row, string $search): bool
+    {
+        foreach ([$row['vehicle_no'], $row['fleet_number'], $row['document_number'], $row['owner_name'], $row['owner_agreement']] as $value) {
+            if ($value !== null && mb_stripos($value, $search) !== false) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

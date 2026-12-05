@@ -49,8 +49,8 @@ export default function RentalReportsPage() {
                     badgeColor: 'bg-blue-100 text-blue-800 border-blue-200',
                 },
                 {
-                    title: 'Vehicle Revenue Licence Expire Report',
-                    description: 'Regulatory compliance countdown for fleet revenue licences, owner names, expiration alerts, and renewal status.',
+                    title: 'Vehicle Revenue Licence Expiry Report',
+                    description: 'Find upcoming renewals, expired licences, and gaps in vehicle licence records.',
                     to: '/vehicle-rental/reports/revenue-licenses',
                     badge: 'Compliance',
                     badgeColor: 'bg-rose-100 text-rose-800 border-rose-200',

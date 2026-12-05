@@ -980,7 +980,7 @@ Open **Vehicle Rental > Reports & Matrix Sheet**. Choose a report, apply the fil
 ### 11.1 Fleet operations and compliance
 
 - **Fleet Utilization** shows days in actual custody and distance from finalized charts. The custody status is measured at the period end or current time, whichever comes first. Use **Vehicle Availability** to decide whether a vehicle can be dispatched.
-- **Revenue Licence Expiry** shows valid, expiring, expired, and missing road revenue licences. Select **Missing Licences** without expiry-date filters to find vehicles that need a licence record.
+- **Revenue Licence Expiry** shows valid, expiring, expired, and incomplete road revenue licence records. Use **Needs review** and leave the expiry dates blank to find documentation gaps. Use **Evidence** to isolate missing expiry dates, invalid dates, or licences that are pending, revoked, or future-issued. Search by vehicle, licence number, or owner, or filter by ownership and vehicle status. A warning window of zero days shows licences due today when **Expiring soon** is selected. [Report rules and filters](../vehicle-rental/revenue-licence-expiry.md)
 - **Running Chart Sheet** shows up to 31 calendar days. Choose a customer or owner agreement, or open **Running Chart Sheet** from a vehicle assignment in the Vehicle Use Register. Use **Generate Sheet**, then **Print Sheet** or **Download PDF**.
 
 ### 11.2 Revenue and receivables

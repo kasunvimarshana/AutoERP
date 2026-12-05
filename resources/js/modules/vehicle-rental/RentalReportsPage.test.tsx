@@ -29,7 +29,7 @@ describe('RentalReportsPage', () => {
         // 1. Fleet Operations & Compliance Reports
         expect(screen.getByText('Fleet Operations & Compliance Reports')).toBeInTheDocument();
         expect(screen.getByText('Fleet Utilization & Status Report')).toBeInTheDocument();
-        expect(screen.getByText('Vehicle Revenue Licence Expire Report')).toBeInTheDocument();
+        expect(screen.getByText('Vehicle Revenue Licence Expiry Report')).toBeInTheDocument();
         expect(screen.getByText('Vehicle Availability Query')).toBeInTheDocument();
 
         // 2. Commercial Revenue & Receivables

@@ -1174,7 +1174,7 @@ Open a billing document or billing cycle to review its statement. The statement 
 | Report | Basis |
 | --- | --- |
 | Fleet Utilization | Distinct workspace dates touched by actual custody, and period distance from finalized Running Charts. Status uses period end or current time, whichever comes first. Fleet membership uses recorded ownership, owner supply, or rental activity. Use the availability query for dispatch decisions. |
-| Vehicle Revenue Licence Expiry | Effective revenue licence documents and dated expiry alerts. Missing licences can be filtered separately. |
+| Vehicle Revenue Licence Expiry | Current licence evidence, expiry alerts, and renewal follow-up by vehicle. The report can isolate missing dates, invalid records, and vehicles without an eligible licence. [Report rules and filters](../vehicle-rental/revenue-licence-expiry.md) |
 | Rental Revenue | Current posted customer invoices, debit notes, and credits selected by invoice date. The report shows net revenue before withholding, recorded tax and withholding, and the final document total. |
 | Lessee Outstanding | Open receivables by invoice age, due date, and document currency. Historical balances use dated settlements, including automatically applied rental credits from their posting date. |
 | Owner Disbursements | Posted bills and credits, bill breakdowns, allocation and reversal activity, and recorded withholding. Bills use invoice dates and activity uses allocation or reversal business dates. |
