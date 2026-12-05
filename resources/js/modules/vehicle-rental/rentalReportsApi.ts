@@ -267,6 +267,7 @@ export interface LesseeOutstandingReportData {
         system_title: string;
         report_title: string;
         as_of_date: string;
+        report_today: string;
         generated_at: string;
     };
     summary: {

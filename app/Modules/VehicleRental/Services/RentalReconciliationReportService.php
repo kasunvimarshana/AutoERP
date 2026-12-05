@@ -56,20 +56,26 @@ final class RentalReconciliationReportService
                 ->where('source_module', InvoiceFinanceSource::MODULE)
                 ->where('source_type', InvoiceFinanceSource::POSTING_TYPE)
                 ->whereIn('source_id', array_column($batch, 'invoice_id'))
-                ->where('status', JournalStatus::Posted)
+                ->whereIn('status', [JournalStatus::Posted, JournalStatus::Reversed])
                 ->with('lines.ledgerEntry')->orderBy('journal_number')->get()->groupBy('source_id');
 
             foreach ($batch as $row) {
                 $entries = $journals->get($row['invoice_id']) ?? collect();
-                $row['journals'] = $entries->map(fn (FinanceJournalEntry $journal): array => [
+                $postedOriginals = $entries->filter(fn (FinanceJournalEntry $journal): bool => $journal->status === JournalStatus::Posted && $journal->reversal_of_id === null);
+                $journalEvidence = fn (FinanceJournalEntry $journal): array => [
                     'reference' => $journal->journal_number,
                     'date' => $journal->journal_date->toDateString(),
                     'debit' => $journal->total_debit,
                     'credit' => $journal->total_credit,
-                ])->all();
+                ];
+                $row['journals'] = $postedOriginals->map($journalEvidence)->values()->all();
                 $row['issues'] = $this->issues($row);
+                if ($entries->count() !== $postedOriginals->count()) {
+                    $row['issues'][] = 'Journal reversal exists for a document that is still posted';
+                }
+                $row['journals'] = $entries->map($journalEvidence)->all();
                 $row['gl_control_amount'] = null;
-                $expectedJournal = $entries->firstWhere('journal_number', $row['posting_reference']);
+                $expectedJournal = $postedOriginals->firstWhere('journal_number', $row['posting_reference']);
                 if ($expectedJournal !== null && $row['posting_lines'] !== null) {
                     if ($expectedJournal->currency_id !== $row['currency_id']
                         || $expectedJournal->journal_date->toDateString() !== $row['posting_date']
@@ -83,7 +89,7 @@ final class RentalReconciliationReportService
                     [$row['gl_control_amount'], $controlIssues] = $this->controlAccount($row, $expectedJournal);
                     $row['issues'] = [...$row['issues'], ...$controlIssues];
                 }
-                unset($row['posting_lines'], $row['posting_totals'], $row['posting_date'], $row['posting_status'], $row['currency_id'], $row['exchange_rate'], $row['credit_application_total']);
+                unset($row['posting_lines'], $row['posting_totals'], $row['posting_date'], $row['posting_status'], $row['currency_id'], $row['exchange_rate'], $row['credit_application_total'], $row['balance_invoice_total']);
                 $counts[$row['direction']]++;
                 $exceptionCount += $row['issues'] === [] ? 0 : 1;
                 if ($exceptions && $row['issues'] === []) {
@@ -106,6 +112,7 @@ final class RentalReconciliationReportService
                 'end_date' => $end,
                 'report_date' => $this->calendar->today($context)->format('d/m/Y'),
             ],
+            'filters' => ['direction' => $side, 'exceptions_only' => $exceptions],
             'summary' => ['outbound' => $counts['outbound'], 'inbound' => $counts['inbound'], 'exceptions' => $exceptionCount],
             'pagination' => ['page' => $page, 'per_page' => $pageSize, 'total' => $pageCount],
             'rows' => $rows,
@@ -179,6 +186,9 @@ final class RentalReconciliationReportService
         if ($row['outstanding'] === null) {
             $issues[] = 'Balance record missing';
         } else {
+            if ($this->math->compare($row['document_total'], $row['balance_invoice_total']) !== 0) {
+                $issues[] = 'Balance record total differs from the document total';
+            }
             $expected = $this->balances->remainingAmount($row['document_total'], $row['paid_amount'], $row['credit_amount']);
             if ($this->math->compare($expected, $row['outstanding']) !== 0) {
                 $issues[] = 'Stored balance differs from settled document amount';

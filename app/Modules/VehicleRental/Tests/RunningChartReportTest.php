@@ -333,6 +333,8 @@ final class RunningChartReportTest extends TestCase
             'ends_at' => '2026-09-08T17:00:00+05:30',
             'start_odometer' => '500',
             'end_odometer' => '580',
+            'notes' => 'Dispatch note',
+            'driver_observation' => 'Driver observation',
         ])->assertCreated()->json('data');
 
         $this->postJson(self::ROOT.'/running-charts/'.$chart['id'].'/finalize', [
@@ -363,6 +365,13 @@ final class RunningChartReportTest extends TestCase
         $printRes->assertSee('WP-REP-9999');
         $printRes->assertSee($o2['party']['name'])->assertDontSee('Renamed Owner');
         $printRes->assertDontSee('format=pdf', false);
+        $printRes->assertSee('Dispatch note')->assertSee('Driver observation');
+
+        $lesseeReport = array_replace($params, ['sheet_mode' => 'lessee', 'agreement_kind' => 'customer']);
+        unset($lesseeReport['vehicle_use_id']);
+        $this->getJson(self::ROOT.'/reports/running-chart-sheet?'.http_build_query($lesseeReport))
+            ->assertOk()->assertJsonPath('header.agreement_vehicle_number', 'WP-REP-9999')
+            ->assertJsonPath('rows.7.is_replacement_day', true);
 
         unset($params['agreement_id']);
         $params['vehicle_use_id'] = $use1['id'];

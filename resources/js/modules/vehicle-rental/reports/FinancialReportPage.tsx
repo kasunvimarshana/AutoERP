@@ -44,6 +44,7 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
 
     async function exportReport(format: 'print' | 'pdf') {
         setExporting(format);
+        setError(null);
         const preview = format === 'print' ? window.open('', '_blank') : null;
         if (preview) {
             preview.document.title = 'Preparing report';

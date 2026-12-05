@@ -1145,36 +1145,42 @@ final class RentalBillingDocumentService
             }
 
             // If not found via cycle, look via sources or document numbers
+            $ambiguousAgreement = false;
             if ($agr === null) {
+                $typedAgreements = [];
+                $legacyAgreements = [];
                 foreach ($sources as $source) {
                     $st = (string) $source->source_type;
                     $sid = (int) $source->source_id;
-
-                    if ($st === OwnerSettlementBillingService::SOURCE_TYPE) {
-                        $agr = $ownAgrById->get($sid);
-                    } elseif ($st === BaseChargeSource::Customer->value || $st === UsageChargeSource::Customer->value) {
-                        $agr = $custAgrById->get($chargeAgreements[$st]->get($sid));
-                    } elseif ($st === BaseChargeSource::Owner->value || $st === UsageChargeSource::Owner->value) {
-                        $agr = $ownAgrById->get($chargeAgreements[$st]->get($sid));
-                    } elseif ($st === RentalInvoiceQuery::ADJUSTMENT) {
-                        $adjustment = $adjustments->get($sid);
-                        $agr = $kind === 'customer' ? $custAgrById->get($adjustment?->customer_agreement_id) : $ownAgrById->get($adjustment?->owner_agreement_id);
-                    } elseif ($st === RentalInvoiceQuery::CUSTOMER_RECOVERY) {
-                        $agr = $custAgrById->get($recoveries->get($sid)?->target_customer_agreement_id);
-                    }
-
-                    if ($agr === null && $source->source_document_number && RentalInvoiceQuery::isLegacyAgreementSource($st)) {
-                        $agr = $kind === 'customer'
+                    $legacy = RentalInvoiceQuery::isLegacyAgreementSource($st);
+                    $candidate = match ($st) {
+                        OwnerSettlementBillingService::SOURCE_TYPE => $ownAgrById->get($sid),
+                        BaseChargeSource::Customer->value, UsageChargeSource::Customer->value => $custAgrById->get($chargeAgreements[$st]->get($sid)),
+                        BaseChargeSource::Owner->value, UsageChargeSource::Owner->value => $ownAgrById->get($chargeAgreements[$st]->get($sid)),
+                        RentalInvoiceQuery::ADJUSTMENT => $kind === 'customer'
+                            ? $custAgrById->get($adjustments->get($sid)?->customer_agreement_id)
+                            : $ownAgrById->get($adjustments->get($sid)?->owner_agreement_id),
+                        RentalInvoiceQuery::CUSTOMER_RECOVERY => $custAgrById->get($recoveries->get($sid)?->target_customer_agreement_id),
+                        default => null,
+                    };
+                    if ($legacy && $source->source_document_number) {
+                        $candidate = $kind === 'customer'
                             ? $custAgrByRef->get($source->source_document_number)
                             : $ownAgrByRef->get($source->source_document_number);
                     }
 
-                    if ($agr !== null && ($agr instanceof CustomerAgreement) === ($kind === 'customer')
-                        && (int) $agr->party?->id === (int) $inv->party_id) {
-                        break;
+                    if ($candidate !== null && ($candidate instanceof CustomerAgreement) === ($kind === 'customer')
+                        && (int) $candidate->party?->id === (int) $inv->party_id) {
+                        if ($legacy) {
+                            $legacyAgreements[$candidate->id] = $candidate;
+                        } else {
+                            $typedAgreements[$candidate->id] = $candidate;
+                        }
                     }
-                    $agr = null;
                 }
+                $matches = $typedAgreements ?: $legacyAgreements;
+                $ambiguousAgreement = count($matches) > 1;
+                $agr = count($matches) === 1 ? reset($matches) : null;
             }
 
             // Fallback vehicle from agreement vehicle or vehicle uses
@@ -1225,7 +1231,7 @@ final class RentalBillingDocumentService
                 }
             }
 
-            $sourceDocNum = $sources->first()?->source_document_number;
+            $sourceDocNum = $ambiguousAgreement ? null : $sources->first()?->source_document_number;
 
             $result[$inv->id] = [
                 'agreement' => $agr !== null ? [
@@ -1253,7 +1259,8 @@ final class RentalBillingDocumentService
                 ] : null,
                 'report_vehicle' => $reportVehicle === null ? null : [
                     'id' => $reportVehicle->id,
-                    'registration_number' => $reportVehicle->registration_number ?? $reportVehicle->vehicle_number,
+                    'registration_number' => ($agr instanceof OwnerAgreement ? ($agr->vehicle_registration_snapshot ?: $agr->vehicle_number_snapshot) : null)
+                        ?: ($reportVehicle->registration_number ?: $reportVehicle->vehicle_number),
                 ],
                 'driver_name' => $drvName,
             ];

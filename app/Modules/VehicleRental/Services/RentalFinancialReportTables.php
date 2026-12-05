@@ -95,7 +95,7 @@ final class RentalFinancialReportTables
         }
 
         return $data + [
-            'description' => 'Revenue and owner cost come from posted documents before withholding and excluding invoice tax. Direct expenses use approved gross amounts. Distance uses commercial kilometres on finalized charts when recorded and falls back to odometer movement. Multi-vehicle documents without a unique vehicle stay unattributed.',
+            'description' => 'Revenue and owner cost come from posted documents before withholding and excluding invoice tax. Direct expenses use approved gross amounts. Distance uses finalized commercial kilometres or odometer movement when commercial distance is missing. Customer and combined charts take precedence over overlapping owner charts. Multi-vehicle documents without a unique vehicle stay unattributed.',
             'tables' => [
                 $this->table('Fleet totals by currency', $data['summary']['by_currency'], [], self::PROFIT, ['margin_percentage' => 'Margin %']),
                 $this->table('Unattributed amounts', $data['summary']['unattributed_by_currency'], [], ['customer_revenue' => 'Net revenue', 'owner_lease_cost' => 'Owner cost']),
@@ -106,6 +106,13 @@ final class RentalFinancialReportTables
 
     public function reconciliation(array $data): array
     {
+        $side = match ($data['filters']['direction']) {
+            'outbound' => 'customer receivables',
+            'inbound' => 'owner payables',
+            default => 'customer receivables and owner payables',
+        };
+        $scope = $data['filters']['exceptions_only'] ? 'Exceptions only' : 'All posted documents';
+        $summary = $data['summary'];
         $rows = [];
         foreach ($data['rows'] as $row) {
             $row['agreement_reference'] = $row['agreement']['reference'] ?? null;
@@ -118,7 +125,7 @@ final class RentalFinancialReportTables
         }
 
         return $data + [
-            'description' => 'Traces posted rental documents dated in the selected period through their rental sources, active payment allocations, current balance and posted ledger entries. Receivables and payables retain their own direction and currency.',
+            'description' => "{$scope} for {$side} by invoice date. Reviewed {$summary['outbound']} customer and {$summary['inbound']} owner documents and found {$summary['exceptions']} with discrepancies.",
             'tables' => [
                 $this->table('Reconciliation results', $rows, [
                     'invoice_date' => 'Date', 'invoice_number' => 'Document', 'party_side' => 'Side',

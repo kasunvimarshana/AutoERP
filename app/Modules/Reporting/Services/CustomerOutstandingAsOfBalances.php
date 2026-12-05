@@ -19,9 +19,12 @@ use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Invoice\Enums\InvoiceStatus;
+use Modules\Payment\Constants\PaymentAllocationFinanceMetadata;
 use Modules\Payment\Contracts\HistoricalReceivableBalancesInterface;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentSourceType;
+use Modules\Payment\Models\PaymentAllocation;
+use Modules\Payment\Models\PaymentReversal;
 use Modules\Reporting\Http\Requests\CustomerOutstandingReportRequest;
 
 final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalancesInterface
@@ -170,7 +173,7 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
 
     private function paymentReversalDates(int $tenantId): Builder
     {
-        return DB::table('finance_journal_entries as original')
+        $separateAllocations = DB::table('finance_journal_entries as original')
             ->join('finance_journal_entries as reversal', function (JoinClause $join): void {
                 $join->on('reversal.reversal_of_id', '=', 'original.id')
                     ->on('reversal.tenant_id', '=', 'original.tenant_id');
@@ -182,5 +185,24 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
             ->select('original.source_id as allocation_id')
             ->selectRaw('MIN(reversal.journal_date) as reversal_date')
             ->groupBy('original.source_id');
+
+        // Older allocations were part of the original receipt journal. Their whole-payment
+        // reversal supplies the business date when no separate allocation reversal exists.
+        $wholePayments = PaymentReversal::query()->where('tenant_id', $tenantId)
+            ->select('payment_id', 'organization_unit_id', 'reversal_date');
+        $legacyAllocations = PaymentAllocation::query()->where('payment_allocations.tenant_id', $tenantId)
+            ->where('payment_allocations.status', AllocationStatus::Reversed)
+            ->whereNull('payment_allocations.metadata->'.PaymentAllocationFinanceMetadata::POSTING_REFERENCE)
+            ->whereNotIn('payment_allocations.id', (clone $separateAllocations)->select('original.source_id'))
+            ->joinSub($wholePayments, 'whole_payment', function (JoinClause $join): void {
+                $join->on('whole_payment.payment_id', '=', 'payment_allocations.payment_id')
+                    ->where(fn (JoinClause $organization) => $organization
+                        ->on('whole_payment.organization_unit_id', '=', 'payment_allocations.organization_unit_id')
+                        ->orWhere(fn (JoinClause $legacy) => $legacy->whereNull('whole_payment.organization_unit_id')
+                            ->whereNull('payment_allocations.organization_unit_id')));
+            })
+            ->select('payment_allocations.id as allocation_id', 'whole_payment.reversal_date');
+
+        return $separateAllocations->unionAll($legacyAllocations->toBase());
     }
 }

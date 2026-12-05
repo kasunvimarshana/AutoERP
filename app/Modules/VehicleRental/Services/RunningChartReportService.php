@@ -27,6 +27,7 @@ use Modules\VehicleRental\Enums\RentalExpenseType;
 use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
+use Modules\VehicleRental\Enums\VehicleUseStatus;
 use Modules\VehicleRental\Models\CustomerAgreement;
 use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Models\RentalExpense;
@@ -142,7 +143,8 @@ final class RunningChartReportService
                     ->filter(function (VehicleUse $use) use ($start, $end): bool {
                         $until = $use->handed_over_at === null ? $use->ends_at : $use->returned_at;
 
-                        return $use->owner_agreement_id !== null && ($use->handed_over_at ?? $use->starts_at) <= $end
+                        return $use->status !== VehicleUseStatus::Cancelled
+                            && $use->owner_agreement_id !== null && ($use->handed_over_at ?? $use->starts_at) <= $end
                             && ($until === null || $until > $start);
                     });
                 if ($ownerUses->pluck('owner_agreement_id')->unique()->count() !== 1) {
@@ -225,6 +227,12 @@ final class RunningChartReportService
             ->with(['vehicleUse.vehicle', 'vehicleUse.customerAgreement.customer'])
             ->orderBy('starts_at')->orderBy('id')
             ->get();
+
+        if ($selectedUseId === null && $charts->pluck('vehicleUse.vehicle_id')->filter()->unique()->count() === 1) {
+            $chartedUse = $charts->first()->vehicleUse;
+            $agreementVehicleNo = $chartedUse->vehicle_label_snapshot ?? $chartedUse->vehicle?->registration_number
+                ?? $chartedUse->vehicle?->vehicle_number ?? $agreementVehicleNo;
+        }
 
         if ($clientName === null && $charts->isNotEmpty()) {
             $uses = $charts->pluck('vehicleUse')->filter();
@@ -309,10 +317,8 @@ final class RunningChartReportService
                     ?? $use->vehicle?->registration_number ?? $use->vehicle?->vehicle_number)->filter()->unique()->implode(', ');
                 $replacementRemark = $replacementVehicles === '' ? '' : 'Replacement '.$replacementVehicles;
 
-                $remarks = $dayCharts->pluck('notes')->filter()->implode(', ');
-                if (empty($remarks)) {
-                    $remarks = $dayCharts->pluck('driver_observation')->filter()->implode(', ');
-                }
+                $remarks = $dayCharts->pluck('notes')->concat($dayCharts->pluck('driver_observation'))
+                    ->filter(fn (?string $value): bool => $value !== null && trim($value) !== '')->unique()->implode(', ');
                 if ($replacementRemark !== '') {
                     $remarks = $remarks ? $replacementRemark.' · '.$remarks : $replacementRemark;
                 }

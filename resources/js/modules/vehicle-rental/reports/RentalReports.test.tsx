@@ -87,6 +87,7 @@ const mockAgingData: rentalReportsApi.LesseeOutstandingReportData = {
         system_title: 'AutoERP',
         report_title: "Lessee's Outstanding Aging",
         as_of_date: '2026-09-30',
+        report_today: '2026-10-01',
         generated_at: '2026-09-30 10:00:00',
     },
     summary: {
@@ -282,6 +283,13 @@ describe('Rental Reports Suite UI/UX Standards', () => {
             expect(screen.getByText('Total Outstanding')).toBeInTheDocument();
             expect(screen.getByText('No outstanding lessee balances found for the selected as-of date.')).toBeInTheDocument();
         });
+        expect(rentalReportsApi.fetchLesseeOutstandingReport).toHaveBeenCalledWith({ aging_bucket: 'all' }, expect.any(AbortSignal));
+        expect(screen.getByLabelText('As-Of Date')).toHaveValue('2026-09-30');
+        expect(screen.getByLabelText('As-Of Date')).toHaveAttribute('max', '2026-10-01');
+
+        fireEvent.click(screen.getByRole('button', { name: 'Download PDF' }));
+        expect(rentalReportsApi.exportRentalReport).toHaveBeenCalledWith('lessee-outstanding',
+            { aging_bucket: 'all', as_of_date: '2026-09-30' }, 'pdf', null, 'lessee-outstanding-2026-09-30.pdf');
     });
 
     it('renders VehicleRevenueLicenseReportPage with license status and expiration count', async () => {

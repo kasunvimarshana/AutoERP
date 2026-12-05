@@ -1173,12 +1173,12 @@ Open a billing document or billing cycle to review its statement. The statement 
 
 | Report | Basis |
 | --- | --- |
-| Fleet Utilization | Distinct workspace dates touched by actual custody, and period distance from finalized Running Charts. Status uses period end or current time, whichever comes first. Fleet membership uses recorded ownership, owner supply, or rental activity. Use the availability query for dispatch decisions. |
+| Fleet Utilization | Distinct workspace dates touched by actual custody, and physical distance from finalized Running Charts. Overlapping chart windows count the same odometer movement once. Status uses period end or current time, whichever comes first. Fleet membership uses recorded ownership, owner supply, or rental activity. Use the availability query for dispatch decisions. |
 | Vehicle Revenue Licence Expiry | Current licence evidence, expiry alerts, and renewal follow-up by vehicle. The report can isolate missing dates, invalid records, and vehicles without an eligible licence. [Report rules and filters](../vehicle-rental/revenue-licence-expiry.md) |
 | Rental Revenue | Current posted customer invoices, debit notes, and credits selected by invoice date. The report shows net revenue before withholding, recorded tax and withholding, and the final document total. |
 | Lessee Outstanding | Open receivables by invoice age, due date, and document currency. Historical balances use dated settlements, including automatically applied rental credits from their posting date. |
 | Owner Disbursements | Posted bills and credits, bill breakdowns, allocation and reversal activity, and recorded withholding. Bills use invoice dates and activity uses allocation or reversal business dates. |
-| Vehicle Profitability | Posted rental revenue and owner charges, approved direct expenses, and distance from finalized charts. Each currency is shown separately. Documents with ambiguous vehicle attribution remain visible in the unattributed totals. |
+| Vehicle Profitability | Posted rental revenue and owner charges, approved direct expenses, and commercial distance from finalized charts. Customer and combined charts take precedence over overlapping owner charts. Each currency is shown separately. Documents with ambiguous vehicle attribution remain visible in the unattributed totals. |
 | Incidents Summary | Factual incident records, review results, and evidence counts. This report requires incident-view permission. |
 | Running Chart Sheet | Up to 31 calendar days in customer, owner, or company fleet format. Open a vehicle assignment for a sheet covering that assignment. |
 | Rental Document Reconciliation | Scoped customer and owner document trace with agreement sources, active posted payment allocations, current balances, and GL control entries. Use the exception filter to review incomplete or inconsistent evidence. |

@@ -19,7 +19,6 @@ import { Input } from '@/shared/components/Input';
 import { Select } from '@/shared/components/Select';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { toApiError } from '@/shared/api/apiError';
-import { businessDateInputValue } from '@/shared/utils/businessDate';
 import {
     exportRentalReport,
     fetchLesseeOutstandingReport,
@@ -28,12 +27,9 @@ import {
 import { useRentalReport } from './useRentalReport';
 
 export default function LesseeOutstandingReportPage() {
-    const today = businessDateInputValue();
-
     const [customer, setCustomer] = useState<NamedResource | null>(null);
     const [agreement, setAgreement] = useState<NamedResource | null>(null);
     const [params, setParams] = useState<LesseeOutstandingReportParams>({
-        as_of_date: today,
         aging_bucket: 'all',
     });
 
@@ -42,14 +38,17 @@ export default function LesseeOutstandingReportPage() {
     const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
 
     const handleExport = async (format: 'print' | 'pdf') => {
+        if (!data) return;
         setBusyExport(format);
+        setError(null);
         const preview = format === 'print' ? window.open('', '_blank') : null;
         if (preview) {
             preview.document.title = 'Preparing report…';
             preview.document.body.textContent = 'Preparing report…';
         }
         try {
-            await exportRentalReport('lessee-outstanding', { ...appliedFilters }, format, preview, `lessee-outstanding-${appliedFilters.as_of_date || today}.${format === 'pdf' ? 'pdf' : 'html'}`);
+            const cutoff = data.header.as_of_date;
+            await exportRentalReport('lessee-outstanding', { ...appliedFilters, as_of_date: cutoff }, format, preview, `lessee-outstanding-${cutoff}.${format === 'pdf' ? 'pdf' : 'html'}`);
         } catch (e) {
             preview?.close();
             setError(toApiError(e));
@@ -108,9 +107,10 @@ export default function LesseeOutstandingReportPage() {
                     <Input
                         type="date"
                         label="As-Of Date"
-                        value={params.as_of_date || ''}
+                        value={params.as_of_date ?? data?.header.as_of_date ?? ''}
                         onChange={e => setParams(p => ({ ...p, as_of_date: e.target.value }))}
-                        max={today}
+                        max={data?.header.report_today}
+                        error={error?.fields.as_of_date?.[0]}
                         required
                     />
                     <Select

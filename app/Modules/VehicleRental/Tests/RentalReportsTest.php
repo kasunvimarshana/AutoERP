@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Tests;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Finance\Enums\FinancePostingProfileCode;
 use Modules\Finance\Models\FinanceJournalEntry;
@@ -34,6 +35,7 @@ use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Enums\IncidentReviewAction;
 use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Enums\VehicleUseAction;
+use Modules\VehicleRental\Models\BillingCycle;
 use Modules\VehicleRental\Models\VehicleUse;
 use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\FleetUtilizationReportService;
@@ -482,6 +484,20 @@ final class RentalReportsTest extends TestCase
             self::assertSame(['INV-TEST-001'], array_column($beforePosting['groups'][0]['invoices'], 'invoice_number'));
             $onPostingDate = $service->generate($context, ['as_of_date' => '2026-10-12', 'agreement_id' => $agreement->id]);
             self::assertSame(2, $onPostingDate['summary']['total_invoices_count']);
+
+            foreach ([InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed] as $status) {
+                $excluded = Invoice::query()->forceCreate(array_replace($invoiceValues, [
+                    'invoice_number' => 'EXCLUDED-'.$status->value,
+                    'status' => $status,
+                    'grand_total' => $status === InvoiceStatus::Reversed ? '0' : '50000',
+                ]));
+                $excluded->sources()->forceCreate($scope + [
+                    'source_type' => 'vehicle_rental_legacy_charge',
+                    'source_id' => $agreement->id,
+                    'source_document_number' => $agreement->reference,
+                ]);
+            }
+            self::assertSame(2, $service->generate($context, ['as_of_date' => '2026-10-12'])['summary']['total_invoices_count']);
         });
     }
 
@@ -509,6 +525,8 @@ final class RentalReportsTest extends TestCase
 
             $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
             $owner = $use->ownerAgreement;
+            $recordedRegistration = $owner->vehicle_registration_snapshot;
+            Vehicle::query()->whereKey($use->vehicle_id)->update(['registration_number' => 'RENAMED-FLEET-VEHICLE']);
             $billId = DB::table('invoices')->insertGetId($scope + [
                 'invoice_number' => 'RENTAL-BILL-001',
                 'invoice_type' => 'purchase',
@@ -627,7 +645,22 @@ final class RentalReportsTest extends TestCase
             ]);
             self::assertSame('statement_detail_2', $detail2Data['header']['report_type']);
             self::assertSame('RENTAL-BILL-001', $detail2Data['rows'][0]['invoice_number']);
+            self::assertSame($recordedRegistration, $detail2Data['rows'][0]['vehicle_number']);
             self::assertSame('2500.000000', $detail2Data['rows'][0]['document_total']);
+
+            DB::table('payment_reversals')->where('payment_id', $paymentId)->delete();
+            $params = ['start_date' => '2026-09-01', 'end_date' => '2026-10-31'];
+            $bills = $ownerService->generate($context, $params);
+            self::assertFalse($bills['summary']['settlement_coverage_complete']);
+            self::assertSame([], $bills['summary']['settlements_by_currency']);
+            self::assertSame(['RENTAL-BILL-001'], array_column($bills['rows'], 'invoice_number'));
+            self::assertSame([], $ownerService->generate($context, $params + ['report_type' => 'wht_ledger'])['wht_ledger']);
+            try {
+                $ownerService->generate($context, $params + ['report_type' => 'statement_detail_1']);
+                self::fail('Settlement activity reported a net amount with an undated reversal.');
+            } catch (ValidationException $error) {
+                self::assertArrayHasKey('start_date', $error->errors());
+            }
 
             // Test Rental Revenue - Lessee's All Invoice Listing (Summary)
             $revService = app(RentalRevenueReportService::class);
@@ -720,7 +753,8 @@ final class RentalReportsTest extends TestCase
             }
 
             $filters = ['start_date' => '2026-09-30', 'end_date' => '2026-09-30'];
-            $revenue = app(RentalRevenueReportService::class)->generate($context, $filters);
+            $revenueService = app(RentalRevenueReportService::class);
+            $revenue = $revenueService->generate($context, $filters);
             self::assertCount(3, $revenue['invoices']);
             self::assertNull($revenue['summary']['invoice_grand_total']);
             self::assertSame('200.123456', $revenue['invoices'][0]['base_rent']);
@@ -740,6 +774,66 @@ final class RentalReportsTest extends TestCase
             self::assertSame('JRN-REPORT-CHARGE', $trace['rows'][0]['journals'][0]['reference']);
             self::assertSame(['Invoice posting plan reference missing'], $trace['rows'][0]['issues']);
             self::assertSame(['REPORT-CHARGE', 'REPORT-CREDIT', 'REPORT-FOREIGN'], array_column($reconcile->generate($context, $filters + ['exceptions_only' => true])['rows'], 'invoice_number'));
+
+            $charge = Invoice::query()->where('invoice_number', 'REPORT-CHARGE')->firstOrFail();
+            $journal = FinanceJournalEntry::query()->where('source_id', $charge->id)->firstOrFail();
+            $charge->balance()->update(['invoice_total' => '250']);
+            FinanceJournalEntry::query()->forceCreate($scope + [
+                'source_module' => 'invoice',
+                'source_type' => 'invoice',
+                'source_id' => $charge->id,
+                'journal_number' => 'JRN-REPORT-REVERSAL',
+                'journal_date' => '2026-10-01',
+                'status' => 'posted',
+                'reversal_of_id' => $journal->id,
+            ]);
+            $row = $reconcile->generate($context, $filters)['rows'][0];
+            self::assertContains('Balance record total differs from the document total', $row['issues']);
+            self::assertContains('Journal reversal exists for a document that is still posted', $row['issues']);
+            self::assertNotContains('More than one posted journal exists for this document', $row['issues']);
+            self::assertSame(['JRN-REPORT-CHARGE', 'JRN-REPORT-REVERSAL'], array_column($row['journals'], 'reference'));
+
+            $otherUnit = OrganizationUnitFixture::create(['tenant_id' => $context->tenantId, 'code' => 'OTHER-RECONCILIATION', 'name' => 'Other branch']);
+            $foreignSource = $charge->sources()->forceCreate(array_replace($scope, [
+                'organization_unit_id' => $otherUnit,
+                'source_type' => 'vehicle_rental_legacy_charge',
+                'source_id' => 100,
+                'source_document_number' => 'OTHER-BRANCH-REFERENCE',
+            ]));
+            $document = $revenueService->generate($context, $filters)['invoices'][0];
+            self::assertSame([$agreement->reference], array_column($document['sources'], 'reference'));
+
+            $secondAgreement = $agreement->replicate();
+            $secondAgreement->forceFill(['reference' => 'REPORT-SECOND-AGREEMENT'])->save();
+            $charge->sources()->forceCreate($scope + [
+                'source_type' => 'vehicle_rental_legacy_charge',
+                'source_id' => $foreignSource->source_id + 1,
+                'source_document_number' => $secondAgreement->reference,
+            ]);
+            $document = $revenueService->generate($context, $filters)['invoices'][0];
+            self::assertNull($document['agreement']);
+            self::assertNull($document['vehicle']);
+            self::assertSame([$agreement->reference, $secondAgreement->reference], array_column($document['sources'], 'reference'));
+
+            $foreign = Invoice::query()->where('invoice_number', 'REPORT-FOREIGN')->firstOrFail();
+            $cycle = BillingCycle::query()->forceCreate($scope + [
+                'cycle_number' => 'ARCHIVED-VEHICLE-CYCLE',
+                'customer_agreement_id' => $agreement->id,
+                'period_from' => '2026-09-30',
+                'period_until' => '2026-09-30',
+                'initial_invoice_id' => $foreign->id,
+                'currency_id' => $currency,
+            ]);
+            $cycle->items()->forceCreate([
+                'tenant_id' => $context->tenantId,
+                'vehicle_id' => $vehicle->id,
+                'item_type' => 'addition',
+                'category' => 'other',
+                'description' => 'Archived vehicle charge',
+            ]);
+            $vehicle->delete();
+            $documents = collect($revenueService->generate($context, $filters)['invoices'])->keyBy('invoice_number');
+            self::assertNull($documents['REPORT-FOREIGN']['vehicle']);
         });
     }
 

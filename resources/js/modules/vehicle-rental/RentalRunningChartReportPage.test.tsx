@@ -8,7 +8,7 @@
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import RentalRunningChartReportPage from './RentalRunningChartReportPage';
 import * as runningChartApi from './runningChartApi';
 import * as agreementApi from './agreementApi';
@@ -150,6 +150,34 @@ describe('RentalRunningChartReportPage', () => {
             }, expect.any(AbortSignal));
             expect(screen.getByText('Lanka Industrial Corp')).toBeInTheDocument();
         });
+    });
+
+    it('loads a different assignment when navigating within the report route', async () => {
+        const route = '/vehicle-rental/running-chart/report';
+        const dates = 'start_date=2026-11-01&end_date=2026-11-30';
+        vi.mocked(runningChartApi.fetchRunningChartReport).mockResolvedValueOnce(mockReportData).mockResolvedValueOnce({
+            ...mockReportData,
+            header: {
+                ...mockReportData.header,
+                agreement_id: 0,
+                agreement_kind: null,
+                vehicle_use_id: 42,
+                agreement_vehicle_number: 'WP-NEW-0042',
+            },
+        });
+
+        render(<MemoryRouter initialEntries={[`${route}?agreement_id=1&${dates}`]}>
+            <Link to={`${route}?vehicle_use_id=42&${dates}`}>Open another assignment</Link>
+            <RentalRunningChartReportPage />
+        </MemoryRouter>);
+
+        await screen.findByText('Lanka Industrial Corp');
+        fireEvent.click(screen.getByRole('link', { name: 'Open another assignment' }));
+        await waitFor(() => expect(runningChartApi.fetchRunningChartReport).toHaveBeenLastCalledWith({
+            vehicle_use_id: 42, start_date: '2026-11-01', end_date: '2026-11-30', sheet_mode: 'lessee',
+        }, expect.any(AbortSignal)));
+        expect(await screen.findAllByText('WP-NEW-0042')).toHaveLength(2);
+        expect(screen.queryByRole('combobox', { name: 'Customer Agreement' })).not.toBeInTheDocument();
     });
 
     it('supports owner sheet mode with lessee details', async () => {

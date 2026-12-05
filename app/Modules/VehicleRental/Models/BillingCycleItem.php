@@ -47,7 +47,7 @@ final class BillingCycleItem extends TenantOwnedModel
 
     public function vehicle(): BelongsTo
     {
-        return $this->belongsTo(Vehicle::class, 'vehicle_id');
+        return $this->belongsTo(Vehicle::class, 'vehicle_id')->withTrashed();
     }
 
     public function driver(): BelongsTo

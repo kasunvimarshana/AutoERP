@@ -20,7 +20,9 @@ use Modules\Finance\DTOs\PostingContext;
 use Modules\Finance\DTOs\PostingLine;
 use Modules\Finance\DTOs\PostingSourceData;
 use Modules\Finance\Enums\FinancePostingProfileCode;
+use Modules\Payment\Contracts\HistoricalReceivableBalancesInterface;
 use Modules\Payment\DTOs\PaymentReversalData;
+use Modules\Payment\Models\PaymentAllocation;
 use Modules\Payment\Services\PaymentReversalService;
 use Tests\Support\FinancePostingFixture;
 use Tests\TestCase;
@@ -58,6 +60,7 @@ final class HistoricalPaymentReversalTest extends TestCase
             'invoice_total' => '1000.000000', 'invoice_balance_before' => '1000.000000',
             'allocated_amount' => '400.000000', 'invoice_balance_after' => '600.000000',
             'allocation_date' => '2026-07-01', 'status' => 'active', 'active_identity_slot' => 1,
+            'metadata' => json_encode(['reversal' => ['reversal_date' => '2026-07-30']]),
         ]);
 
         $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $paymentId, $invoiceId, $allocationId): void {
@@ -79,8 +82,14 @@ final class HistoricalPaymentReversalTest extends TestCase
 
             $this->assertDatabaseHas('payments', ['id' => $paymentId, 'posting_status' => 'reversed']);
             $this->assertDatabaseHas('payment_allocations', ['id' => $allocationId, 'status' => 'reversed']);
+            self::assertSame('2026-07-02', PaymentAllocation::query()->findOrFail($allocationId)->metadata['reversal']['reversal_date']);
             $this->assertEquals(0, DB::table('invoice_balances')->where('invoice_id', $invoiceId)->value('paid_amount'));
             $this->assertEquals(1000, DB::table('invoice_balances')->where('invoice_id', $invoiceId)->value('remaining_amount'));
+
+            $history = app(HistoricalReceivableBalancesInterface::class);
+            $history->assertCoverage($tenantId, '2026-07-01', fn ($query) => $query->where('invoices.id', $invoiceId));
+            self::assertEquals(600, $history->balances($tenantId, '2026-07-01')->where('current_balances.invoice_id', $invoiceId)->first()->remaining_amount);
+            self::assertEquals(1000, $history->balances($tenantId, '2026-07-02')->where('current_balances.invoice_id', $invoiceId)->first()->remaining_amount);
             $this->assertSame(2, DB::table('finance_journal_entries')->count());
             foreach (DB::table('finance_ledger_entries')->select('account_id')->selectRaw('SUM(base_debit) - SUM(base_credit) AS net')->groupBy('account_id')->get() as $account) {
                 $this->assertEquals(0, $account->net);

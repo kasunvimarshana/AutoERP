@@ -122,6 +122,14 @@ final class PaymentReversalService
                     'status' => AllocationStatus::Reversed->value,
                     'active_identity_slot' => null,
                     'row_version' => (int) $allocation->row_version + 1,
+                    'metadata' => array_merge($allocation->metadata ?? [], [
+                        'reversal' => [
+                            'reversal_date' => $data->reversalDate,
+                            'reason' => $data->reason,
+                            'reversed_at' => now()->toIso8601String(),
+                            'reversed_by' => $data->reversedBy,
+                        ],
+                    ]),
                 ])->save();
             }
             foreach ($payment->allocations()

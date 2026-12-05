@@ -65,7 +65,14 @@ final class RentalReportDocuments
      */
     public function rows(AgreementContext $context, Builder $query, bool $withSettlements = false, bool $withPosting = false, ?array $settlementPeriod = null): iterable
     {
-        $query->with(['currency', 'sources', 'lines', 'adjustments', 'balance', 'documentSnapshot']);
+        $query->with([
+            'currency',
+            'sources' => fn ($sources) => $sources->where('organization_unit_id', $context->organizationUnitId)->orderBy('id'),
+            'lines',
+            'adjustments',
+            'balance',
+            'documentSnapshot',
+        ]);
         if ($withPosting) {
             $query->with([
                 'postingPlan',
@@ -225,6 +232,7 @@ final class RentalReportDocuments
                 'debit' => $this->math->sum(array_column($plan->lines, 'debit')),
                 'credit' => $this->math->sum(array_column($plan->lines, 'credit')),
             ],
+            'balance_invoice_total' => $invoice->balance === null ? null : $signed($invoice->balance->invoice_total),
             'paid_amount' => $invoice->balance === null ? null : $signed($invoice->balance->paid_amount),
             'credit_amount' => $invoice->balance === null ? null : $signed($invoice->balance->credit_allocated_amount),
             'outstanding' => $invoice->balance === null ? null : $signed($invoice->balance->remaining_amount),

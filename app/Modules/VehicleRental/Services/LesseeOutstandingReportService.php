@@ -71,6 +71,8 @@ final class LesseeOutstandingReportService
             ->where('invoices.direction', InvoiceDirection::Outbound)
             ->where('invoices.party_type', 'customer')
             ->where('invoices.invoice_type', '!=', InvoiceType::Credit)
+            ->whereIn('invoices.status', [...$liveStatuses, InvoiceStatus::Reversed])
+            ->where('invoices.grand_total', '>', 0)
             ->where('invoices.invoice_date', '<', $nextDate)
             ->whereDoesntHave('postingPlan', fn (Builder $plan) => $plan
                 ->whereColumn('invoice_posting_plans.organization_unit_id', 'invoices.organization_unit_id')
@@ -240,6 +242,7 @@ final class LesseeOutstandingReportService
                 'system_title' => 'INTEGRATED RENT A CAR SYSTEM',
                 'report_title' => "Lessee's Outstanding Age Analysis as at ".$asOfDate->format('d/m/Y'),
                 'as_of_date' => $asOfDate->toDateString(),
+                'report_today' => $today,
                 'generated_at' => $generatedAt->toIso8601String(),
             ],
             'summary' => [

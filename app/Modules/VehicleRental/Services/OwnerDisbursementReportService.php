@@ -47,6 +47,7 @@ final class OwnerDisbursementReportService
         $bills = [];
         $withholding = [];
         $settlements = [];
+        $settlementCoverageComplete = true;
 
         foreach ($this->documents->rows($context, $query, settlementPeriod: [$start, $end]) as $document) {
             $agreement = $document['agreement'];
@@ -66,7 +67,12 @@ final class OwnerDisbursementReportService
             ];
             foreach ($document['settlements'] as $settlement) {
                 if ($settlement['date'] === null) {
-                    throw ValidationException::withMessages(['start_date' => ['The settlement period cannot be verified because a reversed allocation is missing its business date.']]);
+                    if ($type === 'statement_detail_1') {
+                        throw ValidationException::withMessages(['start_date' => ['The settlement period cannot be verified because a reversed allocation is missing its business date.']]);
+                    }
+                    $settlementCoverageComplete = false;
+
+                    continue;
                 }
                 $settlements[] = $identity + $settlement;
             }
@@ -125,7 +131,8 @@ final class OwnerDisbursementReportService
                 'document_count' => count($bills),
                 'settlement_count' => count($settlements),
                 'by_currency' => $this->documents->totals($bills, $amountFields),
-                'settlements_by_currency' => $this->documents->totals($settlements, ['amount']),
+                'settlement_coverage_complete' => $settlementCoverageComplete,
+                'settlements_by_currency' => $settlementCoverageComplete ? $this->documents->totals($settlements, ['amount']) : [],
             ],
             'owner_totals' => $ownerTotals,
             'rows' => $bills,
