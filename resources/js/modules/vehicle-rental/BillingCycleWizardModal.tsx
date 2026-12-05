@@ -189,7 +189,7 @@ export function BillingCycleWizardModal({
         try {
             const list = await getEligibleCycleCharts(cycleId);
             setCandidateCharts(list);
-            setSelectedChartIds(new Set(list.filter(c => preselect ? !c.is_already_finalized : c.is_attached).map(c => c.id)));
+            setSelectedChartIds(new Set(list.filter(c => !c.billing_blocker && (preselect || c.is_attached)).map(c => c.id)));
         } catch (err) {
             setError(toApiError(err));
         } finally {
@@ -655,7 +655,7 @@ export function BillingCycleWizardModal({
                                                 variant="ghost"
                                                 onClick={() => {
                                                     const allAvailable = candidateCharts
-                                                        .filter(c => !c.is_already_finalized)
+                                                        .filter(c => !c.billing_blocker)
                                                         .map(c => c.id);
                                                     setSelectedChartIds(new Set(allAvailable));
                                                 }}
@@ -700,12 +700,13 @@ export function BillingCycleWizardModal({
                                                     {candidateCharts.map(c => {
                                                         const isChecked = selectedChartIds.has(c.id);
                                                         return (
-                                                            <tr key={c.id} className={c.is_already_finalized ? 'opacity-40 bg-slate-50' : ''}>
+                                                            <tr key={c.id} className={c.billing_blocker ? 'bg-slate-50' : ''}>
                                                                 <td className="px-3 py-2 text-center">
                                                                     <input
                                                                         type="checkbox"
+                                                                        aria-label={`Select chart ${c.reference}`}
                                                                         checked={isChecked}
-                                                                        disabled={c.is_already_finalized}
+                                                                        disabled={!!c.billing_blocker}
                                                                         onChange={e => {
                                                                             const next = new Set(selectedChartIds);
                                                                             if (e.target.checked) next.add(c.id);
@@ -729,8 +730,8 @@ export function BillingCycleWizardModal({
                                                                 <td className="px-3 py-2 text-right font-medium">{c.commercial_km}</td>
                                                                 <td className="px-3 py-2 text-right">{c.normal_ot_minutes + c.double_ot_minutes + (c.triple_ot_minutes ?? 0)}</td>
                                                                 <td className="px-3 py-2">
-                                                                    {c.is_already_finalized ? (
-                                                                        <span className="text-[10px] text-slate-500 italic">Billed elsewhere</span>
+                                                                    {c.billing_blocker ? (
+                                                                        <span className="text-[10px] text-slate-600">{c.billing_blocker}</span>
                                                                     ) : c.is_attached ? (
                                                                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">Attached</span>
                                                                     ) : (
@@ -771,6 +772,7 @@ export function BillingCycleWizardModal({
                                                     <th className="px-3 py-2">Commercial KM</th>
                                                     <th className="px-3 py-2">Normal OT (min)</th>
                                                     <th className="px-3 py-2">Double OT (min)</th>
+                                                    <th className="px-3 py-2">Triple OT (min)</th>
                                                     <th className="px-3 py-2">Night Outs</th>
                                                     <th className="px-3 py-2">Tolls</th>
                                                 </tr>
@@ -779,26 +781,27 @@ export function BillingCycleWizardModal({
                                                 {currentCycle.charts && currentCycle.charts.length > 0 ? (
                                                     currentCycle.charts.map(chart => (
                                                         <tr key={chart.id}>
-                                                            <td className="px-3 py-2 font-medium text-slate-900">{chart.running_chart?.reference ?? `Chart #${chart.running_chart_id}`}</td>
+                                                            <td className="px-3 py-2 font-medium text-slate-900">{chart.running_chart?.reference ?? 'Chart unavailable'}</td>
                                                             <td className="px-3 py-2">
-                                                                {chart.vehicle?.registration_number ?? chart.vehicle?.vehicle_number ?? `Vehicle #${chart.vehicle_id}`}
+                                                                {chart.vehicle?.registration_number ?? chart.vehicle?.vehicle_number ?? 'Vehicle unavailable'}
                                                                 {chart.is_replacement && (
                                                                     <span className="ml-1 px-1 py-0.2 rounded bg-amber-100 text-amber-800 text-[9px] font-bold">
                                                                         [R]
                                                                     </span>
                                                                 )}
                                                             </td>
-                                                            <td className="px-3 py-2 text-slate-700">{chart.driver_name_snapshot}</td>
+                                                            <td className="px-3 py-2 text-slate-700">{chart.running_chart?.driver_name_snapshot ?? '—'}</td>
                                                             <td className="px-3 py-2 font-medium">{chart.commercial_km} km</td>
                                                             <td className="px-3 py-2">{chart.normal_ot_minutes} m</td>
                                                             <td className="px-3 py-2">{chart.double_ot_minutes} m</td>
+                                                            <td className="px-3 py-2">{chart.triple_ot_minutes ?? 0} m</td>
                                                             <td className="px-3 py-2">{chart.night_outs}</td>
                                                             <td className="px-3 py-2"><MoneyDisplay value={chart.tolls_amount} currency={cur} /></td>
                                                         </tr>
                                                     ))
                                                 ) : (
                                                     <tr>
-                                                        <td colSpan={8} className="px-3 py-4 text-center text-slate-400">
+                                                        <td colSpan={9} className="px-3 py-4 text-center text-slate-400">
                                                             No running charts attached to this cycle yet.
                                                         </td>
                                                     </tr>

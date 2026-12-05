@@ -124,11 +124,13 @@ describe('BillingCycleWizardModal', () => {
             id: 31, reference: 'RC-031', starts_at: '2026-09-10T08:00:00Z', ends_at: '2026-09-10T12:00:00Z',
             commercial_km: '150', normal_ot_minutes: 20, double_ot_minutes: 0, night_outs: 0,
             driver_name: 'Rental driver', driver_reference: 'DRV-01', vehicle_number: 'RV-001', vehicle_label: 'RV-001',
-            is_replacement: false, is_attached: false, is_already_finalized: false,
+            is_replacement: false, is_attached: false, is_already_finalized: false, billing_blocker: null,
         };
         vi.mocked(agreementApi.createBillingCycle).mockResolvedValue(cycle);
         vi.mocked(agreementApi.getEligibleCycleCharts).mockResolvedValue([
-            chart, { ...chart, id: 32, reference: 'RC-032', is_already_finalized: true },
+            chart,
+            { ...chart, id: 32, reference: 'RC-032', is_already_finalized: true, billing_blocker: 'Billed in another cycle' },
+            { ...chart, id: 33, reference: 'RC-033', billing_blocker: 'Usage billed separately' },
         ]);
 
         render(
@@ -137,6 +139,10 @@ describe('BillingCycleWizardModal', () => {
         fireEvent.click(screen.getByRole('button', { name: /Initialize Billing Cycle/i }));
 
         expect(await screen.findByRole('button', { name: 'Save Chart Selection (1)' })).toBeInTheDocument();
+        expect(screen.getByRole('checkbox', { name: 'Select chart RC-031' })).toBeChecked();
+        expect(screen.getByRole('checkbox', { name: 'Select chart RC-032' })).toBeDisabled();
+        expect(screen.getByRole('checkbox', { name: 'Select chart RC-033' })).toBeDisabled();
+        expect(screen.getByText('Usage billed separately')).toBeVisible();
         expect(agreementApi.createBillingCycle).toHaveBeenCalledWith(AgreementKind.Customer, mockAgreement.id, expect.objectContaining({
             billing_mode: 'with_running_chart',
             finalization_mode: 'consolidated_revision',

@@ -21,6 +21,7 @@ use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleItemType;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
+use Modules\VehicleRental\Enums\RentalBasis;
 
 final class BillingCycleItem extends TenantOwnedModel
 {
@@ -52,6 +53,17 @@ final class BillingCycleItem extends TenantOwnedModel
     public function driver(): BelongsTo
     {
         return $this->belongsTo(HrEmployee::class, 'driver_employee_id');
+    }
+
+    public function generatedUnit(RentalBasis $basis): ?string
+    {
+        return match (true) {
+            $this->category === BillingCycleItemCategory::DriverSalary && $basis === RentalBasis::Daily
+                && str_starts_with($this->description, 'Agreed Driver Rate') => 'days',
+            $this->category === BillingCycleItemCategory::Other
+                && str_starts_with($this->description, 'Air Conditioning Differential') => 'km',
+            default => null,
+        };
     }
 
     protected static function booted(): void

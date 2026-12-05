@@ -10,7 +10,6 @@ Phone: +94713525253
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{{ $document['invoice_number'] }} - {{ $document['title'] }}</title>
     @php
         $isPdf = ($mode ?? 'print') === 'pdf';
         $isCompact = (bool) ($print_layout['is_compact'] ?? false);
@@ -26,7 +25,14 @@ Phone: +94713525253
         $settlementRowsVisible = ! $zeroMoney($amounts['paid_total'])
             || ! $zeroMoney($amounts['credit_total'])
             || bccomp((string) $amounts['balance_due']['raw'], (string) $amounts['grand_total']['raw'], 6) !== 0;
+        $isNote = in_array($document['kind'] ?? null, ['credit_note', 'debit_note'], true);
+        $rentalDocumentTitle = match ($layout['view_template'] ?? null) {
+            'invoice.layouts.rental-customer' => $isNote ? 'Customer Rental '.$document['title'] : 'Customer Rental Invoice',
+            'invoice.layouts.rental-owner' => $isNote ? 'Vehicle Owner '.$document['title'] : 'Vehicle Owner Bill',
+            default => null,
+        };
     @endphp
+    <title>{{ $document['invoice_number'] }} - {{ $rentalDocumentTitle ?? $document['title'] }}</title>
     <style>
         @page { size: {{ $print_layout['css_page_size'] }}; margin: {{ $print_layout['css_page_margin'] }}; }
         * { box-sizing: border-box; }
@@ -312,7 +318,7 @@ Phone: +94713525253
 @endif
 
 @if (isset($financial_detail) && $isPdf)
-    <div class="rental-print-identity">{{ $layout['name'] }} · {{ $document['invoice_number'] }}</div>
+    <div class="rental-print-identity">{{ $rentalDocumentTitle ?? $layout['name'] }} · {{ $document['invoice_number'] }}</div>
 @endif
 
 <main class="sheet">

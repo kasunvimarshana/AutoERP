@@ -160,6 +160,9 @@ final class UsageChargeBillingTest extends TestCase
             }
 
             $cycle = $cycles->createCycle(AgreementKind::Customer, $context, $agreement->id, $period);
+            $candidate = $cycles->getCandidateRunningCharts($context, $cycle->id)[0];
+            $this->assertSame($next->id, $candidate['id']);
+            $this->assertSame('Mileage period billed separately', $candidate['billing_blocker']);
             try {
                 $cycles->attachRunningCharts($context, $cycle->id, [$next->id], $cycle->row_version);
                 self::fail('A cycle accepted other mileage from an already billed allowance period.');
@@ -170,6 +173,7 @@ final class UsageChargeBillingTest extends TestCase
             }
 
             app(InvoiceStatusService::class)->transition($assessment['invoice'], InvoiceStatus::Cancelled, $context->actorId);
+            $this->assertNull($cycles->getCandidateRunningCharts($context, $cycle->id)[0]['billing_blocker']);
             $cycle = $cycles->attachRunningCharts($context, $cycle->id, [$next->id], $cycle->row_version);
             $this->assertTrue($cycle->charts()->exists());
 
@@ -182,6 +186,32 @@ final class UsageChargeBillingTest extends TestCase
                 $this->assertDatabaseCount('vehicle_rental_customer_usage_charges', 1);
             }
         }, ['starts_at' => '2026-09-07T09:00:00+00:00', 'ends_at' => '2026-09-07T17:00:00+00:00', 'commercial_km' => '140'], ['base_rate' => '3000', 'included_km' => '100', 'excess_km_rate' => '90']);
+    }
+
+    public function test_customer_chart_candidates_explain_live_usage_on_the_customer_side_only(): void
+    {
+        $this->billable(function ($context, $customer, $owner, $chart): void {
+            $usage = app(UsageChargeBilling::class);
+            $usage->create(AgreementKind::Owner, $context, $chart->id, $this->input($owner, $chart));
+            $invoice = $usage->create(AgreementKind::Customer, $context, $chart->id, $this->input($customer, $chart));
+            $cycles = app(TwoStageInvoicingService::class);
+            $cycle = $cycles->createCycle(AgreementKind::Customer, $context, $customer->id, [
+                'period_from' => '2026-09-07',
+                'period_until' => '2026-09-09',
+            ]);
+            $this->assertSame('Usage billed separately', $cycles->getCandidateRunningCharts($context, $cycle->id)[0]['billing_blocker']);
+            try {
+                $cycles->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
+                self::fail('The cycle accepted a chart with live standalone customer usage.');
+            } catch (ConflictHttpException $exception) {
+                $this->assertStringContainsString('active document', $exception->getMessage());
+            }
+
+            app(InvoiceStatusService::class)->transition($invoice, InvoiceStatus::Cancelled, $context->actorId);
+            $this->assertNull($cycles->getCandidateRunningCharts($context, $cycle->id)[0]['billing_blocker']);
+            $cycle = $cycles->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
+            $this->assertSame($chart->id, $cycle->charts->sole()->running_chart_id);
+        }, terms: ['base_rate' => '3000']);
     }
 
     public function test_mileage_corrections_unwind_dependencies_and_preserve_both_sides(): void

@@ -950,6 +950,10 @@ final class TwoStageInvoicingTest extends TestCase
             $credit = Invoice::query()->where('invoice_type', InvoiceType::Credit)->sole();
             $this->assertSame('50000.000000', $credit->grand_total);
             $this->assertSame('2026-09-30', $credit->invoice_date->toDateString());
+            $references = array_column($credit->documentSnapshot->purchaser_reference_fields, 'value', 'label');
+            $this->assertSame('Provisional invoice reversal', $references['Invoice Mode']);
+            $this->assertSame($initialInvoice->invoice_number, $references['Provisional document']);
+            $this->assertSame($finalized->finalInvoice->invoice_number, $references['Replacement invoice']);
             $this->assertSame('0.000000', $credit->balance_due);
             $this->assertSame('0.000000', $initialInvoice->fresh()->balance_due);
             $this->assertFalse(AgreementAdjustment::query()->where('customer_agreement_id', $customerAg->id)->exists());
@@ -2194,8 +2198,8 @@ final class TwoStageInvoicingTest extends TestCase
                 'item_type' => BillingCycleItemType::Deduction->value,
                 'category' => BillingCycleItemCategory::DowntimeRebate->value,
                 'description' => 'Breakdown Compensation',
-                'quantity' => '1.000000',
-                'unit_rate' => '8000.000000',
+                'quantity' => '2.000000',
+                'unit_rate' => '4000.000000',
             ], (int) $cycle->row_version);
 
             $cycle->refresh();
@@ -2241,7 +2245,11 @@ final class TwoStageInvoicingTest extends TestCase
             $this->assertSame('10000.000000', $statement['financials']['total_credit_amount']);
             $this->assertSame('3000.000000', $statement['financials']['available_credit_amount']);
             $this->assertSame('1000.000000', $creditNote->discount_total);
-            $offset = $creditNote->lines->first()->metadata['rental_line_deductions'][0];
+            $breakdownCredit = $creditNote->lines->first();
+            $this->assertSame('2.000000', $breakdownCredit->quantity);
+            $this->assertSame('4000.000000', $breakdownCredit->unit_price);
+            $this->assertSame('7000.000000', $breakdownCredit->line_total);
+            $offset = $breakdownCredit->metadata['rental_line_deductions'][0];
             $this->assertTrue($offset['offset']);
             $this->assertStringContainsString('Extra driver hours', $offset['label']);
             $this->assertSame('1000.000000', $offset['amount']);

@@ -464,6 +464,7 @@ final class OwnerSettlementBillingService
                         'key' => 'cycle-item:'.$item->id, 'label' => $item->description,
                         'amount' => (string) $item->amount, 'component' => $component,
                         'quantity' => (string) $item->quantity, 'rate' => (string) $item->unit_rate,
+                        'unit' => $item->generatedUnit($agreement->basis),
                     ];
                     if ($item->item_type === BillingCycleItemType::Addition) {
                         $cycleCharges[] = $adjustedItem;
@@ -725,7 +726,7 @@ final class OwnerSettlementBillingService
                 'formula' => $excessKm.' km above the included allowance × '.$excessRate.'/km'],
             ['key' => 'night-out', 'component' => 'night', 'label' => 'Driver Night-Out Allowance', 'amount' => $nightOutAmount,
                 'quantity' => (string) ($unassessedNights ?? 0), 'rate' => $nightOutRate, 'unit' => 'nights',
-                'formula' => ($unassessedNights ?? 0).' nights × '.$nightOutRate.'/night'],
+                'formula' => ($unassessedNights ?? 0).' × '.$nightOutRate.'/night'],
             ...$this->overtimeLines([
                 'normal' => [$unassessedNormal ?? 0, $normalOtRate, $normalAmt],
                 'double' => [$unassessedDouble ?? 0, $doubleOtRate, $doubleAmt],

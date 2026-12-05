@@ -873,6 +873,7 @@ final class OwnerSettlementBillingTest extends TestCase
             $this->assertSame('750.000000', $ac->line_total);
             $this->assertSame('150.000000', $ac->quantity);
             $this->assertSame('5.000000', $ac->unit_price);
+            $this->assertSame('km', $ac->metadata['rental_unit']);
             $overtime = $bill->lines->sole('description', 'Driver Overtime - Normal');
             $this->assertSame('2.000000', $overtime->quantity);
             $this->assertSame('300.000000', $overtime->unit_price);

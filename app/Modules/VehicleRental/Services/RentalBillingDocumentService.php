@@ -931,6 +931,7 @@ final class RentalBillingDocumentService
                 'items.vehicle.model',
                 'items.driver',
                 'charts.vehicle',
+                'charts.runningChart',
             ])
             ->get();
 
@@ -1005,6 +1006,7 @@ final class RentalBillingDocumentService
                     'items.vehicle.model',
                     'items.driver',
                     'charts.vehicle',
+                    'charts.runningChart',
                 ])
                 ->get()
                 ->keyBy('id');
@@ -1111,7 +1113,7 @@ final class RentalBillingDocumentService
                 }
 
                 if (empty($drvName) && $cycle->relationLoaded('charts')) {
-                    $chartDrivers = $cycle->charts->pluck('driver_name_snapshot')->filter()->unique()->values();
+                    $chartDrivers = $cycle->charts->pluck('runningChart.driver_name_snapshot')->filter()->unique()->values();
                     if ($chartDrivers->isNotEmpty()) {
                         $drvName = $chartDrivers->join(', ');
                     }

@@ -302,6 +302,7 @@ final class TwoStageInvoicingService
             if ($issueInitial && $this->math->compare($baseRent, '0.000000') > 0) {
                 $sourceType = 'vehicle_rental_billing_cycle';
                 $itemization = $this->buildStage1Lines($context, $agreement, $cycle, $baseRent, $sourceType, $cycle->id);
+                $itemization['referenceFields'][] = ['label' => 'Invoice Mode', 'value' => 'Provisional base rent'];
                 $source = $this->prepareCycleDocument(
                     $kind, $context, $agreement, $cycle, $input, $sourceType, $baseRent, $itemization,
                     'Provisional base rent for '.$cycle->cycle_number, false, new Collection, includeCharts: false,
@@ -332,11 +333,21 @@ final class TwoStageInvoicingService
         $charts = $this->periodRunningCharts($context, $cycle)
             ->with(['vehicleUse.vehicle.make', 'vehicleUse.vehicle.model'])
             ->orderBy('starts_at')->orderBy('id')->get();
+        if ($charts->isEmpty()) {
+            return [];
+        }
+        $chartIds = $charts->modelKeys();
+        $charges = $this->cycleChartUsageCharges($kind, $context, $cycle, $chartIds)->get(['id', 'running_chart_id']);
+        $billedChargeIds = $this->chargeDocuments->liveChargeIds($context, UsageChargeSource::forKind($kind)->value, $charges->modelKeys());
+        $chartsWithBilledUsage = $charges->whereIn('id', $billedChargeIds)->pluck('running_chart_id')->flip();
+        $mileagePoolBilled = $kind === AgreementKind::Customer && $this->chargeDocuments->hasLiveCustomerMileageDocument(
+            $context, $cycle->customer_agreement_id, $cycle->period_from->toDateString(), $cycle->period_until->toDateString(),
+        );
 
         $finalizedInOtherCycles = BillingCycleChart::query()
             ->where('tenant_id', $context->tenantId)
             ->where('billing_cycle_id', '!=', $cycle->id)
-            ->whereIn('running_chart_id', $charts->pluck('id')->all())
+            ->whereIn('running_chart_id', $chartIds)
             ->whereHas('billingCycle', function ($q) use ($cycle) {
                 $q->where('status', BillingCycleStatus::Finalized);
                 if ($cycle->customer_agreement_id !== null) {
@@ -351,7 +362,7 @@ final class TwoStageInvoicingService
 
         $attachedInThisCycle = array_flip($attachedChartIds);
 
-        return $charts->map(function (RunningChart $chart) use ($attachedInThisCycle, $finalizedInOtherCycles) {
+        return $charts->map(function (RunningChart $chart) use ($attachedInThisCycle, $finalizedInOtherCycles, $chartsWithBilledUsage, $mileagePoolBilled) {
             $vehicle = $chart->vehicleUse?->vehicle;
             $regNo = $vehicle?->registration_number ?? $vehicle?->vehicle_number ?? 'Unknown';
             $label = $this->vehicleBillingLabel($regNo, $vehicle);
@@ -374,6 +385,12 @@ final class TwoStageInvoicingService
                 'is_replacement' => $chart->vehicleUse?->replaces_use_id !== null,
                 'is_attached' => isset($attachedInThisCycle[$chart->id]),
                 'is_already_finalized' => isset($finalizedInOtherCycles[$chart->id]),
+                'billing_blocker' => match (true) {
+                    isset($finalizedInOtherCycles[$chart->id]) => 'Billed in another cycle',
+                    $mileagePoolBilled => 'Mileage period billed separately',
+                    $chartsWithBilledUsage->has($chart->id) => 'Usage billed separately',
+                    default => null,
+                },
             ];
         })->all();
     }
@@ -536,7 +553,7 @@ final class TwoStageInvoicingService
                 $chartAttachment->billing_cycle_id = $cycle->id;
                 $chartAttachment->running_chart_id = $chart->id;
                 $chartAttachment->vehicle_id = $vehicleId;
-                $chartAttachment->driver_name_snapshot = $chart->driver_name_snapshot ?? $chart->driver_observation ?? 'Assigned Driver';
+                $chartAttachment->driver_name_snapshot = $chart->driver_name_snapshot;
                 $chartAttachment->starts_at = $chart->starts_at;
                 $chartAttachment->ends_at = $chart->ends_at;
                 $chartAttachment->commercial_km = $commercialKm;
@@ -637,20 +654,23 @@ final class TwoStageInvoicingService
 
     private function assertUsageAvailableForCycle(AgreementKind $kind, AgreementContext $context, BillingCycle $cycle, array $chartIds): void
     {
+        $chargeIds = $this->cycleChartUsageCharges($kind, $context, $cycle, $chartIds)->pluck('id')->all();
+        $this->chargeDocuments->assertChargesHaveNoLiveDocuments($context, UsageChargeSource::forKind($kind)->value, $chargeIds);
+        if ($kind === AgreementKind::Customer) {
+            $this->chargeDocuments->assertCustomerMileageDocumentsAvailable($context, $cycle->customer_agreement_id, $cycle->period_from->toDateString(), $cycle->period_until->toDateString());
+        }
+    }
+
+    private function cycleChartUsageCharges(AgreementKind $kind, AgreementContext $context, BillingCycle $cycle, array $chartIds): Builder
+    {
         $customer = $kind === AgreementKind::Customer;
         $usageCharge = $customer ? CustomerUsageCharge::class : OwnerUsageCharge::class;
-        $charges = $usageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
+
+        return $usageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
             ->where('agreement_id', $customer ? $cycle->customer_agreement_id : $cycle->owner_agreement_id)
             ->whereNull('voided_at')
             ->whereIn('running_chart_id', $chartIds)
-            ->when($customer, fn (Builder $query) => $query->where('component', '!=', MileagePolicy::COMPONENT))
-            ->pluck('id')
-            ->all();
-
-        $this->chargeDocuments->assertChargesHaveNoLiveDocuments($context, UsageChargeSource::forKind($kind)->value, $charges);
-        if ($customer) {
-            $this->chargeDocuments->assertCustomerMileageDocumentsAvailable($context, $cycle->customer_agreement_id, $cycle->period_from->toDateString(), $cycle->period_until->toDateString());
-        }
+            ->when($customer, fn (Builder $query) => $query->where('component', '!=', MileagePolicy::COMPONENT));
     }
 
     public function addItem(
@@ -948,9 +968,9 @@ final class TwoStageInvoicingService
                 $vDoubleOtHours = $this->math->div((string) $vDoubleOt, '60', 6);
                 $vTripleOtHours = $this->math->div((string) $vTripleOt, '60', 6);
 
-                $vNormalOtAmt = $this->math->mul($vNormalOtHours, $normalOtRate, 6);
-                $vDoubleOtAmt = $this->math->mul($vDoubleOtHours, $doubleOtRate, 6);
-                $vTripleOtAmt = $this->math->mul($vTripleOtHours, $tripleOtRate, 6);
+                $vNormalOtAmt = OvertimeCalculator::price($this->math, $vNormalOt, $normalOtRate);
+                $vDoubleOtAmt = OvertimeCalculator::price($this->math, $vDoubleOt, $doubleOtRate);
+                $vTripleOtAmt = OvertimeCalculator::price($this->math, $vTripleOt, $tripleOtRate);
                 $vOtAmt = $this->math->add($vNormalOtAmt, $vDoubleOtAmt, 6);
                 $vOtAmt = $this->math->add($vOtAmt, $vTripleOtAmt, 6);
                 $vNightOutAmt = $this->math->mul((string) $vNightOuts, $nightOutRate, 6);
@@ -1086,7 +1106,7 @@ final class TwoStageInvoicingService
 
         // 2. Driver Attributions
         $driverAttributions = [];
-        $chartsByDriver = $cycle->charts->groupBy('driver_name_snapshot');
+        $chartsByDriver = $cycle->charts->groupBy(fn (BillingCycleChart $chart) => $chart->runningChart?->driver_name_snapshot ?? 'Assigned Driver');
         $handledDriverIds = [];
 
         foreach ($chartsByDriver as $driverName => $dCharts) {
@@ -1114,13 +1134,13 @@ final class TwoStageInvoicingService
             }
 
             $dNormalOtHours = $this->math->div((string) $dNormalOt, '60', 6);
-            $dNormalOtAmt = $this->math->mul($dNormalOtHours, $normalOtRate, 6);
+            $dNormalOtAmt = OvertimeCalculator::price($this->math, $dNormalOt, $normalOtRate);
 
             $dDoubleOtHours = $this->math->div((string) $dDoubleOt, '60', 6);
-            $dDoubleOtAmt = $this->math->mul($dDoubleOtHours, $doubleOtRate, 6);
+            $dDoubleOtAmt = OvertimeCalculator::price($this->math, $dDoubleOt, $doubleOtRate);
 
             $dTripleOtHours = $this->math->div((string) $dTripleOt, '60', 6);
-            $dTripleOtAmt = $this->math->mul($dTripleOtHours, $tripleOtRate, 6);
+            $dTripleOtAmt = OvertimeCalculator::price($this->math, $dTripleOt, $tripleOtRate);
 
             $dOtAmt = $this->math->add($dNormalOtAmt, $dDoubleOtAmt, 6);
             $dOtAmt = $this->math->add($dOtAmt, $dTripleOtAmt, 6);
@@ -1365,7 +1385,7 @@ final class TwoStageInvoicingService
         $tripleOtHours = $this->math->div((string) $tripleOtMinutes, '60', 6);
 
         $assignedVehicles = $cycle->charts->map(fn ($c) => $c->vehicle?->registration_number ?? $c->vehicle?->vehicle_number)->filter()->unique()->values()->all();
-        $assignedDrivers = $cycle->charts->map(fn ($c) => $c->driver_name_snapshot ?? $c->runningChart?->driver_reference_snapshot)->filter()->unique()->values()->all();
+        $assignedDrivers = $cycle->charts->pluck('runningChart.driver_name_snapshot')->filter()->unique()->values()->all();
 
         $grossSubtotal = $this->math->add(
             (string) $cycle->base_rent_amount,
@@ -1810,7 +1830,7 @@ final class TwoStageInvoicingService
                 'double_ot_minutes' => $c->double_ot_minutes,
                 'triple_ot_minutes' => $c->triple_ot_minutes,
                 'night_outs' => $c->night_outs,
-                'driver_name' => $c->driver_name_snapshot,
+                'driver_name' => $c->runningChart?->driver_name_snapshot,
                 'vehicle_number' => $c->vehicle?->registration_number ?? $c->vehicle?->vehicle_number ?? 'Vehicle unavailable',
                 'is_replacement' => (bool) $c->is_replacement,
             ])->all(),
@@ -1832,7 +1852,7 @@ final class TwoStageInvoicingService
         $components = [
             'base_rent_amount' => 'Based on the agreement rate and covered rental period.',
             'excess_km_amount' => "max(0, {$km} km − {$includedKm} included km) × {$kmRate}/km",
-            'night_out_amount' => "{$nights} recorded nights × {$nightRate}/night",
+            'night_out_amount' => "{$nights} × {$nightRate}/night",
             'tolls_amount' => 'Previously pooled tolls. Exclude this line and record any authorized recovery separately.',
         ];
         foreach ($components as $field => $formula) {
@@ -2163,10 +2183,19 @@ final class TwoStageInvoicingService
                 $itemization['lines'], $itemization['sourceLines'], $cycle->items->where('item_type', BillingCycleItemType::Deduction), $review,
             ));
         }
+        $documentMode = match (true) {
+            $isCredit => 'Supplementary credit',
+            $consolidated && $initial !== null => 'Consolidated final revision',
+            $consolidated => 'Consolidated rental invoice',
+            $initial !== null => 'Supplementary charges',
+            default => 'Rental invoice',
+        };
+        $itemization['referenceFields'][] = ['label' => 'Invoice Mode', 'value' => $documentMode];
         $notes = match (true) {
             $isCredit => 'Supplementary Rental Credit · '.$cycle->cycle_number,
             $consolidated => 'Consolidated Rental Invoice · '.$cycle->cycle_number,
-            default => 'Supplementary Rental Invoice · '.$cycle->cycle_number,
+            $initial !== null => 'Supplementary Rental Invoice · '.$cycle->cycle_number,
+            default => 'Rental Invoice · '.$cycle->cycle_number,
         };
 
         return $this->prepareCycleDocument($kind, $context, $agreement, $cycle, $input, $sourceType, $amount, $itemization, $notes, $isCredit, $adjustments, $recoveries);
@@ -2260,12 +2289,6 @@ final class TwoStageInvoicingService
 
         $customer = $kind === AgreementKind::Customer;
         [$invoiceDate, $dueDate] = $this->resolveInvoiceAndDueDate($context, $input);
-        $referenceFields = $itemization['referenceFields'];
-        if (! $includeCharts) {
-            $referenceFields[] = ['label' => 'Invoice Mode', 'value' => 'Provisional base rent'];
-        } elseif ($cycle->initial_invoice_id !== null && ! collect($referenceFields)->contains('label', 'Invoice Mode')) {
-            $referenceFields[] = ['label' => 'Invoice Mode', 'value' => $isCredit ? 'Supplementary credit' : 'Supplementary charges'];
-        }
         $sources = [];
         if ($includeCharts) {
             foreach ($cycle->charts as $attachment) {
@@ -2318,7 +2341,7 @@ final class TwoStageInvoicingService
             supplyPeriodEnd: $cycle->period_until->toDateString(),
             lines: $lines,
             sourceLines: $itemization['sourceLines'],
-            purchaserReferenceFields: $referenceFields,
+            purchaserReferenceFields: $itemization['referenceFields'],
         ), $customer ? FinancePostingProfileCode::CustomerRentalInvoice : FinancePostingProfileCode::SupplierRentalInvoice,
             $customer ? FinanceAccountRoleCode::RentalRevenue : FinanceAccountRoleCode::RentalExpense);
 
@@ -2515,6 +2538,8 @@ final class TwoStageInvoicingService
                 ['label' => 'Cycle Number', 'value' => $cycle->cycle_number],
                 ['label' => 'Provisional document', 'value' => $initial->invoice_number],
                 ['label' => 'Replacement invoice', 'value' => $replacement->invoice_number],
+                ['label' => 'Invoice Mode', 'value' => 'Provisional invoice reversal'],
+                ['label' => 'Credit reason', 'value' => 'Provisional invoice replaced by a consolidated rental invoice'],
             ],
         ];
 
@@ -2750,7 +2775,7 @@ final class TwoStageInvoicingService
         ?array $overtime = null,
         bool $consolidated = false,
     ): array {
-        $cycle->loadMissing(['charts.vehicle', 'items.vehicle', 'items.driver']);
+        $cycle->loadMissing(['charts.vehicle', 'charts.runningChart', 'items.vehicle', 'items.driver']);
         $terms = $agreement?->terms ?? [];
         $periodLabel = $cycle->period_from?->format('Y-m-d').' To '.$cycle->period_until?->format('Y-m-d');
 
@@ -2876,7 +2901,7 @@ final class TwoStageInvoicingService
                 sourceLineType: $sourceType,
                 sourceLineId: $srcLineId,
                 metadata: [
-                    'rental_formula' => "{$nightOuts} recorded nights × {$nightOutRate}/night",
+                    'rental_formula' => "{$nightOuts} × {$nightOutRate}/night",
                     ...($review?->metadata('night_out_amount') ?? []),
                     'rental_category' => 'night',
                     'rental_unit' => $usesAgreedRate ? 'nights' : null,
@@ -2932,21 +2957,11 @@ final class TwoStageInvoicingService
             $desc = Str::limit($this->cycleItemDescription($item), 255, '');
             $srcLineId = ($sourceId * 1000) + $lineNumber;
 
-            $quantity = (string) $item->quantity;
-            $rate = (string) $item->unit_rate;
-            if ($this->math->compare($this->math->mul($quantity, $rate), (string) $item->amount) !== 0) {
-                $quantity = self::WHOLE_CHARGE;
-                $rate = (string) $item->amount;
-            }
+            [$quantity, $rate] = $this->cycleItemMeasurement($item);
             $metadata = $review?->metadata('item:'.$item->id) ?? [];
             // The printed quantity and rate already show the extension for ordinary manual items.
             unset($metadata['rental_formula']);
-            $unit = ! isset($metadata['rental_original_amount']) ? match (true) {
-                $item->category === BillingCycleItemCategory::DriverSalary && str_starts_with($item->description, 'Agreed Driver Rate')
-                    && $agreement->basis === RentalBasis::Daily => 'days',
-                $item->category === BillingCycleItemCategory::Other && str_starts_with($item->description, 'Air Conditioning Differential') => 'km',
-                default => null,
-            } : null;
+            $unit = ! isset($metadata['rental_original_amount']) ? $item->generatedUnit($agreement->basis) : null;
             $lines[] = new InvoiceLineData(
                 lineNumber: $lineNumber,
                 description: $desc,
@@ -2989,9 +3004,6 @@ final class TwoStageInvoicingService
             ['label' => 'Cycle Number', 'value' => (string) $cycle->cycle_number],
             ['label' => 'Billing Period', 'value' => $periodLabel],
         ];
-        if ($consolidated) {
-            $referenceFields[] = ['label' => 'Invoice Mode', 'value' => 'Consolidated Final Revision'];
-        }
         if ($cycle->initialInvoice !== null) {
             $referenceFields[] = [
                 'label' => match (true) {
@@ -3005,7 +3017,7 @@ final class TwoStageInvoicingService
         if (! empty($vehicleNumbers)) {
             $referenceFields[] = ['label' => 'Assigned Vehicle(s)', 'value' => implode(', ', array_unique($vehicleNumbers))];
         }
-        $drivers = $cycle->charts->pluck('driver_name_snapshot')
+        $drivers = $cycle->charts->pluck('runningChart.driver_name_snapshot')
             ->concat($cycle->items->pluck('driver.display_name'))->filter()
             ->reject(fn (string $name): bool => $name === 'Assigned Driver')->unique();
         if ($drivers->isNotEmpty()) {
@@ -3033,11 +3045,12 @@ final class TwoStageInvoicingService
             $number = count($lines) + 1;
             $sourceLineId = ($cycle->id * 1000) + $number;
             $description = $this->cycleItemDescription($item);
+            [$quantity, $rate] = $this->cycleItemMeasurement($item);
             $lines[] = new InvoiceLineData(
                 lineNumber: $number,
                 description: Str::limit('Credit Adjustment: '.$description, 255, ''),
-                quantity: self::WHOLE_CHARGE,
-                unitPrice: (string) $item->amount,
+                quantity: $quantity,
+                unitPrice: $rate,
                 lineType: InvoiceLineType::Charge,
                 sourceLineType: $sourceType,
                 sourceLineId: $sourceLineId,
@@ -3053,9 +3066,9 @@ final class TwoStageInvoicingService
                 sourceId: $cycle->id,
                 sourceLineType: $sourceType,
                 sourceLineId: $sourceLineId,
-                sourceQuantity: self::WHOLE_CHARGE,
-                invoicedQuantity: self::WHOLE_CHARGE,
-                sourceUnitPrice: (string) $item->amount,
+                sourceQuantity: $quantity,
+                invoicedQuantity: $quantity,
+                sourceUnitPrice: $rate,
                 sourceLineTotal: (string) $item->amount,
                 invoicedLineTotal: (string) $item->amount,
             );
@@ -3063,11 +3076,18 @@ final class TwoStageInvoicingService
 
         // The credit offsets the positive charges from this review before tax is calculated.
         // Keep the measured charge descriptions on the credit so its net value is explainable.
-        $offsets = array_map(fn (InvoiceLineData $line): array => [
-            'label' => $line->description.' · '.$line->quantity.' '.($line->metadata['rental_unit'] ?? '').' × '.$line->unitPrice,
-            'remaining' => $this->math->mul($line->quantity, $line->unitPrice),
-            'offset' => true,
-        ], $chargeItemization['lines']);
+        $offsets = [];
+        foreach ($chargeItemization['lines'] as $line) {
+            $extension = $this->math->mul($line->quantity, $line->unitPrice);
+            if ($this->math->isPositive($extension)) {
+                $quantity = trim($line->quantity.' '.($line->metadata['rental_unit'] ?? ''));
+                $offsets[] = [
+                    'label' => $line->description.' · '.$quantity.' × '.$line->unitPrice,
+                    'remaining' => $extension,
+                    'offset' => true,
+                ];
+            }
+        }
         $applied = $this->allocateLineAllowances($lines, $sourceLines, $offsets);
         $referenceFields = $chargeItemization['referenceFields'];
         $referenceFields[] = ['label' => 'Credit reason', 'value' => 'Net allowance from the billing cycle'];
@@ -3082,6 +3102,17 @@ final class TwoStageInvoicingService
         $attribution = array_filter([$vehicle ? 'Vehicle: '.$vehicle : null, $driver ? 'Driver: '.$driver : null]);
 
         return $item->description.($attribution === [] ? '' : ' ['.implode(', ', $attribution).']');
+    }
+
+    /** @return array{string, string} */
+    private function cycleItemMeasurement(BillingCycleItem $item): array
+    {
+        $quantity = (string) $item->quantity;
+        $rate = (string) $item->unit_rate;
+
+        return $this->math->compare($this->math->mul($quantity, $rate), (string) $item->amount) === 0
+            ? [$quantity, $rate]
+            : [self::WHOLE_CHARGE, (string) $item->amount];
     }
 
     /**
@@ -3712,11 +3743,11 @@ final class TwoStageInvoicingService
                 }
 
                 $vNormHours = $this->math->div((string) $vNormalOt, '60', 6);
-                $vNormAmt = $this->math->mul($vNormHours, $normalOtRate, 6);
+                $vNormAmt = OvertimeCalculator::price($this->math, $vNormalOt, $normalOtRate);
                 $vDblHours = $this->math->div((string) $vDoubleOt, '60', 6);
-                $vDblAmt = $this->math->mul($vDblHours, $doubleOtRate, 6);
+                $vDblAmt = OvertimeCalculator::price($this->math, $vDoubleOt, $doubleOtRate);
                 $vTrpHours = $this->math->div((string) $vTripleOt, '60', 6);
-                $vTrpAmt = $this->math->mul($vTrpHours, $tripleOtRate, 6);
+                $vTrpAmt = OvertimeCalculator::price($this->math, $vTripleOt, $tripleOtRate);
                 $vOt = $this->math->add($vNormAmt, $vDblAmt, 6);
                 $vOt = $this->math->add($vOt, $vTrpAmt, 6);
                 $vNightAmt = $this->math->mul((string) $vNight, $nightOutRate, 6);
@@ -3765,7 +3796,7 @@ final class TwoStageInvoicingService
 
         // Driver attributions
         $driverAttributions = [];
-        $chartsByDriver = $charts->groupBy(fn ($c) => $c->driver_name_snapshot ?? $c->driver_observation ?? 'Assigned Driver');
+        $chartsByDriver = $charts->groupBy(fn ($c) => $c->driver_name_snapshot ?? 'Assigned Driver');
         foreach ($chartsByDriver as $dName => $dCharts) {
             $dKm = '0.000000';
             $dNorm = 0;
@@ -3788,11 +3819,11 @@ final class TwoStageInvoicingService
                 }
             }
             $dNormH = $this->math->div((string) $dNorm, '60', 6);
-            $dNormAmt = $this->math->mul($dNormH, $normalOtRate, 6);
+            $dNormAmt = OvertimeCalculator::price($this->math, $dNorm, $normalOtRate);
             $dDblH = $this->math->div((string) $dDbl, '60', 6);
-            $dDblAmt = $this->math->mul($dDblH, $doubleOtRate, 6);
+            $dDblAmt = OvertimeCalculator::price($this->math, $dDbl, $doubleOtRate);
             $dTrpH = $this->math->div((string) $dTrp, '60', 6);
-            $dTrpAmt = $this->math->mul($dTrpH, $tripleOtRate, 6);
+            $dTrpAmt = OvertimeCalculator::price($this->math, $dTrp, $tripleOtRate);
             $dOt = $this->math->add($dNormAmt, $dDblAmt, 6);
             $dOt = $this->math->add($dOt, $dTrpAmt, 6);
             $dNightAmt = $this->math->mul((string) $dNight, $nightOutRate, 6);

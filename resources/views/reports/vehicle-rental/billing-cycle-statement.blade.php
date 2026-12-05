@@ -341,6 +341,7 @@ Phone: +94713525253
                 <th class="text-right">KM Run</th>
                 <th class="text-right">Norm OT (h)</th>
                 <th class="text-right">Dbl OT (h)</th>
+                <th class="text-right">Triple OT (h)</th>
                 <th class="text-right">Night Outs</th>
                 <th class="text-right">Base Rent ({{ $agreement['currency'] }})</th>
                 <th class="text-right">OT / Allow ({{ $agreement['currency'] }})</th>
@@ -362,6 +363,7 @@ Phone: +94713525253
                 <td class="text-right">{{ number_format((float) $va['total_km'], 1) }}</td>
                 <td class="text-right">{{ number_format((float) $va['normal_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ number_format((float) $va['double_ot_hours'], 1) }}</td>
+                <td class="text-right">{{ number_format((float) $va['triple_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ $va['night_outs'] }}</td>
                 <td class="text-right">{{ $money($va['allocated_base_rent']) }}</td>
                 <td class="text-right">{{ $money($decimalMath->sum([$va['allocated_ot_amount'], $va['allocated_night_out_amount']])) }}</td>
@@ -386,6 +388,7 @@ Phone: +94713525253
                 <th class="text-right">KM Run</th>
                 <th class="text-right">Norm OT (h)</th>
                 <th class="text-right">Dbl OT (h)</th>
+                <th class="text-right">Triple OT (h)</th>
                 <th class="text-right">Night Outs</th>
                 <th class="text-right">OT Amount ({{ $agreement['currency'] }})</th>
                 <th class="text-right">Night Outs ({{ $agreement['currency'] }})</th>
@@ -401,6 +404,7 @@ Phone: +94713525253
                 <td class="text-right">{{ number_format((float) $da['total_km'], 1) }}</td>
                 <td class="text-right">{{ number_format((float) $da['normal_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ number_format((float) $da['double_ot_hours'], 1) }}</td>
+                <td class="text-right">{{ number_format((float) $da['triple_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ $da['night_outs'] }}</td>
                 <td class="text-right">{{ $money($decimalMath->sum([$da['normal_ot_amount'], $da['double_ot_amount'], $da['triple_ot_amount'] ?? '0'])) }}</td>
                 <td class="text-right">{{ $money($da['night_out_amount']) }}</td>
@@ -426,6 +430,7 @@ Phone: +94713525253
                 <th class="text-right">KM</th>
                 <th class="text-right">Norm OT (min)</th>
                 <th class="text-right">Dbl OT (min)</th>
+                <th class="text-right">Triple OT (min)</th>
                 <th class="text-right">Night Outs</th>
             </tr>
         </thead>
@@ -442,6 +447,7 @@ Phone: +94713525253
                 <td class="text-right">{{ number_format((float) $c['commercial_km'], 1) }}</td>
                 <td class="text-right">{{ $c['normal_ot_minutes'] }}</td>
                 <td class="text-right">{{ $c['double_ot_minutes'] }}</td>
+                <td class="text-right">{{ $c['triple_ot_minutes'] }}</td>
                 <td class="text-right">{{ $c['night_outs'] }}</td>
             </tr>
             @endforeach

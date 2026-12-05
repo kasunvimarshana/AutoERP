@@ -57,6 +57,8 @@ final class RentalChargeDocuments
 
     private const FIRST_LINE = 1;
 
+    private const ACTIVE_CHARGE_DOCUMENT = 'An active document already bills one of the selected charges. Review its billing history first.';
+
     public function __construct(
         private readonly TaxedSourceInvoiceFactory $factory,
         private readonly InvoiceCreationService $invoices,
@@ -135,6 +137,13 @@ final class RentalChargeDocuments
 
     public function assertCustomerMileageDocumentsAvailable(AgreementContext $context, int $agreementId, string $from, string $until): void
     {
+        if ($this->hasLiveCustomerMileageDocument($context, $agreementId, $from, $until)) {
+            throw new ConflictHttpException(self::ACTIVE_CHARGE_DOCUMENT);
+        }
+    }
+
+    public function hasLiveCustomerMileageDocument(AgreementContext $context, int $agreementId, string $from, string $until): bool
+    {
         $chargeIds = CustomerUsageCharge::query()->forContext($context->tenantId, $context->organizationUnitId)
             ->where('agreement_id', $agreementId)
             ->where('component', MileagePolicy::COMPONENT)
@@ -143,7 +152,7 @@ final class RentalChargeDocuments
             ->where('period_until', '>=', $from)
             ->pluck('id')->all();
 
-        $this->assertChargesHaveNoLiveDocuments($context, UsageChargeSource::Customer->value, $chargeIds);
+        return $this->liveChargeIds($context, UsageChargeSource::Customer->value, $chargeIds) !== [];
     }
 
     /** @return array{string, string, array<string, string>} */
@@ -163,17 +172,32 @@ final class RentalChargeDocuments
     /** @param list<int> $chargeIds */
     public function assertChargesHaveNoLiveDocuments(AgreementContext $context, string $sourceType, array $chargeIds): void
     {
+        if ($this->liveChargeIds($context, $sourceType, $chargeIds) !== []) {
+            throw new ConflictHttpException(self::ACTIVE_CHARGE_DOCUMENT);
+        }
+    }
+
+    /**
+     * @param  list<int>  $chargeIds
+     * @return list<int>
+     */
+    public function liveChargeIds(AgreementContext $context, string $sourceType, array $chargeIds): array
+    {
         if ($chargeIds === []) {
-            return;
+            return [];
         }
         $documents = $this->sources->documents($context->tenantId, $context->organizationUnitId, $sourceType, $chargeIds);
-        foreach ($documents as $chargeDocuments) {
+        $liveChargeIds = [];
+        foreach ($documents as $chargeId => $chargeDocuments) {
             foreach ($chargeDocuments as $document) {
                 if (! in_array($document['status'], [InvoiceStatus::Cancelled->value, InvoiceStatus::Void->value, InvoiceStatus::Reversed->value], true)) {
-                    throw new ConflictHttpException('An active document already bills one of the selected charges. Review its billing history first.');
+                    $liveChargeIds[] = (int) $chargeId;
+                    break;
                 }
             }
         }
+
+        return $liveChargeIds;
     }
 
     public function issueAdjustment(

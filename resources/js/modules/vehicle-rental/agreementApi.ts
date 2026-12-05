@@ -357,10 +357,11 @@ export interface BillingCycleChart {
     commercial_km: string;
     normal_ot_minutes: number;
     double_ot_minutes: number;
+    triple_ot_minutes?: number;
     night_outs: number;
     tolls_amount: string;
     is_replacement: boolean;
-    running_chart?: { id: number; reference: string; status: string };
+    running_chart?: { id: number; reference: string; status: string; driver_name_snapshot?: string | null };
     vehicle?: { id: number; vehicle_number: string; registration_number: string };
 }
 
@@ -471,6 +472,7 @@ export interface EligibleRunningChart {
     is_replacement: boolean;
     is_attached: boolean;
     is_already_finalized: boolean;
+    billing_blocker: string | null;
 }
 
 export interface BillingCycleDocumentPreview {

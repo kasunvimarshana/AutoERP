@@ -50,6 +50,7 @@ use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\BillingFinalizationMode;
+use Modules\VehicleRental\Enums\DriverIdentitySource;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationStatus;
 use Modules\VehicleRental\Enums\RentalExpenseAllocationType;
 use Modules\VehicleRental\Enums\RentalExpenseStatus;
@@ -91,7 +92,7 @@ final class RentalBillingDocumentTest extends TestCase
             InvoicePermission::POST,
         ], [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE, TenantFeature::PAYMENT]);
 
-        [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit] = $this->withTenantExecutionContext(
+        [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit, $cycleId] = $this->withTenantExecutionContext(
             $context->tenantId,
             function () use ($context, $customerData, $ownerData): array {
                 FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
@@ -117,7 +118,8 @@ final class RentalBillingDocumentTest extends TestCase
                 $owner = $agreements->create(AgreementKind::Owner, $context, array_replace($ownerData, [
                     'reference' => 'PRINT-OWNER-AGREEMENT',
                     'starts_on' => '2026-09-01',
-                    'terms' => ['base_rate' => '20000'],
+                    'terms' => ['base_rate' => '20000', 'driver_rate' => '1000', 'included_km' => '100', 'excess_km_rate' => '2',
+                        'normal_ot_rate' => '60', 'double_ot_rate' => '12', 'triple_ot_rate' => '18', 'night_out_rate' => '15'],
                 ]));
                 $owner = $agreements->change(AgreementKind::Owner, $context, $owner->id, $owner->row_version, AgreementAction::Activate);
 
@@ -131,9 +133,10 @@ final class RentalBillingDocumentTest extends TestCase
                 ]);
                 $charts = app(RunningChartService::class);
                 $chart = $charts->create($context, $use->id, $use->row_version, [
-                    'reference' => 'CUSTOMER-PRINT-CHART', 'starts_at' => '2026-09-05T08:00:00+00:00', 'ends_at' => '2026-09-06T18:00:00+00:00',
-                    'entry_type' => 'customer', 'commercial_km' => '130', 'normal_ot_minutes' => 5,
+                    'reference' => 'SHARED-PRINT-CHART', 'starts_at' => '2026-09-05T08:00:00+00:00', 'ends_at' => '2026-09-06T18:00:00+00:00',
+                    'entry_type' => 'combined', 'commercial_km' => '130', 'normal_ot_minutes' => 5,
                     'double_ot_minutes' => 120, 'triple_ot_minutes' => 30, 'night_outs' => 1,
+                    'driver_observation' => 'Internal driver follow-up',
                 ]);
                 $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize);
                 $customer->refresh();
@@ -144,8 +147,16 @@ final class RentalBillingDocumentTest extends TestCase
                     'period_until' => '2026-09-30',
                     'issue_initial_invoice' => false,
                     'billing_mode' => 'with_running_chart',
+                    'finalization_mode' => 'consolidated_revision',
                 ]);
                 $cycle = $invoicing->attachRunningCharts($context, $cycle->id, [$chart->id], $cycle->row_version);
+                $attachment = $cycle->charts->sole();
+                $this->assertNull($attachment->driver_name_snapshot);
+                $attachment->driver_name_snapshot = $chart->driver_observation;
+                $attachment->save();
+                $review = $invoicing->previewFinalStage($context, $cycle->id);
+                $this->assertSame('5.000000', $review['driver_attributions'][0]['normal_ot_amount']);
+                $this->assertSame('21.000000', $review['vehicle_attributions'][0]['allocated_ot_amount']);
                 foreach ([
                     ['item_type' => 'addition', 'category' => 'driver_allowance', 'description' => 'Customer driver service', 'quantity' => '64', 'unit_rate' => '9.375'],
                     ['item_type' => 'deduction', 'category' => 'goodwill_discount', 'description' => 'Customer service discount', 'unit_rate' => '200'],
@@ -154,7 +165,28 @@ final class RentalBillingDocumentTest extends TestCase
                     $invoicing->addItem($context, $cycle->id, $item, $cycle->row_version);
                     $cycle->refresh();
                 }
-                $customerInvoice = $invoicing->finalize($context, $cycle->id, ['invoice_date' => '2026-09-30', 'due_date' => '2026-10-15'], $cycle->row_version)->supplementaryInvoice;
+                $dates = ['invoice_date' => '2026-09-30', 'due_date' => '2026-10-15'];
+                $review = $invoicing->previewFinalStage($context, $cycle->id, documentOptions: $dates);
+                $customerInvoice = $invoicing->finalize($context, $cycle->id, $dates + [
+                    'preview_token' => $review['preview_token'],
+                    'document_preview_token' => $review['document_preview_token'],
+                ], $cycle->row_version)->finalInvoice;
+                $this->assertSame($review['document_preview']['grand_total'], $customerInvoice->grand_total);
+
+                (new AgreementAdjustment)->forceFill([
+                    'tenant_id' => $context->tenantId,
+                    'organization_unit_id' => $context->organizationUnitId,
+                    'owner_agreement_id' => $owner->id,
+                    'adjustment_type' => AgreementAdjustmentType::CreditNote,
+                    'category' => AgreementAdjustmentCategory::CommercialRebate,
+                    'status' => AgreementAdjustmentStatus::Authorized,
+                    'amount' => '57.350000',
+                    'original_amount' => '57.350000',
+                    'reason' => 'Agreed owner rebate',
+                    'actor_id' => $context->actorId,
+                    'authorized_at' => now(),
+                    'authorized_by_user_id' => $context->actorId,
+                ])->save();
                 $ownerBill = app(OwnerSettlementBillingService::class)->generateOwnerSettlementBill($context, $owner->id, [
                     'start_date' => '2026-09-01',
                     'end_date' => '2026-09-30',
@@ -201,35 +233,40 @@ final class RentalBillingDocumentTest extends TestCase
                 $this->assertSame('100.000000', $creditSides[$chargeDebit->account_id]->credit);
                 $this->assertSame('0.000000', $creditSides[$chargeDebit->account_id]->debit);
 
-                return [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit];
+                return [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit, $cycle->id];
             },
         );
 
         $customerLinks = $this->postJson("/api/v1/invoices/{$customerInvoice->id}/signed-print")->assertOk()->json('data');
         $ownerLinks = $this->postJson("/api/v1/invoices/{$ownerBill->id}/signed-print")->assertOk()->json('data');
         $creditLinks = $this->postJson("/api/v1/invoices/{$credit->id}/signed-print")->assertOk()->json('data');
-        $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Adjusted invoice', 'Credit remaining', 'Credit applied to documents', $customerInvoice->invoice_number]);
+        $this->get($creditLinks['print_url'])->assertOk()->assertSee(['Customer Rental Credit Note', 'Fully applied', 'Adjusted invoice', 'Credit remaining', 'Credit applied to documents', $customerInvoice->invoice_number]);
         $this->get($customerLinks['print_url'])->assertOk()
             ->assertSee(['Customer Rental Invoice', 'PRINT-CUSTOMER-AGREEMENT', 'Due 15 Oct 2026', 'Customer driver service', 'Customer service discount',
                 'Excess Mileage Charge', 'Driver Overtime', 'Triple', 'Driver Night-Out Allowance', 'Additional service fee',
-                'Assigned Vehicle(s)', 'CUSTOMER-PRINT-CHART', '5 minutes', '9.375', '0.001234', $receipt->payment_number, $credit->invoice_number, '20,646.001234'])
-            ->assertDontSee(['PRINT-OWNER-AGREEMENT', $disbursement->payment_number, 'Statutory Withholding Tax Deduction']);
+                'Assigned Vehicle(s)', 'SHARED-PRINT-CHART', '5 minutes', '9.375', '0.001234', $receipt->payment_number, $credit->invoice_number, '20,646.001234'])
+            ->assertDontSee(['PRINT-OWNER-AGREEMENT', $disbursement->payment_number, 'Statutory Withholding Tax Deduction', 'Internal driver follow-up', 'Agreed owner rebate']);
         $this->get($ownerLinks['print_url'])->assertOk()
-            ->assertSee(['Vehicle Owner Bill', 'PRINT-OWNER-AGREEMENT', 'Statutory Withholding Tax Deduction (5%)', $disbursement->payment_number, '14,000.00'])
-            ->assertDontSee(['PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', $receipt->payment_number, $credit->invoice_number]);
+            ->assertSee(['Vehicle Owner Bill', 'PRINT-OWNER-AGREEMENT', 'SHARED-PRINT-CHART', 'Lessor Driver Services',
+                'Excess Mileage Charge', 'Driver Overtime', 'Triple', 'Driver Night-Out Allowance', 'Agreed owner rebate',
+                'Statutory Withholding Tax Deduction (5%)', $disbursement->payment_number, '15,000.00'])
+            ->assertDontSee(['PRINT-CUSTOMER-AGREEMENT', 'Customer driver service', $receipt->payment_number, $credit->invoice_number, 'Internal driver follow-up']);
         $this->getJson("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}")->assertOk()
-            ->assertJsonPath('data.wht_amount', '1000.000000')
-            ->assertJsonPath('data.deductions_total', '0.000000')
-            ->assertJsonPath('data.financial_breakdown.deductions_amount', '0.000000');
+            ->assertJsonPath('data.wht_amount', '1055.650000')
+            ->assertJsonPath('data.deductions_total', '57.350000')
+            ->assertJsonPath('data.financial_breakdown.deductions_amount', '57.350000');
         $this->get("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}/statement?format=print")
             ->assertOk()
-            ->assertSee(['Withholding deducted', '-1000.00', 'Posted amount payable to owner', $disbursement->payment_number])
+            ->assertSee(['Withholding deducted', '-1055.65', 'Posted amount payable to owner', $disbursement->payment_number])
             ->assertDontSee([$receipt->payment_number, $credit->invoice_number]);
         $this->get("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}/statement?format=print")
             ->assertOk()
             ->assertSee(['9.375', '20646.001234', 'Posted amount due from customer', 'Customer service discount', $receipt->payment_number, $credit->invoice_number])
-            ->assertDontSee(['Withholding deducted', $disbursement->payment_number]);
-        foreach ([[$customerLinks, 2], [$ownerLinks, 1]] as [$links, $maxPages]) {
+            ->assertDontSee(['Withholding deducted', $disbursement->payment_number, 'Internal driver follow-up']);
+        $this->get("/api/v1/vehicle-rental/billing-cycles/{$cycleId}/export/print")->assertOk()
+            ->assertSee(['Triple OT (h)', 'Triple OT (min)', 'SHARED-PRINT-CHART'])
+            ->assertDontSee('Internal driver follow-up');
+        foreach ([[$customerLinks, 2], [$ownerLinks, 2], [$creditLinks, 1]] as [$links, $maxPages]) {
             $pdf = $this->get($links['pdf_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
             $this->assertStringStartsWith('%PDF', $pdf->getContent());
             $this->assertMatchesRegularExpression('~/MediaBox\s*\[0(?:\.\d+)?\s+0(?:\.\d+)?\s+595\.\d+\s+841\.\d+\]~', $pdf->getContent());
@@ -1555,7 +1592,9 @@ final class RentalBillingDocumentTest extends TestCase
                 'start_odometer' => '10000.000000',
                 'end_odometer' => '10100.000000',
                 'commercial_km' => '100.000000',
-                'driver_observation' => 'Sunil Perera',
+                'driver_identity_source' => DriverIdentitySource::External->value,
+                'driver_name_snapshot' => 'Sunil Perera',
+                'driver_reference_snapshot' => 'EXT-001',
             ]);
             $chart = $charts->change($context, $chart->id, $chart->row_version, RunningChartAction::Finalize, ['reason' => 'Trip concluded']);
 

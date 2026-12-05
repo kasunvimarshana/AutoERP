@@ -14,7 +14,11 @@ Phone: +94713525253
                 @if ($document['kind'] === 'tax_invoice')<div class="rental-note">Tax invoice</div>@endif
             </td>
             <td class="rental-status">
-                <strong>{{ $document['status'] }}</strong>
+                <strong>{{ $document['kind'] === 'credit_note' ? match ($document['status_value']) {
+                    'paid' => 'Fully applied',
+                    'partially_paid' => 'Partially applied',
+                    default => $document['status'],
+                } : $document['status'] }}</strong>
                 <div>{{ $financial_detail['is_unposted'] ? 'Document date' : 'Issued' }} {{ $document['invoice_date_display'] }}</div>
                 @if ($document['due_date'])<div>Due {{ $document['due_date_display'] }}</div>@endif
                 @if ($document['currency']['code'])<div>Currency {{ $document['currency']['code'] }}</div>@endif
@@ -103,7 +107,13 @@ Phone: +94713525253
                             </div>
                         @endforeach
                     </td>
-                    <td class="number">{{ $line['quantity']['exact_display'] }} {{ $line['uom'] }}</td>
+                    <td class="number">{{ $line['quantity']['exact_display'] }} {{ $line['quantity']['exact_display'] === '1' ? match ($line['uom']) {
+                        'days' => 'day',
+                        'hours' => 'hour',
+                        'minutes' => 'minute',
+                        'nights' => 'night',
+                        default => $line['uom'],
+                    } : $line['uom'] }}</td>
                     <td class="number">{{ $line['unit_price']['display'] }}</td>
                     @if ($showDiscount)<td class="number">{{ $zeroMoney($line['discount_amount']) ? '—' : $line['discount_amount']['display'] }}</td>@endif
                     @if ($showCharge)<td class="number">{{ $zeroMoney($line['charge_amount']) ? '—' : $line['charge_amount']['display'] }}</td>@endif
@@ -128,6 +138,7 @@ Phone: +94713525253
     </table>
 
     @if ($financial_detail['adjustments'])
+        <div @class(['rental-settlement' => count($financial_detail['adjustments']) <= 4])>
         <h2 class="rental-section">{{ $adjustmentHeading }}</h2>
         <table class="rental-ledger">
             <thead><tr><th scope="col">Adjustment</th><th scope="col">Type</th><th scope="col" class="number">Amount</th></tr></thead>
@@ -144,6 +155,7 @@ Phone: +94713525253
                 @endforeach
             </tbody>
         </table>
+        </div>
     @endif
 
     @if ($financial_detail['payments'])
@@ -189,8 +201,9 @@ Phone: +94713525253
                     <tr><th scope="row">{{ $label }}</th><td class="number">{{ $financial_detail['totals'][$key]['display'] }}</td></tr>
                 @endunless
             @endforeach
-            @if (!$zeroMoney($financial_detail['totals']['document_adjustments_before_tax'])
+            @if ((!$zeroMoney($financial_detail['totals']['document_adjustments_before_tax'])
                 || !$zeroMoney($financial_detail['totals']['ordinary_tax']))
+                && $financial_detail['totals']['lines_before_tax']['raw'] !== $financial_detail['totals']['price_subtotal']['raw'])
                 <tr><th scope="row">Line subtotal before tax</th><td class="number">{{ $financial_detail['totals']['lines_before_tax']['display'] }}</td></tr>
             @endif
             @unless ($zeroMoney($financial_detail['totals']['document_adjustments_before_tax']))
