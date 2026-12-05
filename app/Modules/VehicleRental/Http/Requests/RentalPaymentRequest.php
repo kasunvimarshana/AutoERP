@@ -36,13 +36,14 @@ final class RentalPaymentRequest extends TenantScopedRequest
             'notes' => ['nullable', 'string', 'max:'.AgreementFields::NOTES_LENGTH],
             PaymentIdempotency::REQUEST_ATTRIBUTE => ['nullable', 'string', 'max:'.PaymentIdempotency::MAX_KEY_LENGTH],
             'idempotency_key' => ['nullable', 'string', 'max:255'],
-            'allocations' => ['nullable', 'array'],
+            'allocations' => ['nullable', 'array', 'list'],
             'allocations.*.invoice_id' => ['required_with:allocations', 'integer', 'min:1', 'distinct'],
             'allocations.*.amount' => ['required_with:allocations', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
             'currency_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
             'agreement_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
             'agreement_reference' => ['sometimes', 'nullable', 'string', 'max:150'],
             ...$this->paymentLineRules(),
+            'lines' => ['required', 'array', 'list', 'min:1'],
             'party_id' => ['prohibited'],
             'party_type' => ['prohibited'],
             'source_id' => ['prohibited'],
@@ -58,8 +59,12 @@ final class RentalPaymentRequest extends TenantScopedRequest
         parent::prepareForValidation();
 
         $headerKey = trim((string) $this->header(PaymentIdempotency::REQUEST_HEADER));
-        $bodyKey = trim((string) $this->input('idempotency_key', ''));
-        $effectiveKey = $headerKey !== '' ? $headerKey : ($bodyKey !== '' ? $bodyKey : null);
+        $bodyKey = $this->input('idempotency_key');
+        $effectiveKey = $headerKey !== '' ? $headerKey : $bodyKey;
+        if (is_string($effectiveKey)) {
+            $effectiveKey = trim($effectiveKey);
+            $effectiveKey = $effectiveKey === '' ? null : $effectiveKey;
+        }
 
         $merges = [
             PaymentIdempotency::REQUEST_ATTRIBUTE => $effectiveKey,

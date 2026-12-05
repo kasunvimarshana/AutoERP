@@ -56,6 +56,82 @@ final class RentalPaymentTest extends TestCase
         PaymentPermission::METHODS_VIEW,
     ];
 
+    public function test_rental_payment_routes_enforce_agreement_state_and_reuse_a_request_after_rollback(): void
+    {
+        $this->travelTo(now()->setDate(2026, 9, 10)->setTime(12, 0));
+        $permissions = array_merge(array_keys(RentalAuthorization::descriptions()), self::PAYMENT_PERMISSIONS);
+        [$context, $customerData, $ownerData] = $this->loginFixture($permissions, [
+            TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE, TenantFeature::PAYMENT,
+        ]);
+
+        [$customer, $owner, $method] = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerData, $ownerData): array {
+            FinancePostingFixture::seedCustomerPaymentProfiles($context->tenantId, $context->organizationUnitId);
+            FinancePostingFixture::seedSupplierPaymentProfiles($context->tenantId, $context->organizationUnitId);
+            $agreements = app(AgreementService::class);
+
+            return [
+                $agreements->create(AgreementKind::Customer, $context, $customerData),
+                $agreements->create(AgreementKind::Owner, $context, $ownerData),
+                PaymentMethod::query()->create([
+                    'tenant_id' => $context->tenantId,
+                    'code' => 'RENTAL-CASH',
+                    'name' => 'Cash',
+                    'method_type' => PaymentMethodType::Cash->value,
+                    'direction_allowed' => PaymentMethodDirection::Both->value,
+                    'is_active' => true,
+                ]),
+            ];
+        });
+
+        foreach ([
+            [AgreementKind::Customer, $customer, $customer->customer_id, 'advance', 'inbound'],
+            [AgreementKind::Owner, $owner, $owner->supplier_id, 'supplier_payment', 'outbound'],
+        ] as [$kind, $agreement, $partyId, $type, $direction]) {
+            $partyUrl = "{$this->rentalRoot}/{$kind->value}/parties/{$partyId}/payments";
+            $agreementUrl = "{$this->rentalRoot}/{$kind->value}/agreements/{$agreement->id}/payments";
+            $payload = [
+                'expected_version' => $agreement->row_version,
+                'agreement_id' => $agreement->id,
+                'payment_date' => '2026-09-08',
+                'lines' => [['payment_method_id' => $method->id, 'amount' => '100.000000']],
+                'idempotency_key' => "rental-cash-{$kind->value}",
+            ];
+            $this->postJson($partyUrl, $payload)->assertUnprocessable()->assertJsonValidationErrors('agreement');
+            $active = $this->withTenantExecutionContext($context->tenantId, fn () => app(AgreementService::class)
+                ->change($kind, $context, $agreement->id, $agreement->row_version, AgreementAction::Activate));
+            $payload['expected_version'] = $active->row_version;
+            $this->postJson($agreementUrl, array_replace($payload, ['idempotency_key' => ['invalid']]))
+                ->assertUnprocessable()->assertJsonValidationErrors('idempotency_key');
+            if ($kind === AgreementKind::Customer) {
+                $this->postJson($agreementUrl, $payload)->assertUnprocessable()->assertJsonValidationErrors('notes');
+                $this->postJson($partyUrl, $payload)->assertUnprocessable()->assertJsonValidationErrors('notes');
+            }
+            $payload['notes'] = 'Cash recorded from the prior register.';
+            $paymentId = $this->postJson($partyUrl, $payload)->assertCreated()
+                ->assertJsonPath('data.payment_type', $type)
+                ->assertJsonPath('data.direction', $direction)
+                ->assertJsonPath('data.posting_status', 'posted')
+                ->assertJsonPath('data.unapplied_amount', '100.000000')
+                ->json('data.id');
+            $this->postJson($partyUrl, $payload)->assertCreated()->assertJsonPath('data.id', $paymentId);
+            $this->getJson($agreementUrl)->assertOk()->assertJsonCount(1, 'data');
+            $this->get("/api/v1/payments/{$paymentId}/receipt/export/print")->assertOk();
+
+            $closed = $this->withTenantExecutionContext($context->tenantId, fn () => app(AgreementService::class)
+                ->change($kind, $context, $active->id, $active->row_version, AgreementAction::Close, reason: 'Contract ended.'));
+            $payload['expected_version'] = $closed->row_version;
+            $payload['idempotency_key'] .= '-closed';
+            $this->postJson($partyUrl, $payload)->assertUnprocessable()->assertJsonValidationErrors('agreement');
+            $this->postJson($partyUrl.'/'.$paymentId.'/allocate', [
+                'expected_version' => 1,
+                'allocation_date' => '2026-09-11',
+                'allocations' => [['invoice_id' => 1, 'amount' => '1.000000']],
+            ])->assertUnprocessable()->assertJsonValidationErrors('allocation_date');
+        }
+
+        $this->assertDatabaseCount('payments', 2);
+    }
+
     public function test_record_customer_payment_against_invoice(): void
     {
         $perms = array_merge(
@@ -404,7 +480,7 @@ final class RentalPaymentTest extends TestCase
                 $context,
                 $agreement->id,
                 $agreement->row_version,
-                ['payment_date' => '2026-09-05', 'exchange_rate' => '1.000000'],
+                ['payment_date' => '2026-09-05', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the prior register.'],
                 [new PaymentLineData(amount: '12000.000000', paymentMethodId: $method->id)],
                 [['invoice_id' => $inv->id, 'amount' => '12000.000000']]
             );
@@ -472,7 +548,7 @@ final class RentalPaymentTest extends TestCase
                 $context,
                 $agreement->id,
                 $agreement->row_version,
-                ['payment_date' => '2026-09-02', 'exchange_rate' => '1.000000'],
+                ['payment_date' => '2026-09-02', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the prior register.'],
                 [new PaymentLineData(amount: '18000.000000', paymentMethodId: $method->id)],
                 [['invoice_id' => $inv->id, 'amount' => '18000.000000']]
             );
@@ -529,7 +605,7 @@ final class RentalPaymentTest extends TestCase
                 $context,
                 $agreement->id,
                 $agreement->row_version,
-                ['payment_date' => '2026-09-01', 'exchange_rate' => '1.000000'],
+                ['payment_date' => '2026-09-01', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the prior register.'],
                 [new PaymentLineData(amount: '20000.000000', paymentMethodId: $method->id)],
                 []
             );
@@ -614,7 +690,7 @@ final class RentalPaymentTest extends TestCase
                 $context,
                 $agreement->id,
                 $agreement->row_version,
-                ['payment_date' => '2026-09-01', 'exchange_rate' => '1.000000'],
+                ['payment_date' => '2026-09-01', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the prior register.'],
                 [new PaymentLineData(amount: '10000.000000', paymentMethodId: $method->id)],
                 []
             );
@@ -711,7 +787,7 @@ final class RentalPaymentTest extends TestCase
                 $context,
                 $agreement->id,
                 $agreement->row_version,
-                ['payment_date' => '2026-09-01', 'exchange_rate' => '1.000000'],
+                ['payment_date' => '2026-09-01', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the prior register.'],
                 [new PaymentLineData(amount: '5000.000000', paymentMethodId: $method->id)],
                 []
             );

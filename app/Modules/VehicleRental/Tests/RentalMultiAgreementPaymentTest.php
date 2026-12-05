@@ -130,6 +130,8 @@ final class RentalMultiAgreementPaymentTest extends TestCase
             $this->assertCount(2, $openDocs['documents']);
             $this->assertSame('1.000000', $openDocs['documents'][0]['exchange_rate']);
             $this->assertSame('25000.000000', $openDocs['summary']['total_open_balance']);
+            $eligible = $paymentService->getPartyOpenDocuments($context, AgreementKind::Customer, $customerId, settlementOnly: true);
+            $this->assertSame([], $eligible['documents']);
 
             try {
                 $paymentService->recordCustomerReceipt($context, $agr1->id, $agr1->row_version,
@@ -357,7 +359,7 @@ final class RentalMultiAgreementPaymentTest extends TestCase
                 AgreementKind::Customer,
                 $customerId,
                 1,
-                ['payment_date' => '2026-09-05', 'exchange_rate' => '1.000000'],
+                ['payment_date' => '2026-09-05', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the prior register.'],
                 [new PaymentLineData(amount: '18000.000000', paymentMethodId: $method->id)],
                 [['invoice_id' => $inv1->id, 'amount' => '18000.000000']]
             );
@@ -560,7 +562,7 @@ final class RentalMultiAgreementPaymentTest extends TestCase
                 AgreementKind::Customer,
                 (int) $agr->customer_id,
                 1,
-                ['payment_date' => '2026-09-05', 'exchange_rate' => '1.000000'],
+                ['payment_date' => '2026-09-05', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the prior register.'],
                 [new PaymentLineData(amount: '12000.000000', paymentMethodId: $method->id)],
                 [['invoice_id' => $inv->id, 'amount' => '12000.000000']]
             );

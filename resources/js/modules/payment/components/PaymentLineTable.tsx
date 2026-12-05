@@ -16,6 +16,7 @@ import { PaymentMethodFields } from './PaymentMethodFields';
 import { PaymentSummary } from './PaymentSummary';
 
 export const PAYMENT_AMOUNT_FRACTION_DIGITS = 2;
+export const PAYMENT_RECORD_FRACTION_DIGITS = 6;
 
 export type PaymentLineDraft = {
     key: number;
@@ -30,6 +31,7 @@ interface PaymentLineTableProps {
     methods: PaymentMethod[];
     methodsLoading: boolean;
     total: string;
+    maxFractionDigits?: number;
     onLineChange: (key: number, patch: Partial<PaymentLineDraft>) => void;
     onMetadataChange: (key: number, field: string, value: string) => void;
     onAddLine: () => void;
@@ -45,6 +47,7 @@ export function PaymentLineTable({
     methods,
     methodsLoading,
     total,
+    maxFractionDigits = PAYMENT_AMOUNT_FRACTION_DIGITS,
     onLineChange,
     onMetadataChange,
     onAddLine,
@@ -71,7 +74,7 @@ export function PaymentLineTable({
                                 placeholder={methodsLoading ? 'Loading methods...' : 'Configured method'}
                                 onChange={(event) => onLineChange(line.key, { paymentMethodId: event.target.value, metadata: {} })}
                             />
-                            <DecimalInput label="Amount" maxFractionDigits={PAYMENT_AMOUNT_FRACTION_DIGITS} value={line.amount} onChange={(event) => onLineChange(line.key, { amount: event.target.value })} />
+                            <DecimalInput label="Amount" maxFractionDigits={maxFractionDigits} value={line.amount} onChange={(event) => onLineChange(line.key, { amount: event.target.value })} />
                             <Input label="Line reference" value={line.reference} onChange={(event) => onLineChange(line.key, { reference: event.target.value })} />
                             <Button type="button" variant="danger" disabled={lines.length === 1} onClick={() => onRemoveLine(line.key)}>Remove</Button>
                         </div>

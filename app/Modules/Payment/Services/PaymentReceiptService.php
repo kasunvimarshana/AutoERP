@@ -56,7 +56,10 @@ final class PaymentReceiptService
         $curCode = $payment->currency_code_snapshot ?? $payment->currency?->code ?? 'LKR';
         $curSymbol = $payment->currency_symbol_snapshot ?? $payment->currency?->symbol ?? 'Rs.';
         $precision = $payment->currency?->decimal_places ?? $this->words->decimalPlaces($curCode);
-        $format = fn (mixed $value): string => $this->math->format((string) ($value ?? '0'), $precision);
+        $format = fn (mixed $value): string => $this->math->format(
+            (string) ($value ?? '0'),
+            $this->recordedPrecision((string) ($value ?? '0'), $precision),
+        );
 
         $invoiceIds = $payment->allocations->pluck('invoice_id')->filter()->values()->all();
         $references = $invoiceIds === [] ? [] : $this->invoiceReferences->getInvoiceReceiptReferences(
@@ -126,10 +129,11 @@ final class PaymentReceiptService
         })->all();
 
         $agreementRefs = [];
-        if (! empty($payment->metadata['agreement_references']) && is_array($payment->metadata['agreement_references'])) {
-            $agreementRefs = $payment->metadata['agreement_references'];
-        } elseif (! empty($payment->metadata['agreement_reference'])) {
+        if (! empty($payment->metadata['agreement_reference'])) {
             $agreementRefs[] = (string) $payment->metadata['agreement_reference'];
+        }
+        if (! empty($payment->metadata['agreement_references']) && is_array($payment->metadata['agreement_references'])) {
+            $agreementRefs = [...$agreementRefs, ...$payment->metadata['agreement_references']];
         }
         foreach ($allocations as $allocItem) {
             if (! empty($allocItem['agreement_reference'])) {
@@ -151,7 +155,7 @@ final class PaymentReceiptService
             $wordsText = $this->words->convert(
                 (string) $payment->total_amount,
                 $curCode,
-                $precision,
+                $this->recordedPrecision((string) $payment->total_amount, $precision),
             );
         } catch (InvalidArgumentException) {
             $wordsText = '';
@@ -215,6 +219,13 @@ final class PaymentReceiptService
             'allocations' => $allocations,
             'allocations_count' => count($allocations),
         ];
+    }
+
+    private function recordedPrecision(string $amount, int $currencyPrecision): int
+    {
+        $fraction = explode('.', $amount, 2)[1] ?? '';
+
+        return max($currencyPrecision, strlen(rtrim($fraction, '0')));
     }
 
     private function agreementReference(Payment $payment): ?string

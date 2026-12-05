@@ -36,7 +36,7 @@ import { SupplierLookupSelect } from '@/modules/supplier/components/SupplierLook
 import { AgreementKind, getPartyOpenRentalDocuments, type PartyOpenDocument } from '@/modules/vehicle-rental/agreementApi';
 import { createPayment, finalizeSellingPayment, getPayment, listUsablePaymentMethods, updatePayment, type Payment } from '../paymentApi';
 import { linePayload, lineIsValid } from '../paymentLineInput';
-import { PAYMENT_AMOUNT_FRACTION_DIGITS, PaymentLineTable, type PaymentLineDraft } from '../components/PaymentLineTable';
+import { PAYMENT_AMOUNT_FRACTION_DIGITS, PAYMENT_RECORD_FRACTION_DIGITS, PaymentLineTable, type PaymentLineDraft } from '../components/PaymentLineTable';
 import { SellingPaymentSuccess } from '@/modules/selling/components/SellingPaymentSuccess';
 import { PaymentMethodFields } from '../components/PaymentMethodFields';
 
@@ -297,6 +297,8 @@ export default function PaymentEntryPage() {
         });
     }, [openDocs, docAllocations]);
     const allocationsExceedTotal = invoiceId === null && compareDecimalStrings(totalAllocated, total) > 0;
+    const allocationDateTooEarly = paymentDate < (settlementInvoice.data?.invoice_date ?? '')
+        || allocatedDocs.some(doc => paymentDate < (doc.invoice_date ?? ''));
     const activeCurrency = settlementInvoice.data?.currency?.code
         ?? editPayment.data?.currency?.code
         ?? summaryCurrencyDoc?.currency_code
@@ -324,10 +326,11 @@ export default function PaymentEntryPage() {
 
     const allocateAllOpenDocs = () => {
         const next: Record<number, string> = {};
-        openDocs.forEach((doc) => {
+        filteredDocs.forEach((doc) => {
+            if (doc.invoice_date && doc.invoice_date > paymentDate) return;
             next[doc.id] = doc.remaining_amount;
         });
-        setDocAllocations(next);
+        setDocAllocations(previous => ({ ...previous, ...next }));
     };
 
     const clearAllAllocations = () => {
@@ -371,6 +374,7 @@ export default function PaymentEntryPage() {
         && (!isEditMode || editPayment.data?.document_status === 'draft')
         && !hasAllocationsOverRemaining
         && !allocationsExceedTotal
+        && !allocationDateTooEarly
         && (isEditMode || isInvoiceSettlement || (!hasMixedAllocationCurrencies && selectedAllocations.length === allocatedDocs.length))
         && (sellingInvoice ? sellingAmountsValid && sellingLinesValid : invoiceAmountValid)
         && (invoiceId === null || party !== null)
@@ -486,9 +490,7 @@ export default function PaymentEntryPage() {
                     currency_id: createCurrencyId,
                     exchange_rate: createCurrencyId ? createExchangeRate : undefined,
                     reference_number: reference.trim() || undefined,
-                    notes: notes.trim() || (settlementInvoice.data
-                        ? `Settlement initiated from invoice ${settlementInvoice.data.invoice_number ?? settlementInvoice.data.id}.`
-                        : undefined),
+                    notes: notes.trim() || undefined,
                     lines: payloadLines,
                     allocations: formattedAllocations.length > 0 ? formattedAllocations : undefined,
                 });
@@ -710,7 +712,7 @@ export default function PaymentEntryPage() {
                             setDirection(event.target.value);
                             changeParty(null);
                         }} />
-                        <Input label="Payment date" type="date" max={today()} value={paymentDate} onChange={(event) => setPaymentDate(event.target.value)} hint={paymentDate < today() ? 'Backdated payment · Reason is required for cash receipts' : undefined} />
+                        <Input label="Payment date" type="date" max={today()} value={paymentDate} onChange={(event) => setPaymentDate(event.target.value)} hint={paymentDate < today() ? 'Backdated payment · Reason is required for cash receipts' : undefined} error={allocationDateTooEarly ? 'The payment date must be on or after each selected document date.' : undefined} />
                         <Input label="Reference" value={reference} onChange={(event) => setReference(event.target.value)} />
                         <Input label="Payment notes / reason" value={notes} onChange={(event) => setNotes(event.target.value)} hint={paymentDate < today() ? 'Reason required when posting backdated cash receipts' : 'Optional internal reference or reason'} error={fieldError(error, 'notes')} />
                         {settlementInvoice.data?.currency?.id ? <Input label={`Exchange rate · ${settlementInvoice.data.currency.code ?? 'currency'} to base`} inputMode="decimal" value={exchangeRate} onChange={(event) => setExchangeRate(event.target.value)} required /> : null}
@@ -894,6 +896,7 @@ export default function PaymentEntryPage() {
                         methods={methodRows}
                         methodsLoading={methods.loading}
                         total={total}
+                        maxFractionDigits={isInvoiceSettlement || openDocs.length > 0 ? PAYMENT_RECORD_FRACTION_DIGITS : undefined}
                         onLineChange={updateLine}
                         onMetadataChange={updateMetadata}
                         onAddLine={() => {

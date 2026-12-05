@@ -77,6 +77,7 @@ it('keeps tender and selected balances when loading other agreements and reuses 
     const submit = screen.getByRole('button', { name: 'Record Customer Receipt' });
     await waitFor(() => {
         expect(screen.getByLabelText('Allocation for INV-30')).toHaveValue(100);
+        expect(screen.getByLabelText('Exchange Rate')).toHaveValue(300);
         expect(screen.queryByText('INV-OTHER-CURRENCY')).not.toBeInTheDocument();
         expect(submit).toBeEnabled();
     });
@@ -88,4 +89,9 @@ it('keeps tender and selected balances when loading other agreements and reuses 
     expect(first.idempotency_key).toBeTruthy();
     expect(second.idempotency_key).toBe(first.idempotency_key);
     expect(second.allocations).toEqual([{ invoice_id: 30, amount: '100.00' }]);
+    expect(second.exchange_rate).toBe('300.000000');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(submit).toBeDisabled();
+    expect(screen.getByText('Enter an allocation for the document you opened.')).toBeInTheDocument();
 });

@@ -194,6 +194,11 @@ final class AuthenticatedRentalJourneyTest extends TestCase
             $payment = $this->postJson($path.'/'.$action, ['expected_version' => $payment['row_version']])->assertOk()->json('data');
         }
         $this->assertSame('posted', $payment['posting_status']);
+        $this->getJson(self::ROOT.'/customer/agreements/'.$agreement['id'].'/financial-summary')
+            ->assertOk()
+            ->assertJsonPath('data.deposit.net_receipts', '1000.000000')
+            ->assertJsonPath('data.summary.total_unapplied_advance', '0.000000')
+            ->assertJsonPath('data.summary.net_account_balance', '0.000000');
         $authenticatedHeaders = $this->defaultHeaders;
         $receipt = $path.'/receipt/export/print';
         $this->withoutHeader('Authorization')->get($receipt)

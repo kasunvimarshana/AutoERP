@@ -134,6 +134,7 @@ export interface AgreementFinancialSummary {
         notes?: string | null;
         currency_id?: number | null;
         currency_code?: string | null;
+        exchange_rate?: string;
     }>;
     deposit?: {
         requirement: string | null;
@@ -187,6 +188,7 @@ export interface AgreementPayment {
     notes?: string | null;
     row_version: number;
     original_payment_id?: number | null;
+    can_manage_from_agreement?: boolean;
     methods: AgreementPaymentMethod[];
     allocations: AgreementPaymentAllocation[];
 }
@@ -299,7 +301,10 @@ export interface PartyOpenDocumentsResponse {
 }
 
 export const getPartyOpenRentalDocuments = (kind: AgreementKind, partyId: number, signal?: AbortSignal) =>
-    apiClient.get<{ data: PartyOpenDocumentsResponse }>(`${AGREEMENT_API}/${kind}/parties/${partyId}/open-documents`, { signal }).then(r => r.data.data);
+    apiClient.get<{ data: PartyOpenDocumentsResponse }>(`${AGREEMENT_API}/${kind}/parties/${partyId}/open-documents`, {
+        signal,
+        params: { settlement_only: true },
+    }).then(r => r.data.data);
 
 export const recordPartyRentalPayment = (kind: AgreementKind, partyId: number, payload: RecordRentalPaymentPayload) =>
     apiClient.post<ApiResource<AgreementPayment>>(`${AGREEMENT_API}/${kind}/parties/${partyId}/payments`, payload).then(r => r.data.data);

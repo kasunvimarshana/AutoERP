@@ -120,9 +120,7 @@ final class RentalPaymentService
             if ($agreement->row_version !== $expectedVersion) {
                 throw new ConflictHttpException('The agreement has been modified. Please reload before recording payment.');
             }
-            if ($agreement->status === AgreementStatus::Draft || ($agreement->status === AgreementStatus::Closed && $allocations === [])) {
-                throw ValidationException::withMessages(['agreement' => ['Activate the agreement to record an advance, or select an outstanding document on a closed agreement.']]);
-            }
+            $this->assertAgreementAcceptsPayment($agreement, $allocations);
             if (isset($input['currency_id']) && (int) $input['currency_id'] !== $agreement->currency_id) {
                 throw ValidationException::withMessages(['currency_id' => ['The payment currency must match the agreement currency.']]);
             }
@@ -167,7 +165,7 @@ final class RentalPaymentService
                 currencyId: $agreement->currency_id,
                 exchangeRate: (string) ($input['exchange_rate'] ?? '1.000000'),
                 referenceNumber: $input['reference_number'] ?? null,
-                notes: $input['notes'] ?? ($customer ? "Payment receipt for rental agreement {$agreement->reference}" : "Disbursement voucher for owner agreement {$agreement->reference}"),
+                notes: $input['notes'] ?? null,
                 createdBy: $context->actorId,
                 lines: $lines,
                 metadata: [
@@ -205,6 +203,7 @@ final class RentalPaymentService
 
         $this->authorize($context, $kind, PaymentPermission::PAYMENTS_ALLOCATE);
         $allocations = $this->orderedAllocations($allocations);
+        $this->assertDateNotFuture($context, $effectiveDate, 'allocation_date');
 
         return DB::transaction(function () use ($context, $kind, $agreementId, $paymentId, $allocations, $effectiveDate, $expectedVersion): Payment {
             $agreement = $this->paymentAgreement($context, $kind, $agreementId);
@@ -231,7 +230,10 @@ final class RentalPaymentService
                     invoiceId: $invoice->id,
                     allocatedAmount: $item['amount'],
                     allocationDate: $effectiveDate,
-                    metadata: ['source' => 'unapplied_advance_allocation'],
+                    metadata: [
+                        'source' => 'unapplied_advance_allocation',
+                        'agreement_reference' => $agreement->reference,
+                    ],
                 );
             }
 
@@ -272,6 +274,7 @@ final class RentalPaymentService
         }
 
         $this->authorize($context, $kind, PaymentPermission::PAYMENTS_REVERSE);
+        $this->assertDateNotFuture($context, $effectiveDate, 'reversal_date');
 
         return DB::transaction(function () use ($context, $kind, $agreementId, $paymentId, $reason, $effectiveDate, $expectedVersion): Payment {
             $payment = $this->lockAgreementPayment($context, $kind, $this->paymentAgreement($context, $kind, $agreementId), $paymentId, allowRefund: true);
@@ -293,7 +296,8 @@ final class RentalPaymentService
         AgreementContext $context,
         AgreementKind $kind,
         int $partyId,
-        bool $rentalOnly = true
+        bool $rentalOnly = true,
+        bool $settlementOnly = false,
     ): array {
         $this->authorize($context, $kind, PaymentPermission::PAYMENTS_VIEW);
         if (! $rentalOnly) {
@@ -303,7 +307,7 @@ final class RentalPaymentService
         $isCustomer = $kind === AgreementKind::Customer;
 
         if ($isCustomer) {
-            $party = Customer::query()->where('tenant_id', $context->tenantId)->findOrFail($partyId);
+            $party = $this->partyQuery($context, $kind)->findOrFail($partyId);
             $agreements = CustomerAgreement::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->where('customer_id', $partyId)
@@ -311,7 +315,7 @@ final class RentalPaymentService
             $partyType = 'customer';
             $invoiceDirection = 'outbound';
         } else {
-            $party = Supplier::query()->where('tenant_id', $context->tenantId)->findOrFail($partyId);
+            $party = $this->partyQuery($context, $kind)->findOrFail($partyId);
             $agreements = OwnerAgreement::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
                 ->where('supplier_id', $partyId)
@@ -324,11 +328,15 @@ final class RentalPaymentService
             ? $this->rentalInvoices->forContext($context)
             : Invoice::query()->forTenant($context->tenantId)->where('organization_unit_id', $context->organizationUnitId);
 
+        $statuses = [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid];
+        if (! $settlementOnly) {
+            $statuses = [...$statuses, InvoiceStatus::Draft, InvoiceStatus::Approved];
+        }
         $openInvoices = $query->where('party_type', $partyType)
             ->where('party_id', $partyId)
             ->where('direction', $invoiceDirection)
             ->where('invoice_type', '!=', InvoiceType::Credit)
-            ->whereIn('status', [InvoiceStatus::Draft, InvoiceStatus::Approved, InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
+            ->whereIn('status', $statuses)
             ->whereHas('balance', fn (Builder $q) => $q->where('remaining_amount', '>', 0))
             ->with(['balance', 'currency', 'sources'])
             ->orderBy('invoice_date')
@@ -429,15 +437,14 @@ final class RentalPaymentService
 
         return $this->recordOnce($context, $kind, 'party', $partyId, $input, $lines, $allocations, function () use ($context, $kind, $partyId, $expectedVersion, $input, $lines, $allocations): Payment {
             $isCustomer = $kind === AgreementKind::Customer;
+            $party = $this->partyQuery($context, $kind)->lockForUpdate()->findOrFail($partyId);
 
             if ($isCustomer) {
-                $party = Customer::query()->where('tenant_id', $context->tenantId)->lockForUpdate()->findOrFail($partyId);
                 $partyType = 'customer';
-                $paymentType = PaymentType::CustomerReceipt;
+                $paymentType = $allocations === [] ? PaymentType::Advance : PaymentType::CustomerReceipt;
                 $direction = PaymentDirection::Inbound;
-                $sourceType = PaymentSourceType::RentalCustomerPayment->value;
+                $sourceType = $allocations === [] ? PaymentSourceType::RentalAgreementAdvance->value : PaymentSourceType::RentalCustomerPayment->value;
             } else {
-                $party = Supplier::query()->where('tenant_id', $context->tenantId)->lockForUpdate()->findOrFail($partyId);
                 $partyType = 'supplier';
                 $paymentType = PaymentType::SupplierPayment;
                 $direction = PaymentDirection::Outbound;
@@ -446,13 +453,15 @@ final class RentalPaymentService
 
             $requestedAgreement = null;
             if (! empty($input['agreement_id'])) {
-                $model = $isCustomer ? CustomerAgreement::class : OwnerAgreement::class;
-                $requestedAgreement = $model::query()->forContext($context->tenantId, $context->organizationUnitId)
+                $requestedAgreement = $this->agreementQuery($context, $kind)
                     ->where($isCustomer ? 'customer_id' : 'supplier_id', $partyId)
                     ->lockForUpdate()->findOrFail($input['agreement_id']);
             }
             if ($expectedVersion !== (int) ($requestedAgreement?->row_version ?? $party->row_version)) {
                 throw new ConflictHttpException('The party or agreement record has been modified. Please reload before recording payment.');
+            }
+            if ($requestedAgreement !== null) {
+                $this->assertAgreementAcceptsPayment($requestedAgreement, $allocations);
             }
 
             $this->assertPaymentTotal($lines, $allocations);
@@ -495,7 +504,10 @@ final class RentalPaymentService
             $resolvedCurrencyId = isset($input['currency_id'])
                 ? (int) $input['currency_id']
                 : ($allocations === [] ? $requestedAgreement?->currency_id : $firstInvoiceCurrencyId);
-            if ($resolvedCurrencyId === null && $allocations === []) {
+            if ($allocations === [] && $requestedAgreement !== null && $resolvedCurrencyId !== $requestedAgreement->currency_id) {
+                throw ValidationException::withMessages(['currency_id' => ['The advance currency must match the agreement currency.']]);
+            }
+            if ($resolvedCurrencyId === null && $allocations === [] && $requestedAgreement === null) {
                 $resolvedCurrencyId = $party->default_currency_id
                     ?? TenantModel::query()->find($context->tenantId)?->base_currency_id;
             }
@@ -535,7 +547,7 @@ final class RentalPaymentService
                 chequeNumber: ! empty($input['cheque_number']) ? trim((string) $input['cheque_number']) : null,
                 chequeDate: ! empty($input['cheque_date']) ? (string) $input['cheque_date'] : null,
                 payeeName: ! empty($input['payee_name']) ? trim((string) $input['payee_name']) : null,
-                notes: ! empty($input['notes']) ? trim((string) $input['notes']) : "Payment across multiple rental agreements for {$party->name}",
+                notes: $input['notes'] ?? null,
                 createdBy: $context->actorId,
                 lines: $lines,
                 metadata: [
@@ -563,6 +575,7 @@ final class RentalPaymentService
 
         $allocations = $this->orderedAllocations($allocations);
         $effectiveDate = ! empty($allocationDate) ? $allocationDate : $this->calendar->today($context)->toDateString();
+        $this->assertDateNotFuture($context, $effectiveDate, 'allocation_date');
 
         return DB::transaction(function () use ($context, $kind, $partyId, $paymentId, $allocations, $effectiveDate, $expectedVersion): Payment {
             $customer = $kind === AgreementKind::Customer;
@@ -586,7 +599,7 @@ final class RentalPaymentService
                 ? $this->paymentAgreement($context, $kind, (int) $payment->source_id)
                 : null;
             $totalRequested = '0.000000';
-            $allocationDataList = [];
+            $invoices = new Collection;
             foreach ($allocations as $item) {
                 $query = $depositAgreement === null
                     ? $this->rentalInvoices->forContext($context)
@@ -601,19 +614,24 @@ final class RentalPaymentService
                 }
                 $invoice = $this->prepareInvoiceForPayment($invoice, $context, $payment->currency_id);
                 $this->assertOpenAmount($invoice, $item['amount']);
-
+                $invoices->push($invoice);
                 $totalRequested = $this->math->add($totalRequested, $item['amount']);
-                $allocationDataList[] = new PaymentAllocationData(
-                    invoiceId: $invoice->id,
-                    allocatedAmount: $item['amount'],
-                    allocationDate: $effectiveDate,
-                    metadata: ['source' => 'party_unapplied_advance_allocation'],
-                );
             }
 
             if ($this->math->compare($totalRequested, $unapplied) > 0) {
                 throw ValidationException::withMessages(['amount' => ["Total allocation ({$totalRequested}) exceeds available unapplied balance ({$unapplied})."]]);
             }
+
+            $documents = $this->billingDocumentService->bulkLoadRentalContexts($context, $invoices->load('sources'));
+            $allocationDataList = array_map(static fn (array $item): PaymentAllocationData => new PaymentAllocationData(
+                invoiceId: $item['invoice_id'],
+                allocatedAmount: $item['amount'],
+                allocationDate: $effectiveDate,
+                metadata: [
+                    'source' => 'party_unapplied_advance_allocation',
+                    'agreement_reference' => $documents[$item['invoice_id']]['agreement']['reference'] ?? null,
+                ],
+            ), $allocations);
 
             return $this->allocationService->allocate(
                 $payment,
@@ -692,6 +710,7 @@ final class RentalPaymentService
         $agreement = $this->paymentAgreement($context, $kind, $agreementId);
         $partyType = $kind === AgreementKind::Customer ? InvoicePartyType::Customer : InvoicePartyType::Supplier;
         $partyId = $kind === AgreementKind::Customer ? $agreement->customer_id : $agreement->supplier_id;
+        $direction = $kind === AgreementKind::Customer ? PaymentDirection::Inbound : PaymentDirection::Outbound;
 
         // 1. Direct payments with source_id = agreementId
         $directPayments = Payment::query()
@@ -699,6 +718,7 @@ final class RentalPaymentService
             ->where('organization_unit_id', $context->organizationUnitId)
             ->where('party_type', $partyType->value)
             ->where('party_id', $partyId)
+            ->where('direction', $direction)
             ->whereIn('source_type', $this->agreementPaymentSources($kind))
             ->where('source_id', $agreement->id)
             ->with(['currency', 'lines', 'allocations', 'unappliedBalance'])
@@ -715,9 +735,16 @@ final class RentalPaymentService
             ->where('organization_unit_id', $context->organizationUnitId)
             ->where('party_type', $partyType->value)
             ->where('party_id', $partyId)
+            ->where('direction', $direction)
             ->whereIn('id', $allocatedPaymentIds)
             ->with(['currency', 'lines', 'allocations', 'unappliedBalance'])
             ->get();
+
+        $manageablePayments = $directPayments->modelKeys();
+        $manageablePayments = array_fill_keys(array_merge(
+            $manageablePayments,
+            (clone $allocatedPaymentIds)->where('status', AllocationStatus::Active)->pluck('payment_id')->all(),
+        ), true);
 
         // 4. Linked refunds originating from these agreement payments
         $originalPaymentIds = $directPayments->pluck('id')->merge($allocatedPayments->pluck('id'))->unique()->filter()->all();
@@ -731,9 +758,10 @@ final class RentalPaymentService
                 ->get()
             : collect();
 
-        $merged = $directPayments->concat($allocatedPayments)->concat($refundPayments)->unique('id')->sortByDesc('payment_date');
+        $merged = $directPayments->concat($allocatedPayments)->concat($refundPayments)->unique('id')
+            ->sortBy([['payment_date', 'desc'], ['id', 'desc']]);
 
-        return $merged->map(function (Payment $p) {
+        return $merged->map(function (Payment $p) use ($manageablePayments) {
             $methods = $p->lines->map(fn ($l) => [
                 'id' => $l->id,
                 'method_name' => $l->payment_method_name_snapshot ?? 'Payment method',
@@ -745,7 +773,7 @@ final class RentalPaymentService
             $allocs = $p->allocations->map(fn ($a) => [
                 'id' => $a->id,
                 'invoice_id' => $a->invoice_id,
-                'invoice_number' => $a->invoice_number_snapshot ?? "INV-#{$a->invoice_id}",
+                'invoice_number' => $a->invoice_number_snapshot ?? 'Invoice reference unavailable',
                 'allocated_amount' => (string) $a->allocated_amount,
                 'status' => $a->status,
             ])->all();
@@ -760,7 +788,7 @@ final class RentalPaymentService
                 'posting_status' => $p->posting_status instanceof \BackedEnum ? $p->posting_status->value : (string) $p->posting_status,
                 'total_amount' => (string) $p->total_amount,
                 'currency_id' => $p->currency_id,
-                'currency_code' => $p->currency?->code,
+                'currency_code' => $p->currency_code_snapshot ?? $p->currency?->code,
                 'exchange_rate' => (string) $p->exchange_rate,
                 'allocated_amount' => (string) $p->allocated_amount,
                 'unapplied_amount' => (string) ($p->unapplied_amount ?? $p->unappliedBalance?->unapplied_amount ?? '0.000000'),
@@ -770,6 +798,7 @@ final class RentalPaymentService
                 'source_type' => $p->source_type,
                 'source_id' => $p->source_id ? (int) $p->source_id : null,
                 'original_payment_id' => $p->original_payment_id,
+                'can_manage_from_agreement' => isset($manageablePayments[$p->original_payment_id ?? $p->id]),
                 'methods' => $methods,
                 'allocations' => $allocs,
             ];
@@ -786,6 +815,27 @@ final class RentalPaymentService
         $model = $kind === AgreementKind::Customer ? CustomerAgreement::class : OwnerAgreement::class;
 
         return $model::query()->forContext($context->tenantId, $context->organizationUnitId);
+    }
+
+    private function partyQuery(AgreementContext $context, AgreementKind $kind): Builder
+    {
+        $model = $kind === AgreementKind::Customer ? Customer::class : Supplier::class;
+
+        return $model::query()->forTenant($context->tenantId, $context->organizationUnitId);
+    }
+
+    private function assertAgreementAcceptsPayment(Agreement $agreement, array $allocations): void
+    {
+        if ($agreement->status === AgreementStatus::Draft || ($agreement->status === AgreementStatus::Closed && $allocations === [])) {
+            throw ValidationException::withMessages(['agreement' => ['Activate the agreement to record an advance, or select an outstanding document on a closed agreement.']]);
+        }
+    }
+
+    private function assertDateNotFuture(AgreementContext $context, string $date, string $field): void
+    {
+        if ($date > $this->calendar->today($context)->toDateString()) {
+            throw ValidationException::withMessages([$field => ['The transaction date cannot be in the future.']]);
+        }
     }
 
     private function assertPaymentVersion(Payment $payment, ?int $expectedVersion): void

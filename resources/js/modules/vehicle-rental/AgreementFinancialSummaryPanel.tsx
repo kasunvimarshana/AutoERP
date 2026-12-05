@@ -280,7 +280,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const cur = summary?.agreement.currency.code ?? agreement.currency.code;
     const isCustomer = kind === AgreementKind.Customer;
     const permissions = summary?.payment_capabilities;
-    const canRecordPayment = permissions?.record && permissions.allocate;
+    const canRecordPayment = permissions?.record;
     const openDocuments = (summary?.documents ?? []).filter(document => document.invoice_type !== 'credit'
         && ['posted', 'partially_paid'].includes(document.status) && isPositiveDecimal(document.balance_due)
         && (document.currency_id === undefined || document.currency_id === agreement.currency.id));
@@ -655,7 +655,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                             <MoneyDisplay value={doc.balance_due} currency={doc.currency_code ?? cur} />
                                         </td>
                                         <td className="px-4 py-3 text-right">
-                                            {canRecordPayment && openDocuments.some(document => document.id === doc.id) && (
+                                            {canRecordPayment && permissions?.allocate && agreement.status !== AgreementStatus.Draft
+                                                && openDocuments.some(document => document.id === doc.id) && (
                                                 <Button
                                                     variant="secondary"
                                                     onClick={() => {
@@ -748,7 +749,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                         <div key={idx} className="flex items-center gap-1">
                                                             <span className="font-medium text-slate-700">{m.method_name}</span>
                                                             {m.reference && <span className="text-slate-400">({m.reference})</span>}
-                                                            <span className="text-slate-500">· <MoneyDisplay value={m.amount} currency={cur} /></span>
+                                                            <span className="text-slate-500">· <MoneyDisplay value={m.amount} currency={p.currency_code ?? undefined} preservePrecision /></span>
                                                         </div>
                                                     ))}
                                                     {p.methods.length === 0 && <span className="text-slate-400 italic">—</span>}
@@ -758,15 +759,15 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                 <StatusBadge status={p.posting_status === 'posted' ? 'posted' : p.document_status} />
                                             </td>
                                             <td className="px-4 py-3 text-right font-bold text-slate-900">
-                                                <MoneyDisplay value={p.total_amount} currency={cur} />
+                                                <MoneyDisplay value={p.total_amount} currency={p.currency_code ?? undefined} preservePrecision />
                                             </td>
                                             <td className="px-4 py-3 text-right text-emerald-700 font-medium">
-                                                <MoneyDisplay value={p.allocated_amount} currency={cur} />
+                                                <MoneyDisplay value={p.allocated_amount} currency={p.currency_code ?? undefined} preservePrecision />
                                             </td>
                                             <td className="px-4 py-3 text-right">
-                                                {Number(p.unapplied_amount) > 0 ? (
+                                                {isPositiveDecimal(p.unapplied_amount) ? (
                                                     <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800">
-                                                        <MoneyDisplay value={p.unapplied_amount} currency={cur} />
+                                                        <MoneyDisplay value={p.unapplied_amount} currency={p.currency_code ?? undefined} preservePrecision />
                                                     </span>
                                                 ) : (
                                                     <span className="text-slate-400">—</span>
@@ -774,7 +775,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                             </td>
                                             <td className="px-4 py-3 text-right">
                                                 <div className="flex justify-end gap-1.5">
-                                                    {isPositiveDecimal(p.unapplied_amount) && p.posting_status === 'posted' && p.payment_type !== 'refund' && (
+                                                    {p.can_manage_from_agreement !== false && isPositiveDecimal(p.unapplied_amount)
+                                                        && p.posting_status === 'posted' && p.payment_type !== 'refund' && (
                                                         <>
                                                             {permissions.allocate && (
                                                                 <Button
@@ -817,7 +819,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                     >
                                                         Receipt
                                                     </Button>
-                                                    {p.posting_status === 'posted' && permissions.reverse && (
+                                                    {p.can_manage_from_agreement !== false && p.posting_status === 'posted' && permissions.reverse && (
                                                         <Button
                                                             variant="ghost"
                                                             onClick={() => setReversalTarget(p)}
@@ -1045,9 +1047,13 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                     openInvoices={summary.documents}
                     initialInvoiceId={initialPaymentInvoiceId}
                     initialPayment={selectedPaymentForAllocation}
+                    canAllocate={permissions?.allocate ?? false}
+                    canViewReceipts={permissions?.view ?? false}
                     onPaymentSuccess={() => {
                         reloadSummary();
-                        setFeedback(isCustomer ? 'Payment receipt recorded successfully.' : 'Payment disbursement recorded successfully.');
+                        setFeedback(selectedPaymentForAllocation
+                            ? 'Payment allocation recorded.'
+                            : isCustomer ? 'Payment receipt recorded.' : 'Payment disbursement recorded.');
                     }}
                 />
             )}
@@ -1131,8 +1137,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                         </p>
 
                         <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-700 space-y-1">
-                            <div><span className="font-semibold">Original Total:</span> <MoneyDisplay value={refundTarget.total_amount} currency={cur} /></div>
-                            <div><span className="font-semibold">Available Unapplied Credit:</span> <MoneyDisplay value={refundTarget.unapplied_amount} currency={cur} /></div>
+                            <div><span className="font-semibold">Original Total:</span> <MoneyDisplay value={refundTarget.total_amount} currency={refundTarget.currency_code ?? undefined} preservePrecision /></div>
+                            <div><span className="font-semibold">Available Unapplied Credit:</span> <MoneyDisplay value={refundTarget.unapplied_amount} currency={refundTarget.currency_code ?? undefined} preservePrecision /></div>
                         </div>
 
                         <Input

@@ -47,6 +47,7 @@ use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
+use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
@@ -320,7 +321,9 @@ final class RentalBillingDocumentService
             ->orderByDesc('id')
             ->get();
 
-        $payments = $allocations->map(function (PaymentAllocation $alloc): array {
+        $canViewPaymentReceipt = $this->entitlements->featureEnabled($context->tenantId, TenantFeature::PAYMENT)
+            && $this->access->can($context->actorId, $context->tenantId, PaymentPermission::PAYMENTS_VIEW);
+        $payments = $allocations->map(function (PaymentAllocation $alloc) use ($canViewPaymentReceipt): array {
             $payment = $alloc->payment;
             $firstLine = $payment?->lines?->first();
 
@@ -328,7 +331,8 @@ final class RentalBillingDocumentService
                 'id' => $alloc->id,
                 'payment_id' => $alloc->payment_id,
                 'payment_number' => $payment?->payment_number ?? ('#'.$alloc->payment_id),
-                'payment_date' => $alloc->allocation_date?->toDateString() ?? $payment?->payment_date?->toDateString(),
+                'payment_date' => $payment?->payment_date?->toDateString(),
+                'allocation_date' => $alloc->allocation_date?->toDateString(),
                 'method_name' => $payment?->lines->pluck('payment_method_name_snapshot')->filter()->unique()->implode(', ') ?: 'Payment',
                 'reference' => $firstLine?->reference_number ?? $firstLine?->instrument_number ?? '-',
                 'allocated_amount' => (string) $alloc->allocated_amount,
@@ -336,7 +340,7 @@ final class RentalBillingDocumentService
                 'status' => $alloc->status instanceof AllocationStatus ? $alloc->status->value : (string) $alloc->status,
                 'applied' => $alloc->status === AllocationStatus::Active
                     && $payment?->posting_status === PaymentPostingStatus::Posted,
-                'receipt_url' => $alloc->payment_id ? "/api/v1/payments/{$alloc->payment_id}/receipt/export/print" : null,
+                'receipt_url' => $canViewPaymentReceipt ? "/api/v1/payments/{$alloc->payment_id}/receipt/export/print" : null,
             ];
         })->values()->all();
 
@@ -347,7 +351,10 @@ final class RentalBillingDocumentService
         $hasOpenBalance = $this->math->compare($balanceDue, '0.000000') > 0;
         $isPosted = in_array($status, [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid], true);
         $canRecordPayment = $isPosted && $hasOpenBalance && $invoice->invoice_type !== InvoiceType::Credit
-            && isset($rentalContext['agreement']['id']);
+            && isset($rentalContext['agreement']['id'])
+            && ($rentalContext['agreement']['status'] ?? null) !== AgreementStatus::Draft->value
+            && ($rentalContext['agreement']['currency_id'] ?? null) === $invoice->currency_id
+            && $this->entitlements->featureEnabled($context->tenantId, TenantFeature::PAYMENT);
         foreach ([PaymentPermission::PAYMENTS_CREATE, PaymentPermission::PAYMENTS_SUBMIT, PaymentPermission::PAYMENTS_APPROVE, PaymentPermission::PAYMENTS_POST, PaymentPermission::PAYMENTS_ALLOCATE, PaymentPermission::METHODS_VIEW] as $permission) {
             $canRecordPayment = $canRecordPayment && $this->access->can($context->actorId, $context->tenantId, $permission);
         }
@@ -431,6 +438,8 @@ final class RentalBillingDocumentService
             'can_cancel' => $isUnposted && $canBill,
             'can_edit' => $isDraft && $canBill,
             'can_record_payment' => $canRecordPayment,
+            'can_view_payment_receipt' => $canViewPaymentReceipt,
+            'exchange_rate' => (string) $invoice->exchange_rate,
             'can_review_invoice' => $canViewInvoice,
             'can_print' => $canViewInvoice,
         ]);
@@ -1211,6 +1220,7 @@ final class RentalBillingDocumentService
             $result[$inv->id] = [
                 'agreement' => $agr !== null ? [
                     'id' => $agr->id,
+                    'currency_id' => $agr->currency_id,
                     'reference' => $agr->reference,
                     'party_name' => $agr->party_name_snapshot,
                     'party_code' => $agr->party_code_snapshot,

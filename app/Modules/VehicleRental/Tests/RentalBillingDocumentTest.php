@@ -199,7 +199,7 @@ final class RentalBillingDocumentTest extends TestCase
                     $posting->transition($approved, InvoiceStatus::Posted, $context->actorId);
                 }
                 $payments = app(RentalPaymentService::class);
-                $input = ['payment_date' => '2026-09-30', 'exchange_rate' => '1.000000'];
+                $input = ['payment_date' => '2026-09-30', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the September register.'];
                 $receipt = $payments->recordCustomerReceipt(
                     $context, $customer->id, $customer->row_version, $input,
                     [new PaymentLineData(amount: '10000', paymentMethodId: $method->id)],

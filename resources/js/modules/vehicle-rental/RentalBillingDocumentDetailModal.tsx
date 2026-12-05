@@ -18,7 +18,6 @@ import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { MoneyDisplay as CurrencyMoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { StatusBadge } from '@/shared/components/StatusBadge';
-import { resolveCurrencyDecimalPlaces } from '@/shared/utils/currency';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { getInvoiceSignedPrintLink } from '@/modules/invoice/invoiceApi';
 import { AgreementKind, type Agreement } from './agreements';
@@ -32,8 +31,7 @@ import {
 } from './rentalBillingApi';
 
 function MoneyDisplay(props: React.ComponentProps<typeof CurrencyMoneyDisplay>) {
-    const recordedPrecision = (String(props.value ?? '').split('.')[1] ?? '').replace(/0+$/, '').length;
-    return <CurrencyMoneyDisplay {...props} decimalPlaces={Math.max(resolveCurrencyDecimalPlaces(props.currency), recordedPrecision)} />;
+    return <CurrencyMoneyDisplay {...props} preservePrecision />;
 }
 
 interface Props {
@@ -587,7 +585,7 @@ export function RentalBillingDocumentDetailModal({
                             <table className="min-w-full text-xs text-left">
                                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
                                     <tr>
-                                        <th className="py-2 px-3">Date</th>
+                                        <th className="py-2 px-3">Allocation date</th>
                                         <th className="py-2 px-3">Payment #</th>
                                         <th className="py-2 px-3">Method</th>
                                         <th className="py-2 px-3">Reference</th>
@@ -599,7 +597,7 @@ export function RentalBillingDocumentDetailModal({
                                 <tbody className="divide-y divide-slate-100 text-slate-800">
                                     {detail.payments.map((p, idx) => (
                                         <tr key={p.id || idx}>
-                                            <td className="py-2 px-3 text-slate-600">{p.payment_date ?? '-'}</td>
+                                            <td className="py-2 px-3 text-slate-600">{p.allocation_date ?? p.payment_date ?? '-'}</td>
                                             <td className="py-2 px-3 font-mono font-medium text-slate-900">{p.payment_number}</td>
                                             <td className="py-2 px-3 capitalize">{p.method_name}</td>
                                             <td className="py-2 px-3 text-slate-500">{p.reference}</td>
@@ -748,18 +746,11 @@ export function RentalBillingDocumentDetailModal({
         {openPaymentModal && linkedAgreement && detail && (
             <AgreementPaymentModal
                 open={openPaymentModal}
-                onClose={() => {
-                    setOpenPaymentModal(false);
-                    if (detail.id) {
-                        getRentalBillingDetail(detail.id).then(setDetail);
-                    }
-                    if (onDocumentUpdated) {
-                        onDocumentUpdated();
-                    }
-                }}
+                onClose={() => setOpenPaymentModal(false)}
                 kind={detail.direction === 'outbound' ? AgreementKind.Customer : AgreementKind.Owner}
                 agreement={linkedAgreement}
                 initialInvoiceId={detail.id}
+                canViewReceipts={detail.can_view_payment_receipt ?? false}
                 openInvoices={[
                     {
                         id: detail.id,
@@ -773,16 +764,14 @@ export function RentalBillingDocumentDetailModal({
                         paid_total: detail.paid_total,
                         balance_due: detail.balance_due,
                         currency_id: detail.currency.id,
+                        exchange_rate: detail.exchange_rate,
                     },
                 ]}
                 onPaymentSuccess={() => {
-                    setOpenPaymentModal(false);
-                    if (detail.id) {
-                        getRentalBillingDetail(detail.id).then(setDetail);
-                    }
-                    if (onDocumentUpdated) {
-                        onDocumentUpdated();
-                    }
+                    void getRentalBillingDetail(detail.id)
+                        .then(updated => setDetail(current => current?.id === updated.id ? updated : current))
+                        .catch(err => setError(toApiError(err)));
+                    onDocumentUpdated?.();
                 }}
             />
         )}

@@ -161,6 +161,7 @@ final class AgreementFinancialSummaryService
                 'balance_due' => $rem,
                 'currency_id' => $inv->currency_id,
                 'currency_code' => $inv->currency_code_snapshot,
+                'exchange_rate' => (string) $inv->exchange_rate,
                 'notes' => $inv->notes,
             ];
         }
@@ -200,7 +201,6 @@ final class AgreementFinancialSummaryService
                 && in_array($p['source_type'], $isCustomer ? [
                     PaymentSourceType::RentalCustomerPayment->value,
                     PaymentSourceType::RentalAgreementAdvance->value,
-                    PaymentSourceType::RentalAgreementDeposit->value,
                 ] : [PaymentSourceType::RentalOwnerPayment->value], true)
                 && ! empty($p['unapplied_amount'])
                 && (int) ($p['source_id'] ?? 0) === $agreement->id

@@ -116,7 +116,9 @@ final class RentalPaymentController
     {
         $agreementKind = AgreementKind::from($kind);
         $rentalOnly = $request->boolean('rental_only', true);
-        $result = $service->getPartyOpenDocuments($request->context(), $agreementKind, $partyId, $rentalOnly);
+        $result = $service->getPartyOpenDocuments(
+            $request->context(), $agreementKind, $partyId, $rentalOnly, $request->boolean('settlement_only'),
+        );
 
         return response()->json(['data' => $result]);
     }

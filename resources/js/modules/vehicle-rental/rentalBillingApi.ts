@@ -106,6 +106,7 @@ export interface RentalBillingPayment {
     payment_id: number;
     payment_number: string;
     payment_date: string | null;
+    allocation_date?: string | null;
     method_name: string;
     reference: string;
     allocated_amount: string;
@@ -176,6 +177,8 @@ export interface RentalBillingDetail extends RentalBillingDocument {
     can_cancel: boolean;
     can_edit: boolean;
     can_record_payment: boolean;
+    can_view_payment_receipt?: boolean;
+    exchange_rate?: string;
     can_review_invoice?: boolean;
     can_print: boolean;
 }
