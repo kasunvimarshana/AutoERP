@@ -122,6 +122,8 @@ Phone: +94713525253
             color: #64748b;
             font-weight: 700;
         }
+        .mode-pdf .kpi-row { display: table; table-layout: fixed; width: 100%; border-spacing: 4px 0; }
+        .mode-pdf .kpi-box { display: table-cell; vertical-align: top; }
         .kpi-box .val {
             font-size: 14px;
             font-weight: 800;
@@ -184,7 +186,7 @@ Phone: +94713525253
 </head>
 <body class="mode-{{ $mode ?? 'preview' }}">
 <div class="sheet-container">
-    @if(($mode ?? 'preview') === 'preview')
+    @if(($mode ?? 'preview') !== 'pdf')
     <div class="screen-toolbar">
         <div class="title">{{ $header['report_title'] }}</div>
         <div class="actions">
@@ -253,15 +255,11 @@ Phone: +94713525253
                     @endif
                 </td>
                 <td class="align-center">
-                    @if($row['status'] === 'expired')
-                        <span class="badge-expired">EXPIRED</span>
-                    @elseif($row['status'] === 'expiring_soon')
-                        <span class="badge-soon">DUE SOON</span>
-                    @elseif($row['status'] === 'active')
-                        <span class="badge-active">VALID</span>
-                    @else
-                        <span>{{ $row['status_label'] }}</span>
-                    @endif
+                    <span @class([
+                        'badge-expired' => $row['status'] === 'expired',
+                        'badge-soon' => $row['status'] === 'expiring_soon',
+                        'badge-active' => $row['status'] === 'active',
+                    ])>{{ $row['status_label'] }}</span>
                 </td>
             </tr>
             @empty

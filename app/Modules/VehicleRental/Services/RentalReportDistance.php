@@ -15,18 +15,19 @@ use Modules\VehicleRental\Models\RunningChart;
 
 final class RentalReportDistance
 {
+    public const SCALE = 6;
+
     public function __construct(private readonly DecimalMath $math) {}
 
     /** @param iterable<RunningChart> $charts */
-    public function total(iterable $charts): string
+    public function total(iterable $charts, bool $physical = false): string
     {
         $trips = [];
         foreach ($charts as $chart) {
-            $distance = $chart->commercial_km;
-            if ($distance === null && $chart->start_odometer !== null && $chart->end_odometer !== null) {
-                $distance = $this->math->sub($chart->end_odometer, $chart->start_odometer, 3);
-            }
-            if ($distance === null || $this->math->isNegative($distance, 3)) {
+            $distance = $physical
+                ? ($chart->totalKm() ?? $this->reportedPhysicalDistance($chart))
+                : ($chart->commercial_km ?? $chart->totalKm());
+            if ($distance === null || $this->math->isNegative($distance, self::SCALE)) {
                 continue;
             }
 
@@ -42,6 +43,15 @@ final class RentalReportDistance
             }
         }
 
-        return $this->math->sum(array_column($trips, 'distance'), 3);
+        return $this->math->sum(array_column($trips, 'distance'), self::SCALE);
+    }
+
+    private function reportedPhysicalDistance(RunningChart $chart): ?string
+    {
+        if ($chart->commercial_km === null) {
+            return $chart->garage_km;
+        }
+
+        return $this->math->add($chart->commercial_km, $chart->garage_km ?? '0', self::SCALE);
     }
 }

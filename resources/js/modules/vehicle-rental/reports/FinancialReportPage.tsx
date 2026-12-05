@@ -90,6 +90,7 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
             {loading && <p role="status" className="text-sm text-slate-600">Generating report…</p>}
             {data && <div className="space-y-5" role={tab ? 'tabpanel' : undefined}
                 id={tab ? `${endpoint}-${tab}-panel` : undefined} aria-labelledby={tab ? `${endpoint}-${tab}-tab` : undefined}>
+                <p className="text-sm text-slate-600">{data.header.company_name} · {data.header.duration}</p>
                 <p className="text-sm text-slate-700">{data.description}</p>
                 {pending && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
                 {data.tables.map(table => <Panel key={table.title} title={table.title}>

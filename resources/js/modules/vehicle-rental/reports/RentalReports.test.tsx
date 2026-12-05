@@ -38,6 +38,7 @@ const mockFleetData: rentalReportsApi.FleetUtilizationReportData = {
         start_date: '2026-09-01',
         end_date: '2026-09-30',
         status_at: '2026-09-30T23:59:59+05:30',
+        status_at_label: '30/09/2026 23:59 +0530',
         report_date: '2026-09-30',
     },
     filters: { ownership_type: 'all', custody_status: 'all' },

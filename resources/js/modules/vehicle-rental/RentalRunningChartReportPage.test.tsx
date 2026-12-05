@@ -12,7 +12,7 @@ import { MemoryRouter } from 'react-router-dom';
 import RentalRunningChartReportPage from './RentalRunningChartReportPage';
 import * as runningChartApi from './runningChartApi';
 import * as agreementApi from './agreementApi';
-import { AgreementKind, type Agreement } from './agreements';
+import { AgreementKind } from './agreements';
 
 vi.mock('./runningChartApi', async (importOriginal) => {
     const actual = await importOriginal<typeof runningChartApi>();
@@ -26,7 +26,6 @@ vi.mock('./agreementApi', async (importOriginal) => {
     const actual = await importOriginal<typeof agreementApi>();
     return {
         ...actual,
-        getAgreement: vi.fn(),
         searchCustomerAgreements: vi.fn(),
         searchOwnerAgreements: vi.fn(),
     };
@@ -45,6 +44,8 @@ const mockReportData: runningChartApi.RunningChartReportData = {
         report_date: '03/11/2026',
         agreement_number: 'CA-TEST-001',
         agreement_id: 1,
+        agreement_kind: AgreementKind.Customer,
+        agreement_selection_label: 'CA-TEST-001 — Lanka Industrial Corp',
         agreement_vehicle_number: 'WP-CAB-1234',
     },
     rows: [
@@ -85,17 +86,10 @@ const mockReportData: runningChartApi.RunningChartReportData = {
     },
 };
 
-const mockCustomerAgreement = {
-    id: 1,
-    reference: 'CA-TEST-001',
-    party: { id: 10, name: 'Lanka Industrial Corp' },
-} as unknown as Agreement;
-
 describe('RentalRunningChartReportPage', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         vi.mocked(runningChartApi.fetchRunningChartReport).mockResolvedValue(mockReportData);
-        vi.mocked(agreementApi.getAgreement).mockResolvedValue(mockCustomerAgreement);
         vi.mocked(agreementApi.searchCustomerAgreements).mockResolvedValue({
             data: [{ id: 1, name: 'CA-TEST-001 — Lanka Industrial Corp' }],
             links: { first: '', last: '', prev: null, next: null },
@@ -113,7 +107,6 @@ describe('RentalRunningChartReportPage', () => {
         expect(screen.getByText('Running Chart report (31-day matrix sheet)')).toBeInTheDocument();
 
         await waitFor(() => {
-            expect(agreementApi.getAgreement).toHaveBeenCalledWith('customer', 1);
             expect(runningChartApi.fetchRunningChartReport).toHaveBeenCalledWith({
                 agreement_id: 1,
                 start_date: expect.any(String),
@@ -123,6 +116,7 @@ describe('RentalRunningChartReportPage', () => {
             expect(screen.getByText('RUNNING CHART FOR LESSEE - Monthly Basis Vehicles')).toBeInTheDocument();
             expect(screen.getByText('Lanka Industrial Corp')).toBeInTheDocument();
             expect(screen.getByText('WP-CAB-1234')).toBeInTheDocument();
+            expect(screen.getByRole('combobox', { name: 'Customer Agreement' })).toHaveValue('CA-TEST-001 — Lanka Industrial Corp');
             expect(screen.getByText('Print Sheet')).toBeInTheDocument();
             expect(screen.getByText('Download PDF')).toBeInTheDocument();
             expect(screen.getByText('Excess Distance')).toBeInTheDocument();
@@ -165,6 +159,7 @@ describe('RentalRunningChartReportPage', () => {
                 ...mockReportData.header,
                 is_owner_sheet: true,
                 agreement_kind: AgreementKind.Owner,
+                agreement_selection_label: 'OA-TEST-001 — Manohara Kudahetty',
                 report_title: "RUNNING CHART FOR VEHICLE OWNER - Monthly Basis Vehicles - With Lessee's Detail",
                 owner_name: 'Manohara Kudahetty',
                 lessor_id: 'SUP-001 - Manohara Kudahetty',
@@ -185,7 +180,7 @@ describe('RentalRunningChartReportPage', () => {
         vi.mocked(runningChartApi.fetchRunningChartReport).mockResolvedValueOnce(mockOwnerReport);
 
         render(
-            <MemoryRouter initialEntries={['/vehicle-rental/running-chart/report?agreement_id=1&agreement_kind=owner&sheet_mode=owner']}>
+            <MemoryRouter initialEntries={['/vehicle-rental/running-chart/report?agreement_id=1&agreement_kind=owner']}>
                 <RentalRunningChartReportPage />
             </MemoryRouter>
         );
@@ -199,6 +194,8 @@ describe('RentalRunningChartReportPage', () => {
                 sheet_mode: 'owner',
             }, expect.any(AbortSignal));
             expect(screen.getByText("RUNNING CHART FOR VEHICLE OWNER - Monthly Basis Vehicles - With Lessee's Detail")).toBeInTheDocument();
+            expect(screen.getByRole('combobox', { name: 'Sheet Type' })).toHaveValue('owner');
+            expect(screen.getByRole('combobox', { name: 'Owner Agreement' })).toHaveValue('OA-TEST-001 — Manohara Kudahetty');
             expect(screen.getByText('Manohara Kudahetty')).toBeInTheDocument();
             expect(screen.getByText('Unilever Sri Lanka Ltd')).toBeInTheDocument();
             expect(screen.getAllByText('1900.00').length).toBeGreaterThanOrEqual(1);

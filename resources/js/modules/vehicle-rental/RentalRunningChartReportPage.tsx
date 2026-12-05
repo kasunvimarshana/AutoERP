@@ -20,7 +20,7 @@ import { toApiError, ApiError } from '@/shared/api/apiError';
 import type { NamedResource } from '@/shared/types/common';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
 import { AgreementKind } from './agreements';
-import { getAgreement, searchCustomerAgreements, searchOwnerAgreements } from './agreementApi';
+import { searchCustomerAgreements, searchOwnerAgreements } from './agreementApi';
 import { exportRunningChartReport, fetchRunningChartReport, type RunningChartReportData } from './runningChartApi';
 
 const sheetModeOptions = [
@@ -44,7 +44,7 @@ export default function RentalRunningChartReportPage() {
     const [agreementEdited, setAgreementEdited] = useState(false);
     const [startDate, setStartDate] = useState<string>(searchParams.get('start_date') || firstDayOfMonth);
     const [endDate, setEndDate] = useState<string>(searchParams.get('end_date') || today);
-    const [sheetMode, setSheetMode] = useState<'lessee' | 'owner'>(searchParams.get('sheet_mode') === 'owner' ? 'owner' : 'lessee');
+    const [sheetMode, setSheetMode] = useState<'lessee' | 'owner'>(searchParams.get('sheet_mode') === 'owner' || linkedKind === AgreementKind.Owner ? 'owner' : 'lessee');
     const [agreementKind, setAgreementKind] = useState<AgreementKind>(() => {
         return linkedKind ?? (searchParams.get('sheet_mode') === 'owner' ? AgreementKind.Owner : AgreementKind.Customer);
     });
@@ -83,26 +83,9 @@ export default function RentalRunningChartReportPage() {
     }
 
     useEffect(() => {
-        const agId = searchParams.get('agreement_id');
-        if (agId) {
-            const parsed = parseInt(agId, 10);
-            if (!isNaN(parsed) && parsed > 0) {
-                const isOwner = searchParams.get('sheet_mode') === 'owner';
-                const initialKind = linkedKind ?? AgreementKind.Customer;
-                const getLinkedAgreement = getAgreement(initialKind, parsed);
-                void (linkedKind || !isOwner ? getLinkedAgreement : getLinkedAgreement.catch(() => getAgreement(AgreementKind.Owner, parsed)))
-                    .then(ag => {
-                        setAgreementKind(ag.kind ?? initialKind);
-                        setAgreement({
-                            id: ag.id,
-                            name: `${ag.reference} — ${ag.party.name}`,
-                        });
-                    })
-                    .catch(() => {
-                        // ignore prefetch error
-                    });
-                void loadReport(parsed, startDate, endDate, sheetMode, linkedKind, linkedUse);
-            }
+        const id = Number(searchParams.get('agreement_id'));
+        if (Number.isSafeInteger(id) && id > 0) {
+            void loadReport(id, startDate, endDate, sheetMode, linkedKind, linkedUse, true);
         } else if (linkedUse) {
             void loadReport(undefined, startDate, endDate, sheetMode, undefined, linkedUse);
         }
@@ -110,7 +93,7 @@ export default function RentalRunningChartReportPage() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    async function loadReport(id: number | undefined, start: string, end: string, mode: 'lessee' | 'owner', kind?: AgreementKind, useId?: number) {
+    async function loadReport(id: number | undefined, start: string, end: string, mode: 'lessee' | 'owner', kind?: AgreementKind, useId?: number, initializeSelection = false) {
         if ((!id && !useId) || !start || !end) return;
         request.current?.abort();
         const controller = new AbortController();
@@ -128,7 +111,14 @@ export default function RentalRunningChartReportPage() {
                 sheet_mode: mode,
             }, controller.signal);
             if (controller.signal.aborted) return;
-            setSubmitted({ id, mode, kind });
+            const resolvedKind = data.header.agreement_kind ?? kind;
+            const resolvedMode = data.header.is_owner_sheet ? 'owner' : mode;
+            setSheetMode(resolvedMode);
+            if (initializeSelection && id) {
+                setAgreement({ id, name: data.header.agreement_selection_label ?? data.header.agreement_number });
+                setAgreementKind(resolvedKind ?? AgreementKind.Customer);
+            }
+            setSubmitted({ id, mode: resolvedMode, kind: resolvedKind });
             setReport(data);
             setSearchParams({
                 ...(id ? { agreement_id: String(id) } : {}),
@@ -136,8 +126,8 @@ export default function RentalRunningChartReportPage() {
                 ...(data.header.agreement_kind ? { agreement_kind: data.header.agreement_kind } : {}),
                 start_date: start,
                 end_date: end,
-                sheet_mode: mode,
-            });
+                sheet_mode: resolvedMode,
+            }, { replace: true });
         } catch (err) {
             if (!controller.signal.aborted) setError(toApiError(err));
         } finally {
@@ -175,6 +165,7 @@ export default function RentalRunningChartReportPage() {
                 <form aria-label="Generate running chart report" onSubmit={handleGenerate} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6 items-end">
                     <Select
                         label="Sheet Type"
+                        disabled={loading}
                         options={sheetModeOptions}
                         value={sheetMode}
                         onChange={e => {
@@ -190,6 +181,7 @@ export default function RentalRunningChartReportPage() {
                     {sheetMode === 'owner' && !linkedUse && (
                         <Select
                             label="Agreement Source"
+                            disabled={loading}
                             value={agreementKind}
                             options={[
                                 { value: AgreementKind.Owner, label: 'Owner Agreement (Direct)' },
@@ -213,6 +205,7 @@ export default function RentalRunningChartReportPage() {
                                 setAgreement(item);
                             }}
                             search={agreementKind === AgreementKind.Owner ? searchOwnerAgreements : searchCustomerAgreements}
+                            disabled={loading}
                             required
                             loadOnOpen
                             minSearchLength={0}
@@ -269,6 +262,7 @@ export default function RentalRunningChartReportPage() {
                                     <> • Owner: <strong className="text-slate-900">{report.header.owner_name}</strong></>
                                 )}
                             </p>
+                            <p className="text-sm text-slate-600">{report.header.duration}</p>
                         </div>
                         <div className="flex gap-2">
                             <Button
@@ -331,8 +325,8 @@ export default function RentalRunningChartReportPage() {
                                         <td className="p-2 border-r border-slate-200 font-semibold">{row.date}</td>
                                         <td className="p-2 border-r border-slate-200 text-right font-mono">{row.start_odometer || '-'}</td>
                                         <td className="p-2 border-r border-slate-200 text-right font-mono">{row.finish_odometer || '-'}</td>
-                                        <td className="p-2 border-r border-slate-200 text-right font-mono font-bold text-slate-900">{row.comparative_mileage || '-'}</td>
-                                        <td className="p-2 border-r border-slate-200 text-right font-mono font-black text-blue-900">{row.cumulative_mileage || '-'}</td>
+                                        <td className="p-2 border-r border-slate-200 text-right font-mono font-bold text-slate-900">{row.comparative_mileage}</td>
+                                        <td className="p-2 border-r border-slate-200 text-right font-mono font-black text-blue-900">{row.cumulative_mileage}</td>
                                         <td className="p-2 border-r border-slate-200">{row.on_time || '-'}</td>
                                         <td className="p-2 border-r border-slate-200">{row.off_time || '-'}</td>
                                         {report.header.is_owner_sheet && (
@@ -364,15 +358,15 @@ export default function RentalRunningChartReportPage() {
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                             <span className="text-xs font-semibold uppercase text-slate-500">Comparative Distance</span>
                             <p className="mt-1 text-2xl font-black text-slate-900">
-                                {report.summary.total_comparative_mileage.toLocaleString()} <span className="text-sm font-normal text-slate-500">km</span>
+                                {report.summary.total_comparative_mileage.toLocaleString(undefined, { maximumFractionDigits: 6 })} <span className="text-sm font-normal text-slate-500">km</span>
                             </p>
-                            <span className="text-xs text-slate-500">Final Cumulative: {report.summary.final_cumulative_mileage.toLocaleString()} km</span>
+                            <span className="text-xs text-slate-500">Final Cumulative: {report.summary.final_cumulative_mileage.toLocaleString(undefined, { maximumFractionDigits: 6 })} km</span>
                         </div>
 
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                             <span className="text-xs font-semibold uppercase text-slate-500">Contract Allowance</span>
                             <p className="mt-1 text-2xl font-black text-blue-900">
-                                {report.summary.included_km.toLocaleString()} <span className="text-sm font-normal text-slate-500">km</span>
+                                {report.summary.has_contract_allowance === false ? 'Unavailable' : `${report.summary.included_km.toLocaleString(undefined, { maximumFractionDigits: 6 })} km`}
                             </p>
                             <span className="text-xs text-slate-500">Terms Included Distance</span>
                         </div>
@@ -380,9 +374,9 @@ export default function RentalRunningChartReportPage() {
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                             <span className="text-xs font-semibold uppercase text-slate-500">Excess Distance</span>
                             <p className={`mt-1 text-2xl font-black ${report.summary.excess_km > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                                {report.summary.excess_km.toLocaleString()} <span className="text-sm font-normal text-slate-500">km</span>
+                                {report.summary.has_contract_allowance === false ? 'Unavailable' : `${report.summary.excess_km.toLocaleString(undefined, { maximumFractionDigits: 6 })} km`}
                             </p>
-                            <span className="text-xs text-slate-500">Billable Excess Overage</span>
+                            <span className="text-xs text-slate-500">Distance above the recorded allowance</span>
                         </div>
 
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -398,7 +392,7 @@ export default function RentalRunningChartReportPage() {
                             <p className="mt-1 text-2xl font-black text-slate-900">
                                 {report.summary.total_pass}
                             </p>
-                            <span className="text-xs text-slate-500">Highway Toll Disbursements</span>
+                            <span className="text-xs text-slate-500">Recorded toll expenses</span>
                         </div>
                     </div>
 

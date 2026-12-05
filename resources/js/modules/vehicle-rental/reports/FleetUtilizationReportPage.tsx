@@ -163,6 +163,7 @@ export default function FleetUtilizationReportPage() {
 
             {data && (
                 <>
+                    <p className="text-sm text-slate-600">{data.header.duration} · Status at {data.header.status_at_label}</p>
                     {/* KPI Metrics */}
                     <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -179,7 +180,6 @@ export default function FleetUtilizationReportPage() {
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Idle in this report</div>
                             <div className="mt-1 text-2xl font-bold text-emerald-900">{data.summary.available_count}</div>
                             <div className="mt-1 text-xs text-slate-600">{data.summary.planned_count} planned</div>
-                            <div className="mt-1 text-[11px] text-emerald-600">Ready in garage</div>
                         </div>
                         <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">Average Utilization</div>
@@ -188,7 +188,7 @@ export default function FleetUtilizationReportPage() {
                         </div>
                         <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-4 shadow-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700">Total KM Driven</div>
-                            <div className="mt-1 text-2xl font-bold text-amber-900">{data.summary.total_distance_km.toLocaleString()}</div>
+                            <div className="mt-1 text-2xl font-bold text-amber-900">{data.summary.total_distance_km.toLocaleString(undefined, { maximumFractionDigits: 6 })}</div>
                             <div className="mt-1 text-[11px] text-amber-600">Sum of running chart distances</div>
                         </div>
                         <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 shadow-sm">
@@ -255,7 +255,7 @@ export default function FleetUtilizationReportPage() {
                                             <td className="py-2.5 px-3 text-slate-600">{row.current_agreement}</td>
                                             <td className="py-2.5 px-3 text-slate-600">{row.current_driver}</td>
                                             <td className="py-2.5 px-3 text-right font-mono text-slate-700">{row.current_odometer}</td>
-                                            <td className="py-2.5 px-3 text-right font-semibold text-slate-900">{row.period_distance_km.toLocaleString()}</td>
+                                            <td className="py-2.5 px-3 text-right font-semibold text-slate-900">{row.period_distance_km.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
                                             <td className="py-2.5 px-3 text-right text-slate-700">{row.days_in_custody}</td>
                                             <td className="py-2.5 px-3 text-right">
                                                 <div className="font-semibold text-slate-900">{row.utilization_rate}%</div>

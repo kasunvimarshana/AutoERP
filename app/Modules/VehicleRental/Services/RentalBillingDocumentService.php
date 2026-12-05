@@ -42,6 +42,7 @@ use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Models\PaymentAllocation;
+use Modules\Tenant\Models\TenantModel;
 use Modules\Tenant\Services\TenantEntitlementService;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Constants\OperationalFields;
@@ -481,13 +482,17 @@ final class RentalBillingDocumentService
 
         $documentTotals = $this->financialPresentation->totals($invoice);
         $breakdown = $this->documentBreakdown($invoice, $documentTotals);
+        $generated = $this->calendar->now($context);
 
         return [
             'header' => [
-                'company_name' => $organizationName ?: 'Vehicle Rental Operations',
+                'company_name' => $organizationName ?: (TenantModel::query()->find($context->tenantId)?->name ?? 'Vehicle Rental Operations'),
                 'report_title' => $invoice->direction === InvoiceDirection::Outbound ? 'Customer Rental Billing Statement' : 'Vehicle Owner Bill Statement',
+                'document_title' => $this->financialPresentation->rentalDocumentKind($invoice)->title(),
+                'is_owner_statement' => ! $isCustomerInvoice,
                 'cycle_number' => $invoice->invoice_number,
-                'as_of_date' => $this->calendar->today($context)->toDateString(),
+                'as_of_date' => $generated->toDateString(),
+                'generated_at' => $generated->format('d/m/Y H:i:s T'),
                 'status' => strtoupper($invoice->status instanceof InvoiceStatus ? $invoice->status->value : (string) $invoice->status),
                 'mode' => 'Single document',
                 'finalization_mode' => 'Invoice or bill',
@@ -499,6 +504,7 @@ final class RentalBillingDocumentService
                 'ends_on' => $agreement['ends_on'] ?? 'Open-ended',
                 'period_from' => $invoice->documentSnapshot?->supply_period_start?->format('d/m/Y') ?? $invoice->invoice_date?->format('d/m/Y'),
                 'period_until' => $invoice->documentSnapshot?->supply_period_end?->format('d/m/Y') ?? $invoice->invoice_date?->format('d/m/Y'),
+                'has_supply_period' => $snapshot?->supply_period_start !== null && $snapshot->supply_period_end !== null,
                 'currency' => $currencyCode,
                 'currency_precision' => $invoice->currency?->decimal_places ?? 2,
                 'vehicle_number' => $vehicle['registration_number'] ?? null,

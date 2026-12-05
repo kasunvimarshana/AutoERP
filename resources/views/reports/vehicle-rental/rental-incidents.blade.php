@@ -128,6 +128,8 @@ Phone: +94713525253
             padding: 6px 10px;
             background: #f8fafc;
         }
+        .mode-pdf .kpi-cards { display: table; table-layout: fixed; width: 100%; border-spacing: 4px 0; }
+        .mode-pdf .kpi-card { display: table-cell; vertical-align: top; }
         .kpi-title { font-size: 8.5px; text-transform: uppercase; color: #64748b; font-weight: 700; }
         .kpi-value { font-size: 14px; font-weight: 800; color: #0f172a; margin-top: 2px; }
 
@@ -181,9 +183,6 @@ Phone: +94713525253
             <button onclick="window.print()" class="primary">
                 🖨️ Print
             </button>
-            <a href="{{ request()->fullUrlWithQuery(['format' => 'pdf']) }}" target="_blank">
-                📥 Export PDF
-            </a>
             <button onclick="window.close()">
                 ✖ Close
             </button>

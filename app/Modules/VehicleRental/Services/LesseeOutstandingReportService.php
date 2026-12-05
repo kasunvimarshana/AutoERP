@@ -71,6 +71,9 @@ final class LesseeOutstandingReportService
             ->where('invoices.party_type', 'customer')
             ->where('invoices.invoice_type', '!=', InvoiceType::Credit)
             ->where('invoices.invoice_date', '<', $nextDate)
+            ->whereDoesntHave('postingPlan', fn (Builder $plan) => $plan
+                ->whereColumn('invoice_posting_plans.organization_unit_id', 'invoices.organization_unit_id')
+                ->where('posting_date', '>=', $nextDate))
             ->when($selectedCustomerId !== null, fn (Builder $query) => $query->where('invoices.party_id', $selectedCustomerId))
             ->with(['balance', 'customer.contacts', 'documentSnapshot', 'sources', 'currency'])
             ->select('invoices.*');

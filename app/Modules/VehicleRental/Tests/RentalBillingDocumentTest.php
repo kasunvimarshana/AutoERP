@@ -265,14 +265,14 @@ final class RentalBillingDocumentTest extends TestCase
             ->assertJsonPath('data.summary.total_remaining_balance', $ownerDocument['balance_due']);
         $this->get("/api/v1/vehicle-rental/billing/documents/{$ownerBill->id}/statement?format=print")
             ->assertOk()
-            ->assertSee(['Withholding deducted', '-1055.65', 'Posted amount payable to owner', $disbursement->payment_number])
-            ->assertDontSee([$receipt->payment_number, $credit->invoice_number]);
+            ->assertSee(['Print Statement', 'Documents and owner payables', 'Owner Payable Voucher', 'Withholding deducted', '-1055.65', 'Posted amount payable to owner', $disbursement->payment_number])
+            ->assertDontSee(['Stage 1 Base Rent', 'Consolidated Revision', 'Page 1 of 1', $receipt->payment_number, $credit->invoice_number]);
         $this->get("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}/statement?format=print")
             ->assertOk()
-            ->assertSee(['9.375', '20646.001234', 'Posted amount due from customer', 'Customer service discount', $receipt->payment_number, $credit->invoice_number])
+            ->assertSee(['Documents and customer receivables', '9.375', '20646.001234', 'Posted amount due from customer', 'Customer service discount', $receipt->payment_number, $credit->invoice_number])
             ->assertDontSee(['Withholding deducted', $disbursement->payment_number, 'Internal driver follow-up']);
         $this->get("/api/v1/vehicle-rental/billing-cycles/{$cycleId}/export/print")->assertOk()
-            ->assertSee(['Triple OT (h)', 'Triple OT (min)', 'SHARED-PRINT-CHART'])
+            ->assertSee(['Billing Cycle Period', 'Triple OT (h)', 'Triple OT (min)', 'SHARED-PRINT-CHART'])
             ->assertDontSee('Internal driver follow-up');
         foreach ([[$customerLinks, 2], [$ownerLinks, 2], [$creditLinks, 1]] as [$links, $maxPages]) {
             $pdf = $this->get($links['pdf_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
@@ -1854,6 +1854,26 @@ final class RentalBillingDocumentTest extends TestCase
             ->assertJsonPath('wht_ledger.0.amount', '5000.000000');
         $this->getJson('/api/v1/vehicle-rental/reports/reconciliation?start_date=2026-09-30&end_date=2026-09-30&direction=inbound')
             ->assertOk()->assertJsonPath('rows.0.gl_control_amount', '45000.000000')->assertJsonPath('summary.exceptions', 0);
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($billId): void {
+            // Simulate damaged historical evidence without changing any posted amounts.
+            $journal = FinanceJournalEntry::query()
+                ->where('source_module', 'invoice')->where('source_id', $billId)->sole();
+            $journal->lines()->where('line_number', 1)->update(['source_line_type' => 'wrong_source']);
+            $journal->newQuery()->whereKey($journal->id)->update(['source_number' => 'WRONG-BILL']);
+            Invoice::query()->findOrFail($billId)->balance()->update([
+                'credit_allocated_amount' => '20', 'remaining_amount' => '44980',
+            ]);
+        });
+        $this->getJson('/api/v1/vehicle-rental/reports/reconciliation?start_date=2026-09-30&end_date=2026-09-30&direction=inbound&exceptions_only=1')
+            ->assertOk()->assertJsonPath('summary.exceptions', 1)
+            ->assertJsonPath('rows.0.gl_control_amount', '45000.000000')
+            ->assertJsonPath('rows.0.issues', [
+                'Credit allocations differ from the recorded balance',
+                'Posted journal source reference or date differs from the invoice',
+                'Posted journal lines differ from the invoice posting plan',
+                'Posted ledger lines differ from the invoice posting plan',
+            ]);
     }
 
     public function test_document_detail_and_statement_driver_amount_breakdown_without_addition_double_counting(): void

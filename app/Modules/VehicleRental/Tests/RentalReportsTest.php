@@ -16,7 +16,10 @@ use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Modules\Core\Contracts\TimezoneResolverInterface;
+use Modules\Finance\Enums\FinancePostingProfileCode;
 use Modules\Finance\Models\FinanceJournalEntry;
+use Modules\Invoice\Constants\InvoiceTaxMetadata;
+use Modules\Invoice\Enums\InvoicePostingPlanStatus;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
@@ -65,7 +68,14 @@ final class RentalReportsTest extends TestCase
 
         $this->custodyFixture(function ($context, $use, $facts): void {
             $charts = app(RunningChartService::class);
-            $chart = $charts->create($context, (int) $use->id, (int) $use->row_version, $facts);
+            $chart = $charts->create($context, (int) $use->id, (int) $use->row_version, array_replace($facts, [
+                'end_odometer' => '150.250125',
+                'commercial_km' => '40.000125',
+                'garage_km' => '10.250000',
+                'driver_identity_source' => 'external',
+                'driver_name_snapshot' => 'Recorded Driver',
+                'driver_reference_snapshot' => 'DRV-REPORT',
+            ]));
             Vehicle::query()->forceCreate([
                 'tenant_id' => $context->tenantId,
                 'vehicle_number' => 'UNRELATED-FLEET-MASTER',
@@ -81,16 +91,17 @@ final class RentalReportsTest extends TestCase
             self::assertSame(0, $service->generate($context, $params)['summary']['total_distance_km']);
             $charts->change($context, (int) $chart->id, (int) $chart->row_version, RunningChartAction::Finalize);
             $result = $service->generate($context, $params);
-            self::assertSame(50.25, $result['summary']['total_distance_km']);
+            self::assertSame(50.250125, $result['summary']['total_distance_km']);
             self::assertSame(1, $result['summary']['total_vehicles']);
             self::assertSame(1, $result['summary']['owner_leased_count']);
             self::assertSame(0, $result['summary']['company_owned_count']);
             $later = $service->generate($context, array_replace($params, ['start_date' => '2026-09-20']));
-            self::assertSame('150.25', $later['rows'][0]['current_odometer']);
+            self::assertSame('150.250125', $later['rows'][0]['current_odometer']);
+            self::assertSame('Recorded Driver', $later['rows'][0]['current_driver']);
             self::assertSame(0, $later['summary']['total_distance_km']);
             $profit = app(VehicleProfitabilityReportService::class)->generate($context, $params);
-            self::assertSame('50.250', $profit['summary']['fleet_total_distance_km']);
-            self::assertSame('50.250', $profit['rows'][0]['distance_km']);
+            self::assertSame('40.000125', $profit['summary']['fleet_total_distance_km']);
+            self::assertSame('40.000125', $profit['rows'][0]['distance_km']);
 
             self::assertArrayHasKey('header', $result);
             self::assertArrayHasKey('summary', $result);
@@ -103,6 +114,10 @@ final class RentalReportsTest extends TestCase
             self::assertArrayHasKey('registration_number', $row);
             self::assertArrayHasKey('utilization_rate', $row);
             self::assertArrayHasKey('custody_status', $row);
+
+            Vehicle::query()->whereKey($use->vehicle_id)->update(['deleted_at' => '2026-09-15 00:00:00']);
+            self::assertSame(50.250125, $service->generate($context, $params)['summary']['total_distance_km']);
+            self::assertSame([], $service->generate($context, array_replace($params, ['start_date' => '2026-09-20']))['rows']);
         });
     }
 
@@ -315,6 +330,29 @@ final class RentalReportsTest extends TestCase
             $listing = $revenue->generate($context, $filters + ['agreement_id' => $agreement->id]);
             self::assertSame([$invoiceId], array_column($listing['invoices'], 'invoice_id'));
             self::assertSame([], $revenue->generate($context, $filters + ['agreement_id' => $agreement->id + 1])['invoices']);
+
+            $backdated = Invoice::query()->forceCreate(array_replace($invoiceValues, [
+                'invoice_number' => 'POSTED-AFTER-CUTOFF',
+                'status' => InvoiceStatus::Posted,
+            ]));
+            $backdated->sources()->forceCreate($scope + [
+                'source_type' => 'vehicle_rental_legacy_charge',
+                'source_id' => $agreement->id,
+                'source_document_number' => $agreement->reference,
+            ]);
+            $backdated->balance()->forceCreate($scope + [
+                'invoice_total' => '50000.000000', 'remaining_amount' => '50000.000000', 'status' => 'unpaid',
+            ]);
+            $backdated->postingPlan()->forceCreate($scope + [
+                'posting_profile_code' => FinancePostingProfileCode::CustomerRentalInvoice,
+                'posting_date' => '2026-10-12',
+                'lines' => [],
+                'status' => InvoicePostingPlanStatus::Posted,
+            ]);
+            $beforePosting = $service->generate($context, ['as_of_date' => '2026-10-11', 'agreement_id' => $agreement->id]);
+            self::assertSame(['INV-TEST-001'], array_column($beforePosting['groups'][0]['invoices'], 'invoice_number'));
+            $onPostingDate = $service->generate($context, ['as_of_date' => '2026-10-12', 'agreement_id' => $agreement->id]);
+            self::assertSame(2, $onPostingDate['summary']['total_invoices_count']);
         });
     }
 
@@ -513,6 +551,7 @@ final class RentalReportsTest extends TestCase
                     'invoice_date' => '2026-09-30',
                     'currency_id' => $currencyId,
                     'subtotal' => $amount,
+                    'tax_total' => $number === 'REPORT-CHARGE' ? '24.123456' : '0',
                     'grand_total' => $amount,
                 ]);
                 $invoice->sources()->forceCreate($scope + [
@@ -526,9 +565,17 @@ final class RentalReportsTest extends TestCase
                     'status' => 'unpaid',
                 ]);
                 if ($number === 'REPORT-CHARGE') {
+                    $invoice->lines()->forceCreate($scope + [
+                        'line_number' => 1, 'description' => 'Base rent', 'quantity' => '1', 'unit_price' => '200.123456',
+                        'tax_amount' => '22.123456', 'line_total' => '212.123456',
+                        'metadata' => [InvoiceTaxMetadata::WITHHOLDING_AMOUNT => '10.123456'],
+                    ]);
                     $invoice->adjustments()->forceCreate($scope + [
                         'name' => 'Recorded withholding', 'adjustment_type' => 'withholding',
                         'effect' => 'decrease', 'amount' => '10.123456',
+                    ]);
+                    $invoice->adjustments()->forceCreate($scope + [
+                        'name' => 'Legacy tax decrease', 'adjustment_type' => 'tax', 'effect' => 'decrease', 'amount' => '2',
                     ]);
                     FinanceJournalEntry::query()->forceCreate($scope + [
                         'source_module' => 'invoice',
@@ -547,12 +594,15 @@ final class RentalReportsTest extends TestCase
             $revenue = app(RentalRevenueReportService::class)->generate($context, $filters);
             self::assertCount(3, $revenue['invoices']);
             self::assertNull($revenue['summary']['invoice_grand_total']);
-            self::assertSame(['175.000000', '10.125000'], array_column($revenue['summary']['by_currency'], 'net_of_tax'));
-            self::assertSame(['185.123456', '10.125000'], array_column($revenue['summary']['by_currency'], 'net_before_withholding'));
+            self::assertSame('200.123456', $revenue['invoices'][0]['base_rent']);
+            self::assertSame('10.000000', $revenue['invoices'][0]['tax_amount']);
+            self::assertSame('0.000000', $revenue['invoices'][0]['deductions']);
+            self::assertSame(['165.000000', '10.125000'], array_column($revenue['summary']['by_currency'], 'net_of_tax'));
+            self::assertSame(['175.123456', '10.125000'], array_column($revenue['summary']['by_currency'], 'net_before_withholding'));
 
             $profitability = app(VehicleProfitabilityReportService::class)->generate($context, $filters);
             self::assertSame([], $profitability['summary']['by_currency']);
-            self::assertSame(['185.123456', '10.125000'], array_column($profitability['summary']['unattributed_by_currency'], 'customer_revenue'));
+            self::assertSame(['175.123456', '10.125000'], array_column($profitability['summary']['unattributed_by_currency'], 'customer_revenue'));
 
             $reconcile = app(RentalReconciliationReportService::class);
             $trace = $reconcile->generate($context, $filters);
@@ -662,7 +712,7 @@ final class RentalReportsTest extends TestCase
 
         $licPrint = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
             ->get(self::ROOT.'/reports/revenue-licenses/export/print?status=all');
-        $licPrint->assertOk()->assertSee('Vehicle Revenue Licence Expire Report', false);
+        $licPrint->assertOk()->assertSee('Vehicle Revenue Licence Expire Report', false)->assertSee('Print Report');
 
         // Test Rental Revenue endpoint & print preview
         $revResp = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
@@ -680,7 +730,7 @@ final class RentalReportsTest extends TestCase
 
         $outPrint = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)
             ->get(self::ROOT.'/reports/lessee-outstanding/export/print?as_of_date=2026-09-30');
-        $outPrint->assertOk()->assertSee('Outstanding', false);
+        $outPrint->assertOk()->assertSee('Outstanding', false)->assertSee('Print Analysis');
 
         // Test Owner Disbursement endpoint & WHT ledger print preview
         $ownerResp = $this->withHeader('X-Tenant-Id', (string) $context->tenantId)

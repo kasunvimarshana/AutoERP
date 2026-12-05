@@ -35,7 +35,7 @@ export interface FleetUtilizationReportParams {
 }
 
 export interface FleetUtilizationReportData {
-    header: ReportHeader & { status_at: string };
+    header: ReportHeader & { status_at: string; status_at_label: string };
     filters: { ownership_type: string; custody_status: string };
     summary: {
         total_vehicles: number;

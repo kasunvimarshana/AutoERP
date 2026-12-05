@@ -114,7 +114,8 @@ final class RentalDashboardService
             ->map(fn (RunningChart $c) => [
                 'id' => $c->id,
                 'reference' => $c->reference,
-                'vehicle_label' => $c->vehicleUse?->vehicle ? ($c->vehicleUse->vehicle->registration_number ?? $c->vehicleUse->vehicle->vehicle_number) : ($c->vehicleUse?->vehicle_label_snapshot ?? 'Vehicle'),
+                'vehicle_label' => $c->vehicleUse?->vehicle_label_snapshot ?? $c->vehicleUse?->vehicle?->registration_number
+                    ?? $c->vehicleUse?->vehicle?->vehicle_number ?? 'Vehicle',
                 'customer_reference' => $c->vehicleUse?->customerAgreement?->reference,
                 'starts_at' => $c->starts_at->toIso8601String(),
                 'ends_at' => $c->ends_at->toIso8601String(),

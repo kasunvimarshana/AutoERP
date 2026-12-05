@@ -38,7 +38,7 @@ final class RentalFinancialReportTables
     public function revenue(array $data): array
     {
         $listing = $data['header']['report_type'] === 'invoice_listing';
-        $columns = $listing ? ['invoice_date' => 'Date', 'invoice_number' => 'Document', 'invoice_type' => 'Type',
+        $columns = $listing ? ['invoice_date' => 'Date', 'invoice_number' => 'Document', 'document_title' => 'Type',
             'party_name' => 'Customer', 'agreement_reference' => 'Agreement', 'vehicle_number' => 'Vehicle'] : [
                 'customer_name' => 'Customer', 'agreement_reference' => 'Agreement', 'document_count' => 'Documents',
             ];
@@ -95,7 +95,7 @@ final class RentalFinancialReportTables
         }
 
         return $data + [
-            'description' => 'Revenue and owner cost come from posted documents before withholding and excluding invoice tax. Direct expenses use approved gross amounts. Distance comes from finalized charts. Multi-vehicle documents without a unique vehicle stay unattributed.',
+            'description' => 'Revenue and owner cost come from posted documents before withholding and excluding invoice tax. Direct expenses use approved gross amounts. Distance uses commercial kilometres on finalized charts when recorded and falls back to odometer movement. Multi-vehicle documents without a unique vehicle stay unattributed.',
             'tables' => [
                 $this->table('Fleet totals by currency', $data['summary']['by_currency'], [], self::PROFIT, ['margin_percentage' => 'Margin %']),
                 $this->table('Unattributed amounts', $data['summary']['unattributed_by_currency'], [], ['customer_revenue' => 'Net revenue', 'owner_lease_cost' => 'Owner cost']),

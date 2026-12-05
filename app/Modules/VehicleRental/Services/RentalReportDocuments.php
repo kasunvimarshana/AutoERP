@@ -19,6 +19,7 @@ use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Models\InvoiceLine;
+use Modules\Invoice\Services\InvoiceFinancialPresentation;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Models\PaymentAllocation;
@@ -34,6 +35,7 @@ final class RentalReportDocuments
         private readonly RentalInvoiceQuery $invoices,
         private readonly RentalBillingDocumentService $documents,
         private readonly DecimalMath $math,
+        private readonly InvoiceFinancialPresentation $financialPresentation,
     ) {}
 
     /** @return Builder<Invoice> */
@@ -65,7 +67,12 @@ final class RentalReportDocuments
     {
         $query->with(['currency', 'sources', 'lines', 'adjustments', 'balance', 'documentSnapshot']);
         if ($withPosting) {
-            $query->with('postingPlan');
+            $query->with([
+                'postingPlan',
+                'creditAllocations' => fn ($credits) => $credits->where('organization_unit_id', $context->organizationUnitId),
+                'creditApplications' => fn ($credits) => $credits->where('organization_unit_id', $context->organizationUnitId)
+                    ->whereIn('credit_source_type', ['invoice', 'credit_note', '']),
+            ]);
         }
         foreach ($query->lazyById(200, 'invoices.id', 'id')->chunk(200) as $chunk) {
             $batch = $chunk->collect();
@@ -78,6 +85,12 @@ final class RentalReportDocuments
             }
             foreach ($batch as $invoice) {
                 $row = $this->row($invoice, $rental[$invoice->id] ?? []);
+                if ($withPosting) {
+                    $credit = $invoice->invoice_type === InvoiceType::Credit;
+                    $applications = $credit ? $invoice->creditApplications : $invoice->creditAllocations;
+                    $applied = $this->math->sum($applications->pluck('allocated_amount'));
+                    $row['credit_application_total'] = $credit ? $this->math->sub('0', $applied) : $applied;
+                }
                 $row['settlements'] = ($allocations->get($invoice->id) ?? collect())
                     ->flatMap(fn (PaymentAllocation $allocation): array => $this->allocationEntries($allocation, $settlementPeriod))->all();
 
@@ -155,16 +168,16 @@ final class RentalReportDocuments
         $signed = fn (string $amount): string => $credit ? $this->math->sub('0', $amount) : $amount;
         foreach ($invoice->lines as $line) {
             $component = $this->component($line);
-            $amount = $this->math->sub($line->line_total, $line->tax_amount);
+            $amount = $this->math->sub($line->line_total, $this->financialPresentation->ordinaryTaxForLine($line));
             $components[$component] = $this->math->add($components[$component], $signed($amount));
         }
 
         $gross = $signed($invoice->grand_total);
-        $tax = $signed($invoice->tax_total);
+        $tax = $signed($this->financialPresentation->totals($invoice)['ordinary_tax']);
         $netOfTax = $this->math->sub($gross, $tax);
-        $withholding = $signed($this->math->sum($invoice->adjustments->where('adjustment_type', AdjustmentType::Withholding)->pluck('amount')));
+        $withholding = $signed($this->financialPresentation->withholdingDeducted($invoice));
         $deductions = $signed($this->math->sum($invoice->adjustments
-            ->where('effect', AdjustmentEffect::Decrease)->where('adjustment_type', '!=', AdjustmentType::Withholding)->pluck('amount')));
+            ->where('effect', AdjustmentEffect::Decrease)->whereNotIn('adjustment_type', [AdjustmentType::Withholding, AdjustmentType::Tax])->pluck('amount')));
         $commercial = $this->math->sum([$netOfTax, $withholding, $deductions]);
         $components['other'] = $this->math->add($components['other'], $this->math->sub($commercial, $this->math->sum($components)));
 
@@ -176,6 +189,7 @@ final class RentalReportDocuments
             'invoice_id' => $invoice->id,
             'invoice_number' => $invoice->invoice_number,
             'invoice_type' => $invoice->invoice_type->value,
+            'document_title' => $this->financialPresentation->rentalDocumentKind($invoice)->title(),
             'invoice_date' => $invoice->invoice_date->toDateString(),
             'due_date' => $invoice->due_date?->toDateString(),
             'period_start' => $snapshot?->supply_period_start?->toDateString(),
@@ -202,6 +216,7 @@ final class RentalReportDocuments
             'withholding' => $withholding,
             'deductions' => $deductions,
             'posting_reference' => $plan?->finance_posting_reference,
+            'posting_status' => $plan?->status->value,
             'posting_date' => $plan?->posting_date?->toDateString(),
             'currency_id' => $invoice->currency_id,
             'exchange_rate' => $invoice->exchange_rate,

@@ -82,7 +82,7 @@ final class FleetUtilizationReportService
 
         $vehicles = Vehicle::query()->withTrashed()
             ->forTenant($context->tenantId, $context->organizationUnitId)
-            ->where(fn (Builder $q) => $q->whereNull('deleted_at')->orWhere('deleted_at', '>', $cutoffUtc))
+            ->where(fn (Builder $q) => $q->whereNull('deleted_at')->orWhere('deleted_at', '>', $startUtc))
             ->addSelect([
                 'chart_odometer' => (clone $chartEvidence)->select('end_odometer'), 'chart_at' => $chartEvidence->select('ends_at'),
                 'return_odometer' => (clone $returnEvidence)->select('return_odometer'), 'return_at' => $returnEvidence->select('returned_at'),
@@ -98,10 +98,16 @@ final class FleetUtilizationReportService
         $ownerAgreements = $this->coverage->leases($context->tenantId, $context->organizationUnitId, $startDate, $endDate)
             ->whereIn('vehicle_id', $vehicles->modelKeys())->latest('starts_on')->latest('id')->get()->unique('vehicle_id')->keyBy('vehicle_id');
 
-        // Query vehicle uses in period
+        $lastDriver = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->whereColumn('vehicle_use_id', 'vehicle_rental_uses.id')
+            ->where('status', RunningChartStatus::Finalized)
+            ->whereNotNull('driver_name_snapshot')
+            ->where('ends_at', '<=', $cutoffUtc)->latest('ends_at')->latest('id')->limit(1)
+            ->select('driver_name_snapshot');
         $vehicleUses = VehicleUse::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->whereIn('vehicle_id', $vehicles->modelKeys())
+            ->addSelect(['last_driver_name' => $lastDriver])
             ->with('customerAgreement')
             ->where(fn (Builder $q) => $q
                 ->where(fn (Builder $planned) => $planned->where('status', VehicleUseStatus::Planned)
@@ -125,7 +131,7 @@ final class FleetUtilizationReportService
             ->groupBy(fn (RunningChart $c): int => (int) $c->vehicleUse?->vehicle_id);
 
         $rows = [];
-        $totalDistance = '0.000';
+        $totalDistance = $this->math->normalize('0', RentalReportDistance::SCALE);
         $totalInCustody = 0;
         $totalAvailable = 0;
         $totalPlanned = 0;
@@ -177,7 +183,7 @@ final class FleetUtilizationReportService
 
             // Compute distance from charts
             $vehicleCharts = $charts->get($vehicle->id) ?? collect();
-            $vehicleDistance = $this->distance->total($vehicleCharts);
+            $vehicleDistance = $this->distance->total($vehicleCharts, physical: true);
             $observations = collect([
                 [$vehicle->chart_at, $vehicle->chart_odometer],
                 [$vehicle->handover_at, $vehicle->handover_odometer],
@@ -187,8 +193,7 @@ final class FleetUtilizationReportService
 
             $customerName = $activeUse?->customerAgreement?->party_name_snapshot ?? '-';
             $agreementRef = $activeUse?->customerAgreement?->reference ?? '-';
-            $driverName = $activeUse === null ? '-' : ($vehicleCharts->last(fn (RunningChart $chart) => $chart->vehicle_use_id === $activeUse->id
-                && $chart->starts_at <= $statusAt)?->driver_name_snapshot ?? '-');
+            $driverName = $inCustodyUse?->last_driver_name ?? '-';
 
             if ($isOwnerLeased) {
                 $totalOwnerLeased++;
@@ -204,7 +209,7 @@ final class FleetUtilizationReportService
                 $totalPlanned++;
             }
 
-            $totalDistance = $this->math->add($totalDistance, $vehicleDistance, 3);
+            $totalDistance = $this->math->add($totalDistance, $vehicleDistance, RentalReportDistance::SCALE);
             $totalCustodyDays += $daysInCustody;
 
             $rows[] = [

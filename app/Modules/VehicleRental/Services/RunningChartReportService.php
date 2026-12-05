@@ -16,6 +16,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
+use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
@@ -94,7 +95,6 @@ final class RunningChartReportService
                     'vehicleUses.vehicle',
                     'vehicleUses.ownerAgreement.party',
                     'vehicleUses.ownerAgreement.tenant',
-                    'vehicleUses.replacesUse.vehicle',
                 ])
                 ->find($agreementId);
 
@@ -102,7 +102,7 @@ final class RunningChartReportService
         if ($agreementId > 0 && $customerAgreement === null && $agreementKind !== AgreementKind::Customer->value) {
             $ownerAgreement = OwnerAgreement::query()
                 ->forContext($context->tenantId, $context->organizationUnitId)
-                ->with(['party', 'tenant', 'vehicle'])
+                ->with(['party', 'tenant'])
                 ->find($agreementId);
             $sheetMode = 'owner';
         }
@@ -168,6 +168,9 @@ final class RunningChartReportService
 
         $isInternalSheet = $customerAgreement === null && $ownerAgreement === null;
         $isOwnerSheet = $sheetMode === 'owner' && ! $isInternalSheet;
+        if ($isOwnerSheet && $ownerAgreement === null) {
+            throw ValidationException::withMessages(['sheet_mode' => ['Select a vehicle assignment with an owner agreement for the owner sheet.']]);
+        }
         $activeAgreement = $isOwnerSheet ? $ownerAgreement : $customerAgreement;
         $basisLabel = $activeAgreement?->basis === RentalBasis::Daily ? 'Daily Basis' : 'Monthly Basis';
 
@@ -175,12 +178,13 @@ final class RunningChartReportService
         $agreementVehicleNo = $primaryUse?->vehicle_label_snapshot
             ?? $primaryUse?->vehicle?->registration_number
             ?? $primaryUse?->vehicle?->vehicle_number
-            ?? $ownerAgreement?->vehicle?->registration_number
-            ?? $ownerAgreement?->vehicle?->vehicle_number
+            ?? $ownerAgreement?->vehicle_registration_snapshot
+            ?? $ownerAgreement?->vehicle_number_snapshot
             ?? 'N/A';
 
         // Header metadata
-        $companyName = $customerAgreement?->tenant?->name ?? $ownerAgreement?->tenant?->name ?? (config('app.name') ?: 'AutoERP');
+        $companyName = $customerAgreement?->tenant?->name ?? $ownerAgreement?->tenant?->name
+            ?? TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP');
         $reportTitle = $isInternalSheet
             ? 'RUNNING CHART FOR COMPANY FLEET - Internal Operations'
             : ($isOwnerSheet
@@ -188,18 +192,18 @@ final class RunningChartReportService
                 : 'RUNNING CHART FOR LESSEE - '.$basisLabel.' Vehicles');
 
         $lessorParty = $ownerAgreement?->party;
-        $lessorId = $lessorParty !== null
-            ? ($lessorParty->code ? ($lessorParty->code.' - '.$lessorParty->name) : $lessorParty->name)
-            : ($isInternalSheet ? 'COMPANY FLEET' : 'N/A');
-        $ownerName = $lessorParty?->name ?? ($isInternalSheet ? 'COMPANY OWNED' : 'N/A');
+        $lessorCode = $ownerAgreement?->party_code_snapshot ?: $lessorParty?->code;
+        $ownerName = ($ownerAgreement?->party_name_snapshot ?: $lessorParty?->name) ?? ($isInternalSheet ? 'COMPANY OWNED' : 'N/A');
+        $lessorId = $lessorCode ? $lessorCode.' - '.$ownerName : ($isInternalSheet ? 'COMPANY FLEET' : $ownerName);
 
         $agreementNumber = $isOwnerSheet && $ownerAgreement !== null
             ? $ownerAgreement->reference
             : ($customerAgreement?->reference ?? $ownerAgreement?->reference ?? ($isInternalSheet ? 'INTERNAL / FLEET' : 'N/A'));
+        $selectedAgreement = $agreementId > 0 ? ($customerAgreement ?? $ownerAgreement) : null;
 
-        $clientName = $customerAgreement?->customer?->name
-            ?? $customerAgreement?->party_name_snapshot
-            ?? ($primaryUse && $primaryUse->customer_agreement_id === null ? 'INTERNAL / COMPANY USE' : 'VARIOUS LESSEES');
+        $clientName = ($customerAgreement?->party_name_snapshot ?: $customerAgreement?->customer?->name)
+            ?? ($isInternalSheet || ($selectedUseId !== null && $primaryUse?->customer_agreement_id === null)
+                ? 'INTERNAL / COMPANY USE' : null);
 
         // Load all running chart logs in period
         $startUtc = $start->setTimezone(OperationalFields::UTC);
@@ -222,6 +226,15 @@ final class RunningChartReportService
             ->orderBy('starts_at')->orderBy('id')
             ->get();
 
+        if ($clientName === null && $charts->isNotEmpty()) {
+            $uses = $charts->pluck('vehicleUse')->filter();
+            if ($uses->pluck('customer_agreement_id')->unique()->count() === 1) {
+                $agreement = $uses->first()->customerAgreement;
+                $clientName = ($agreement?->party_name_snapshot ?: $agreement?->customer?->name)
+                    ?? ($agreement === null ? 'INTERNAL / COMPANY USE' : null);
+            }
+        }
+
         $chartsByDate = $charts->groupBy(fn (RunningChart $chart): string => CarbonImmutable::parse($chart->starts_at)->setTimezone($tz)->toDateString());
 
         $chartIds = $charts->pluck('id')->all();
@@ -240,12 +253,12 @@ final class RunningChartReportService
         $endDay = $end->startOfDay();
 
         $rows = [];
-        $cumulativeMileage = '0.000';
+        $cumulativeMileage = '0';
         $totalNormalOtMinutes = 0;
         $totalDoubleOtMinutes = 0;
         $totalTripleOtMinutes = 0;
         $totalNightOut = 0;
-        $totalGarageKm = '0.000';
+        $totalGarageKm = '0';
 
         while ($current->lessThanOrEqualTo($endDay)) {
             $dateStr = $current->toDateString();
@@ -262,8 +275,8 @@ final class RunningChartReportService
 
                 // Deduplicate parallel charts per physical vehicle, then sum across replacements.
                 $dayMileage = $this->math->sum($dayCharts->groupBy('vehicleUse.vehicle_id')
-                    ->map(fn ($group) => $this->distance->total($group)), 3);
-                $cumulativeMileage = $this->math->add($cumulativeMileage, $dayMileage, 3);
+                    ->map(fn ($group) => $this->distance->total($group)), RentalReportDistance::SCALE);
+                $cumulativeMileage = $this->math->add($cumulativeMileage, $dayMileage, RentalReportDistance::SCALE);
 
                 $firstStart = $firstChart->starts_at ? CarbonImmutable::parse($firstChart->starts_at)->setTimezone($tz) : null;
                 $lastEnd = $lastChart->ends_at ? CarbonImmutable::parse($lastChart->ends_at)->setTimezone($tz) : null;
@@ -279,13 +292,13 @@ final class RunningChartReportService
                 $doubleMin = (int) $dayCharts->sum('double_ot_minutes');
                 $tripleMin = (int) $dayCharts->sum('triple_ot_minutes');
                 $dayNight = (int) $dayCharts->sum('night_outs');
-                $dayGarage = $this->math->sum($dayCharts->pluck('garage_km')->filter(fn ($value) => $value !== null), 3);
+                $dayGarage = $this->math->sum($dayCharts->pluck('garage_km')->filter(fn ($value) => $value !== null), RentalReportDistance::SCALE);
 
                 $totalNormalOtMinutes += $normMin;
                 $totalDoubleOtMinutes += $doubleMin;
                 $totalTripleOtMinutes += $tripleMin;
                 $totalNightOut += $dayNight;
-                $totalGarageKm = $this->math->add($totalGarageKm, $dayGarage, 3);
+                $totalGarageKm = $this->math->add($totalGarageKm, $dayGarage, RentalReportDistance::SCALE);
 
                 $dayTotalOtHours = ($normMin + $doubleMin + $tripleMin) / 60.0;
                 $otType = implode('/', array_keys(array_filter(['N' => $normMin, 'D' => $doubleMin, 'T' => $tripleMin])));
@@ -325,7 +338,7 @@ final class RunningChartReportService
                     'ot_type' => $otType,
                     'night_out' => $dayNight > 0 ? (string) $dayNight : '',
                     'pass' => $displayToll,
-                    'garage_km' => $this->math->isPositive($dayGarage, 3) ? $this->money->display($dayGarage, 1) : '',
+                    'garage_km' => $this->math->isPositive($dayGarage, RentalReportDistance::SCALE) ? $this->money->display($dayGarage, 1) : '',
                     'remarks' => $remarks,
                     'driver_name' => $driverName,
                     'entry_type' => $firstChart->entry_type?->value ?? RunningChartEntryType::Combined->value,
@@ -359,10 +372,10 @@ final class RunningChartReportService
             $current = $current->addDay();
         }
 
-        $termsIncludedKm = $activeAgreement?->terms['included_km'] ?? null;
-        $includedKm = $this->math->normalize((string) ($termsIncludedKm ?? '0'), 3);
-        $excessKm = $this->math->isPositive($includedKm, 3) && $this->math->compare($cumulativeMileage, $includedKm, 3) > 0
-            ? $this->math->sub($cumulativeMileage, $includedKm, 3)
+        $termsIncludedKm = $activeAgreement?->terms['included_km'] ?? $activeAgreement?->terms['free_km_allowance'] ?? null;
+        $includedKm = $this->math->normalize((string) ($termsIncludedKm ?? '0'));
+        $excessKm = $termsIncludedKm !== null && $this->math->compare($cumulativeMileage, $includedKm) > 0
+            ? $this->math->sub($cumulativeMileage, $includedKm)
             : '0';
 
         $basis = strtoupper($basisLabel);
@@ -388,7 +401,7 @@ final class RunningChartReportService
                     default => 'Customer Authorized Signature',
                 },
                 'rental_mode' => $rentalModeLabel,
-                'client_name' => $clientName,
+                'client_name' => $clientName ?? 'VARIOUS LESSEES',
                 'lessor_id' => $lessorId,
                 'owner_name' => $ownerName,
                 'duration' => $start->format('d/m/Y').' To '.$endDay->format('d/m/Y'),
@@ -399,6 +412,8 @@ final class RunningChartReportService
                 'agreement_number' => $agreementNumber,
                 'agreement_id' => $agreementId,
                 'agreement_kind' => $agreementId === 0 ? null : ($customerAgreement !== null ? AgreementKind::Customer->value : AgreementKind::Owner->value),
+                'agreement_selection_label' => $selectedAgreement === null ? null
+                    : implode(' — ', array_filter([$selectedAgreement->reference, $selectedAgreement->party_name_snapshot])),
                 'vehicle_use_id' => $selectedUseId,
                 'agreement_vehicle_number' => $agreementVehicleNo,
             ],
@@ -417,6 +432,7 @@ final class RunningChartReportService
                 'draft_chart_count' => $charts->where('status', RunningChartStatus::Draft)->count(),
                 'included_km' => $this->money->display($includedKm, 0) + 0,
                 'excess_km' => $this->money->display($excessKm, 0) + 0,
+                'has_contract_allowance' => $termsIncludedKm !== null,
             ],
             'footer' => [
                 'software_provider' => 'Software Provided by : AutoERP Computer Systems',

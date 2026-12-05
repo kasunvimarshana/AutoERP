@@ -48,6 +48,7 @@ use Modules\Payment\Models\PaymentAllocation;
 use Modules\Payment\Services\PaymentAllocationReversalService;
 use Modules\Payment\Services\PaymentAllocationService;
 use Modules\Tax\DTOs\TaxAmountData;
+use Modules\Tenant\Models\TenantModel;
 use Modules\User\Services\UserAccessResolver;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\VehicleRental\Constants\AgreementFields;
@@ -1751,13 +1752,16 @@ final class TwoStageInvoicingService
         $netAdditions = $this->math->compare($rawAdditions, $driverAmount) >= 0
             ? $this->math->sub($rawAdditions, $driverAmount, 6)
             : $rawAdditions;
+        $generated = $this->calendar->now($context);
 
         return [
             'header' => [
-                'company_name' => 'AutoERP Vehicle Rental Operations',
+                'company_name' => TenantModel::query()->find($context->tenantId)?->name ?? 'Vehicle Rental Operations',
                 'report_title' => 'Vehicle Rental Billing Statement & Invoicing Reconciliation',
+                'is_owner_statement' => $cycle->owner_agreement_id !== null,
                 'cycle_number' => $cycle->cycle_number,
-                'as_of_date' => $this->calendar->today($context)->toDateString(),
+                'as_of_date' => $generated->toDateString(),
+                'generated_at' => $generated->format('d/m/Y H:i:s T'),
                 'status' => strtoupper($cycle->status->value),
                 'mode' => $cycle->billing_mode->value,
                 'finalization_mode' => $cycle->finalization_mode->value,

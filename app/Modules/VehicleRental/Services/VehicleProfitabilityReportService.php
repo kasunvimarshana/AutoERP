@@ -93,7 +93,7 @@ final class VehicleProfitabilityReportService
                 default => 'other_cost',
             };
             $amounts[$expense->vehicle_id] ??= [];
-            $this->record($amounts[$expense->vehicle_id], $expense->currency?->code ?? '', $expense->currency?->decimal_places ?? 2, $field, $expense->gross_amount);
+            $this->record($amounts[$expense->vehicle_id], $expense->currency_code_snapshot ?: ($expense->currency?->code ?? ''), $expense->currency?->decimal_places ?? 2, $field, $expense->gross_amount);
         }
 
         $charts = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
@@ -108,7 +108,7 @@ final class VehicleProfitabilityReportService
             $money = $amounts[$vehicle->id] ?? [];
             $distance = $this->distance->total($charts->get($vehicle->id, collect()));
             $hasCoverage = $company->has($vehicle->id) || $leased->has($vehicle->id);
-            if ((! $hasCoverage || $vehicle->trashed()) && $money === [] && $distance === '0.000') {
+            if ((! $hasCoverage || $vehicle->trashed()) && $money === [] && $this->math->isZero($distance, RentalReportDistance::SCALE)) {
                 continue;
             }
             $rows[] = [
@@ -116,12 +116,12 @@ final class VehicleProfitabilityReportService
                 'vehicle_number' => $vehicle->registration_number ?? $vehicle->vehicle_number,
                 'vehicle_make_model' => trim(($vehicle->make?->name ?? '').' '.($vehicle->model?->name ?? '')),
                 'ownership_type' => $leased->has($vehicle->id) ? 'Owner Leased' : ($hasCoverage ? 'Company Owned' : 'Supply unverified'),
-                'distance_km' => $distance,
+                'distance_km' => $this->documents->display($distance, 3),
                 'by_currency' => array_values(array_map(fn (array $bucket) => $this->metrics($bucket, $distance), $money)),
             ];
         }
 
-        $distance = $this->math->sum(array_column($rows, 'distance_km'), 3);
+        $distance = $this->math->sum(array_column($rows, 'distance_km'), RentalReportDistance::SCALE);
         $fields = ['customer_revenue', ...self::COSTS];
         $totals = $this->documents->totals(array_merge(...array_column($rows, 'by_currency')), $fields);
 
@@ -136,7 +136,7 @@ final class VehicleProfitabilityReportService
             ],
             'summary' => [
                 'total_vehicles_evaluated' => count($rows),
-                'fleet_total_distance_km' => $distance,
+                'fleet_total_distance_km' => $this->documents->display($distance, 3),
                 'by_currency' => array_map(fn (array $bucket) => $this->metrics($bucket, $distance), $totals),
                 'unattributed_by_currency' => array_values(array_map(fn (array $bucket) => $this->metrics($bucket, null), $unattributed)),
             ],
@@ -156,15 +156,15 @@ final class VehicleProfitabilityReportService
         $revenue = $bucket['customer_revenue'];
         $cost = $this->math->sum(array_intersect_key($bucket, array_flip(self::COSTS)));
         $margin = $this->math->sub($revenue, $cost);
-        $hasDistance = $distance !== null && $this->math->isPositive($distance, 3);
+        $hasDistance = $distance !== null && $this->math->isPositive($distance, RentalReportDistance::SCALE);
         $precision = $bucket['precision'];
 
         return $bucket + [
             'total_direct_costs' => $cost,
             'gross_margin' => $margin,
             'margin_percentage' => $this->math->isPositive($revenue) ? $this->math->round($this->math->div($this->math->mul($margin, '100'), $revenue), 1) : null,
-            'revenue_per_km' => $hasDistance ? $this->math->roundToCurrency($this->math->div($revenue, $distance), $precision) : null,
-            'cost_per_km' => $hasDistance ? $this->math->roundToCurrency($this->math->div($cost, $distance), $precision) : null,
+            'revenue_per_km' => $hasDistance ? $this->math->roundToCurrency($this->math->div($revenue, $distance, $precision + 1), $precision) : null,
+            'cost_per_km' => $hasDistance ? $this->math->roundToCurrency($this->math->div($cost, $distance, $precision + 1), $precision) : null,
         ];
     }
 }

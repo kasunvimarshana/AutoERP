@@ -116,6 +116,8 @@ Phone: +94713525253
             color: #64748b;
             font-weight: 700;
         }
+        .mode-pdf .kpi-row { display: table; table-layout: fixed; width: 100%; border-spacing: 4px 0; }
+        .mode-pdf .kpi-box { display: table-cell; vertical-align: top; }
         .kpi-box .val {
             font-size: 13px;
             font-weight: 800;
@@ -177,7 +179,7 @@ Phone: +94713525253
 </head>
 <body class="mode-{{ $mode ?? 'preview' }}">
 <div class="sheet-container">
-    @if(($mode ?? 'preview') === 'preview')
+    @if(($mode ?? 'preview') !== 'pdf')
     <div class="screen-toolbar">
         <div class="title">{{ $header['report_title'] }}</div>
         <div class="actions">
