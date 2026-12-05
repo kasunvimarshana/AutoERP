@@ -62,7 +62,7 @@ final class PurchaseDebitNoteService
         $sourceReturn = $this->assertSourceContract($data);
         $currencyId = $this->resolveCurrencyId($data, $sourceReturn);
 
-        return PurchaseDebitNote::query()->create([
+        return DB::transaction(fn (): PurchaseDebitNote => PurchaseDebitNote::query()->create([
             'tenant_id' => $data->tenantId,
             'organization_unit_id' => $data->organizationUnitId,
             'supplier_type' => InvoicePartyType::Supplier->value,
@@ -78,7 +78,7 @@ final class PurchaseDebitNoteService
             'allocated_amount' => '0.000000',
             'remaining_amount' => $amount,
             'reason' => $data->reason,
-        ]);
+        ]));
     }
 
     private function assertSourceContract(CreatePurchaseDebitNoteData $data): ?PurchaseReturn

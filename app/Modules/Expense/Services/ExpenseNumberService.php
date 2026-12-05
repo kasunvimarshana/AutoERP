@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Expense\Services;
 
+use Modules\Expense\Models\Expense;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use RuntimeException;
 
@@ -29,7 +30,14 @@ final class ExpenseNumberService
             'at_date' => $expenseDate,
             'prefix' => 'EXP-{PERIOD}-',
             'padding' => 6,
-        ]);
+        ],
+            numberExists: static fn (string $number): bool => Expense::query()
+                ->forTenant($tenantId)
+                ->where('expense_number', $number)
+                ->exists(),
+            continueFromOrganizationUnits: true,
+            maxLength: 100,
+        );
 
         if ($result->isFailure()) {
             throw new RuntimeException($result->errorOrFail()->message);

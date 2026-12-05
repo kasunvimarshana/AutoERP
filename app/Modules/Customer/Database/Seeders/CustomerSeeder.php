@@ -21,7 +21,7 @@ use Modules\Customer\Models\Customer;
 use Modules\Customer\Models\CustomerCategory;
 use Modules\Customer\Models\CustomerCategoryAssignment;
 use Modules\Customer\Services\CustomerCreditProfileService;
-use Modules\Sequence\Models\SequenceModel;
+use Modules\Sequence\Repositories\SequenceRepositoryInterface;
 use Modules\Sequence\Services\Contracts\SequenceDomainServiceInterface;
 
 final class CustomerSeeder extends Seeder
@@ -93,15 +93,14 @@ final class CustomerSeeder extends Seeder
             }
 
             if (Schema::hasTable('sequences')) {
-                $scopeKey = app(SequenceDomainServiceInterface::class)->scopeKey(null, null);
-
-                SequenceModel::query()->updateOrCreate(
-                    [
-                        'tenant_id' => $tenant->getKey(),
+                $tenantId = (int) $tenant->getKey();
+                $sequences = app(SequenceRepositoryInterface::class);
+                $existing = $sequences->findByScope($tenantId, null, 'customer', null);
+                if ($existing === null) {
+                    $sequences->insertIfMissing([
+                        'tenant_id' => $tenantId,
                         'document_type' => 'customer',
-                        'scope_key' => $scopeKey,
-                    ],
-                    [
+                        'scope_key' => app(SequenceDomainServiceInterface::class)->scopeKey(null, null),
                         'organization_unit_id' => null,
                         'prefix' => 'CUS-',
                         'suffix' => '',
@@ -111,8 +110,13 @@ final class CustomerSeeder extends Seeder
                         'period_value' => null,
                         'row_version' => 1,
                         'metadata' => ['seed_source' => 'customer_module'],
-                    ],
-                );
+                    ]);
+                }
+
+                $sequence = $sequences->findByScopeForUpdate($tenantId, null, 'customer', null);
+                if ($sequence !== null && (int) $sequence->require('next_number') === 1) {
+                    $sequences->updateNextNumberWithVersion($sequence->id(), (int) $sequence->require('row_version'), 2);
+                }
             }
         }, 3);
     }

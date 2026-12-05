@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\Payment\Services;
 
 use Modules\Payment\DTOs\CreatePaymentData;
+use Modules\Payment\Models\Payment;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use RuntimeException;
 
@@ -34,7 +35,15 @@ final class PaymentNumberService
                 ? 'RV-{PERIOD}-'
                 : 'PV-{PERIOD}-',
             'padding' => 6,
-        ]);
+        ],
+            numberExists: static fn (string $number): bool => Payment::query()
+                ->withTrashed()
+                ->forTenant($data->tenantId)
+                ->where('payment_number', $number)
+                ->exists(),
+            continueFromOrganizationUnits: true,
+            maxLength: 100,
+        );
 
         if ($result->isFailure()) {
             throw new RuntimeException($result->errorOrFail()->message);

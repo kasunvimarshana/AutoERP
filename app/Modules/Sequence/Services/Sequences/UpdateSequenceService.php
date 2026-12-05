@@ -12,114 +12,90 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Services\Sequences;
 
+use Illuminate\Database\UniqueConstraintViolationException;
+use InvalidArgumentException;
+use Modules\Core\Contracts\TransactionManagerInterface;
 use Modules\Core\Results\Error;
 use Modules\Core\Results\Result;
 use Modules\Sequence\Constants\SequenceErrorCode;
 use Modules\Sequence\Repositories\SequenceRepositoryInterface;
 use Modules\Sequence\Services\Contracts\SequenceDomainServiceInterface;
-use Throwable;
 
 final class UpdateSequenceService
 {
     public function __construct(
         private readonly SequenceRepositoryInterface $sequences,
         private readonly SequenceDomainServiceInterface $domain,
+        private readonly TransactionManagerInterface $transactions,
     ) {}
 
-    public function execute(int|string $id, array $payload, ?int $tenantId = null): Result
+    public function execute(int|string $id, array $payload, int $tenantId, ?int $organizationUnitId): Result
     {
         try {
-            $existing = $tenantId !== null
-                ? $this->sequences->findByIdInTenant($id, $tenantId)
-                : $this->sequences->findById($id);
+            return $this->transactions->runInTransaction(function () use ($id, $payload, $tenantId, $organizationUnitId): Result {
+                $existing = $this->sequences->findByIdInScope($id, $tenantId, $organizationUnitId, lock: true);
+                if ($existing === null) {
+                    return Result::failure(new Error(SequenceErrorCode::NOT_FOUND, 'Sequence not found.'));
+                }
 
-            if ($existing === null) {
-                return Result::failure(new Error(SequenceErrorCode::NOT_FOUND, 'Sequence not found.'));
-            }
+                $expectedVersion = $payload['expected_version'] ?? $payload['row_version'] ?? null;
+                if ($expectedVersion === null) {
+                    return Result::failure(new Error(SequenceErrorCode::INVALID_VALUE, 'Expected version is required.'));
+                }
 
-            $resolvedTenantId = $tenantId ?? (array_key_exists('tenant_id', $payload)
-                ? (int) $payload['tenant_id']
-                : (int) $existing->require('tenant_id'));
+                $currentVersion = (int) $existing->require('row_version');
+                if ((int) $expectedVersion !== $currentVersion || $currentVersion === PHP_INT_MAX) {
+                    return Result::failure(new Error(SequenceErrorCode::CONFLICT, 'Sequence was modified by another transaction or its version is exhausted. Reload and retry.'));
+                }
 
-            if ($resolvedTenantId < 1) {
-                return Result::failure(new Error(SequenceErrorCode::INVALID_VALUE, 'Tenant id is required.'));
-            }
+                $nextNumber = $this->domain->normalizeNextNumber($payload['next_number'] ?? $existing->require('next_number'));
+                $documentType = $this->domain->normalizeDocumentType($payload['document_type'] ?? $existing->require('document_type'));
+                $periodType = $this->domain->normalizePeriodType($payload['period_type'] ?? $existing->require('period_type'));
+                $periodValue = $existing->get('period_value');
+                if ($periodType !== $existing->require('period_type') || array_key_exists('period_value', $payload)) {
+                    $periodValue = $this->domain->resolvePeriodValue(
+                        $periodType,
+                        array_key_exists('period_value', $payload) ? $payload['period_value'] : $periodValue,
+                        null,
+                        $tenantId,
+                        $organizationUnitId,
+                    );
+                }
 
-            $expectedVersion = isset($payload['expected_version'])
-                ? (int) $payload['expected_version']
-                : (isset($payload['row_version']) ? (int) $payload['row_version'] : null);
+                $scopeChanged = $documentType !== $existing->require('document_type')
+                    || $periodValue !== $existing->get('period_value');
+                $currentNextNumber = (int) $existing->require('next_number');
 
-            $currentVersion = (int) $existing->get('row_version', 1);
-            if ($expectedVersion !== null && $expectedVersion !== $currentVersion) {
-                return Result::failure(new Error(
-                    SequenceErrorCode::CONFLICT,
-                    'Sequence was modified by another transaction. Reload and retry.',
-                ));
-            }
+                if ($nextNumber < $currentNextNumber || ($scopeChanged && $currentNextNumber > 1)) {
+                    return Result::failure(new Error(SequenceErrorCode::CONFLICT, 'An advanced sequence cannot be rewound or moved to another numbering scope.'));
+                }
 
-            $existingOrganizationUnitId = $existing->get('organization_unit_id');
-            $existingPeriodValue = $existing->get('period_value');
-            $existingPeriodType = $existing->get('period_type', config('sequence.defaults.period_type', 'yearly'));
+                $attributes = [
+                    'document_type' => $documentType,
+                    'period_type' => $periodType,
+                    'period_value' => $periodValue,
+                    'scope_key' => $scopeChanged ? $this->domain->scopeKey($organizationUnitId, $periodValue) : $existing->require('scope_key'),
+                    'next_number' => $nextNumber,
+                    'row_version' => $currentVersion + 1,
+                ];
+                foreach (['prefix', 'suffix'] as $field) {
+                    if (array_key_exists($field, $payload)) {
+                        $attributes[$field] = $this->domain->normalizeOptionalText($payload[$field]) ?? '';
+                    }
+                }
+                if (isset($payload['padding'])) {
+                    $attributes['padding'] = $this->domain->normalizePadding($payload['padding']);
+                }
+                if (array_key_exists('metadata', $payload)) {
+                    $attributes['metadata'] = $payload['metadata'] ?? [];
+                }
 
-            $organizationUnitId = array_key_exists('organization_unit_id', $payload)
-                ? (isset($payload['organization_unit_id']) ? (int) $payload['organization_unit_id'] : null)
-                : (isset($existingOrganizationUnitId) ? (int) $existingOrganizationUnitId : null);
-
-            $documentType = array_key_exists('document_type', $payload)
-                ? $this->domain->normalizeDocumentType((string) $payload['document_type'])
-                : $this->domain->normalizeDocumentType((string) $existing->require('document_type'));
-
-            $periodValue = array_key_exists('period_value', $payload)
-                ? $this->domain->normalizePeriodValue(
-                    isset($payload['period_value']) ? (string) $payload['period_value'] : null,
-                )
-                : $this->domain->normalizePeriodValue(
-                    isset($existingPeriodValue) ? (string) $existingPeriodValue : null,
-                );
-
-            $conflict = $this->sequences->findByScope($tenantId, $organizationUnitId, $documentType, $periodValue);
-            if ($conflict !== null && (string) $conflict->id() !== (string) $existing->id()) {
-                return Result::failure(
-                    new Error(SequenceErrorCode::CONFLICT, 'Sequence already exists for the provided scope.')
-                );
-            }
-
-            $record = $this->sequences->update($id, [
-                'tenant_id' => $tenantId,
-                'organization_unit_id' => $organizationUnitId,
-                'document_type' => $documentType,
-                'prefix' => array_key_exists('prefix', $payload)
-                    ? ($this->domain->normalizeOptionalText(
-                        isset($payload['prefix']) ? (string) $payload['prefix'] : null,
-                    ) ?? '')
-                    : (string) $existing->get('prefix', ''),
-                'suffix' => array_key_exists('suffix', $payload)
-                    ? ($this->domain->normalizeOptionalText(
-                        isset($payload['suffix']) ? (string) $payload['suffix'] : null,
-                    ) ?? '')
-                    : (string) $existing->get('suffix', ''),
-                'padding' => array_key_exists('padding', $payload)
-                    ? $this->domain->normalizePadding($payload['padding'])
-                    : (int) $existing->get('padding', config('sequence.defaults.padding', 5)),
-                'next_number' => array_key_exists('next_number', $payload)
-                    ? $this->domain->normalizeNextNumber($payload['next_number'])
-                    : (int) $existing->get('next_number', config('sequence.defaults.next_number', 1)),
-                'period_type' => array_key_exists('period_type', $payload)
-                    ? $this->domain->normalizePeriodType(
-                        isset($payload['period_type']) ? (string) $payload['period_type'] : null,
-                    )
-                    : $this->domain->normalizePeriodType((string) $existingPeriodType),
-                'period_value' => $periodValue,
-                'scope_key' => $this->domain->scopeKey($organizationUnitId, $periodValue),
-                'metadata' => array_key_exists('metadata', $payload)
-                    ? $this->domain->normalizeMetadata($payload['metadata'])
-                    : $this->domain->normalizeMetadata($existing->get('metadata', [])),
-                'row_version' => ((int) $existing->get('row_version', 1)) + 1,
-            ]);
-
-            return Result::success($record);
-        } catch (Throwable $exception) {
+                return Result::success($this->sequences->update($id, $attributes));
+            }, 3);
+        } catch (InvalidArgumentException $exception) {
             return Result::failure(new Error(SequenceErrorCode::INVALID_VALUE, $exception->getMessage()));
+        } catch (UniqueConstraintViolationException) {
+            return Result::failure(new Error(SequenceErrorCode::CONFLICT, 'This sequence scope is already reserved.'));
         }
     }
 }

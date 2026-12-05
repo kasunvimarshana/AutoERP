@@ -12,37 +12,40 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Services\Sequences;
 
+use Modules\Core\Contracts\TransactionManagerInterface;
 use Modules\Core\Results\Error;
 use Modules\Core\Results\Result;
 use Modules\Sequence\Constants\SequenceErrorCode;
 use Modules\Sequence\Repositories\SequenceRepositoryInterface;
-use Throwable;
 
 final class DeleteSequenceService
 {
-    public function __construct(private readonly SequenceRepositoryInterface $sequences) {}
+    public function __construct(
+        private readonly SequenceRepositoryInterface $sequences,
+        private readonly TransactionManagerInterface $transactions,
+    ) {}
 
-    public function execute(int|string $id, ?int $tenantId = null): Result
+    public function execute(int|string $id, int $tenantId, ?int $organizationUnitId, ?int $expectedVersion): Result
     {
-        try {
-            $existing = $tenantId !== null
-                ? $this->sequences->findByIdInTenant($id, $tenantId)
-                : $this->sequences->findById($id);
-
+        return $this->transactions->runInTransaction(function () use ($id, $tenantId, $organizationUnitId, $expectedVersion): Result {
+            $existing = $this->sequences->findByIdInScope($id, $tenantId, $organizationUnitId, lock: true);
             if ($existing === null) {
                 return Result::failure(new Error(SequenceErrorCode::NOT_FOUND, 'Sequence not found.'));
             }
 
-            if ((int) $existing->get('next_number', 1) > 1) {
-                return Result::failure(new Error(
-                    SequenceErrorCode::CONFLICT,
-                    'Sequences that have already generated document numbers cannot be deleted.',
-                ));
+            if ($expectedVersion === null) {
+                return Result::failure(new Error(SequenceErrorCode::INVALID_VALUE, 'Expected version is required.'));
             }
 
-            return Result::success($this->sequences->delete($id));
-        } catch (Throwable $exception) {
-            return Result::failure(new Error(SequenceErrorCode::INVALID_VALUE, $exception->getMessage()));
-        }
+            if ($expectedVersion !== (int) $existing->require('row_version')) {
+                return Result::failure(new Error(SequenceErrorCode::CONFLICT, 'Sequence was modified by another transaction. Reload and retry.'));
+            }
+
+            if ((int) $existing->require('next_number') > 1 || ! $this->sequences->delete($id)) {
+                return Result::failure(new Error(SequenceErrorCode::CONFLICT, 'Sequences that have already generated document numbers cannot be deleted.'));
+            }
+
+            return Result::success();
+        }, 3);
     }
 }

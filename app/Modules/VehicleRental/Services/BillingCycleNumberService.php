@@ -27,39 +27,30 @@ final class BillingCycleNumberService
 
     private const PADDING = 5;
 
-    private const MAX_GENERATION_ATTEMPTS = 5;
-
     public function __construct(private readonly GenerateSequenceNumberService $sequences) {}
 
     public function next(AgreementContext $context, ?string $atDate = null): string
     {
-        for ($attempt = 0; $attempt < self::MAX_GENERATION_ATTEMPTS; $attempt++) {
-            $result = $this->sequences->execute([
-                'tenant_id' => $context->tenantId,
-                'organization_unit_id' => null,
-                'document_type' => self::DOCUMENT_TYPE,
-                'period_type' => self::PERIOD_TYPE,
-                'at_date' => $atDate ?: now()->toDateString(),
-                'prefix' => self::PREFIX,
-                'padding' => self::PADDING,
-            ]);
-
-            if ($result->isFailure()) {
-                throw new RuntimeException($result->errorOrFail()->message);
-            }
-
-            $candidate = (string) $result->valueOrFail()['generated_number'];
-
-            $exists = BillingCycle::query()
+        $result = $this->sequences->execute([
+            'tenant_id' => $context->tenantId,
+            'organization_unit_id' => null,
+            'document_type' => self::DOCUMENT_TYPE,
+            'period_type' => self::PERIOD_TYPE,
+            'at_date' => $atDate,
+            'prefix' => self::PREFIX,
+            'padding' => self::PADDING,
+        ],
+            numberExists: static fn (string $number): bool => BillingCycle::query()
                 ->forTenant($context->tenantId)
-                ->where('cycle_number', $candidate)
-                ->exists();
+                ->where('cycle_number', $number)
+                ->exists(),
+            maxLength: 64,
+        );
 
-            if (! $exists) {
-                return $candidate;
-            }
+        if ($result->isFailure()) {
+            throw new RuntimeException($result->errorOrFail()->message);
         }
 
-        throw new RuntimeException('Failed to generate a unique billing cycle number after multiple attempts.');
+        return (string) $result->valueOrFail()['generated_number'];
     }
 }

@@ -16,6 +16,7 @@ use Database\Seeders\Concerns\ResolvesSeedContext;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Modules\Core\Contracts\TenantExecutionContextInterface;
 use Modules\Sequence\Models\SequenceModel;
 use Modules\Sequence\Services\Contracts\SequenceDomainServiceInterface;
 
@@ -34,32 +35,38 @@ final class SequenceSeeder extends Seeder
             return;
         }
 
-        DB::transaction(function () use ($tenant): void {
-            $domain = app(SequenceDomainServiceInterface::class);
+        $tenantId = (int) $tenant->getKey();
+        app(TenantExecutionContextInterface::class)->runForTenant($tenantId, function () use ($tenantId): void {
+            DB::transaction(function () use ($tenantId): void {
+                $this->seedDefinitions($tenantId);
+            }, 3);
+        });
+    }
 
-            foreach ($this->sequences() as $sequence) {
-                $scopeKey = $domain->scopeKey(null, null);
+    private function seedDefinitions(int $tenantId): void
+    {
+        $scopeKey = app(SequenceDomainServiceInterface::class)->scopeKey(null, null);
 
-                SequenceModel::query()->updateOrCreate(
-                    [
-                        'tenant_id' => $tenant->getKey(),
-                        'document_type' => $sequence['document_type'],
-                        'scope_key' => $scopeKey,
-                    ],
-                    [
-                        'organization_unit_id' => null,
-                        'prefix' => $sequence['prefix'].'-',
-                        'suffix' => '',
-                        'padding' => 6,
-                        'next_number' => 1,
-                        'period_type' => 'infinite',
-                        'period_value' => null,
-                        'row_version' => 1,
-                        'metadata' => ['seed_source' => 'sequence_module'],
-                    ],
-                );
-            }
-        }, 3);
+        foreach ($this->sequences() as $sequence) {
+            SequenceModel::query()->withTrashed()->firstOrCreate(
+                [
+                    'tenant_id' => $tenantId,
+                    'document_type' => $sequence['document_type'],
+                    'scope_key' => $scopeKey,
+                ],
+                [
+                    'organization_unit_id' => null,
+                    'prefix' => $sequence['prefix'].'-',
+                    'suffix' => '',
+                    'padding' => 6,
+                    'next_number' => 1,
+                    'period_type' => 'infinite',
+                    'period_value' => null,
+                    'row_version' => 1,
+                    'metadata' => ['seed_source' => 'sequence_module'],
+                ],
+            );
+        }
     }
 
     /**

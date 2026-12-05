@@ -1,37 +1,33 @@
-# Sequence Module
+# Sequence module
 
-Sequence module provides document numbering sequence management using the existing module architecture conventions.
+- **Author** Kasun Vimarshana
+- **Email** <kasunvmail@gmail.com>
+- **Phone** +94713525253
 
-## Migration Source of Truth
+The module stores one counter per tenant, organization scope, document type, and period. A tenant-wide counter has a null organization unit. Issuing a number advances the counter and version together. An enclosing document transaction can roll back the allocation with the rest of the document write.
 
-Sequence aggregate boundary is defined by:
+## API
 
-- sequences
+The base path is `/api/v1/sequence/sequences`. The authenticated tenant and selected organization unit supply both scope identifiers. Pass `tenant_wide=true` in a JSON body or `tenant_wide=1` in a query string to select the shared scope. Tenant-wide scope uses the same tenant permission checks.
 
-## Capabilities
+| Method and relative path | Permission | Purpose |
+| --- | --- | --- |
+| `GET /` or `GET /{id}` | `sequences.view` | List or read definitions in the selected scope. Lists are ordered by ID and accept document, period, and pagination filters. |
+| `POST /` | `sequences.manage` | Create a definition. An occupied scope returns 409. |
+| `PATCH /{id}` or `PUT /{id}` | `sequences.manage` | Update a definition using `expected_version`. The existing `row_version` request field remains accepted for updates. |
+| `DELETE /{id}` | `sequences.manage` | Remove an unused counter using `expected_version`. The scope can be configured again after deletion. |
+| `POST /preview-number` | `sequences.view` | Format the next value without advancing the counter. Preview is advisory. |
+| `POST /generate-number` | `sequences.manage` | Allocate a number for a caller-managed sequence. Send an `Idempotency-Key` header to replay the response on retry. Reusing the key with a different payload in the same scope returns 409. |
 
-- Sequence lifecycle management (create, update, list, get, delete)
-- Scoped uniqueness by tenant, organization unit, document type, and period value
-- Number formatting controls (prefix, suffix, padding)
-- Next number state management per sequence
+A stale version, an exhausted counter, or an attempt to rewind or move an advanced counter returns 409. When a definition starts above 1, the module treats prior values as reserved. Historical soft-deleted rows retain their reserved scope.
 
-## Architecture
+## Periods and formatting
 
-- Domain: sequence entity and normalization/invariant helpers
-- Application: contract-driven CRUD use-cases and repository port
-- Infrastructure: Eloquent model/repository and service provider bindings
-- Presentation: REST controller, validation requests, and resources
+- Yearly periods use `YYYY`. Monthly periods use `YYYY-MM`. Infinite counters have no period value.
+- Preview and generation accept a civil `at_date` in `YYYY-MM-DD` format. An explicit `period_value` selects its bucket directly. When both are omitted, the workspace civil date determines the yearly or monthly bucket.
+- Use `padding` for the minimum digit count. Prefix and suffix can include `{TENANT_ID}`, `{ORG_ID}`, `{DOC_TYPE}`, and `{PERIOD}`. Optional caller-supplied scalar tokens have distinct names and can fill additional placeholders.
+- Invoice, Payment, Payment Reversal, Finance journal, and Expense workflows use tenant-wide counters because their document numbers are unique across the tenant. Allocation continues from the highest stored branch counter in that document type and period. An active legacy definition still controls formatting for its branch and period. The document owner checks existing numbers before accepting a candidate.
 
-## API Surface
+## Installed data
 
-Prefix: api/v1/sequence
-
-- sequences
-
----
-
-## Author & Maintainer
-
-- **Lead Architect & Developer:** Kasun Vimarshana
-- **Email:** [kasunvmail@gmail.com](mailto:kasunvmail@gmail.com)
-- **Phone:** [+94713525253](tel:+94713525253)
+Before rollout, drain workers running the previous branch-local allocator. Review any legacy definitions with a missing or malformed calendar period and determine the intended bucket from the business records. An unused definition can be assigned the correct period through the update API. Where only the period type label was inconsistent with the stored scope, the label can be corrected in place while keeping the counter. Existing document references remain the source of truth during rollout.

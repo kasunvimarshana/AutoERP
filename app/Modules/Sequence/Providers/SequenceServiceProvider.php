@@ -15,7 +15,6 @@ namespace Modules\Sequence\Providers;
 use Illuminate\Support\ServiceProvider;
 use Modules\Core\Contracts\PermissionDefinitionRegistryInterface;
 use Modules\Sequence\Constants\SequencePermission;
-use Modules\Sequence\Models\SequenceModel;
 use Modules\Sequence\Repositories\EloquentSequenceRepository;
 use Modules\Sequence\Repositories\SequenceRepositoryInterface;
 use Modules\Sequence\Services\Contracts\SequenceDomainServiceInterface;
@@ -28,9 +27,7 @@ final class SequenceServiceProvider extends ServiceProvider
         $this->mergeConfigFrom(__DIR__.'/../Config/sequence.php', 'sequence');
 
         $this->app->singleton(SequenceDomainServiceInterface::class, SequenceDomainService::class);
-        $this->app->singleton(SequenceRepositoryInterface::class, function (): SequenceRepositoryInterface {
-            return new EloquentSequenceRepository(new SequenceModel);
-        });
+        $this->app->singleton(SequenceRepositoryInterface::class, EloquentSequenceRepository::class);
     }
 
     public function boot(): void

@@ -120,9 +120,10 @@ The table below defines the authoritative system-wide behavioral contract across
   Enforces `return_date >= sale->sale_date`. Propagates `return_date` to return stock movements and credit invoice postings.
 
 ### 3.7 Document Sequence Number Partitioning (`app/Modules/Sequence`)
-- **Civil Period Resolution (`GenerateSequenceNumberService`)**:
-  Sequence generation accepts an optional `at_date` parameter. For sequences partitioned by year or month (e.g. `INV-{PERIOD}-{SEQ:6}`), `{PERIOD}` is evaluated based on `at_date`:
-  - An invoice dated in `2025` entered in `2026` receives a number from the `2025` bucket (`INV-2025-000142`), preventing gaps and sequence corruption in `2026` numbers (`INV-2026-000001`).
+
+Sequence generation accepts an optional civil `at_date` parameter. When no period or date is supplied, the workspace civil date determines the period. A yearly or monthly format can use a prefix such as `INV-{PERIOD}-` with a separate padding value of 6.
+
+An invoice dated in 2025 and entered in 2026 receives a number from the 2025 bucket, such as `INV-2025-000142`. The next 2026 invoice uses its own counter.
 
 ### 3.8 Human Resources, Attendance & Biometrics (`app/Modules/Hr`)
 - **Biometric Punch Ingestion (`BiometricLogIngestionService`)**:

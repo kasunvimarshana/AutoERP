@@ -12,28 +12,20 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Http\Requests;
 
-use Illuminate\Support\Facades\Auth;
-use Modules\Core\Http\Requests\TenantScopedRequest;
+use Illuminate\Validation\Rule;
+use Modules\Sequence\Constants\SequencePeriodType;
 
-final class PreviewSequenceNumberRequest extends TenantScopedRequest
+class PreviewSequenceNumberRequest extends SequenceScopeRequest
 {
-    public function authorize(): bool
-    {
-        return Auth::check();
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
     public function rules(): array
     {
-        return [
-            'tenant_id' => ['nullable', 'integer', 'min:1', 'exists:tenants,id'],
-            'organization_unit_id' => ['nullable', 'integer', 'min:1', $this->tenantExists('organization_units', 'id')],
+        return parent::rules() + [
+            'tenant_id' => ['required', 'integer'],
+            'organization_unit_id' => ['nullable', 'integer'],
             'document_type' => ['required', 'string', 'max:255'],
-            'period_type' => ['nullable', 'string', 'in:yearly,monthly,infinite'],
+            'period_type' => ['nullable', Rule::in(SequencePeriodType::values())],
             'period_value' => ['nullable', 'string', 'max:255'],
-            'at_date' => ['nullable', 'date'],
+            'at_date' => ['nullable', 'date_format:Y-m-d'],
             'prefix' => ['nullable', 'string', 'max:255'],
             'suffix' => ['nullable', 'string', 'max:255'],
             'padding' => ['nullable', 'integer', 'min:1', 'max:18'],
