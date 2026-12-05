@@ -27,8 +27,8 @@ final class ListSequenceRequest extends SequenceScopeRequest
             'document_type' => ['nullable', 'string', 'max:255'],
             'period_type' => ['nullable', Rule::in(SequencePeriodType::values())],
             'period_value' => ['nullable', 'string', 'max:255'],
-            'page' => ['nullable', 'integer', 'min:1', 'max:'.intdiv(PHP_INT_MAX, $maxPerPage)],
-            'per_page' => ['nullable', 'integer', 'min:1', 'max:'.$maxPerPage],
+            'page' => ['nullable', ...$this->positiveIntegerRules(), 'max:'.intdiv(PHP_INT_MAX, $maxPerPage)],
+            'per_page' => ['nullable', ...$this->positiveIntegerRules(), 'max:'.$maxPerPage],
         ];
     }
 }

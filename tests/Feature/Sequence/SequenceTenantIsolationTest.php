@@ -283,6 +283,167 @@ final class SequenceTenantIsolationTest extends TestCase
         $this->getJson(self::ENDPOINT.'/'.$id)->assertJsonPath('data.row_version', 2);
     }
 
+    public function test_create_uses_the_requested_business_date_and_returns_the_read_representation(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-05 12:00:00', 'UTC'));
+        $this->withAuth($this->createAuthContext());
+        config(['sequence.defaults.prefix' => 'DEFAULT-', 'sequence.defaults.suffix' => ' DEFAULT']);
+
+        $settings = ['document_type' => 'civil_date', 'period_type' => 'monthly', 'at_date' => '2025-02-13', 'prefix' => null];
+        $this->postJson(self::ENDPOINT, ['at_date' => '2025-02-30'] + $settings)->assertUnprocessable();
+        $preview = $this->postJson(self::ENDPOINT.'/preview-number', $settings)->assertOk();
+        $created = $this->postJson(self::ENDPOINT, $settings)->assertCreated()
+            ->assertJsonPath('data.period_value', '2025-02')
+            ->assertJsonPath('data.prefix', '')
+            ->assertJsonPath('data.suffix', ' DEFAULT');
+        $url = self::ENDPOINT.'/'.$created->json('data.id');
+
+        $this->getJson($url)->assertOk()->assertExactJson($created->json());
+        $this->postJson(self::ENDPOINT.'/generate-number', $settings)->assertOk()
+            ->assertJsonPath('generated_number', '00001 DEFAULT')
+            ->assertJsonPath('generated_number', $preview->json('preview_number'));
+    }
+
+    public function test_draft_period_changes_resolve_a_new_bucket_and_preserve_omitted_fields(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-05 12:00:00', 'UTC'));
+        $this->withAuth($this->createAuthContext());
+        $id = $this->postJson(self::ENDPOINT, [
+            'document_type' => 'period_change', 'period_type' => 'yearly', 'period_value' => '2025',
+            'prefix' => 'B-', 'padding' => 7, 'metadata' => ['source' => 'test'],
+        ])->assertCreated()->json('data.id');
+        $url = self::ENDPOINT.'/'.$id;
+
+        $this->patchJson($url, ['expected_version' => 1, 'period_type' => 'monthly'])
+            ->assertOk()->assertJsonPath('data.period_value', '2026-12')
+            ->assertJsonPath('data.prefix', 'B-')->assertJsonPath('data.padding', 7)
+            ->assertJsonPath('data.metadata.source', 'test');
+        $this->putJson($url, ['expected_version' => 2, 'at_date' => '2025-02-13'])
+            ->assertOk()->assertJsonPath('data.period_value', '2025-02');
+        $this->patchJson($url, ['expected_version' => 3, 'prefix' => 'C-'])
+            ->assertOk()->assertJsonPath('data.period_value', '2025-02');
+        $this->patchJson($url, ['expected_version' => 4, 'period_type' => 'infinite', 'metadata' => null])
+            ->assertOk()->assertJsonPath('data.period_value', null)
+            ->assertJsonPath('data.metadata', [])->assertJsonPath('data.row_version', 5);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.period_type', 'infinite');
+    }
+
+    public function test_non_integer_write_values_and_conflicting_versions_are_rejected(): void
+    {
+        $this->withAuth($this->createAuthContext());
+        $settings = ['document_type' => 'strict_fields', 'period_type' => 'infinite'];
+        $this->postJson(self::ENDPOINT, $settings + ['padding' => true])
+            ->assertUnprocessable()->assertJsonValidationErrors('padding');
+        $this->postJson(self::ENDPOINT, $settings + ['next_number' => 2.0], [], JSON_PRESERVE_ZERO_FRACTION)
+            ->assertUnprocessable()->assertJsonValidationErrors('next_number');
+        $id = $this->postJson(self::ENDPOINT, $settings)->assertCreated()->json('data.id');
+        $url = self::ENDPOINT.'/'.$id;
+
+        $this->patchJson($url, ['expected_version' => true, 'prefix' => 'BAD-'])
+            ->assertUnprocessable()->assertJsonValidationErrors('expected_version');
+        $this->patchJson($url, ['expected_version' => 1, 'row_version' => 2, 'prefix' => 'BAD-'])
+            ->assertUnprocessable()->assertJsonValidationErrors('row_version');
+        $this->deleteJson($url, ['expected_version' => true])
+            ->assertUnprocessable()->assertJsonValidationErrors('expected_version');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.row_version', 1)->assertJsonPath('data.prefix', '');
+        $this->deleteJson($url, ['expected_version' => '1'])->assertNoContent();
+    }
+
+    public function test_list_filters_and_pages_in_id_order_without_including_archived_rows(): void
+    {
+        $context = $this->createAuthContext();
+        $this->withAuth($context);
+        $settings = ['document_type' => 'paged', 'period_type' => 'yearly'];
+        $first = $this->postJson(self::ENDPOINT, $settings + ['period_value' => '2025'])->assertCreated()->json('data.id');
+        $second = $this->postJson(self::ENDPOINT, $settings + ['period_value' => '2026'])->assertCreated()->json('data.id');
+        $archived = $this->postJson(self::ENDPOINT, $settings + ['period_value' => '2024'])->assertCreated()->json('data.id');
+        app(TenantExecutionContextInterface::class)->runForTenant(
+            $context['tenant_id'],
+            fn () => SequenceModel::query()->findOrFail($archived)->delete(),
+        );
+        $this->postJson(self::ENDPOINT, ['document_type' => 'other', 'period_type' => 'yearly', 'period_value' => '2025'])->assertCreated();
+
+        $url = self::ENDPOINT.'?document_type=paged&period_type=yearly&per_page=1';
+        $this->getJson($url)->assertOk()->assertJsonPath('data.0.id', $first)->assertJsonPath('meta.total', 2);
+        $this->getJson($url.'&page=2')->assertOk()->assertJsonPath('data.0.id', $second)
+            ->assertJsonPath('meta.from', 2)->assertJsonPath('meta.to', 2);
+        $this->getJson($url.'&page=3')->assertOk()->assertJsonCount(0, 'data')->assertJsonPath('meta.from', null);
+        $this->getJson($url.'&period_value=2026')->assertOk()->assertJsonPath('data.0.id', $second)
+            ->assertJsonPath('meta.total', 1);
+        $this->getJson(self::ENDPOINT.'?per_page=0')->assertUnprocessable()->assertJsonValidationErrors('per_page');
+        $this->getJson(self::ENDPOINT.'?tenant_wide[]=1')->assertUnprocessable()->assertJsonValidationErrors('tenant_wide');
+        $this->getJson(self::ENDPOINT.'/'.$archived)->assertNotFound();
+        $this->patchJson(self::ENDPOINT.'/'.$archived, ['expected_version' => 1])->assertNotFound();
+        $this->deleteJson(self::ENDPOINT.'/'.$archived, ['expected_version' => 1])->assertNotFound();
+        $this->postJson(self::ENDPOINT, $settings + ['period_value' => '2024'])->assertConflict();
+        $this->patchJson(self::ENDPOINT.'/'.$first, ['expected_version' => 1, 'period_value' => '2024'])->assertConflict();
+        $this->patchJson(self::ENDPOINT.'/'.$first, ['expected_version' => 1, 'period_value' => '2026'])->assertConflict();
+        $this->getJson(self::ENDPOINT.'/'.$first)->assertOk()->assertJsonPath('data.period_value', '2025')
+            ->assertJsonPath('data.row_version', 1);
+    }
+
+    public function test_empty_idempotency_header_cannot_allocate_a_number(): void
+    {
+        $this->withAuth($this->createAuthContext());
+        $this->postJson(self::ENDPOINT.'/generate-number', [
+            'document_type' => 'empty_key', 'period_type' => 'infinite',
+        ], ['Idempotency-Key' => '   '])->assertUnprocessable()->assertJsonValidationErrors('idempotency_key');
+        $this->getJson(self::ENDPOINT)->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_advanced_legacy_period_label_can_be_corrected_without_moving_the_counter(): void
+    {
+        $context = $this->createAuthContext();
+        $this->withAuth($context);
+        $id = app(TenantExecutionContextInterface::class)->runForTenant(
+            $context['tenant_id'],
+            fn () => SequenceModel::query()->create([
+                'tenant_id' => $context['tenant_id'],
+                'organization_unit_id' => $context['organization_unit_id'],
+                'document_type' => 'legacy_period',
+                'period_type' => 'yearly',
+                'period_value' => '2025-02',
+                'scope_key' => $context['organization_unit_id'].':2025-02',
+                'next_number' => 8,
+            ])->getKey(),
+        );
+        $url = self::ENDPOINT.'/'.$id;
+
+        $this->patchJson($url, ['expected_version' => 1, 'period_type' => 'infinite'])->assertConflict();
+        $this->patchJson($url, ['expected_version' => 1, 'period_type' => 'monthly'])
+            ->assertOk()->assertJsonPath('data.period_value', '2025-02')->assertJsonPath('data.next_number', 8);
+        $this->postJson(self::ENDPOINT.'/generate-number', [
+            'document_type' => 'legacy_period', 'period_type' => 'monthly', 'period_value' => '2025-02',
+        ])->assertOk()->assertJsonPath('sequence_id', $id)->assertJsonPath('consumed_number', 8);
+    }
+
+    public function test_view_permission_allows_reads_and_preview_but_denies_mutations(): void
+    {
+        $context = $this->createAuthContext(['permissions' => [SequencePermission::VIEW]]);
+        $this->withAuth($context);
+        $id = app(TenantExecutionContextInterface::class)->runForTenant(
+            $context['tenant_id'],
+            fn () => SequenceModel::query()->create([
+                'tenant_id' => $context['tenant_id'],
+                'document_type' => 'read_only',
+                'period_type' => 'infinite',
+                'scope_key' => 'global:none',
+            ])->getKey(),
+        );
+        $url = self::ENDPOINT.'/'.$id.'?tenant_wide=1';
+        $settings = ['document_type' => 'read_only', 'period_type' => 'infinite', 'tenant_wide' => true];
+
+        $this->getJson(self::ENDPOINT.'?tenant_wide=true')->assertOk()->assertJsonPath('data.0.id', $id);
+        $this->json('HEAD', self::ENDPOINT.'/'.$id.'?tenant_wide=true')->assertOk();
+        $this->getJson($url)->assertOk()->assertJsonPath('data.next_number', 1);
+        $this->postJson(self::ENDPOINT.'/preview-number', $settings)->assertOk()->assertJsonPath('next_number', 1);
+        $this->postJson(self::ENDPOINT, ['document_type' => 'other'] + $settings)->assertForbidden();
+        $this->patchJson($url, ['expected_version' => 1, 'prefix' => 'BAD-'])->assertForbidden();
+        $this->deleteJson($url, ['expected_version' => 1])->assertForbidden();
+        $this->postJson(self::ENDPOINT.'/generate-number', $settings)->assertForbidden();
+        $this->getJson($url)->assertOk()->assertJsonPath('data.row_version', 1);
+    }
+
     public function test_reseeding_preserves_live_configuration_and_counter(): void
     {
         $context = $this->createAuthContext(['code' => 'SEQSEED']);
@@ -379,14 +540,21 @@ final class SequenceTenantIsolationTest extends TestCase
             'tenant_id' => $tenantId, 'first_name' => 'Admin', 'email' => $email,
             'status' => UserStatus::ACTIVE, 'password' => 'secret-password',
         ]);
+        $isAdmin = ! isset($overrides['permissions']);
+        $roleName = $isAdmin ? 'Super Admin' : 'Sequence Viewer';
         $roleId = $overrides['role_id'] ?? (int) DB::table('roles')->insertGetId([
-            'tenant_id' => $tenantId, 'name' => 'Super Admin', 'active_name_key' => 'super admin',
-            'guard_name' => UserGuard::TENANT_API, 'system_key' => UserSystemRole::SUPER_ADMIN,
-            'is_system' => true, 'description' => 'Super admin role', 'row_version' => 1,
+            'tenant_id' => $tenantId, 'name' => $roleName, 'active_name_key' => strtolower($roleName),
+            'guard_name' => UserGuard::TENANT_API, 'system_key' => $isAdmin ? UserSystemRole::SUPER_ADMIN : null,
+            'is_system' => $isAdmin, 'description' => $roleName, 'row_version' => 1,
             'created_at' => $now, 'updated_at' => $now,
         ]);
 
-        foreach (isset($overrides['role_id']) ? [] : SequencePermission::descriptions() as $permission => $desc) {
+        $permissions = isset($overrides['role_id']) ? [] : SequencePermission::descriptions();
+        foreach ($permissions as $permission => $desc) {
+            if (! $isAdmin && ! in_array($permission, $overrides['permissions'], true)) {
+                continue;
+            }
+
             $permId = (int) DB::table('permissions')->insertGetId([
                 'tenant_id' => $tenantId, 'name' => $permission, 'guard_name' => UserGuard::TENANT_API,
                 'module' => 'Sequence', 'description' => $desc, 'is_active' => true,

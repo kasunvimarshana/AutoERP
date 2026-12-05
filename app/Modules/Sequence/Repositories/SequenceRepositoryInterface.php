@@ -18,7 +18,7 @@ use Modules\Core\DTOs\PagedResult;
 
 interface SequenceRepositoryInterface extends RepositoryPortInterface
 {
-    public function findByIdInScope(int|string $id, int $tenantId, ?int $organizationUnitId, bool $lock = false): ?DataRecord;
+    public function findByIdInScope(int|string $id, int $tenantId, ?int $organizationUnitId): ?DataRecord;
 
     public function findByScope(int $tenantId, ?int $organizationUnitId, string $documentType, ?string $periodValue): ?DataRecord;
 

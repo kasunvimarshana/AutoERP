@@ -18,7 +18,7 @@ final class GenerateSequenceNumberRequest extends PreviewSequenceNumberRequest
     {
         return parent::rules() + [
             'metadata' => ['nullable', 'array'],
-            'idempotency_key' => ['nullable', 'string', 'max:255'],
+            'idempotency_key' => ['sometimes', 'required', 'string', 'max:255'],
         ];
     }
 
@@ -26,6 +26,10 @@ final class GenerateSequenceNumberRequest extends PreviewSequenceNumberRequest
     {
         parent::prepareForValidation();
 
-        $this->merge(['idempotency_key' => $this->header('Idempotency-Key')]);
+        $this->offsetUnset('idempotency_key');
+        $this->query->remove('idempotency_key');
+        if ($this->hasHeader('Idempotency-Key')) {
+            $this->merge(['idempotency_key' => trim((string) $this->header('Idempotency-Key'))]);
+        }
     }
 }

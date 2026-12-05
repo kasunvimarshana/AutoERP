@@ -14,17 +14,19 @@ The base path is `/api/v1/sequence/sequences`. The authenticated tenant and sele
 | --- | --- | --- |
 | `GET /` or `GET /{id}` | `sequences.view` | List or read definitions in the selected scope. Lists are ordered by ID and accept document, period, and pagination filters. |
 | `POST /` | `sequences.manage` | Create a definition. An occupied scope returns 409. |
-| `PATCH /{id}` or `PUT /{id}` | `sequences.manage` | Update a definition using `expected_version`. The existing `row_version` request field remains accepted for updates. |
+| `PATCH /{id}` or `PUT /{id}` | `sequences.manage` | Update supplied fields using `expected_version`. The existing `row_version` request field remains accepted. If both are supplied, they must agree. |
 | `DELETE /{id}` | `sequences.manage` | Remove an unused counter using `expected_version`. The scope can be configured again after deletion. |
 | `POST /preview-number` | `sequences.view` | Format the next value without advancing the counter. Preview is advisory. |
-| `POST /generate-number` | `sequences.manage` | Allocate a number for a caller-managed sequence. Send an `Idempotency-Key` header to replay the response on retry. Reusing the key with a different payload in the same scope returns 409. |
+| `POST /generate-number` | `sequences.manage` | Allocate a number for a caller-managed sequence. Send a nonempty `Idempotency-Key` header to replay the response on retry. Reusing the key with a different payload in the same scope returns 409. |
 
 A stale version, an exhausted counter, or an attempt to rewind or move an advanced counter returns 409. When a definition starts above 1, the module treats prior values as reserved. Historical soft-deleted rows retain their reserved scope.
 
 ## Periods and formatting
 
 - Yearly periods use `YYYY`. Monthly periods use `YYYY-MM`. Infinite counters have no period value.
-- Preview and generation accept a civil `at_date` in `YYYY-MM-DD` format. An explicit `period_value` selects its bucket directly. When both are omitted, the workspace civil date determines the yearly or monthly bucket.
+- Create, update, preview, and generation accept a civil `at_date` in `YYYY-MM-DD` format. An explicit nonempty `period_value` takes precedence. Create, preview, and generation use the workspace civil date when neither field selects a bucket.
+- An update without a bucket selector preserves the stored bucket. An explicit null `period_value` selects the bucket for `at_date` or the workspace civil date. When the period type changes and the stored value does not fit the new type, the same date rules select the new bucket. Infinite counters use a null bucket. These changes remain subject to the advanced-counter guard.
+- On create, omitted affixes use the configured defaults. An explicit empty or null prefix or suffix clears that affix. An update preserves omitted affixes. Preview and generation use stored affixes when a definition exists.
 - Use `padding` for the minimum digit count. Prefix and suffix can include `{TENANT_ID}`, `{ORG_ID}`, `{DOC_TYPE}`, and `{PERIOD}`. Optional caller-supplied scalar tokens have distinct names and can fill additional placeholders.
 - Invoice, Payment, Payment Reversal, Finance journal, and Expense workflows use tenant-wide counters because their document numbers are unique across the tenant. Allocation continues from the highest stored branch counter in that document type and period. An active legacy definition still controls formatting for its branch and period. The document owner checks existing numbers before accepting a candidate.
 

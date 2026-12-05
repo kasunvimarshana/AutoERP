@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Http\Requests;
 
+use Closure;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 
 class SequenceScopeRequest extends TenantScopedRequest
@@ -31,5 +32,24 @@ class SequenceScopeRequest extends TenantScopedRequest
         parent::prepareForValidation();
 
         $this->merge(['organization_unit_id' => $this->sequenceOrganizationUnitId()]);
+    }
+
+    protected function positiveIntegerRules(): array
+    {
+        return [
+            'bail',
+            static function (string $attribute, mixed $value, Closure $fail): void {
+                if (! is_int($value) && ! is_string($value)) {
+                    $fail('validation.integer')->translate();
+                }
+            },
+            'integer',
+            'min:1',
+        ];
+    }
+
+    protected function businessDateRules(): array
+    {
+        return ['nullable', 'date_format:Y-m-d', 'not_regex:/\A0000-/'];
     }
 }

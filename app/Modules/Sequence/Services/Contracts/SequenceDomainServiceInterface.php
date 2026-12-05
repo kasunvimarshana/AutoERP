@@ -26,6 +26,8 @@ interface SequenceDomainServiceInterface
 
     public function resolvePeriodValue(string $periodType, ?string $periodValue, ?string $atDate, int $tenantId, ?int $organizationUnitId): ?string;
 
+    public function periodValueMatchesType(?string $periodValue, string $periodType): bool;
+
     public function scopeKey(?int $organizationUnitId, ?string $periodValue): string;
 
     /** @return array{prefix: string, suffix: string, padding: int, next_number: int} */

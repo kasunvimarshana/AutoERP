@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use LogicException;
@@ -67,6 +68,11 @@ final class SequenceModel extends TenantOwnedModel
             'next_number' => 'integer',
             'row_version' => 'integer',
         ]);
+    }
+
+    public function scopeForOrganizationScope(Builder $query, int $tenantId, ?int $organizationUnitId): Builder
+    {
+        return $query->forTenant($tenantId)->where('organization_unit_id', $organizationUnitId);
     }
 
     public function tenant(): BelongsTo

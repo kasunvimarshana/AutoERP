@@ -27,14 +27,11 @@ final class EloquentSequenceRepository extends EloquentRepository implements Seq
         parent::__construct($model);
     }
 
-    public function findByIdInScope(int|string $id, int $tenantId, ?int $organizationUnitId, bool $lock = false): ?DataRecord
+    public function findByIdInScope(int|string $id, int $tenantId, ?int $organizationUnitId): ?DataRecord
     {
         $model = $this->query()
-            ->forTenant($tenantId)
-            ->where('organization_unit_id', $organizationUnitId)
-            ->whereKey($id)
-            ->when($lock, fn (Builder $query) => $query->lockForUpdate())
-            ->first();
+            ->forOrganizationScope($tenantId, $organizationUnitId)
+            ->find($id);
 
         return $model === null ? null : $this->toRecord($model);
     }
@@ -86,8 +83,7 @@ final class EloquentSequenceRepository extends EloquentRepository implements Seq
         int $page,
     ): PagedResult {
         $paginator = $this->query()
-            ->forTenant($tenantId)
-            ->where('organization_unit_id', $organizationUnitId)
+            ->forOrganizationScope($tenantId, $organizationUnitId)
             ->when($documentType !== null, fn (Builder $query) => $query->where('document_type', $documentType))
             ->when($periodType !== null, fn (Builder $query) => $query->where('period_type', $periodType))
             ->when($periodValue !== null, fn (Builder $query) => $query->where('period_value', $periodValue))
@@ -131,10 +127,9 @@ final class EloquentSequenceRepository extends EloquentRepository implements Seq
     private function scopeQuery(int $tenantId, ?int $organizationUnitId, string $documentType, ?string $periodValue): Builder
     {
         return $this->query()
-            ->forTenant($tenantId)
+            ->forOrganizationScope($tenantId, $organizationUnitId)
             ->where('document_type', $documentType)
             ->where('scope_key', $this->domain->scopeKey($organizationUnitId, $periodValue))
-            ->where('organization_unit_id', $organizationUnitId)
             ->where('period_value', $periodValue);
     }
 }

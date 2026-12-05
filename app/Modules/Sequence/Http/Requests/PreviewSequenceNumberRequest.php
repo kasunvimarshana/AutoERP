@@ -25,11 +25,11 @@ class PreviewSequenceNumberRequest extends SequenceScopeRequest
             'document_type' => ['required', 'string', 'max:255'],
             'period_type' => ['nullable', Rule::in(SequencePeriodType::values())],
             'period_value' => ['nullable', 'string', 'max:255'],
-            'at_date' => ['nullable', 'date_format:Y-m-d'],
+            'at_date' => $this->businessDateRules(),
             'prefix' => ['nullable', 'string', 'max:255'],
             'suffix' => ['nullable', 'string', 'max:255'],
-            'padding' => ['nullable', 'integer', 'min:1', 'max:18'],
-            'next_number' => ['nullable', 'integer', 'min:1'],
+            'padding' => ['nullable', ...$this->positiveIntegerRules(), 'max:18'],
+            'next_number' => ['nullable', ...$this->positiveIntegerRules()],
             'tokens' => ['nullable', 'array'],
         ];
     }

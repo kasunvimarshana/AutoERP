@@ -16,7 +16,7 @@ final class DeleteSequenceRequest extends SequenceScopeRequest
 {
     public function rules(): array
     {
-        return parent::rules() + ['expected_version' => ['sometimes', 'required', 'integer', 'min:1']];
+        return parent::rules() + ['expected_version' => ['sometimes', 'required', ...$this->positiveIntegerRules()]];
     }
 
     public function expectedVersion(): ?int
