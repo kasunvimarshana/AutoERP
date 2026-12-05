@@ -22,16 +22,16 @@ enum RevenueLicenceEvidence: string
     case Inactive = 'inactive';
     case NoRecord = 'no_record';
 
-    public function label(): string
+    public function label(string $document = 'licence'): string
     {
         return match ($this) {
             self::Document => 'Vehicle document',
             self::Legacy => 'Legacy vehicle metadata',
             self::MissingExpiry => 'Expiry date missing',
-            self::InvalidDates => 'Invalid licence dates',
+            self::InvalidDates => "Invalid {$document} dates",
             self::FutureIssue => 'Issue date is in the future',
-            self::Inactive => 'Pending or revoked licence',
-            self::NoRecord => 'No licence on file',
+            self::Inactive => "Pending or revoked {$document}",
+            self::NoRecord => "No {$document} on file",
         };
     }
 }

@@ -9,6 +9,8 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
+use Modules\VehicleRental\Enums\OwnerReportType;
+
 final class RentalFinancialReportTables
 {
     private const COMPONENTS = [
@@ -56,6 +58,9 @@ final class RentalFinancialReportTables
     public function owner(array $data): array
     {
         $type = $data['header']['report_type'];
+        if (OwnerReportType::from($type)->isStatement()) {
+            return $this->ownerStatement($data);
+        }
         $identity = ['invoice_number' => 'Bill', 'owner_name' => 'Owner', 'agreement_reference' => 'Agreement', 'vehicle_number' => 'Vehicle'];
         $tables = match ($type) {
             'wht_ledger' => [$this->table('Withholding on posted bills', $data['wht_ledger'], ['date' => 'Bill date'] + $identity, ['amount' => 'Withholding'])],
@@ -76,6 +81,38 @@ final class RentalFinancialReportTables
 
         return $data + [
             'description' => 'Bills and withholding use the invoice date. Settlement activity includes allocations and reversals by business date, including those on earlier bills. Current unpaid reflects today’s recorded balances for bills in the period.',
+            'tables' => $tables,
+        ];
+    }
+
+    private function ownerStatement(array $data): array
+    {
+        $identity = ['owner_name' => 'Owner', 'vehicle_number' => 'Vehicle'];
+        $bill = ['invoice_number' => 'Document'] + $identity + ['agreement_reference' => 'Agreement'];
+        $payment = ['date' => 'Business date', 'reference' => 'Voucher', 'activity' => 'Activity'];
+        $tables = [
+            $this->table('Owner account balances', $data['balances'], $identity, [
+                'opening' => 'Balance brought forward', 'bills' => 'Bills and debits', 'credits' => 'Credits and deductions',
+                'reversals' => 'Document reversals', 'settlements' => 'Net settlements', 'closing' => 'Closing balance',
+            ], ['status' => 'Balance status']),
+            $this->table('Rental bills, credits and deductions', $data['statement_documents'], [
+                'date' => 'Posting date', 'invoice_date' => 'Document date',
+            ] + $bill + ['activity' => 'Type', 'supply_period' => 'Supply period'], ['amount' => 'Movement']),
+            $this->table('Settlement vouchers', $data['statement_payments'], $payment
+                + ['payment_date' => 'Payment date'] + $identity + ['tender' => 'Tender and reference'], ['amount' => 'Applied movement']),
+            $this->table('Voucher allocations by bill', $data['statement_allocations'], $payment + $bill, ['amount' => 'Movement']),
+        ];
+        if ($data['header']['report_type'] === OwnerReportType::VehicleStatement->value) {
+            $tables[] = $this->table('Recorded bill lines', $data['statement_lines'], $bill + ['description' => 'Charge or adjustment'], [
+                'quantity' => 'Quantity', 'unit_rate' => 'Unit rate', 'line_total' => 'Line total',
+            ]);
+        }
+        if ($data['statement_issues'] !== []) {
+            $tables[] = $this->table('Evidence needing reconciliation', $data['statement_issues'], $bill, [], ['issue' => 'Reason']);
+        }
+
+        return $data + [
+            'description' => 'Opening balances include activity before the period. Bills and credits use posting dates where recorded. Settlements use allocation and reversal dates. Voucher amounts show allocations to the selected rental documents in their document currency. Missing dates leave affected balances blank.',
             'tables' => $tables,
         ];
     }

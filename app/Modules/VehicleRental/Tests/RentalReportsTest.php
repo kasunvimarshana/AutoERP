@@ -269,6 +269,29 @@ final class RentalReportsTest extends TestCase
         $this->getJson(self::ROOT.'/reports/lessee-outstanding')->assertOk()
             ->assertJsonPath('header.as_of_date', '2026-09-10')
             ->assertJsonPath('header.generated_at', '2026-09-10T01:30:00+05:30');
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context): void {
+            $vehicle = Vehicle::query()->where('vehicle_number', 'TODAY')->firstOrFail();
+            $vehicle->documents()->forceCreate([
+                'tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId,
+                'document_type' => VehicleDocumentType::Insurance, 'document_number' => 'POLICY-TODAY',
+                'issued_date' => '2026-01-01', 'expiry_date' => '2026-09-10', 'status' => VehicleDocumentStatus::Active,
+            ]);
+            $otherUnit = OrganizationUnitFixture::create(['tenant_id' => $context->tenantId, 'code' => 'POLICY-OTHER', 'name' => 'Other policy branch']);
+            $vehicle->documents()->forceCreate([
+                'tenant_id' => $context->tenantId, 'organization_unit_id' => $otherUnit,
+                'document_type' => VehicleDocumentType::Insurance, 'document_number' => 'OTHER-BRANCH-POLICY',
+                'issued_date' => '2026-01-01', 'expiry_date' => '2027-01-01', 'status' => VehicleDocumentStatus::Active,
+            ]);
+        });
+        $insurance = self::ROOT.'/reports/insurance-expiry';
+        $this->getJson($insurance.'?status=expiring_soon&warning_days=0')->assertOk()
+            ->assertJsonPath('header.report_title', 'Vehicle Insurance Expiry Report')
+            ->assertJsonPath('summary.total_vehicles', 1)->assertJsonPath('data.0.document_number', 'POLICY-TODAY');
+        $this->getJson($insurance.'?search=LEGACY-LICENCE')->assertOk()
+            ->assertJsonPath('data.0.evidence_label', 'No insurance policy on file');
+        $this->get($insurance.'/export/print?status=expiring_soon&warning_days=0')
+            ->assertOk()->assertSee(['Policy number', 'POLICY-TODAY'])->assertDontSee(['LIC-TODAY', 'OTHER-BRANCH-POLICY']);
     }
 
     public function test_licence_report_paginates_scoped_rows_and_exports_the_full_filtered_result(): void
@@ -638,6 +661,16 @@ final class RentalReportsTest extends TestCase
             self::assertSame([], $activity('2026-11-05')['settlements']);
             self::assertContains('250.000001', app(RentalFinancialReportTables::class)->owner($october)['tables'][0]['rows'][0]);
 
+            $statement = fn (string $start, string $end): array => $ownerService->generate($context, [
+                'start_date' => $start, 'end_date' => $end, 'report_type' => 'vehicle_statement',
+            ]);
+            $account = $statement('2026-10-01', '2026-10-31');
+            self::assertSame('2000.000000', $account['balances'][0]['opening']);
+            self::assertSame('-250.000001', $account['balances'][0]['settlements']);
+            self::assertSame('1749.999999', $account['balances'][0]['closing']);
+            self::assertSame($recordedRegistration, $account['balances'][0]['vehicle_number']);
+            self::assertSame('2500.000000', $statement('2026-11-01', '2026-11-30')['balances'][0]['closing']);
+
             $detail2Data = $ownerService->generate($context, [
                 'start_date' => '2026-09-01',
                 'end_date' => '2026-09-30',
@@ -649,6 +682,9 @@ final class RentalReportsTest extends TestCase
             self::assertSame('2500.000000', $detail2Data['rows'][0]['document_total']);
 
             DB::table('payment_reversals')->where('payment_id', $paymentId)->delete();
+            $incomplete = $statement('2026-10-01', '2026-10-31');
+            self::assertNull($incomplete['balances'][0]['closing']);
+            self::assertCount(1, $incomplete['statement_issues']);
             $params = ['start_date' => '2026-09-01', 'end_date' => '2026-10-31'];
             $bills = $ownerService->generate($context, $params);
             self::assertFalse($bills['summary']['settlement_coverage_complete']);
@@ -673,6 +709,90 @@ final class RentalReportsTest extends TestCase
             self::assertArrayHasKey('invoices', $invoiceListingData);
             self::assertArrayHasKey('invoice_grand_total', $invoiceListingData['summary']);
         });
+    }
+
+    public function test_owner_statement_combines_vouchers_and_preserves_vehicle_allocations(): void
+    {
+        [$context, , $ownerInput] = $this->loginFixture();
+        $vehicleId = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerInput): int {
+            $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
+            $secondVehicle = Vehicle::query()->forceCreate($scope + [
+                'vehicle_number' => 'STATEMENT-V02', 'registration_number' => 'STATEMENT-V02', 'status' => 'active',
+            ]);
+            $agreements = app(AgreementService::class);
+            $first = $agreements->create(AgreementKind::Owner, $context, $ownerInput);
+            $second = $agreements->create(AgreementKind::Owner, $context, array_replace($ownerInput, [
+                'reference' => 'STATEMENT-02', 'vehicle_id' => $secondVehicle->id,
+            ]));
+            $voucher = DB::table('payments')->insertGetId($scope + [
+                'payment_number' => 'OWNER-MULTI-VOUCHER', 'payment_type' => 'supplier_payment',
+                'direction' => 'outbound', 'party_type' => 'supplier', 'party_id' => $ownerInput['party_id'],
+                'payment_date' => '2026-10-03', 'cheque_number' => 'CHEQUE-STATEMENT',
+                'total_amount' => '150', 'posting_status' => 'posted',
+            ]);
+            foreach ([
+                [$first, 'PRIOR-BILL', '2026-09-20', '100', InvoiceType::Rental, null],
+                [$first, 'OCT-A', '2026-09-29', '80', InvoiceType::Rental, '60'],
+                [$second, 'OCT-B', '2026-10-01', '120', InvoiceType::Rental, '90'],
+                [$first, 'REPAIR-CREDIT', '2026-10-02', '10', InvoiceType::Credit, null],
+            ] as [$agreement, $number, $date, $amount, $type, $payment]) {
+                $invoice = Invoice::query()->forceCreate($scope + [
+                    'invoice_number' => $number, 'direction' => 'inbound', 'party_type' => 'supplier',
+                    'party_id' => $ownerInput['party_id'], 'invoice_type' => $type, 'invoice_date' => $date,
+                    'grand_total' => $amount, 'currency_id' => $ownerInput['currency_id'], 'status' => InvoiceStatus::Posted,
+                ]);
+                $invoice->sources()->forceCreate($scope + [
+                    'source_type' => 'vehicle_rental_owner_settlement', 'source_id' => $agreement->id,
+                ]);
+                if ($number === 'OCT-A') {
+                    $invoice->postingPlan()->forceCreate($scope + [
+                        'posting_profile_code' => FinancePostingProfileCode::SupplierRentalInvoice,
+                        'posting_date' => '2026-10-02', 'lines' => [], 'status' => InvoicePostingPlanStatus::Posted,
+                    ]);
+                }
+                if ($number === 'REPAIR-CREDIT') {
+                    $invoice->lines()->forceCreate($scope + [
+                        'line_number' => 1, 'description' => 'Recorded repair deduction', 'quantity' => '1',
+                        'unit_price' => '10', 'line_total' => '10',
+                    ]);
+                }
+                if ($payment !== null) {
+                    DB::table('payment_allocations')->insert($scope + [
+                        'payment_id' => $voucher, 'invoice_id' => $invoice->id,
+                        'invoice_number_snapshot' => $number, 'invoice_exchange_rate_snapshot' => '1',
+                        'invoice_total' => $amount, 'invoice_balance_before' => $amount, 'allocated_amount' => $payment,
+                        'invoice_balance_after' => (string) ((int) $amount - (int) $payment),
+                        'allocation_date' => '2026-10-04', 'status' => AllocationStatus::Active->value,
+                    ]);
+                }
+            }
+
+            return $secondVehicle->id;
+        });
+
+        $endpoint = self::ROOT.'/reports/owner-disbursements';
+        $period = '?start_date=2026-10-01&end_date=2026-10-31';
+        $this->getJson($endpoint.$period.'&report_type=owner_statement')->assertOk()
+            ->assertJsonCount(1, 'balances')
+            ->assertJsonPath('balances.0.opening', '100.000000')
+            ->assertJsonPath('balances.0.bills', '200.000000')
+            ->assertJsonPath('balances.0.credits', '-10.000000')
+            ->assertJsonPath('balances.0.closing', '140.000000')
+            ->assertJsonCount(1, 'statement_payments')
+            ->assertJsonPath('statement_payments.0.amount', '-150.000000')
+            ->assertJsonPath('statement_payments.0.tender', 'CHEQUE-STATEMENT')
+            ->assertJsonPath('statement_payments.0.payment_date', '2026-10-03')
+            ->assertJsonPath('statement_payments.0.date', '2026-10-04')
+            ->assertJsonCount(2, 'statement_allocations');
+        $this->getJson($endpoint.$period.'&report_type=vehicle_statement')->assertOk()
+            ->assertJsonCount(2, 'balances')->assertJsonCount(2, 'statement_payments')
+            ->assertJsonPath('statement_lines.0.description', 'Recorded repair deduction')
+            ->assertJsonPath('statement_lines.0.line_total', '-10.000000');
+        $this->getJson($endpoint.$period.'&report_type=vehicle_statement&vehicle_id='.$vehicleId)->assertOk()
+            ->assertJsonCount(1, 'balances')->assertJsonPath('balances.0.vehicle_number', 'STATEMENT-V02')
+            ->assertJsonPath('balances.0.closing', '30.000000')->assertJsonPath('statement_payments.0.amount', '-90.000000');
+        $this->get($endpoint.'/export/print'.$period.'&report_type=vehicle_statement')->assertOk()
+            ->assertSee(['A4 portrait', 'Balance brought forward', 'Recorded repair deduction', 'CHEQUE-STATEMENT']);
     }
 
     public function test_posted_reports_reconcile_currency_credit_and_ambiguous_vehicle_attribution(): void

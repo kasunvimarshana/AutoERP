@@ -245,6 +245,8 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
 
         Route::get('revenue-licenses', [RentalReportsController::class, 'revenueLicenses']);
         Route::get('revenue-licenses/export/{format}', [RentalReportsController::class, 'exportRevenueLicenses'])->whereIn('format', ['pdf', 'print', 'html']);
+        Route::get('insurance-expiry', [RentalReportsController::class, 'insuranceExpiry']);
+        Route::get('insurance-expiry/export/{format}', [RentalReportsController::class, 'exportInsuranceExpiry'])->whereIn('format', ['pdf', 'print', 'html']);
 
         Route::get('rental-revenue', [RentalReportsController::class, 'rentalRevenue']);
         Route::get('rental-revenue/export/{format}', [RentalReportsController::class, 'exportRentalRevenue'])->whereIn('format', ['pdf', 'print', 'html']);

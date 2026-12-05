@@ -23,6 +23,7 @@ vi.mock('../rentalReportsApi', () => ({
     fetchLesseeOutstandingReport: vi.fn(),
     fetchRentalIncidentReport: vi.fn(),
     fetchVehicleRevenueLicenseReport: vi.fn(),
+    fetchVehicleInsuranceExpiryReport: vi.fn(),
     exportRentalReport: vi.fn(),
     getFleetUtilizationReportExportUrl: vi.fn(),
     getOwnerDisbursementReportExportUrl: vi.fn(),
@@ -183,8 +184,8 @@ describe('Rental Reports Suite UI/UX Standards', () => {
         );
 
         expect(screen.getByText('Vehicle Owner Disbursement & Payables Ledger')).toBeInTheDocument();
-        expect(screen.getByLabelText('Settlement Period From')).toBeInTheDocument();
-        expect(screen.getByLabelText('Settlement Period Until')).toBeInTheDocument();
+        expect(screen.getByLabelText('Period from')).toBeInTheDocument();
+        expect(screen.getByLabelText('Period through')).toBeInTheDocument();
 
         // Verify accessible tabs are rendered
         const summaryTab = screen.getByRole('tab', { name: 'Owner Settlements Summary' });
@@ -235,7 +236,7 @@ describe('Rental Reports Suite UI/UX Standards', () => {
     it('keeps edited filters pending when switching financial report tabs', async () => {
         render(<OwnerDisbursementReportPage />, { wrapper: MemoryRouter });
         await screen.findByRole('button', { name: 'Download PDF' });
-        const from = screen.getByLabelText('Settlement Period From');
+        const from = screen.getByLabelText('Period from');
         const original = (from as HTMLInputElement).value;
         fireEvent.change(from, { target: { value: '' } });
         fireEvent.click(screen.getByRole('tab', { name: 'Payment Allocations' }));

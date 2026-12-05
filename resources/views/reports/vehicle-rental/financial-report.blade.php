@@ -9,7 +9,7 @@ Phone: +94713525253
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ $header['report_title'] }}</title>
     <style>
-        @page { size: A4 landscape; margin: 8mm 10mm; }
+        @page { size: A4 {{ ($orientation ?? 'landscape') === 'portrait' ? 'portrait' : 'landscape' }}; margin: 8mm 10mm; }
         body { font: 12px/1.4 Arial, sans-serif; color: #172033; }
         h1 { font-size: 21px; margin: 5px 0; }
         h2 { font-size: 14px; margin: 18px 0 6px; break-after: avoid; }

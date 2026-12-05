@@ -40,7 +40,7 @@ final class VehicleRevenueLicenseReportService
     ) {}
 
     /** @param array<string, mixed> $params Validated report filters. */
-    public function generate(AgreementContext $context, array $params, bool $export = false): array
+    public function generate(AgreementContext $context, array $params, bool $export = false, VehicleDocumentType $documentType = VehicleDocumentType::RevenueLicense): array
     {
         $this->authorization->assertReport($context);
 
@@ -56,6 +56,8 @@ final class VehicleRevenueLicenseReportService
         $vehicleStatus = $params['vehicle_status'] ?? null;
         $vehicleId = isset($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
         $search = trim($params['search'] ?? '');
+        $insurance = $documentType === VehicleDocumentType::Insurance;
+        $documentLabel = $insurance ? 'insurance policy' : 'licence';
 
         $vehicles = Vehicle::query()->forTenant($context->tenantId, $context->organizationUnitId)
             ->select(['id', 'vehicle_number', 'registration_number', 'status', 'metadata'])
@@ -63,7 +65,7 @@ final class VehicleRevenueLicenseReportService
             ->when($vehicleId !== null, fn (Builder $query) => $query->whereKey($vehicleId))
             ->with(['documents' => fn (HasMany $documents) => $documents
                 ->select(['id', 'vehicle_id', 'document_number', 'issued_date', 'expiry_date', 'status'])
-                ->where('document_type', VehicleDocumentType::RevenueLicense)
+                ->where('document_type', $documentType)
                 ->where(fn (Builder $scope) => $scope->whereNull('organization_unit_id')
                     ->orWhere('organization_unit_id', $context->organizationUnitId))
                 ->orderByDesc('expiry_date')->orderByDesc('issued_date')->orderByDesc('id')]);
@@ -94,14 +96,14 @@ final class VehicleRevenueLicenseReportService
                     continue;
                 }
 
-                $licence = $this->selectLicence($vehicle, $date);
+                $licence = $this->selectDocument($vehicle, $date, includeLegacyLicence: ! $insurance);
                 $expiry = $licence['expiry'];
                 if (($evidence !== null && $licence['evidence'] !== $evidence)
                     || ($start !== null && ($expiry === null || $expiry < $start))
                     || ($end !== null && ($expiry === null || $expiry > $end))) {
                     continue;
                 }
-                $row = $this->row($vehicle, $owner, $supply, $licence, $today, $warningDays);
+                $row = $this->row($vehicle, $owner, $supply, $licence, $today, $warningDays, $documentLabel);
                 if (($status !== null && $row['status'] !== $status->value)
                     || ($search !== '' && ! $this->matchesSearch($row, $search))) {
                     continue;
@@ -126,7 +128,7 @@ final class VehicleRevenueLicenseReportService
         $filterSummary = array_values(array_filter([
             $period,
             $status === null ? null : 'Status '.$status->label(),
-            $evidence === null ? null : 'Evidence '.$evidence->label(),
+            $evidence === null ? null : 'Evidence '.$evidence->label($documentLabel),
             $ownership === null ? null : 'Ownership '.$ownership->label(),
             $vehicleStatus === null ? null : 'Vehicle status '.Str::headline($vehicleStatus),
             $search === '' ? null : 'Search '.$search,
@@ -137,7 +139,9 @@ final class VehicleRevenueLicenseReportService
             'header' => [
                 'company_name' => TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP'),
                 'system_title' => 'INTEGRATED RENT A CAR SYSTEM',
-                'report_title' => 'Vehicle Revenue Licence Expiry Report',
+                'report_title' => $insurance ? 'Vehicle Insurance Expiry Report' : 'Vehicle Revenue Licence Expiry Report',
+                'document_number_label' => $insurance ? 'Policy number' : 'Licence number',
+                'expired_label' => $insurance ? 'Expired policies' : 'Expired licences',
                 'period_description' => $period,
                 'filter_summary' => $filterSummary,
                 'start_date' => $start,
@@ -161,7 +165,7 @@ final class VehicleRevenueLicenseReportService
     /**
      * @return array{document: ?VehicleDocument, issue: ?string, expiry: ?string, recorded_expiry: ?string, evidence: RevenueLicenceEvidence}
      */
-    private function selectLicence(Vehicle $vehicle, string $today): array
+    private function selectDocument(Vehicle $vehicle, string $today, bool $includeLegacyLicence): array
     {
         $expired = $incomplete = $inactive = null;
         foreach ($vehicle->documents as $document) {
@@ -189,7 +193,7 @@ final class VehicleRevenueLicenseReportService
             return $expired ?? $inactive;
         }
 
-        $legacy = $vehicle->metadata['revenue_license_expiry'] ?? null;
+        $legacy = $includeLegacyLicence ? ($vehicle->metadata['revenue_license_expiry'] ?? null) : null;
         $expiry = $this->civilDate($legacy);
         $evidence = match (true) {
             $expiry !== null => RevenueLicenceEvidence::Legacy,
@@ -238,7 +242,7 @@ final class VehicleRevenueLicenseReportService
             && checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1]) ? $value : null;
     }
 
-    private function row(Vehicle $vehicle, ?OwnerAgreement $owner, RentalFleetOwnership $ownership, array $licence, CarbonImmutable $today, int $warningDays): array
+    private function row(Vehicle $vehicle, ?OwnerAgreement $owner, RentalFleetOwnership $ownership, array $licence, CarbonImmutable $today, int $warningDays, string $documentLabel): array
     {
         $document = $licence['document'];
         $expiry = $licence['expiry'];
@@ -280,7 +284,7 @@ final class VehicleRevenueLicenseReportService
             'status_label' => $status->label(),
             'document_status' => $document === null ? null : ucfirst($document->status->value),
             'evidence' => $licence['evidence']->value,
-            'evidence_label' => $licence['evidence']->label(),
+            'evidence_label' => $licence['evidence']->label($documentLabel),
         ];
     }
 

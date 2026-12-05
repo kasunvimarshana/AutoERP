@@ -106,7 +106,7 @@ export interface OwnerDisbursementReportParams extends RentalPeriodFilters {
     supplier_id?: number;
     owner_agreement_id?: number;
     vehicle_id?: number;
-    report_type: 'summary' | 'wht_ledger' | 'statement_detail_1' | 'statement_detail_2';
+    report_type: 'summary' | 'wht_ledger' | 'statement_detail_1' | 'statement_detail_2' | 'owner_statement' | 'vehicle_statement';
 }
 
 export interface VehicleProfitabilityReportParams extends RentalPeriodFilters {
@@ -244,6 +244,9 @@ export interface VehicleRevenueLicenseReportData {
 
 export const fetchVehicleRevenueLicenseReport = (params: VehicleRevenueLicenseReportParams, signal?: AbortSignal) =>
     apiClient.get<VehicleRevenueLicenseReportData>('/api/v1/vehicle-rental/reports/revenue-licenses', { params, signal }).then(r => r.data);
+
+export const fetchVehicleInsuranceExpiryReport = (params: VehicleRevenueLicenseReportParams, signal?: AbortSignal) =>
+    apiClient.get<VehicleRevenueLicenseReportData>('/api/v1/vehicle-rental/reports/insurance-expiry', { params, signal }).then(r => r.data);
 
 export const getVehicleRevenueLicenseReportExportUrl = (params: VehicleRevenueLicenseReportParams, format: 'pdf' | 'print' | 'html') => {
     const query = new URLSearchParams();

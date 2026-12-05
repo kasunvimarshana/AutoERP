@@ -17,6 +17,7 @@ use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\OwnerReportType;
 
 final class OwnerDisbursementReportService
 {
@@ -25,6 +26,7 @@ final class OwnerDisbursementReportService
         private readonly RentalReportDocuments $documents,
         private readonly RentalCalendar $calendar,
         private readonly DecimalMath $math,
+        private readonly OwnerAccountStatementService $statements,
     ) {}
 
     public function generate(AgreementContext $context, array $params): array
@@ -36,7 +38,10 @@ final class OwnerDisbursementReportService
         $supplierId = isset($params['supplier_id']) ? (int) $params['supplier_id'] : null;
         $agreementId = isset($params['owner_agreement_id']) ? (int) $params['owner_agreement_id'] : null;
         $vehicleId = isset($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
-        $type = $params['report_type'] ?? 'summary';
+        $type = OwnerReportType::from($params['report_type'] ?? OwnerReportType::Summary->value);
+        if ($type->isStatement()) {
+            return $this->statements->generate($context, $params, $type);
+        }
         $paymentsInPeriod = $this->documents->settlementActivity($context, $start, $end)->select('invoice_id');
 
         $query = $this->documents->posted($context, includeReversed: true)->where('direction', InvoiceDirection::Inbound)
@@ -67,7 +72,7 @@ final class OwnerDisbursementReportService
             ];
             foreach ($document['settlements'] as $settlement) {
                 if ($settlement['date'] === null) {
-                    if ($type === 'statement_detail_1') {
+                    if ($type === OwnerReportType::PaymentAllocations) {
                         throw ValidationException::withMessages(['start_date' => ['The settlement period cannot be verified because a reversed allocation is missing its business date.']]);
                     }
                     $settlementCoverageComplete = false;
@@ -116,12 +121,12 @@ final class OwnerDisbursementReportService
             'header' => [
                 'company_name' => TenantModel::query()->find($context->tenantId)?->name ?? config('app.name', 'AutoERP'),
                 'report_title' => match ($type) {
-                    'wht_ledger' => 'Recorded Owner Withholding',
-                    'statement_detail_1' => 'Owner Settlement Activity',
-                    'statement_detail_2' => 'Owner Bill Breakdown',
+                    OwnerReportType::Withholding => 'Recorded Owner Withholding',
+                    OwnerReportType::PaymentAllocations => 'Owner Settlement Activity',
+                    OwnerReportType::BillBreakdown => 'Owner Bill Breakdown',
                     default => 'Owner Disbursements and Payables',
                 },
-                'report_type' => $type,
+                'report_type' => $type->value,
                 'duration' => $start.' to '.$end,
                 'start_date' => $start,
                 'end_date' => $end,

@@ -201,7 +201,7 @@ Phone: +94713525253
             <div class="val">{{ $summary['total_vehicles'] }}</div>
         </div>
         <div class="kpi-box">
-            <div class="lbl">Expired Licences</div>
+            <div class="lbl">{{ $header['expired_label'] }}</div>
             <div class="val" style="color: #b91c1c;">{{ $summary['expired_count'] }}</div>
         </div>
         <div class="kpi-box">
@@ -223,7 +223,7 @@ Phone: +94713525253
             <tr>
                 <th>Vehicle</th>
                 <th>Ownership and owner</th>
-                <th>Licence number</th>
+                <th>{{ $header['document_number_label'] }}</th>
                 <th>Issued</th>
                 <th>Expiry</th>
                 <th>Days to expiry</th>

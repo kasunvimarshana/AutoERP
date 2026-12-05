@@ -56,6 +56,11 @@ export default function RentalReportsPage() {
                     badgeColor: 'bg-rose-100 text-rose-800 border-rose-200',
                 },
                 {
+                    title: 'Vehicle Insurance Expiry Report',
+                    description: 'Review insurance policy expiry dates, upcoming renewals, and missing policy records.',
+                    to: '/vehicle-rental/reports/insurance-expiry',
+                },
+                {
                     title: 'Running Chart 31-Day Matrix Sheet',
                     description: 'Official monthly trip sheet with daily odometers, comparative/cumulative mileage, overtime hours, night outs, and pass outlays.',
                     to: '/vehicle-rental/running-chart/report',

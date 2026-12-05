@@ -17,6 +17,7 @@ import { Select } from '@/shared/components/Select';
 import { toApiError } from '@/shared/api/apiError';
 import {
     exportRentalReport,
+    fetchVehicleInsuranceExpiryReport,
     fetchVehicleRevenueLicenseReport,
     type VehicleRevenueLicenseReportData,
     type VehicleRevenueLicenseReportParams,
@@ -99,10 +100,16 @@ function LicenceRow({ row }: { row: VehicleRevenueLicenseReportData['data'][numb
     );
 }
 
-export default function VehicleRevenueLicenseReportPage() {
+export default function VehicleRevenueLicenseReportPage({ insurance = false }: { insurance?: boolean }) {
+    const title = insurance ? 'Vehicle Insurance Expiry Report' : 'Vehicle Revenue Licence Expiry Report';
+    const document = insurance ? 'policy' : 'licence';
+    const documentTitle = insurance ? 'Policy' : 'Licence';
+    const endpoint = insurance ? 'insurance-expiry' : 'revenue-licenses';
     const [filters, setFilters] = useState(initialFilters);
     const [exporting, setExporting] = useState<'print' | 'pdf' | null>(null);
-    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(initialFilters, fetchVehicleRevenueLicenseReport);
+    const { appliedFilters, data, error, hasPendingFilters, loading, run, setError } = useRentalReport(
+        initialFilters, insurance ? fetchVehicleInsuranceExpiryReport : fetchVehicleRevenueLicenseReport,
+    );
     const pending = hasPendingFilters({ ...filters, page: appliedFilters.page });
     const pagination = data?.pagination;
 
@@ -126,7 +133,8 @@ export default function VehicleRevenueLicenseReportPage() {
         try {
             const params = Object.fromEntries(Object.entries(appliedFilters).filter(([key]) => key !== 'page'));
             const extension = format === 'pdf' ? 'pdf' : 'html';
-            await exportRentalReport('revenue-licenses', params, format, preview, 'revenue-licences-' + data.header.as_of_date + '.' + extension);
+            const filename = insurance ? 'insurance-expiry' : 'revenue-licences';
+            await exportRentalReport(endpoint, params, format, preview, `${filename}-${data.header.as_of_date}.${extension}`);
         } catch (failure) {
             preview?.close();
             setError(toApiError(failure));
@@ -138,8 +146,9 @@ export default function VehicleRevenueLicenseReportPage() {
     return (
         <div className="space-y-6">
             <ContentHeader
-                title="Vehicle Revenue Licence Expiry Report"
-                description="Find upcoming renewals, expired licences, and gaps in vehicle licence records."
+                title={title}
+                description={insurance ? 'Find policies due for renewal and vehicles with missing or incomplete insurance records.'
+                    : 'Find upcoming renewals, expired licences, and gaps in vehicle licence records.'}
                 actions={<div className="flex flex-wrap gap-2">
                     <LinkButton to="/vehicle-rental/reports" variant="secondary">Reports Hub</LinkButton>
                     {data && <>
@@ -150,12 +159,13 @@ export default function VehicleRevenueLicenseReportPage() {
             />
 
             <Panel title="Filters">
-                <form aria-label="Licence expiry filters" onSubmit={applyFilters} className="grid items-end gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                    <Input label="Search" type="search" maxLength={255} placeholder="Vehicle, licence, or owner" value={filters.search ?? ''}
+                <form aria-label={`${documentTitle} expiry filters`} onSubmit={applyFilters} className="grid items-end gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                    <Input label="Search" type="search" maxLength={255} placeholder={`Vehicle, ${document}, or owner`} value={filters.search ?? ''}
                         onChange={event => update('search', event.target.value || undefined)} error={error?.fields.search?.[0]} />
-                    <Select label="Licence status" options={statusOptions} value={filters.status} placeholder={null}
+                    <Select label={`${documentTitle} status`} options={insurance ? [{ value: 'all', label: 'All policy statuses' }, ...statusOptions.slice(1)] : statusOptions} value={filters.status} placeholder={null}
                         onChange={event => update('status', event.target.value as VehicleRevenueLicenseReportParams['status'])} error={error?.fields.status?.[0]} />
-                    <Select label="Evidence" options={evidenceOptions} value={filters.evidence ?? ''}
+                    <Select label="Evidence" options={insurance ? evidenceOptions.filter(option => option.value !== 'legacy')
+                        .map(option => ({ ...option, label: option.label.replace('licence', 'insurance policy') })) : evidenceOptions} value={filters.evidence ?? ''}
                         onChange={event => update('evidence', (event.target.value || undefined) as VehicleRevenueLicenseReportParams['evidence'])} error={error?.fields.evidence?.[0]} />
                     <Input label="Warning window (days)" type="number" min={0} step={1} placeholder="30" value={filters.warning_days ?? ''}
                         onChange={event => update('warning_days', event.target.value || undefined)} error={error?.fields.warning_days?.[0]} />
@@ -179,7 +189,7 @@ export default function VehicleRevenueLicenseReportPage() {
             </Panel>
 
             <ErrorAlert error={error} inline />
-            {loading && <LoadingState label="Generating licence expiry report…" />}
+            {loading && <LoadingState label={`Generating ${document} expiry report…`} />}
             {data && <>
                 <div className="space-y-1 text-sm text-slate-700">
                     <p>As of {data.header.as_of_date} · Warning window {data.header.warning_days} days</p>
@@ -189,7 +199,7 @@ export default function VehicleRevenueLicenseReportPage() {
                 <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
                     {[
                         ['Matching vehicles', data.summary.total_vehicles],
-                        ['Expired licences', data.summary.expired_count],
+                        [insurance ? 'Expired policies' : 'Expired licences', data.summary.expired_count],
                         ['Expiring soon', data.summary.expiring_soon_count],
                         ['Valid beyond warning window', data.summary.active_count],
                         ['Needs review', data.summary.missing_count],
@@ -200,11 +210,11 @@ export default function VehicleRevenueLicenseReportPage() {
                         </div>
                     ))}
                 </dl>
-                <Panel title="Licence details">
-                    {data.data.length > 0 ? <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Licence details table">
+                <Panel title={`${documentTitle} details`}>
+                    {data.data.length > 0 ? <div className="overflow-x-auto" tabIndex={0} role="region" aria-label={`${documentTitle} details table`}>
                         <table className="w-full text-left text-sm text-slate-700">
                             <thead className="bg-slate-50 text-slate-900">
-                                <tr>{['Vehicle', 'Ownership and owner', 'Licence number', 'Issued', 'Expiry', 'Days to expiry', 'Status', 'Evidence'].map(label =>
+                                <tr>{['Vehicle', 'Ownership and owner', `${documentTitle} number`, 'Issued', 'Expiry', 'Days to expiry', 'Status', 'Evidence'].map(label =>
                                     <th key={label} scope="col" className="p-3">{label}</th>
                                 )}</tr>
                             </thead>
@@ -214,7 +224,7 @@ export default function VehicleRevenueLicenseReportPage() {
                         </table>
                     </div> : <p className="py-2 text-sm text-slate-600">No vehicles match these filters.</p>}
                 </Panel>
-                {pagination && pagination.total > pagination.per_page && <nav aria-label="Licence report pages" className="flex items-center gap-3">
+                {pagination && pagination.total > pagination.per_page && <nav aria-label={`${documentTitle} report pages`} className="flex items-center gap-3">
                     <Button variant="secondary" disabled={pending || pagination.page <= 1}
                         onClick={() => run({ ...appliedFilters, page: pagination.page - 1 })}>Previous</Button>
                     <span className="text-sm">Page {pagination.page} of {Math.ceil(pagination.total / pagination.per_page)}</span>
