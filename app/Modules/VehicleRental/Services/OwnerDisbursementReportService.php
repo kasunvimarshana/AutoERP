@@ -10,8 +10,10 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Data\AgreementContext;
@@ -35,17 +37,18 @@ final class OwnerDisbursementReportService
         $agreementId = isset($params['owner_agreement_id']) ? (int) $params['owner_agreement_id'] : null;
         $vehicleId = isset($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
         $type = $params['report_type'] ?? 'summary';
-        $paymentsInPeriod = $this->documents->inPeriod($this->documents->settlements($context), 'allocation_date', $start, $end)->select('invoice_id');
+        $paymentsInPeriod = $this->documents->settlementActivity($context, $start, $end)->select('invoice_id');
 
-        $query = $this->documents->posted($context)->where('direction', InvoiceDirection::Inbound)
+        $query = $this->documents->posted($context, includeReversed: true)->where('direction', InvoiceDirection::Inbound)
             ->when($supplierId !== null, fn (Builder $q) => $q->where('party_id', $supplierId))
-            ->where(fn (Builder $q) => $this->documents->inPeriod($q, 'invoice_date', $start, $end)->orWhereIn('invoices.id', $paymentsInPeriod));
+            ->where(fn (Builder $q) => $q->where(fn (Builder $bills) => $this->documents->inPeriod($bills, 'invoice_date', $start, $end)
+                ->where('invoices.status', '!=', InvoiceStatus::Reversed))->orWhereIn('invoices.id', $paymentsInPeriod));
 
         $bills = [];
         $withholding = [];
         $settlements = [];
 
-        foreach ($this->documents->rows($context, $query, withSettlements: true) as $document) {
+        foreach ($this->documents->rows($context, $query, settlementPeriod: [$start, $end]) as $document) {
             $agreement = $document['agreement'];
             $vehicle = $document['vehicle'];
             if (($agreementId !== null && ($agreement['id'] ?? null) !== $agreementId)
@@ -62,12 +65,13 @@ final class OwnerDisbursementReportService
                 'precision' => $document['precision'],
             ];
             foreach ($document['settlements'] as $settlement) {
-                if ($settlement['date'] >= $start && $settlement['date'] <= $end) {
-                    $settlements[] = $identity + $settlement;
+                if ($settlement['date'] === null) {
+                    throw ValidationException::withMessages(['start_date' => ['The settlement period cannot be verified because a reversed allocation is missing its business date.']]);
                 }
+                $settlements[] = $identity + $settlement;
             }
 
-            if ($document['invoice_date'] < $start || $document['invoice_date'] > $end) {
+            if ($document['status'] === InvoiceStatus::Reversed->value || $document['invoice_date'] < $start || $document['invoice_date'] > $end) {
                 continue;
             }
 
@@ -91,11 +95,15 @@ final class OwnerDisbursementReportService
             ->flatMap(function ($group) use ($amountFields): array {
                 $owner = $group->first();
 
-                return array_map(fn (array $total): array => $total + [
-                    'owner_name' => $owner['owner_name'],
-                    'agreement_reference' => $owner['agreement_reference'],
-                    'vehicle_number' => $owner['vehicle_number'],
-                ], $this->documents->totals($group, $amountFields));
+                return array_map(function (array $total) use ($group, $owner): array {
+                    $vehicles = $group->where('currency_code', $total['currency_code'])->pluck('vehicle_number')->unique();
+
+                    return $total + [
+                        'owner_name' => $owner['owner_name'],
+                        'agreement_reference' => $owner['agreement_reference'],
+                        'vehicle_number' => $vehicles->count() === 1 ? $vehicles->first() : 'Multiple or unresolved',
+                    ];
+                }, $this->documents->totals($group, $amountFields));
             })->sortBy(['owner_name', 'agreement_reference', 'currency_code'])->values()->all();
 
         return [

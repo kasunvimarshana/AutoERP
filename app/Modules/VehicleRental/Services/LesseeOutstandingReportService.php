@@ -18,8 +18,10 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoicePostingPlanStatus;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
+use Modules\Invoice\Models\InvoiceCreditAllocation;
 use Modules\Payment\Contracts\HistoricalReceivableBalancesInterface;
 use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Data\AgreementContext;
@@ -48,6 +50,7 @@ final class LesseeOutstandingReportService
         $today = $this->timezones->todayDateString($context->tenantId, $context->organizationUnitId);
         $asOfDate = CarbonImmutable::parse($params['as_of_date'] ?? $today)->startOfDay();
         $date = $asOfDate->toDateString();
+        $nextDate = $asOfDate->addDay()->toDateString();
         if ($date > $today) {
             throw ValidationException::withMessages(['as_of_date' => ['The report date cannot be in the future.']]);
         }
@@ -67,33 +70,44 @@ final class LesseeOutstandingReportService
             ->where('invoices.direction', InvoiceDirection::Outbound)
             ->where('invoices.party_type', 'customer')
             ->where('invoices.invoice_type', '!=', InvoiceType::Credit)
-            ->where('invoices.invoice_date', '<', $asOfDate->addDay()->toDateString())
+            ->where('invoices.invoice_date', '<', $nextDate)
             ->when($selectedCustomerId !== null, fn (Builder $query) => $query->where('invoices.party_id', $selectedCustomerId))
             ->with(['balance', 'customer.contacts', 'documentSnapshot', 'sources', 'currency'])
             ->select('invoices.*');
 
         if ($date < $today) {
             $invoiceIds = (clone $invoices)->select('invoices.id')->toBase();
+            // Rental credits issued and allocated atomically take effect on their posting plan's business date.
+            $rentalCredits = InvoiceCreditAllocation::query()
+                ->where('organization_unit_id', $context->organizationUnitId)
+                ->where('credit_source_type', 'invoice')
+                ->whereHas('creditNote', fn (Builder $credit) => $credit->where('invoice_type', InvoiceType::Credit)
+                    ->where('direction', InvoiceDirection::Outbound)
+                    ->whereColumn('invoices.organization_unit_id', 'invoice_credit_allocations.organization_unit_id')
+                    ->whereIn('status', $liveStatuses)
+                    ->whereRelation('postingPlan', 'status', InvoicePostingPlanStatus::Posted)
+                    ->whereHas('sources', fn (Builder $source) => $source->whereIn('source_type', [
+                        RentalInvoiceQuery::ADJUSTMENT, 'vehicle_rental_billing_cycle_credit_note',
+                    ])))
+                ->select('invoice_credit_allocations.id')->toBase();
             $this->historicalBalances->assertCoverage(
                 $context->tenantId,
                 $date,
                 fn ($query) => $query->whereIn('invoices.id', $invoiceIds),
+                $rentalCredits,
             );
-
-            if ((clone $invoices)->whereHas('adjustmentAllocations')->exists()) {
-                throw ValidationException::withMessages(['as_of_date' => ['Historical balances for invoices with adjustment allocations cannot be verified. Select today.']]);
-            }
 
             $invoices->joinSub($this->historicalBalances->balances($context->tenantId, $date), 'historical', 'historical.invoice_id', '=', 'invoices.id')
                 ->leftJoinSub($this->historicalBalances->invoiceReversalDates($context->tenantId), 'reversals', 'reversals.invoice_id', '=', 'invoices.id')
-                ->where(function (Builder $query) use ($liveStatuses, $date): void {
+                ->where(function (Builder $query) use ($liveStatuses, $nextDate): void {
                     $query->whereIn('invoices.status', $liveStatuses)
                         ->orWhere(fn (Builder $reversed) => $reversed
                             ->where('invoices.status', InvoiceStatus::Reversed)
-                            ->where('reversals.reversal_date', '>', $date));
+                            ->where('reversals.reversal_date', '>=', $nextDate));
                 })
-                ->where('historical.remaining_amount', '>', 0)
-                ->addSelect('historical.remaining_amount as historical_balance');
+                ->addSelect('historical.paid_amount as historical_paid', 'historical.credit_allocated_amount as historical_credits')
+                ->withCasts(['historical_paid' => 'decimal:6', 'historical_credits' => 'decimal:6'])
+                ->with(['creditAllocations' => fn ($credits) => $credits->whereIn('invoice_credit_allocations.id', $rentalCredits)->with('creditNote.postingPlan')]);
         } else {
             $invoices->whereIn('invoices.status', $liveStatuses)
                 ->whereRelation('balance', 'remaining_amount', '>', 0);
@@ -113,6 +127,18 @@ final class LesseeOutstandingReportService
                 $rental = $contexts[$inv->id] ?? [];
                 $agreement = $rental['agreement'] ?? null;
                 if ($selectedAgreementId !== null && ($agreement['id'] ?? null) !== $selectedAgreementId) {
+                    continue;
+                }
+
+                $originalAmount = $inv->grand_total;
+                $balanceAmount = $inv->balance->remaining_amount;
+                if ($date < $today) {
+                    $appliedCredits = $inv->creditAllocations->filter(fn (InvoiceCreditAllocation $credit): bool => $credit->creditNote->postingPlan->posting_date->toDateString() <= $date);
+                    $balanceAmount = $this->math->sub($inv->balance->invoice_total, $this->math->sum([
+                        $inv->historical_paid, $inv->historical_credits, ...$appliedCredits->pluck('allocated_amount'),
+                    ]));
+                }
+                if (! $this->math->isPositive($balanceAmount)) {
                     continue;
                 }
 
@@ -158,15 +184,12 @@ final class LesseeOutstandingReportService
                     ];
                 }
 
-                $originalAmount = $inv->grand_total;
-                $balanceAmount = (string) ($inv->historical_balance ?? $inv->balance->remaining_amount);
-
                 $groups[$groupKey]['subtotal_original_amount'] = $this->math->add($groups[$groupKey]['subtotal_original_amount'], $originalAmount);
                 $groups[$groupKey]['subtotal_balance_amount'] = $this->math->add($groups[$groupKey]['subtotal_balance_amount'], $balanceAmount);
 
                 $groups[$groupKey]['invoices'][] = [
                     'invoice_id' => $inv->id,
-                    'txn_type' => 'Invoice',
+                    'txn_type' => $inv->invoice_type === InvoiceType::Debit ? 'Debit note' : 'Invoice',
                     'invoice_date' => $invoiceDate->format('d/m/Y'),
                     'due_date' => $inv->due_date?->toDateString(),
                     'aging_bucket' => $bucket,

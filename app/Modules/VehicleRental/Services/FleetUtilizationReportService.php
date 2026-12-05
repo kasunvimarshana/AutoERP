@@ -68,9 +68,26 @@ final class FleetUtilizationReportService
         $custodyFilter = (string) ($params['custody_status'] ?? 'all');
         $selectedVehicleId = ! empty($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
 
-        // Query fleet vehicles
-        $vehicles = Vehicle::query()
+        $cutoffUtc = OperationalTime::database($statusAt);
+        $useEvidence = VehicleUse::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->whereColumn('vehicle_id', 'vehicles.id');
+        $chartEvidence = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->where('status', RunningChartStatus::Finalized)
+            ->whereHas('vehicleUse', fn (Builder $q) => $q->whereColumn('vehicle_id', 'vehicles.id'))
+            ->whereNotNull('end_odometer')->where('ends_at', '<=', $cutoffUtc)->latest('ends_at')->latest('id')->limit(1);
+        $returnEvidence = (clone $useEvidence)->whereNotNull('return_odometer')->where('returned_at', '<=', $cutoffUtc)
+            ->latest('returned_at')->latest('id')->limit(1);
+        $handoverEvidence = (clone $useEvidence)->whereNotNull('handover_odometer')->where('handed_over_at', '<=', $cutoffUtc)
+            ->latest('handed_over_at')->latest('id')->limit(1);
+
+        $vehicles = Vehicle::query()->withTrashed()
             ->forTenant($context->tenantId, $context->organizationUnitId)
+            ->where(fn (Builder $q) => $q->whereNull('deleted_at')->orWhere('deleted_at', '>', $cutoffUtc))
+            ->addSelect([
+                'chart_odometer' => (clone $chartEvidence)->select('end_odometer'), 'chart_at' => $chartEvidence->select('ends_at'),
+                'return_odometer' => (clone $returnEvidence)->select('return_odometer'), 'return_at' => $returnEvidence->select('returned_at'),
+                'handover_odometer' => (clone $handoverEvidence)->select('handover_odometer'), 'handover_at' => $handoverEvidence->select('handed_over_at'),
+            ])->withCasts(['chart_odometer' => 'decimal:6', 'return_odometer' => 'decimal:6', 'handover_odometer' => 'decimal:6'])
             ->with(['make:id,name', 'model:id,name'])
             ->when($selectedVehicleId !== null, fn (Builder $q) => $q->where('id', $selectedVehicleId))
             ->orderBy('vehicle_number')
@@ -161,15 +178,10 @@ final class FleetUtilizationReportService
             // Compute distance from charts
             $vehicleCharts = $charts->get($vehicle->id) ?? collect();
             $vehicleDistance = $this->distance->total($vehicleCharts);
-            $lastChart = $vehicleCharts->last(fn (RunningChart $chart) => $chart->ends_at <= $statusAt && $chart->end_odometer !== null);
-            $lastReturn = $uses->filter(fn (VehicleUse $use) => $use->returned_at !== null && $use->returned_at <= $statusAt
-                && $use->return_odometer !== null)->sortBy('returned_at')->last();
-            $lastHandover = $uses->filter(fn (VehicleUse $use) => $use->handed_over_at !== null && $use->handed_over_at <= $statusAt
-                && $use->handover_odometer !== null)->sortBy('handed_over_at')->last();
             $observations = collect([
-                [$lastChart?->ends_at, $lastChart?->end_odometer],
-                [$lastReturn?->returned_at, $lastReturn?->return_odometer],
-                [$lastHandover?->handed_over_at, $lastHandover?->handover_odometer],
+                [$vehicle->chart_at, $vehicle->chart_odometer],
+                [$vehicle->handover_at, $vehicle->handover_odometer],
+                [$vehicle->return_at, $vehicle->return_odometer],
             ])->filter(fn (array $observation) => $observation[0] !== null)->sortBy(0);
             $lastOdometer = $observations->last()[1] ?? ($statusAt === $today ? $vehicle->odometer_reading : null);
 
@@ -207,8 +219,8 @@ final class FleetUtilizationReportService
                 'current_customer' => $customerName,
                 'current_agreement' => $agreementRef,
                 'current_driver' => $driverName,
-                'current_odometer' => $lastOdometer === null ? '-' : $this->math->round((string) $lastOdometer, 0),
-                'period_distance_km' => (int) round((float) $vehicleDistance),
+                'current_odometer' => $lastOdometer === null ? '-' : rtrim(rtrim($this->math->normalize((string) $lastOdometer), '0'), '.'),
+                'period_distance_km' => rtrim(rtrim($vehicleDistance, '0'), '.') + 0,
                 'days_in_custody' => $daysInCustody,
                 'utilization_rate' => $utilizationRate,
             ];
@@ -229,6 +241,7 @@ final class FleetUtilizationReportService
                 'end_date' => $endDate,
                 'report_date' => $today->format('d/m/Y'),
                 'status_at' => $statusAt->toIso8601String(),
+                'status_at_label' => $statusAt->format('d/m/Y H:i T'),
             ],
             'filters' => [
                 'ownership_type' => $ownershipFilter,
@@ -243,7 +256,7 @@ final class FleetUtilizationReportService
                 'available_count' => $totalAvailable,
                 'planned_count' => $totalPlanned,
                 'average_utilization_rate' => $averageUtilization,
-                'total_distance_km' => (int) round((float) $totalDistance),
+                'total_distance_km' => rtrim(rtrim($totalDistance, '0'), '.') + 0,
             ],
             'rows' => $rows,
             'footer' => [

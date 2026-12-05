@@ -52,7 +52,7 @@ final class RentalRevenueReportService
         }
         usort($invoices, fn (array $a, array $b): int => [$a['invoice_date'], $a['invoice_number']] <=> [$b['invoice_date'], $b['invoice_number']]);
 
-        $fields = [...RentalReportDocuments::COMPONENTS, 'net_of_tax', 'tax_amount', 'document_total'];
+        $fields = [...RentalReportDocuments::COMPONENTS, 'net_of_tax', 'net_before_withholding', 'deductions', 'withholding', 'tax_amount', 'document_total'];
         $rows = [];
         foreach ($groups as $group) {
             $first = $group[0];

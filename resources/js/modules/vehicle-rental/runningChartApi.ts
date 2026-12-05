@@ -66,6 +66,7 @@ export interface RunningChartReportData {
         vehicle_use_id?: number | null;
         agreement_vehicle_number: string;
         is_owner_sheet?: boolean;
+        signature_label?: string;
         lessor_id?: string;
         owner_name?: string;
     };

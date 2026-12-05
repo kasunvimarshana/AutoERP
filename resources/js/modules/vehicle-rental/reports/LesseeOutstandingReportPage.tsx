@@ -69,7 +69,7 @@ export default function LesseeOutstandingReportPage() {
                 title="Lessee's Outstanding Age Analysis"
                 description="Receivables aging analysis for commercial vehicle rentals grouped by customer, agreement, and individual vehicle."
                 actions={
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                         <LinkButton
                             to="/vehicle-rental/reports"
                             variant="secondary"
@@ -155,7 +155,7 @@ export default function LesseeOutstandingReportPage() {
                     {/* KPI Metrics */}
                     <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Active Lessees</div>
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Lessees with Open Balances</div>
                             <div className="mt-1 text-2xl font-bold text-slate-900">{data.summary.total_lessees_count}</div>
                         </div>
                         <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">

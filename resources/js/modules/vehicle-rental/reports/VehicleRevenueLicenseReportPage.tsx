@@ -63,7 +63,7 @@ export default function VehicleRevenueLicenseReportPage() {
                 title="Vehicle Revenue Licence Expire Report"
                 description="Regulatory compliance tracking for fleet revenue licences, expiration warnings, and renewal schedules."
                 actions={
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                         <LinkButton
                             to="/vehicle-rental/reports"
                             variant="secondary"
@@ -179,7 +179,8 @@ export default function VehicleRevenueLicenseReportPage() {
                                         <th className="py-2.5 px-3 font-semibold">Vehicle No</th>
                                         <th className="py-2.5 px-3 font-semibold">Owner's Name</th>
                                         <th className="py-2.5 px-3 font-semibold">Ownership</th>
-                                        <th className="py-2.5 px-3 font-semibold text-center">Expire Date</th>
+                                        <th className="py-2.5 px-3 font-semibold">Licence number</th>
+                                        <th className="py-2.5 px-3 font-semibold text-center">Expiry date</th>
                                         <th className="py-2.5 px-3 font-semibold text-center">Days Remaining</th>
                                         <th className="py-2.5 px-3 font-semibold text-center">Status</th>
                                     </tr>
@@ -198,6 +199,7 @@ export default function VehicleRevenueLicenseReportPage() {
                                                     {row.ownership_type}
                                                 </span>
                                             </td>
+                                            <td className="py-2.5 px-3 text-slate-700">{row.document_number}</td>
                                             <td className="py-2.5 px-3 text-center font-medium text-slate-800">{row.expire_date}</td>
                                             <td className="py-2.5 px-3 text-center">
                                                 {row.days_remaining !== null ? (
@@ -232,7 +234,7 @@ export default function VehicleRevenueLicenseReportPage() {
                                                 )}
                                                 {row.status === 'missing' && (
                                                     <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                                                        MISSING
+                                                        {row.status_label}
                                                     </span>
                                                 )}
                                             </td>
@@ -240,7 +242,7 @@ export default function VehicleRevenueLicenseReportPage() {
                                     ))}
                                     {data.data.length === 0 && (
                                         <tr>
-                                            <td colSpan={6} className="py-8 text-center text-slate-400">
+                                            <td colSpan={7} className="py-8 text-center text-slate-400">
                                                 No vehicle revenue licences match the selected filter.
                                             </td>
                                         </tr>

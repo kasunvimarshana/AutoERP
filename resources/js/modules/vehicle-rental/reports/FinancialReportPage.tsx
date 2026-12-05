@@ -37,10 +37,9 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
 
     function selectTab(nextTab: Tab) {
         if (nextTab === tab) return;
-        const next = { ...filters, report_type: nextTab };
         setTab(nextTab);
-        setFilters(next);
-        run(next);
+        setFilters(current => ({ ...current, report_type: nextTab }));
+        run({ ...appliedFilters, report_type: nextTab, page: undefined });
     }
 
     async function exportReport(format: 'print' | 'pdf') {
@@ -52,7 +51,8 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
         }
         try {
             const params = Object.fromEntries(Object.entries(appliedFilters).filter(([key]) => key !== 'page'));
-            await exportRentalReport(endpoint, params, format, preview, `${endpoint}-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
+            const variant = tab ? `-${tab.replaceAll('_', '-')}` : '';
+            await exportRentalReport(endpoint, params, format, preview, `${endpoint}${variant}-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
         } catch (failure) {
             preview?.close();
             setError(toApiError(failure));

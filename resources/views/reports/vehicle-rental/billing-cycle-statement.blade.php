@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 portrait;
             margin: 8mm 10mm 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;

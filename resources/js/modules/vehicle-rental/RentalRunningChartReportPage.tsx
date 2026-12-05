@@ -8,7 +8,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Button } from '@/shared/components/Button';
+import { Button, LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { Input } from '@/shared/components/Input';
@@ -41,6 +41,7 @@ export default function RentalRunningChartReportPage() {
     const linkedKind = kindParam === AgreementKind.Customer || kindParam === AgreementKind.Owner ? kindParam : undefined;
 
     const [agreement, setAgreement] = useState<NamedResource | null>(null);
+    const [agreementEdited, setAgreementEdited] = useState(false);
     const [startDate, setStartDate] = useState<string>(searchParams.get('start_date') || firstDayOfMonth);
     const [endDate, setEndDate] = useState<string>(searchParams.get('end_date') || today);
     const [sheetMode, setSheetMode] = useState<'lessee' | 'owner'>(searchParams.get('sheet_mode') === 'owner' ? 'owner' : 'lessee');
@@ -50,7 +51,10 @@ export default function RentalRunningChartReportPage() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<ApiError | null>(null);
     const [report, setReport] = useState<RunningChartReportData | null>(null);
+    const [submitted, setSubmitted] = useState<{ id?: number; mode: string; kind?: AgreementKind } | null>(null);
     const [busyExport, setBusyExport] = useState<'print' | 'pdf' | null>(null);
+    const pending = report !== null && submitted !== null && (startDate !== report.header.start_date || endDate !== report.header.end_date
+        || sheetMode !== submitted.mode || (agreementEdited && (agreement?.id !== submitted.id || agreementKind !== submitted.kind)));
 
     async function handleExport(format: 'print' | 'pdf') {
         if (!report) return;
@@ -124,6 +128,7 @@ export default function RentalRunningChartReportPage() {
                 sheet_mode: mode,
             }, controller.signal);
             if (controller.signal.aborted) return;
+            setSubmitted({ id, mode, kind });
             setReport(data);
             setSearchParams({
                 ...(id ? { agreement_id: String(id) } : {}),
@@ -162,7 +167,8 @@ export default function RentalRunningChartReportPage() {
         <div className="space-y-5">
             <ContentHeader
                 title="Running Chart report (31-day matrix sheet)"
-                description="Generate the official running chart matrix sheet matching monthly basis vehicle operations with daily mileage, OT, night outs, toll pass expenses, and excess kilometer analysis."
+                description="Review daily mileage, overtime, night-outs, and recorded tolls for up to 31 days."
+                actions={<LinkButton variant="secondary" to="/vehicle-rental/reports">Reports Hub</LinkButton>}
             />
 
             <Panel title="Report Parameters">
@@ -175,6 +181,7 @@ export default function RentalRunningChartReportPage() {
                             const nextMode = e.target.value as 'lessee' | 'owner';
                             setSheetMode(nextMode);
                             if (nextMode === 'lessee' && agreementKind !== AgreementKind.Customer) {
+                                setAgreementEdited(true);
                                 setAgreementKind(AgreementKind.Customer);
                                 setAgreement(null);
                             }
@@ -190,6 +197,7 @@ export default function RentalRunningChartReportPage() {
                             ]}
                             onChange={e => {
                                 const nextKind = e.target.value as AgreementKind;
+                                setAgreementEdited(true);
                                 setAgreementKind(nextKind);
                                 setAgreement(null);
                             }}
@@ -200,7 +208,10 @@ export default function RentalRunningChartReportPage() {
                             label={agreementKind === AgreementKind.Owner ? 'Owner Agreement' : 'Customer Agreement'}
                             placeholder={agreementKind === AgreementKind.Owner ? 'Search agreement or owner...' : 'Search agreement or customer...'}
                             value={agreement}
-                            onChange={setAgreement}
+                            onChange={item => {
+                                setAgreementEdited(true);
+                                setAgreement(item);
+                            }}
                             search={agreementKind === AgreementKind.Owner ? searchOwnerAgreements : searchCustomerAgreements}
                             required
                             loadOnOpen
@@ -214,6 +225,7 @@ export default function RentalRunningChartReportPage() {
                         type="date"
                         required
                         value={startDate}
+                        max={endDate}
                         onChange={e => setStartDate(e.target.value)}
                         error={error?.fields.start_date?.[0]}
                     />
@@ -222,6 +234,7 @@ export default function RentalRunningChartReportPage() {
                         type="date"
                         required
                         value={endDate}
+                        min={startDate}
                         onChange={e => setEndDate(e.target.value)}
                         error={error?.fields.end_date?.[0]}
                     />
@@ -247,7 +260,6 @@ export default function RentalRunningChartReportPage() {
                             </p>
                         )}
                         <div>
-                            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Official Document</span>
                             <h2 className="text-lg font-bold text-slate-900">
                                 {report.header.report_title}
                             </h2>
@@ -262,7 +274,7 @@ export default function RentalRunningChartReportPage() {
                             <Button
                                 type="button"
                                 variant="secondary"
-                                disabled={busyExport !== null}
+                                disabled={busyExport !== null || pending}
                                 loading={busyExport === 'print'}
                                 onClick={() => void handleExport('print')}
                             >
@@ -270,7 +282,7 @@ export default function RentalRunningChartReportPage() {
                             </Button>
                             <Button
                                 type="button"
-                                disabled={busyExport !== null}
+                                disabled={busyExport !== null || pending}
                                 loading={busyExport === 'pdf'}
                                 onClick={() => void handleExport('pdf')}
                             >
@@ -278,6 +290,7 @@ export default function RentalRunningChartReportPage() {
                             </Button>
                         </div>
                     </div>
+                    {pending && <p className="text-sm text-slate-600">Generate the sheet to apply the edited filters before exporting.</p>}
 
                     {/* Report Matrix Table */}
                     <div className="overflow-x-auto rounded-xl border border-slate-300 bg-white shadow-sm">
@@ -400,7 +413,7 @@ export default function RentalRunningChartReportPage() {
                             </div>
                             <div>
                                 <div className="border-t border-dashed border-slate-400 pt-2 font-bold uppercase text-slate-800">
-                                    {report.header.is_owner_sheet ? "Owner / Authorized Signature" : "Lessee / Client Signature"}
+                                    {report.header.signature_label ?? (report.header.is_owner_sheet ? 'Owner / Authorized Signature' : 'Customer Authorized Signature')}
                                 </div>
                                 <span className="text-slate-400">Authorized Representative</span>
                             </div>

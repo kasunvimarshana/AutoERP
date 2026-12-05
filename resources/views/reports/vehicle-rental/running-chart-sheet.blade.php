@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 landscape;
             margin: 8mm 10mm 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -133,17 +133,17 @@ Phone: +94713525253
         .data-table {
             width: 100%;
             border-collapse: collapse;
-            font-size: 8.5px;
+            font-size: 7pt;
         }
         .data-table th, .data-table td {
             border: 1px solid #777;
-            padding: 2.5px 3px;
+            padding: 1.5px 3px;
         }
         .data-table th {
             background: #f8fafc;
             font-weight: 700;
             text-align: center;
-            font-size: 8.5px;
+            font-size: 7pt;
             color: #000;
         }
         .data-table tr.idle-day td {
@@ -206,7 +206,7 @@ Phone: +94713525253
         /* Signatures Block */
         .signature-table {
             width: 100%;
-            margin-top: 25px;
+            margin-top: 20px;
             border-collapse: collapse;
         }
         .signature-table td {
@@ -225,13 +225,12 @@ Phone: +94713525253
         @media print {
             .no-print { display: none !important; }
             body { font-size: 8.5pt; }
-            .data-table th, .data-table td { padding: 2px 3px; font-size: 7.5pt; }
         }
     </style>
 </head>
 <body class="mode-{{ $mode }}">
 <div class="sheet-container">
-    @if ($mode === 'preview')
+    @if ($mode !== 'pdf')
     <div class="no-print screen-toolbar">
         <div class="title">
             📄 Running Chart Sheet Preview &mdash; {{ $header['agreement_number'] }} ({{ $header['client_name'] }})
@@ -274,8 +273,6 @@ Phone: +94713525253
                 <span class="meta-label">Lessor ID :</span> <span class="meta-val">{{ $header['lessor_id'] }}</span>
             </td>
             <td style="width: 42%; text-align: right;">
-                <span class="meta-label">Page</span> <span class="meta-val">{{ $header['page'] }}</span>
-                &nbsp;&nbsp;&nbsp;&nbsp;
                 <span class="meta-label">Report Date :</span> <span class="meta-val">{{ $header['report_date'] }}</span>
             </td>
         </tr>
@@ -301,8 +298,6 @@ Phone: +94713525253
                 <span class="meta-label">Name of Client :</span> <span class="meta-val">{{ $header['client_name'] }}</span>
             </td>
             <td style="width: 42%; text-align: right;">
-                <span class="meta-label">Page</span> <span class="meta-val">{{ $header['page'] }}</span>
-                &nbsp;&nbsp;&nbsp;&nbsp;
                 <span class="meta-label">Report Date :</span> <span class="meta-val">{{ $header['report_date'] }}</span>
             </td>
         </tr>
@@ -415,7 +410,7 @@ Phone: +94713525253
                 <div class="sig-line">Checked By (Fleet Operations)</div>
             </td>
             <td>
-                <div class="sig-line">{{ !empty($header['is_owner_sheet']) ? 'Owner / Authorized Signature' : 'Customer Authorized Signature' }}</div>
+                <div class="sig-line">{{ $header['signature_label'] }}</div>
             </td>
         </tr>
     </table>
@@ -423,16 +418,8 @@ Phone: +94713525253
     <!-- Software Footer -->
     <div class="footer-branding">
         <div>{{ $footer['software_provider'] }}</div>
-        <div>Generated on {{ now()->format('d/m/Y H:i') }}</div>
     </div>
 </div>
 
-@if ($mode === 'print')
-<script>
-    window.addEventListener('load', function () {
-        window.print();
-    });
-</script>
-@endif
 </body>
 </html>

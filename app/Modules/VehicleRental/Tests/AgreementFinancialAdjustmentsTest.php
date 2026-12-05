@@ -46,6 +46,7 @@ use Modules\VehicleRental\Models\AgreementAdjustment;
 use Modules\VehicleRental\Services\AgreementFinancialSummaryService;
 use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\DepositReceipts;
+use Modules\VehicleRental\Services\LesseeOutstandingReportService;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RentalChargeDocuments;
 use Modules\VehicleRental\Services\RentalExpenseService;
@@ -373,6 +374,14 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
             // Verify adjustment references the target invoice
             $adj = AgreementAdjustment::query()->where('customer_agreement_id', $customerAg->id)->first();
             $this->assertSame($targetInv->id, (int) $adj->invoice_id);
+
+            $this->travelTo(now()->setDate(2026, 9, 30), function () use ($context, $customerAg): void {
+                $aging = app(LesseeOutstandingReportService::class);
+                $before = $aging->generate($context, ['agreement_id' => $customerAg->id, 'as_of_date' => '2026-09-14']);
+                $after = $aging->generate($context, ['agreement_id' => $customerAg->id, 'as_of_date' => '2026-09-15']);
+                $this->assertSame('10000.00', $before['groups'][0]['invoices'][0]['balance_amount']);
+                $this->assertSame('6000.00', $after['groups'][0]['invoices'][0]['balance_amount']);
+            });
         });
     }
 

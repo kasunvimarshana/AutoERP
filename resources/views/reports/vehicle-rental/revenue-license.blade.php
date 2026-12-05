@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 portrait;
             margin: 10mm 15mm 10mm 15mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -226,10 +226,13 @@ Phone: +94713525253
     <table class="data-table">
         <thead>
             <tr>
-                <th style="width: 25%;">Vehicle No</th>
-                <th style="width: 45%;">Owner's Name</th>
-                <th style="width: 15%; text-align: center;">Expire Date</th>
-                <th style="width: 15%; text-align: center;">Status</th>
+                <th>Vehicle No</th>
+                <th>Owner</th>
+                <th>Ownership</th>
+                <th>Licence number</th>
+                <th>Expiry date</th>
+                <th>Days remaining</th>
+                <th>Status</th>
             </tr>
         </thead>
         <tbody>
@@ -237,7 +240,18 @@ Phone: +94713525253
             <tr>
                 <td style="font-weight: 700;">{{ $row['vehicle_no'] }}</td>
                 <td>{{ $row['owner_name'] ?: '-' }}</td>
+                <td>{{ $row['ownership_type'] }}</td>
+                <td>{{ $row['document_number'] }}</td>
                 <td class="align-center">{{ $row['expire_date'] }}</td>
+                <td class="align-center">
+                    @if ($row['days_remaining'] === null)
+                        -
+                    @elseif ($row['days_remaining'] < 0)
+                        {{ abs($row['days_remaining']) }} days ago
+                    @else
+                        {{ $row['days_remaining'] }} days
+                    @endif
+                </td>
                 <td class="align-center">
                     @if($row['status'] === 'expired')
                         <span class="badge-expired">EXPIRED</span>
@@ -252,7 +266,7 @@ Phone: +94713525253
             </tr>
             @empty
             <tr>
-                <td colspan="4" style="text-align: center; padding: 20px; color: #64748b;">
+                <td colspan="7" style="text-align: center; padding: 20px; color: #64748b;">
                     No vehicle revenue licences found for the selected criteria.
                 </td>
             </tr>

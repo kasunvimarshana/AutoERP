@@ -18,6 +18,7 @@ use Modules\Tenant\Models\TenantModel;
 use Modules\Vehicle\Enums\VehicleDocumentStatus;
 use Modules\Vehicle\Enums\VehicleDocumentType;
 use Modules\Vehicle\Models\Vehicle;
+use Modules\Vehicle\Models\VehicleDocument;
 use Modules\VehicleRental\Data\AgreementContext;
 
 final class VehicleRevenueLicenseReportService
@@ -53,6 +54,7 @@ final class VehicleRevenueLicenseReportService
             ->with(['documents' => function ($docQuery) use ($today) {
                 $docQuery->where('document_type', VehicleDocumentType::RevenueLicense->value)
                     ->whereIn('status', [VehicleDocumentStatus::Active, VehicleDocumentStatus::Expired])
+                    ->whereNotNull('expiry_date')
                     ->where(fn (Builder $q) => $q->whereNull('issued_date')->orWhere('issued_date', '<=', $today->toDateString()))
                     ->orderByDesc('expiry_date')->orderByDesc('issued_date')->orderByDesc('id');
             }])
@@ -75,7 +77,8 @@ final class VehicleRevenueLicenseReportService
             $ownerName = $ownerAgreement?->party_name_snapshot ?? '';
             $ownershipType = $ownerAgreement !== null ? 'Owner Leased' : ($company->has($vehicle->id) ? 'Company Owned' : 'Supply unverified');
 
-            $doc = $vehicle->documents->first();
+            $doc = $vehicle->documents->first(fn (VehicleDocument $document): bool => $document->status === VehicleDocumentStatus::Active
+                && $document->expiry_date->toDateString() >= $today->toDateString()) ?? $vehicle->documents->first();
             $expiryDate = $doc?->expiry_date?->toDateString();
             if ($expiryDate === null && $doc === null && ! $vehicle->has_revenue_license_documents) {
                 $legacy = $vehicle->metadata['revenue_license_expiry'] ?? null;
@@ -93,7 +96,7 @@ final class VehicleRevenueLicenseReportService
 
             if ($expiryDate === null) {
                 $status = 'missing';
-                $statusLabel = 'Missing License';
+                $statusLabel = $vehicle->has_revenue_license_documents ? 'No eligible licence on file' : 'Missing licence';
                 $daysRemaining = null;
             } elseif ($expiryDate->lt($today) || $doc?->status === VehicleDocumentStatus::Expired) {
                 $status = 'expired';

@@ -1175,9 +1175,9 @@ Open a billing document or billing cycle to review its statement. The statement 
 | --- | --- |
 | Fleet Utilization | Distinct workspace dates touched by actual custody, and period distance from finalized Running Charts. Status uses period end or current time, whichever comes first. Fleet membership uses recorded ownership, owner supply, or rental activity. Use the availability query for dispatch decisions. |
 | Vehicle Revenue Licence Expiry | Effective revenue licence documents and dated expiry alerts. Missing licences can be filtered separately. |
-| Rental Revenue | Current posted customer invoices, debit notes, and credits selected by invoice date, with agreement totals and a document listing. |
-| Lessee Outstanding | Open receivables by invoice age, due date, and document currency. Historical balances require verifiable dated settlement evidence. |
-| Owner Disbursements | Posted bills and credits, bill breakdowns, active allocations of posted payments, and recorded withholding. Bill date and allocation date drive their respective views. |
+| Rental Revenue | Current posted customer invoices, debit notes, and credits selected by invoice date. The report shows net revenue before withholding, recorded tax and withholding, and the final document total. |
+| Lessee Outstanding | Open receivables by invoice age, due date, and document currency. Historical balances use dated settlements, including automatically applied rental credits from their posting date. |
+| Owner Disbursements | Posted bills and credits, bill breakdowns, allocation and reversal activity, and recorded withholding. Bills use invoice dates and activity uses allocation or reversal business dates. |
 | Vehicle Profitability | Posted rental revenue and owner charges, approved direct expenses, and distance from finalized charts. Each currency is shown separately. Documents with ambiguous vehicle attribution remain visible in the unattributed totals. |
 | Incidents Summary | Factual incident records, review results, and evidence counts. This report requires incident-view permission. |
 | Running Chart Sheet | Up to 31 calendar days in customer, owner, or company fleet format. Open a vehicle assignment for a sheet covering that assignment. |

@@ -11,6 +11,7 @@ namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Tenant\Models\TenantModel;
@@ -69,7 +70,7 @@ final class VehicleProfitabilityReportService
             $vehicleId = $document['vehicle']['id'] ?? null;
             $customer = $document['direction'] === InvoiceDirection::Outbound->value;
             $field = $customer ? 'customer_revenue' : 'owner_lease_cost';
-            $amount = $customer ? $document['net_of_tax'] : $this->math->add($document['net_of_tax'], $document['withholding']);
+            $amount = $document['net_before_withholding'];
             if ($vehicleId === null) {
                 if ($selectedVehicle === null && $ownership === 'all') {
                     $this->record($unattributed, $document['currency_code'], $document['precision'], $field, $amount);
@@ -99,7 +100,7 @@ final class VehicleProfitabilityReportService
             ->where('starts_at', '>=', OperationalTime::database($start))
             ->where('starts_at', '<', OperationalTime::database($end))
             ->where('status', RunningChartStatus::Finalized)
-            ->withWhereHas('vehicleUse', fn (Builder $q) => $q->whereIn('vehicle_id', $vehicles->modelKeys()))
+            ->withWhereHas('vehicleUse', fn (Builder|BelongsTo $q) => $q->whereIn('vehicle_id', $vehicles->modelKeys()))
             ->orderBy('id')->get()->groupBy('vehicleUse.vehicle_id');
 
         $rows = [];
@@ -162,8 +163,8 @@ final class VehicleProfitabilityReportService
             'total_direct_costs' => $cost,
             'gross_margin' => $margin,
             'margin_percentage' => $this->math->isPositive($revenue) ? $this->math->round($this->math->div($this->math->mul($margin, '100'), $revenue), 1) : null,
-            'revenue_per_km' => $hasDistance ? $this->documents->display($this->math->div($revenue, $distance), $precision) : null,
-            'cost_per_km' => $hasDistance ? $this->documents->display($this->math->div($cost, $distance), $precision) : null,
+            'revenue_per_km' => $hasDistance ? $this->math->roundToCurrency($this->math->div($revenue, $distance), $precision) : null,
+            'cost_per_km' => $hasDistance ? $this->math->roundToCurrency($this->math->div($cost, $distance), $precision) : null,
         ];
     }
 }

@@ -13,6 +13,7 @@ import { MemoryRouter } from 'react-router-dom';
 import FleetUtilizationReportPage from './FleetUtilizationReportPage';
 import OwnerDisbursementReportPage from './OwnerDisbursementReportPage';
 import LesseeOutstandingReportPage from './LesseeOutstandingReportPage';
+import RentalIncidentReportPage from './RentalIncidentReportPage';
 import VehicleRevenueLicenseReportPage from './VehicleRevenueLicenseReportPage';
 import * as rentalReportsApi from '../rentalReportsApi';
 
@@ -20,6 +21,7 @@ vi.mock('../rentalReportsApi', () => ({
     fetchFleetUtilizationReport: vi.fn(),
     fetchOwnerDisbursementReport: vi.fn(),
     fetchLesseeOutstandingReport: vi.fn(),
+    fetchRentalIncidentReport: vi.fn(),
     fetchVehicleRevenueLicenseReport: vi.fn(),
     exportRentalReport: vi.fn(),
     getFleetUtilizationReportExportUrl: vi.fn(),
@@ -215,6 +217,41 @@ describe('Rental Reports Suite UI/UX Standards', () => {
         });
     });
 
+    it('keeps edited filters pending when switching financial report tabs', async () => {
+        render(<OwnerDisbursementReportPage />, { wrapper: MemoryRouter });
+        await screen.findByRole('button', { name: 'Download PDF' });
+        const from = screen.getByLabelText('Settlement Period From');
+        const original = (from as HTMLInputElement).value;
+        fireEvent.change(from, { target: { value: '' } });
+        fireEvent.click(screen.getByRole('tab', { name: 'Payment Allocations' }));
+
+        await waitFor(() => expect(rentalReportsApi.fetchOwnerDisbursementReport).toHaveBeenLastCalledWith(
+            expect.objectContaining({ start_date: original, report_type: 'statement_detail_1' }), expect.any(AbortSignal),
+        ));
+        expect(await screen.findByRole('button', { name: 'Download PDF' })).toBeDisabled();
+        expect(from).toHaveValue('');
+    });
+
+    it('sends the registered incident type and review status to the report API', async () => {
+        vi.mocked(rentalReportsApi.fetchRentalIncidentReport).mockResolvedValue({
+            header: mockFleetData.header,
+            filters: { incident_type: null, status: null, vehicle_id: null },
+            summary: { total_incidents: 0, recorded_count: 0, confirmed_count: 0, rejected_count: 0, type_breakdown: {} },
+            rows: [],
+            footer: mockFleetData.footer,
+        });
+        render(<RentalIncidentReportPage />, { wrapper: MemoryRouter });
+        await screen.findByRole('button', { name: 'Download PDF' });
+        expect(screen.getByText('Confirmed Incidents')).toBeInTheDocument();
+        fireEvent.change(screen.getByLabelText('Incident Type'), { target: { value: 'accident_damage' } });
+        fireEvent.change(screen.getByLabelText('Review Status'), { target: { value: 'confirmed' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Filter Incidents' }));
+
+        await waitFor(() => expect(rentalReportsApi.fetchRentalIncidentReport).toHaveBeenLastCalledWith(
+            expect.objectContaining({ incident_type: 'accident_damage', status: 'confirmed' }), expect.any(AbortSignal),
+        ));
+    });
+
     it('renders LesseeOutstandingReportPage with date picker and bucket filter', async () => {
         render(
             <MemoryRouter>
@@ -227,7 +264,7 @@ describe('Rental Reports Suite UI/UX Standards', () => {
         expect(screen.getByLabelText('Aging Category')).toBeInTheDocument();
 
         await waitFor(() => {
-            expect(screen.getByText('Active Lessees')).toBeInTheDocument();
+            expect(screen.getByText('Lessees with Open Balances')).toBeInTheDocument();
             expect(screen.getByText('Total Outstanding')).toBeInTheDocument();
             expect(screen.getByText('No outstanding lessee balances found for the selected as-of date.')).toBeInTheDocument();
         });
@@ -247,6 +284,7 @@ describe('Rental Reports Suite UI/UX Standards', () => {
             expect(screen.getByText('Expired Licences')).toBeInTheDocument();
             expect(screen.getByText('WP-CAS-1234')).toBeInTheDocument();
             expect(screen.getByText('AutoERP Fleet')).toBeInTheDocument();
+            expect(screen.getByText('LIC-2026-001')).toBeInTheDocument();
         });
     });
 });

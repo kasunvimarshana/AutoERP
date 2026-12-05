@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 portrait;
             margin: 8mm 10mm 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -194,7 +194,7 @@ Phone: +94713525253
 
     <div class="kpi-row">
         <div class="kpi-box">
-            <div class="lbl">Active Lessees</div>
+            <div class="lbl">Lessees with Open Balances</div>
             <div class="val">{{ $summary['total_lessees_count'] }}</div>
         </div>
         <div class="kpi-box">

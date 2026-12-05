@@ -66,13 +66,14 @@ final class RunningChartReportTest extends TestCase
             $activeDay = $activeRows[0];
             self::assertSame('07/09/2026', $activeDay['date']);
             self::assertSame('100', $activeDay['start_odometer']);
-            self::assertSame('150', $activeDay['finish_odometer']);
-            self::assertSame(50, $activeDay['comparative_mileage']);
+            self::assertSame('150.25', $activeDay['finish_odometer']);
+            self::assertSame('', $data['rows'][0]['finish_odometer']);
+            self::assertSame(50.25, $activeDay['comparative_mileage']);
             self::assertSame('1.50', $activeDay['ot_hours']);
             self::assertSame('N', $activeDay['ot_type']);
 
-            self::assertSame(50, $data['summary']['total_comparative_mileage']);
-            self::assertSame(50, $data['summary']['final_cumulative_mileage']);
+            self::assertSame(50.25, $data['summary']['total_comparative_mileage']);
+            self::assertSame(50.25, $data['summary']['final_cumulative_mileage']);
             self::assertSame('1.50', $data['summary']['total_normal_ot_hours']);
             self::assertSame('1.50', $data['summary']['total_ot_hours']);
 
@@ -93,7 +94,7 @@ final class RunningChartReportTest extends TestCase
             ]);
 
             self::assertSame(30, $dataWithTerms['summary']['included_km']);
-            self::assertSame(20, $dataWithTerms['summary']['excess_km']); // 50 km total - 30 km included = 20 km excess
+            self::assertSame(20.25, $dataWithTerms['summary']['excess_km']);
         });
     }
 

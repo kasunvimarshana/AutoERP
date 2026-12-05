@@ -14,8 +14,9 @@ Phone: +94713525253
         h1 { font-size: 21px; margin: 5px 0; }
         h2 { font-size: 14px; margin: 18px 0 6px; break-after: avoid; }
         p { margin: 6px 0 10px; }
-        table { width: 100%; border-collapse: collapse; }
-        th, td { padding: 5px; border-bottom: 1px solid #d8e0eb; text-align: left; overflow-wrap: anywhere; }
+        table { width: 100%; border-collapse: collapse; font-size: 11px; }
+        th, td { padding: 3px; border-bottom: 1px solid #d8e0eb; text-align: left; }
+        td { overflow-wrap: break-word; }
         th { background: #f1f5f9; }
         thead { display: table-header-group; }
         tr { break-inside: avoid; }

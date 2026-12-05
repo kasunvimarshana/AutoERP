@@ -96,12 +96,13 @@ final class RentalDashboardService
         $today = $now->toDateString();
         $company = $this->coverage->company($tenantId, $now, $now->addSecond())->select('vehicle_id');
         $leases = $this->coverage->leases($tenantId, $organizationUnitId, $today, $today)->select('vehicle_id');
-        $activeFleet = Vehicle::query()->forTenant($tenantId, $organizationUnitId)->where('status', VehicleStatus::Active)
+        $activeFleet = Vehicle::query()->forTenant($tenantId, $organizationUnitId)
+            ->whereIn('status', [VehicleStatus::Active, VehicleStatus::Rented, VehicleStatus::Reserved, VehicleStatus::UnderService, VehicleStatus::Blocked])
             ->where(fn (Builder $q) => $q->whereIn('id', $company)->orWhereIn('id', $leases));
         $totalFleetVehicles = (clone $activeFleet)->count();
         $physicalCustody = VehicleUse::query()->forTenant($tenantId)
             ->where('status', VehicleUseStatus::InCustody)->select('vehicle_id');
-        $availableFleetVehicles = $activeFleet->whereNotIn('id', $physicalCustody)->count();
+        $availableFleetVehicles = $activeFleet->where('status', VehicleStatus::Active)->whereNotIn('id', $physicalCustody)->count();
 
         $recentRunningCharts = RunningChart::query()
             ->forTenant($tenantId)

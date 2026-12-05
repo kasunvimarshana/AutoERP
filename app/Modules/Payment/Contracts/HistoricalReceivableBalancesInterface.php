@@ -22,5 +22,5 @@ interface HistoricalReceivableBalancesInterface
     public function invoiceReversalDates(int $tenantId): Builder;
 
     /** @param Closure(Builder): mixed $scopeInvoices */
-    public function assertCoverage(int $tenantId, string $asOfDate, Closure $scopeInvoices): void;
+    public function assertCoverage(int $tenantId, string $asOfDate, Closure $scopeInvoices, ?Builder $coveredCreditIds = null): void;
 }

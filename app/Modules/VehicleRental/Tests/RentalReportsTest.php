@@ -26,13 +26,19 @@ use Modules\Vehicle\Enums\VehicleDocumentStatus;
 use Modules\Vehicle\Enums\VehicleDocumentType;
 use Modules\Vehicle\Models\Vehicle;
 use Modules\Vehicle\Models\VehicleDocument;
+use Modules\VehicleRental\Enums\AgreementAction;
+use Modules\VehicleRental\Enums\AgreementKind;
+use Modules\VehicleRental\Enums\IncidentReviewAction;
 use Modules\VehicleRental\Enums\RunningChartAction;
 use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Models\VehicleUse;
+use Modules\VehicleRental\Services\AgreementService;
 use Modules\VehicleRental\Services\FleetUtilizationReportService;
 use Modules\VehicleRental\Services\LesseeOutstandingReportService;
 use Modules\VehicleRental\Services\OwnerDisbursementReportService;
 use Modules\VehicleRental\Services\RentalAuthorization;
+use Modules\VehicleRental\Services\RentalFinancialReportTables;
+use Modules\VehicleRental\Services\RentalIncidentService;
 use Modules\VehicleRental\Services\RentalReconciliationReportService;
 use Modules\VehicleRental\Services\RentalRevenueReportService;
 use Modules\VehicleRental\Services\RunningChartService;
@@ -75,10 +81,16 @@ final class RentalReportsTest extends TestCase
             self::assertSame(0, $service->generate($context, $params)['summary']['total_distance_km']);
             $charts->change($context, (int) $chart->id, (int) $chart->row_version, RunningChartAction::Finalize);
             $result = $service->generate($context, $params);
-            self::assertSame(50, $result['summary']['total_distance_km']);
+            self::assertSame(50.25, $result['summary']['total_distance_km']);
             self::assertSame(1, $result['summary']['total_vehicles']);
             self::assertSame(1, $result['summary']['owner_leased_count']);
             self::assertSame(0, $result['summary']['company_owned_count']);
+            $later = $service->generate($context, array_replace($params, ['start_date' => '2026-09-20']));
+            self::assertSame('150.25', $later['rows'][0]['current_odometer']);
+            self::assertSame(0, $later['summary']['total_distance_km']);
+            $profit = app(VehicleProfitabilityReportService::class)->generate($context, $params);
+            self::assertSame('50.250', $profit['summary']['fleet_total_distance_km']);
+            self::assertSame('50.250', $profit['rows'][0]['distance_km']);
 
             self::assertArrayHasKey('header', $result);
             self::assertArrayHasKey('summary', $result);
@@ -130,11 +142,19 @@ final class RentalReportsTest extends TestCase
             self::assertSame('RL-2026-8899', $matched['document_number']);
 
             $this->travelTo(now()->setDate(2026, 3, 1), function () use ($service, $context, $use): void {
+                $invalid = VehicleDocument::query()->forceCreate([
+                    'tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId,
+                    'vehicle_id' => $use->vehicle_id, 'document_type' => VehicleDocumentType::RevenueLicense,
+                    'document_number' => 'RL-EXPLICITLY-EXPIRED', 'issued_date' => '2026-01-02', 'expiry_date' => '2026-12-31',
+                    'status' => VehicleDocumentStatus::Expired,
+                ]);
                 $result = $service->generate($context, ['status' => 'active']);
                 $matched = collect($result['data'])->firstWhere('vehicle_id', $use->vehicle_id);
                 self::assertSame(61, $matched['days_remaining'] ?? null);
+                self::assertSame('RL-2026-8899', $matched['document_number']);
                 self::assertSame(1, $result['summary']['active_count']);
                 self::assertSame(0, $result['summary']['expiring_soon_count']);
+                $invalid->forceFill(['status' => VehicleDocumentStatus::Revoked])->save();
             });
             VehicleDocument::query()->where('document_number', 'RL-2026-8899')->firstOrFail()
                 ->forceFill(['status' => VehicleDocumentStatus::Revoked])->save();
@@ -391,6 +411,48 @@ final class RentalReportsTest extends TestCase
             self::assertSame('500.000000', $detail1Data['settlements'][0]['amount']);
             self::assertSame('2026-09-18', $detail1Data['settlements'][0]['date']);
 
+            // A top-up replaces the active row on its own date. Preserve both period movements.
+            $allocation = DB::table('payment_allocations')->where('payment_id', $paymentId)->first();
+            DB::table('payment_allocations')->where('id', $allocation->id)->update([
+                'status' => AllocationStatus::Reversed->value,
+                'active_identity_slot' => null,
+                'metadata' => json_encode(['reversal' => ['reversal_date' => '2026-10-03']]),
+            ]);
+            DB::table('payment_allocations')->insert($scope + [
+                'payment_id' => $paymentId,
+                'invoice_id' => $billId,
+                'invoice_number_snapshot' => 'RENTAL-BILL-001',
+                'invoice_exchange_rate_snapshot' => '1.000000',
+                'invoice_total' => '2500.000000',
+                'invoice_balance_before' => '2500.000000',
+                'invoice_balance_after' => '1749.999999',
+                'allocated_amount' => '750.000001',
+                'previously_allocated_amount' => '500.000000',
+                'allocation_date' => '2026-10-03',
+                'status' => AllocationStatus::Reversed->value,
+                'metadata' => json_encode(['supersedes_allocation_id' => $allocation->id]),
+            ]);
+            DB::table('payments')->where('id', $paymentId)->update(['posting_status' => 'reversed']);
+            DB::table('payment_reversals')->insert($scope + [
+                'payment_id' => $paymentId,
+                'reversal_number' => 'OWNER-REVERSAL-001',
+                'finance_reversal_reference' => 'REV-JRN-001',
+                'reversal_date' => '2026-11-04',
+                'original_amount' => '1500.000000',
+                'reversed_amount' => '1500.000000',
+                'reason' => 'Fixture reversal',
+            ]);
+            $activity = fn (string $date): array => $ownerService->generate($context, [
+                'start_date' => $date, 'end_date' => $date, 'report_type' => 'statement_detail_1',
+            ]);
+            self::assertSame('500.000000', $activity('2026-09-18')['summary']['settlements_by_currency'][0]['amount']);
+            $october = $activity('2026-10-03');
+            self::assertSame(['Allocation reversal', 'Allocation'], array_column($october['settlements'], 'activity'));
+            self::assertSame('250.000001', $october['summary']['settlements_by_currency'][0]['amount']);
+            self::assertSame('-750.000001', $activity('2026-11-04')['summary']['settlements_by_currency'][0]['amount']);
+            self::assertSame([], $activity('2026-11-05')['settlements']);
+            self::assertContains('250.000001', app(RentalFinancialReportTables::class)->owner($october)['tables'][0]['rows'][0]);
+
             $detail2Data = $ownerService->generate($context, [
                 'start_date' => '2026-09-01',
                 'end_date' => '2026-09-30',
@@ -464,6 +526,10 @@ final class RentalReportsTest extends TestCase
                     'status' => 'unpaid',
                 ]);
                 if ($number === 'REPORT-CHARGE') {
+                    $invoice->adjustments()->forceCreate($scope + [
+                        'name' => 'Recorded withholding', 'adjustment_type' => 'withholding',
+                        'effect' => 'decrease', 'amount' => '10.123456',
+                    ]);
                     FinanceJournalEntry::query()->forceCreate($scope + [
                         'source_module' => 'invoice',
                         'source_type' => 'invoice',
@@ -482,10 +548,11 @@ final class RentalReportsTest extends TestCase
             self::assertCount(3, $revenue['invoices']);
             self::assertNull($revenue['summary']['invoice_grand_total']);
             self::assertSame(['175.000000', '10.125000'], array_column($revenue['summary']['by_currency'], 'net_of_tax'));
+            self::assertSame(['185.123456', '10.125000'], array_column($revenue['summary']['by_currency'], 'net_before_withholding'));
 
             $profitability = app(VehicleProfitabilityReportService::class)->generate($context, $filters);
             self::assertSame([], $profitability['summary']['by_currency']);
-            self::assertSame(['175.000000', '10.125000'], array_column($profitability['summary']['unattributed_by_currency'], 'customer_revenue'));
+            self::assertSame(['185.123456', '10.125000'], array_column($profitability['summary']['unattributed_by_currency'], 'customer_revenue'));
 
             $reconcile = app(RentalReconciliationReportService::class);
             $trace = $reconcile->generate($context, $filters);
@@ -534,6 +601,45 @@ final class RentalReportsTest extends TestCase
         $this->getJson(self::ROOT.'/reports/incidents-summary'.$filters)->assertForbidden();
         $this->getJson(self::ROOT.'/reports/incidents-summary/export/html'.$filters)->assertForbidden();
         $this->getJson(self::ROOT.'/reports/reconciliation'.$filters)->assertOk();
+    }
+
+    public function test_populated_incident_report_and_export_agree_on_review_and_evidence(): void
+    {
+        [$context, $customerInput, $ownerInput] = $this->loginFixture();
+        $incident = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $customerInput, $ownerInput) {
+            $agreements = app(AgreementService::class);
+            $customer = $agreements->create(AgreementKind::Customer, $context, $customerInput);
+            $owner = $agreements->create(AgreementKind::Owner, $context, $ownerInput);
+            $customer = $agreements->change(AgreementKind::Customer, $context, $customer->id, $customer->row_version, AgreementAction::Activate);
+            $owner = $agreements->change(AgreementKind::Owner, $context, $owner->id, $owner->row_version, AgreementAction::Activate);
+            $uses = app(VehicleUseService::class);
+            $use = $uses->plan($context, $customer->id, $customer->row_version, [
+                'vehicle_id' => $owner->vehicle_id, 'owner_agreement_id' => $owner->id,
+                'starts_at' => '2026-09-07T09:00:00+05:30', 'ends_at' => '2026-09-08T09:00:00+05:30',
+            ]);
+            $use = $uses->transition($context, $use->id, $use->row_version, VehicleUseAction::Handover, [
+                'occurred_at' => '2026-09-07T09:00:00+05:30', 'odometer' => '100', 'reason' => 'Collected',
+            ]);
+            $incidents = app(RentalIncidentService::class);
+            $incident = $incidents->create($context, [
+                'vehicle_use_id' => $use->id, 'expected_use_version' => $use->row_version,
+                'incident_type' => 'accident_damage', 'occurred_on' => '2026-09-07',
+                'evidence_reference' => 'REVIEW-EXHIBIT-01', 'description' => 'Damage recorded by the rental desk',
+            ]);
+
+            return $incidents->review($context, $incident->id, $incident->row_version, IncidentReviewAction::Confirm, 'Evidence reviewed');
+        });
+
+        $url = self::ROOT.'/reports/incidents-summary';
+        $filters = '?start_date=2026-09-07&end_date=2026-09-07&status=confirmed&incident_type=accident_damage';
+        $this->getJson($url.$filters)->assertOk()
+            ->assertJsonPath('summary.confirmed_count', 1)
+            ->assertJsonPath('rows.0.status_key', 'confirmed')
+            ->assertJsonPath('rows.0.status', 'Confirmed')
+            ->assertJsonPath('rows.0.reference', $incident->reference)
+            ->assertJsonPath('rows.0.evidence_reference', 'REVIEW-EXHIBIT-01');
+        $this->get($url.'/export/html'.$filters)->assertOk()
+            ->assertSee('Accident / damage')->assertSee('Confirmed')->assertSee('REVIEW-EXHIBIT-01');
     }
 
     public function test_reports_http_endpoints_and_print_exports(): void

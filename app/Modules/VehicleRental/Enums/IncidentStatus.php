@@ -17,4 +17,9 @@ enum IncidentStatus: string
     case Recorded = 'recorded';
     case Confirmed = 'confirmed';
     case Rejected = 'rejected';
+
+    public function label(): string
+    {
+        return ucfirst($this->value);
+    }
 }

@@ -16,7 +16,10 @@ final class RentalFinancialReportTables
         'night_out' => 'Night-out', 'toll_pass' => 'Tolls', 'other' => 'Other',
     ];
 
-    private const REVENUE = ['net_of_tax' => 'Net revenue', 'tax_amount' => 'Tax', 'document_total' => 'Document total'];
+    private const REVENUE = [
+        'deductions' => 'Deductions', 'net_before_withholding' => 'Net revenue',
+        'tax_amount' => 'Tax', 'withholding' => 'Withholding', 'document_total' => 'Document total',
+    ];
 
     private const OWNER = [
         'commercial_amount' => 'Hire and charges', 'deductions' => 'Deductions', 'withholding' => 'Withholding',
@@ -57,10 +60,13 @@ final class RentalFinancialReportTables
         $tables = match ($type) {
             'wht_ledger' => [$this->table('Withholding on posted bills', $data['wht_ledger'], ['date' => 'Bill date'] + $identity, ['amount' => 'Withholding'])],
             'statement_detail_1' => [
-                $this->table('Allocated payments by currency', $data['summary']['settlements_by_currency'], [], ['amount' => 'Allocated']),
-                $this->table('Allocated payments', $data['settlements'], ['date' => 'Allocation date', 'reference' => 'Payment', 'cheque_number' => 'Cheque'] + $identity, ['amount' => 'Allocated']),
+                $this->table('Net allocations by currency', $data['summary']['settlements_by_currency'], [], ['amount' => 'Net allocated']),
+                $this->table('Allocated payments and reversals', $data['settlements'], ['date' => 'Business date', 'activity' => 'Activity', 'reference' => 'Payment', 'cheque_number' => 'Cheque'] + $identity, ['amount' => 'Movement']),
             ],
-            'statement_detail_2' => [$this->table('Bill breakdown', $data['rows'], ['invoice_date' => 'Bill date'] + $identity, self::COMPONENTS + self::OWNER)],
+            'statement_detail_2' => [
+                $this->table('Bill breakdown', $data['rows'], ['invoice_date' => 'Bill date'] + $identity, self::OWNER),
+                $this->table('Charges by bill', $data['rows'], ['invoice_number' => 'Bill'], self::COMPONENTS),
+            ],
             default => [
                 $this->table('Bill totals by currency', $data['summary']['by_currency'], [], self::OWNER),
                 $this->table('Totals by owner and agreement', $data['owner_totals'], ['owner_name' => 'Owner', 'agreement_reference' => 'Agreement', 'vehicle_number' => 'Vehicle'], self::OWNER),
@@ -69,7 +75,7 @@ final class RentalFinancialReportTables
         };
 
         return $data + [
-            'description' => 'Bills and withholding use the invoice date. Settlements use the allocation date and include payments on earlier bills. Current unpaid reflects today’s recorded balances for bills in the period.',
+            'description' => 'Bills and withholding use the invoice date. Settlement activity includes allocations and reversals by business date, including those on earlier bills. Current unpaid reflects today’s recorded balances for bills in the period.',
             'tables' => $tables,
         ];
     }
@@ -89,7 +95,7 @@ final class RentalFinancialReportTables
         }
 
         return $data + [
-            'description' => 'Revenue and owner cost come from posted documents, excluding invoice tax. Owner cost includes recorded withholding. Direct expenses use approved gross amounts. Distance comes from finalized charts. Multi-vehicle documents without a unique vehicle stay unattributed.',
+            'description' => 'Revenue and owner cost come from posted documents before withholding and excluding invoice tax. Direct expenses use approved gross amounts. Distance comes from finalized charts. Multi-vehicle documents without a unique vehicle stay unattributed.',
             'tables' => [
                 $this->table('Fleet totals by currency', $data['summary']['by_currency'], [], self::PROFIT, ['margin_percentage' => 'Margin %']),
                 $this->table('Unattributed amounts', $data['summary']['unattributed_by_currency'], [], ['customer_revenue' => 'Net revenue', 'owner_lease_cost' => 'Owner cost']),

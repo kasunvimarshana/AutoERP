@@ -160,6 +160,7 @@ export interface RentalIncidentReportData {
         agreement_reference: string;
         incident_type: string;
         status: string;
+        status_key: 'recorded' | 'confirmed' | 'rejected';
         evidence_reference: string;
         description: string;
         attachment_count: number;

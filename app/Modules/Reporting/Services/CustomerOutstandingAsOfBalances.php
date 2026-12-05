@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Reporting\Services;
 
+use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
@@ -31,17 +32,18 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
 
     public function balances(int $tenantId, string $asOfDate): Builder
     {
+        $nextDate = CarbonImmutable::parse($asOfDate)->addDay()->toDateString();
         $payments = DB::table('payment_allocations as allocations')
             ->leftJoinSub($this->paymentReversalDates($tenantId), 'payment_reversals', function (JoinClause $join): void {
                 $join->on('payment_reversals.allocation_id', '=', 'allocations.id');
             })
             ->where('allocations.tenant_id', $tenantId)
-            ->where('allocations.allocation_date', '<=', $asOfDate)
-            ->where(function (Builder $query) use ($asOfDate): void {
+            ->where('allocations.allocation_date', '<', $nextDate)
+            ->where(function (Builder $query) use ($nextDate): void {
                 $query->where('allocations.status', AllocationStatus::Active->value)
-                    ->orWhere(function (Builder $reversed) use ($asOfDate): void {
+                    ->orWhere(function (Builder $reversed) use ($nextDate): void {
                         $reversed->where('allocations.status', AllocationStatus::Reversed->value)
-                            ->where('payment_reversals.reversal_date', '>', $asOfDate);
+                            ->where('payment_reversals.reversal_date', '>=', $nextDate);
                     });
             })
             ->select('allocations.invoice_id')
@@ -56,7 +58,7 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
             })
             ->where('credits.tenant_id', $tenantId)
             ->where('credits.credit_source_type', self::SALE_RETURN_SOURCE)
-            ->where('returns.return_date', '<=', $asOfDate)
+            ->where('returns.return_date', '<', $nextDate)
             ->select('credits.invoice_id')
             ->selectRaw('SUM(credits.allocated_amount) as credit_allocated_amount')
             ->groupBy('credits.invoice_id');
@@ -102,9 +104,9 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
     }
 
     /** @param Closure(Builder): mixed $scopeInvoices */
-    public function assertCoverage(int $tenantId, string $asOfDate, Closure $scopeInvoices): void
+    public function assertCoverage(int $tenantId, string $asOfDate, Closure $scopeInvoices, ?Builder $coveredCreditIds = null): void
     {
-
+        $nextDate = CarbonImmutable::parse($asOfDate)->addDay()->toDateString();
         $missingPaymentReversal = DB::table('payment_allocations as allocations')
             ->join('invoices', function (JoinClause $join): void {
                 $join->on('invoices.id', '=', 'allocations.invoice_id')
@@ -114,7 +116,7 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
             ->where('allocations.tenant_id', $tenantId)
             ->where('invoices.direction', 'outbound')
             ->where('allocations.status', AllocationStatus::Reversed->value)
-            ->where('allocations.allocation_date', '<=', $asOfDate)
+            ->where('allocations.allocation_date', '<', $nextDate)
             ->whereNull('reversal_dates.reversal_date');
         $scopeInvoices($missingPaymentReversal);
         $missingPaymentReversal = $missingPaymentReversal->exists();
@@ -131,11 +133,12 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
             })
             ->where('credits.tenant_id', $tenantId)
             ->where('invoices.direction', 'outbound')
-            ->where('invoices.invoice_date', '<=', $asOfDate)
+            ->where('invoices.invoice_date', '<', $nextDate)
             ->where(function (Builder $query): void {
                 $query->where('credits.credit_source_type', '!=', self::SALE_RETURN_SOURCE)
                     ->orWhereNull('returns.id');
-            });
+            })
+            ->when($coveredCreditIds !== null, fn (Builder $query) => $query->whereNotIn('credits.id', $coveredCreditIds));
         $scopeInvoices($unknownCredit);
         $unknownCredit = $unknownCredit->exists();
 
@@ -144,7 +147,7 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
             ->where('invoices.tenant_id', $tenantId)
             ->where('invoices.direction', 'outbound')
             ->where('invoices.status', InvoiceStatus::Reversed->value)
-            ->where('invoices.invoice_date', '<=', $asOfDate)
+            ->where('invoices.invoice_date', '<', $nextDate)
             ->whereNull('reversal_dates.reversal_date');
         $scopeInvoices($missingInvoiceReversal);
         $missingInvoiceReversal = $missingInvoiceReversal->exists();
@@ -153,7 +156,7 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
             ->where('invoices.tenant_id', $tenantId)
             ->where('invoices.direction', 'outbound')
             ->whereIn('invoices.status', [InvoiceStatus::Cancelled->value, InvoiceStatus::Void->value])
-            ->where('invoices.invoice_date', '<=', $asOfDate)
+            ->where('invoices.invoice_date', '<', $nextDate)
             ->whereNull('invoices.cancelled_at');
         $scopeInvoices($missingCancellationDate);
         $missingCancellationDate = $missingCancellationDate->exists();

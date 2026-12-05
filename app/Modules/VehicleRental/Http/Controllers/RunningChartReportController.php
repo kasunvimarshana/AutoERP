@@ -14,6 +14,7 @@ namespace Modules\VehicleRental\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Response;
+use Illuminate\Support\Str;
 use Modules\VehicleRental\Http\Requests\RunningChartReportRequest;
 use Modules\VehicleRental\Services\RunningChartReportService;
 use Spatie\LaravelPdf\Facades\Pdf;
@@ -42,7 +43,8 @@ final class RunningChartReportController
         );
 
         if ($format === 'pdf') {
-            $filename = "running-chart-{$data['header']['agreement_number']}-{$data['header']['start_date']}-to-{$data['header']['end_date']}.pdf";
+            $reference = Str::slug($data['header']['agreement_number']) ?: 'sheet';
+            $filename = "running-chart-{$reference}-{$data['header']['start_date']}-to-{$data['header']['end_date']}.pdf";
 
             return Pdf::view('reports.vehicle-rental.running-chart-sheet', array_merge($data, ['mode' => 'pdf']))
                 ->format('A4')

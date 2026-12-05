@@ -18,6 +18,7 @@ import { Select } from '@/shared/components/Select';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { toApiError } from '@/shared/api/apiError';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
+import { INCIDENT_TYPE_LABELS, IncidentStatus } from '../incidentEvidence';
 import {
     exportRentalReport,
     fetchRentalIncidentReport,
@@ -69,7 +70,7 @@ export default function RentalIncidentReportPage() {
                 title="Rental Incident & Damage Risk Report"
                 description="Recorded rental incidents, review outcomes, and evidence counts."
                 actions={
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                         <LinkButton
                             to="/vehicle-rental/reports"
                             variant="secondary"
@@ -124,14 +125,7 @@ export default function RentalIncidentReportPage() {
                         value={params.incident_type || ''}
                         onChange={e => setParams(p => ({ ...p, incident_type: e.target.value }))}
                         placeholder="All Incident Types"
-                        options={[
-                            { value: 'accident', label: 'Accident' },
-                            { value: 'damage', label: 'Damage' },
-                            { value: 'theft', label: 'Theft' },
-                            { value: 'violation', label: 'Violation' },
-                            { value: 'breakdown', label: 'Breakdown' },
-                            { value: 'other', label: 'Other' },
-                        ]}
+                        options={Object.entries(INCIDENT_TYPE_LABELS).map(([value, label]) => ({ value, label }))}
                     />
                     <Select
                         label="Review Status"
@@ -139,9 +133,9 @@ export default function RentalIncidentReportPage() {
                         onChange={e => setParams(p => ({ ...p, status: e.target.value }))}
                         placeholder="All Statuses"
                         options={[
-                            { value: 'recorded', label: 'Recorded / Under Review' },
-                            { value: 'confirmed', label: 'Confirmed Risk' },
-                            { value: 'rejected', label: 'Rejected Claim' },
+                            { value: IncidentStatus.Recorded, label: 'Recorded' },
+                            { value: IncidentStatus.Confirmed, label: 'Confirmed' },
+                            { value: IncidentStatus.Rejected, label: 'Rejected' },
                         ]}
                     />
                     <VehicleLookupSelect value={vehicle} onChange={item => {
@@ -177,11 +171,11 @@ export default function RentalIncidentReportPage() {
                             <div className="mt-1 text-2xl font-bold text-amber-900">{data.summary.recorded_count}</div>
                         </div>
                         <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-rose-700">Confirmed Liability</div>
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-rose-700">Confirmed Incidents</div>
                             <div className="mt-1 text-2xl font-bold text-rose-900">{data.summary.confirmed_count}</div>
                         </div>
                         <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Rejected Claims</div>
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Rejected Incidents</div>
                             <div className="mt-1 text-2xl font-bold text-emerald-900">{data.summary.rejected_count}</div>
                         </div>
                     </div>
@@ -199,7 +193,7 @@ export default function RentalIncidentReportPage() {
                                         <th className="py-2.5 px-3 font-semibold">Agreement</th>
                                         <th className="py-2.5 px-3 font-semibold">Type</th>
                                         <th className="py-2.5 px-3 font-semibold text-center">Status</th>
-                                        <th className="py-2.5 px-3 font-semibold">Description</th>
+                                        <th className="py-2.5 px-3 font-semibold">Evidence and description</th>
                                         <th className="py-2.5 px-3 font-semibold text-center">Attachments</th>
                                     </tr>
                                 </thead>
@@ -220,16 +214,18 @@ export default function RentalIncidentReportPage() {
                                             </td>
                                             <td className="py-2.5 px-3 text-center">
                                                 <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                                                    row.status === 'confirmed'
+                                                    row.status_key === IncidentStatus.Confirmed
                                                         ? 'bg-rose-100 text-rose-800 border border-rose-200/80'
-                                                        : row.status === 'rejected'
+                                                        : row.status_key === IncidentStatus.Rejected
                                                         ? 'bg-slate-100 text-slate-700 border border-slate-200/80'
                                                         : 'bg-amber-100 text-amber-800 border border-amber-200/80'
                                                 }`}>
                                                     {row.status.toUpperCase()}
                                                 </span>
+                                                {row.reviewed_at !== '-' && <span className="mt-1 block whitespace-nowrap text-xs text-slate-600">{row.reviewed_at}</span>}
                                             </td>
-                                            <td className="py-2.5 px-3 text-slate-600 max-w-xs truncate" title={row.description}>
+                                            <td className="min-w-48 max-w-xs break-words px-3 py-2.5 text-slate-600">
+                                                <span className="block font-medium text-slate-800">{row.evidence_reference}</span>
                                                 {row.description}
                                             </td>
                                             <td className="py-2.5 px-3 text-center font-semibold text-slate-700">

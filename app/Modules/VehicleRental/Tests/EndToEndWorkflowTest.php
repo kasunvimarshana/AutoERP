@@ -57,7 +57,7 @@ final class EndToEndWorkflowTest extends TestCase
     {
         [$context, $customerData, $ownerData] = $this->loginFixture();
 
-        $this->withTenantExecutionContext($context->tenantId, function () use ($context): void {
+        $useId = $this->withTenantExecutionContext($context->tenantId, function () use ($context): int {
             // 1. Create a company-owned vehicle
             $companyVehicle = Vehicle::query()->forceCreate([
                 'tenant_id' => $context->tenantId,
@@ -137,6 +137,7 @@ final class EndToEndWorkflowTest extends TestCase
             self::assertStringContainsString('COMPANY FLEET', $report['header']['report_title']);
             self::assertSame('INTERNAL / COMPANY USE', $report['header']['client_name']);
             self::assertSame('COMPANY OWNED', $report['header']['owner_name']);
+            self::assertSame('Fleet Supervisor Signature', $report['header']['signature_label']);
             self::assertCount(30, $report['rows']);
 
             // 6. Return internal company vehicle
@@ -149,7 +150,13 @@ final class EndToEndWorkflowTest extends TestCase
             self::assertSame(VehicleUseStatus::Returned, $returned->status);
             self::assertSame('10200.000000', $returned->return_odometer);
             self::assertSame(VehicleStatus::Active, $companyVehicle->refresh()->status);
+
+            return $useId;
         });
+
+        $this->get($this->rentalRoot.'/reports/running-chart-sheet/export/pdf?'.http_build_query([
+            'vehicle_use_id' => $useId, 'start_date' => '2026-09-07', 'end_date' => '2026-09-07',
+        ]))->assertOk()->assertDownload('running-chart-internal-fleet-2026-09-07-to-2026-09-07.pdf');
     }
 
     public function test_replace_vehicle_on_internal_deployment_via_vehicle_use_service(): void

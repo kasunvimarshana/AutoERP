@@ -82,6 +82,8 @@ final class RentalDashboardTest extends TestCase
             $service = app(RentalDashboardService::class);
             $summary = $service->getSummary($context->tenantId, $context->organizationUnitId);
 
+            $this->assertSame(1, $summary['metrics']['total_fleet']);
+            $this->assertSame(0, $summary['metrics']['available_fleet']);
             $this->assertNotEmpty($summary['recent_running_charts']);
             $first = $summary['recent_running_charts'][0];
             $this->assertSame($chart->reference, $first['reference']);

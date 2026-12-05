@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 landscape;
             margin: 8mm 10mm 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -172,7 +172,7 @@ Phone: +94713525253
 </head>
 <body class="mode-{{ $mode }}">
 <div class="sheet-container">
-    @if ($mode === 'preview')
+    @if ($mode !== 'pdf')
     <div class="no-print screen-toolbar">
         <div class="title">
             📄 {{ $header['report_title'] }} Preview &mdash; {{ $header['duration'] }}
@@ -207,11 +207,12 @@ Phone: +94713525253
         <tr>
             <td style="width: 50%;">
                 <span class="meta-label">Coverage Period :</span> <span class="meta-val">{{ $header['duration'] }}</span>
+                <div><span class="meta-label">Status at</span> <span class="meta-val">{{ $header['status_at_label'] }}</span></div>
             </td>
             <td style="width: 50%; text-align: right;">
                 <span class="meta-label">Ownership Filter :</span> <span class="meta-val">{{ ucfirst(str_replace('_', ' ', $filters['ownership_type'])) }}</span>
                 &nbsp;&nbsp;&bull;&nbsp;&nbsp;
-                <span class="meta-label">Status Filter :</span> <span class="meta-val">{{ ucfirst(str_replace('_', ' ', $filters['custody_status'])) }}</span>
+                <span class="meta-label">Status Filter :</span> <span class="meta-val">{{ $filters['custody_status'] === 'available' ? 'Idle in this report' : ucfirst(str_replace('_', ' ', $filters['custody_status'])) }}</span>
             </td>
         </tr>
     </table>
@@ -237,7 +238,7 @@ Phone: +94713525253
         </div>
         <div class="kpi-card">
             <div class="kpi-title">Period Mileage</div>
-            <div class="kpi-value">{{ number_format($summary['total_distance_km']) }} km</div>
+            <div class="kpi-value">{{ $summary['total_distance_km'] }} km</div>
         </div>
     </div>
 
@@ -272,7 +273,7 @@ Phone: +94713525253
                 <td class="text-left">{{ $row['current_driver'] }}</td>
                 <td class="text-right">{{ $row['current_odometer'] }}</td>
                 <td class="text-right">{{ $row['days_in_custody'] }}</td>
-                <td class="text-right font-bold">{{ number_format($row['period_distance_km']) }}</td>
+                <td class="text-right font-bold">{{ $row['period_distance_km'] }}</td>
                 <td class="text-right font-bold">{{ $row['utilization_rate'] }}%</td>
             </tr>
             @empty
@@ -290,7 +291,7 @@ Phone: +94713525253
                     Total Distance:
                 </td>
                 <td class="text-right font-bold" style="padding: 6px 4px;">
-                    {{ number_format($summary['total_distance_km']) }} km
+                    {{ $summary['total_distance_km'] }} km
                 </td>
                 <td class="text-right font-bold" style="padding: 6px 4px;">
                     {{ $summary['average_utilization_rate'] }}%
@@ -306,16 +307,8 @@ Phone: +94713525253
 
     <div class="footer-branding">
         <div>{{ $footer['software_provider'] }}</div>
-        <div>Generated on {{ now()->format('d/m/Y H:i') }}</div>
     </div>
 </div>
 
-@if ($mode === 'print')
-<script>
-    window.addEventListener('load', function () {
-        window.print();
-    });
-</script>
-@endif
 </body>
 </html>

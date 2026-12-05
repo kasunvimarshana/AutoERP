@@ -68,7 +68,7 @@ export default function FleetUtilizationReportPage() {
                 title="Fleet Utilization & Vehicle Status Report"
                 description="Comprehensive physical fleet operational custody, period kilometer distance, and asset utilization analysis."
                 actions={
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                         <LinkButton
                             to="/vehicle-rental/reports"
                             variant="secondary"
