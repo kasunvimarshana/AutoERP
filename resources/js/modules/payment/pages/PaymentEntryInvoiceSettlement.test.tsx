@@ -64,7 +64,7 @@ const settlementCases = [
         partyName: 'Metro Logistics',
         paymentType: 'customer_receipt',
         paymentDirection: 'inbound',
-        buttonName: 'Create customer receipt',
+        buttonName: 'Save draft customer receipt',
     },
     {
         invoiceDirection: 'inbound',
@@ -72,7 +72,7 @@ const settlementCases = [
         partyName: 'Acme Supplies',
         paymentType: 'supplier_payment',
         paymentDirection: 'outbound',
-        buttonName: 'Create supplier payment',
+        buttonName: 'Save draft supplier payment',
     },
 ] as const;
 
@@ -124,6 +124,9 @@ describe('Payment invoice settlement entry', () => {
                 currency: { id: 3, code: 'LKR', name: 'Sri Lankan Rupee' },
                 balance_due: '25000.000000',
             });
+            paymentApiMocks.listUsablePaymentMethods.mockResolvedValue({
+                data: [{ id: 9, name: 'Referenced cash', method_type: 'cash', requires_reference: true }],
+            });
 
             render(
                 <MemoryRouter initialEntries={['/payments/create?invoice_id=44']}>
@@ -139,6 +142,10 @@ describe('Payment invoice settlement entry', () => {
             await userEvent.type(screen.getByLabelText(/Exchange rate/), '1');
             await userEvent.click(screen.getByRole('button', { name: 'Select cash method' }));
             const submitButton = screen.getByRole('button', { name: buttonName });
+            const reference = screen.getByLabelText('Reference', { exact: true });
+            expect(reference).toHaveValue('');
+            expect(submitButton).toBeDisabled();
+            await userEvent.type(reference, 'TENDER-REF-44');
             await waitFor(() => expect(submitButton).toBeEnabled(), { timeout: 5000 });
             await userEvent.click(submitButton);
 
@@ -150,6 +157,7 @@ describe('Payment invoice settlement entry', () => {
                     party_id: 71,
                     currency_id: 3,
                     exchange_rate: '1',
+                    reference_number: 'TENDER-REF-44',
                     lines: [expect.objectContaining({
                         payment_method_id: 9,
                         amount: '25000.000000',

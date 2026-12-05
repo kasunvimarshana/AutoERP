@@ -265,7 +265,12 @@ final class PaymentController
         $model = $this->find($request, $payment);
         $data = $service->getReceiptData($model);
         $viewName = 'payment.receipt';
-        $filename = "payment-receipt-{$data['payment_number']}.pdf";
+        $documentType = match (true) {
+            ! $data['is_posted'] => 'payment-record',
+            $data['is_inbound'] => 'payment-receipt',
+            default => 'disbursement-voucher',
+        };
+        $filename = "{$documentType}-{$data['payment_number']}.pdf";
 
         if ($format === 'pdf') {
             return Pdf::view($viewName, array_merge($data, ['mode' => 'pdf']))

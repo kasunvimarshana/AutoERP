@@ -350,7 +350,7 @@ describe('RentalInvoicesAndBillsPage', () => {
         vi.mocked(getPaymentReceiptPrintUrl).mockReturnValue('/api/v1/payments/99/receipt/export/print');
         render(<MemoryRouter><RentalBillingDocumentDetailModal open documentId={document.id} onClose={vi.fn()} onDocumentUpdated={refreshed} /></MemoryRouter>);
 
-        const [record] = await screen.findAllByRole('button', { name: /Record Payment/i });
+        const record = await screen.findByRole('button', { name: kind === AgreementKind.Customer ? 'Receive customer payment' : 'Disburse owner payment' });
         fireEvent.click(record);
         const form = await screen.findByRole('dialog', { name: kind === AgreementKind.Customer ? /Receive Customer Payment/ : /Disburse Owner Payment/ });
         const method = await within(form).findByRole('option', { name: 'Cash / cash' });

@@ -170,7 +170,7 @@ it('renders financial summary metrics and linked documents', async () => {
         expect(screen.getByText('Linked Financial Documents')).toBeInTheDocument();
     });
 
-    expect(screen.getByText('Total Invoiced')).toBeInTheDocument();
+    expect(screen.getByText('Total invoiced')).toBeInTheDocument();
     expect(screen.getAllByText('INV-0088')).toHaveLength(2);
     expect(screen.getByText('EXP-45')).toBeInTheDocument();
     expect(screen.getByText('Customer Recovery')).toBeInTheDocument();
@@ -285,11 +285,18 @@ it('opens refund modal for payment with unapplied credit and submits refund with
     // Change amount to 1500 and enter reason
     fireEvent.change(amountInput, { target: { value: '1500.00' } });
     fireEvent.change(screen.getByLabelText(/Reason for Refund/), { target: { value: 'Partial advance refund' } });
-    const method = await screen.findByLabelText('Disbursement Method');
+    const method = await screen.findByLabelText('Refund payment method');
     fireEvent.change(method, { target: { value: '1' } });
     fireEvent.change(screen.getByLabelText(/Reference \/ Check #/), { target: { value: 'REFUND-101' } });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm Refund' }));
+    const date = screen.getByLabelText('Refund Date') as HTMLInputElement;
+    const originalDate = date.value;
+    const confirm = screen.getByRole('button', { name: 'Confirm Refund' });
+    fireEvent.change(date, { target: { value: '2099-01-01' } });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(date, { target: { value: originalDate } });
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
 
     await waitFor(() => {
         expect(refundAgreementPayment).toHaveBeenCalledWith(

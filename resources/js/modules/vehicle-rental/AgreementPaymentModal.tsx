@@ -23,7 +23,7 @@ import { useApi } from '@/shared/hooks/useApi';
 import { listUsablePaymentMethods } from '@/modules/payment/paymentApi';
 import { PAYMENT_RECORD_FRACTION_DIGITS, PaymentLineTable, type PaymentLineDraft } from '@/modules/payment/components/PaymentLineTable';
 import { linePayload, lineIsValid, paymentMethodKind } from '@/modules/payment/paymentLineInput';
-import { AgreementKind, type Agreement } from './agreements';
+import { AgreementKind, AgreementStatus, type Agreement } from './agreements';
 import {
     recordAgreementPayment,
     allocateAgreementPayment,
@@ -70,6 +70,7 @@ const FIRST_LINE = 1;
 const METHOD_PAGE_SIZE = 100;
 const NO_INVOICES: OpenInvoiceDoc[] = [];
 const POSTED_DOCUMENT_STATUSES = ['posted', 'partially_paid'];
+const ALLOCATION_AMOUNT = /^(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/;
 
 const emptyLine = (key: number): PaymentLineDraft => ({
     key,
@@ -115,6 +116,7 @@ export function AgreementPaymentModal({
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState<ApiError | null>(null);
     const [completedPayment, setCompletedPayment] = useState<AgreementPayment | null>(null);
+    const feedbackRef = useRef<HTMLDivElement>(null);
 
     // Fetch usable payment methods
     const methodsApi = useApi(
@@ -182,6 +184,9 @@ export function AgreementPaymentModal({
         });
         return () => { current = false; };
     }, [open, agreement.id, initialInvoiceId, initialPayment?.id]);
+    useEffect(() => {
+        if (error || completedPayment) feedbackRef.current?.focus();
+    }, [error, completedPayment]);
 
     // Payment totals calculation
     const totalLinesAmount = isAllocateMode
@@ -199,10 +204,15 @@ export function AgreementPaymentModal({
     const targetIsAllocated = !initialInvoiceId || selectedAllocations.some(({ invoice_id }) => invoice_id === initialInvoiceId);
     const hasUnavailableAllocation = Object.entries(allocations).some(([id, amount]) =>
         isPositiveDecimal(amount) && !selectedAllocations.some(({ invoice_id }) => String(invoice_id) === id));
-    const allocationsAreValid = !hasUnavailableAllocation && selectedAllocations.every(({ amount, invoice }) =>
+    const hasInvalidAllocationAmount = Object.values(allocations).some(amount =>
+        amount !== '' && !ALLOCATION_AMOUNT.test(amount));
+    const allocationsAreValid = !hasUnavailableAllocation && !hasInvalidAllocationAmount && selectedAllocations.every(({ amount, invoice }) =>
         compareDecimalStrings(amount, invoice.balance_due) <= 0 && paymentDate >= invoice.invoice_date);
-    const dateIsValid = paymentDate !== '' && paymentDate <= today
-        && (!initialPayment?.payment_date || paymentDate >= initialPayment.payment_date);
+    const earliestPaymentDate = selectedAllocations.reduce(
+        (latest, { invoice }) => invoice.invoice_date > latest ? invoice.invoice_date : latest,
+        initialPayment?.payment_date ?? '',
+    );
+    const dateIsValid = paymentDate !== '' && paymentDate <= today && paymentDate >= earliestPaymentDate;
     const requiresBackdateReason = isCustomer && !isAllocateMode && paymentDate < today
         && lines.some(line => paymentMethodKind(paymentMethods.find(m => String(m.id) === line.paymentMethodId)) === 'cash');
 
@@ -211,14 +221,17 @@ export function AgreementPaymentModal({
         lines.every(line => lineIsValid(line, paymentMethods.find(m => String(m.id) === line.paymentMethodId), referenceNumber, direction))
     );
 
-    const canSubmit = !completedPayment && dateIsValid && allocationsAreValid && targetIsAllocated
+    const agreementCanReceivePayment = agreement.status === AgreementStatus.Active
+        || (agreement.status === AgreementStatus.Closed && selectedAllocations.some(({ invoice_id }) =>
+            openInvoices.some(invoice => invoice.id === invoice_id)));
+    const canSubmit = !submitting && !completedPayment && dateIsValid && allocationsAreValid && targetIsAllocated
         && (!requiresBackdateReason || notes.trim() !== '')
-        && (!showCrossAgreement || Boolean(partyDocsApi.data)) && (isAllocateMode
-        ? isPositiveDecimal(totalAllocatedAmount) && compareDecimalStrings(totalAllocatedAmount, totalLinesAmount) <= 0
-        : isPositiveDecimal(totalLinesAmount) &&
-          isPositiveDecimal(exchangeRate) &&
-          compareDecimalStrings(totalAllocatedAmount, totalLinesAmount) <= 0 &&
-          isLinesValid && (agreement.status === 'active' || (agreement.status === 'closed' && selectedAllocations.length > 0)));
+        && (!showCrossAgreement || (!!partyDocsApi.data && !partyDocsApi.loading && !partyDocsApi.error))
+        && compareDecimalStrings(totalAllocatedAmount, totalLinesAmount) <= 0
+        && (isAllocateMode
+            ? isPositiveDecimal(totalAllocatedAmount)
+            : isPositiveDecimal(totalLinesAmount) && isPositiveDecimal(exchangeRate)
+                && isLinesValid && agreementCanReceivePayment);
 
     function handleAllocationChange(invoiceId: number, val: string) {
         setAllocations(prev => ({
@@ -355,23 +368,20 @@ export function AgreementPaymentModal({
     }
 
     const modalTitle = isAllocateMode
-        ? `Allocate Advance Credit · ${initialPayment?.payment_number}`
+        ? `Allocate Payment · ${initialPayment?.payment_number}`
         : isCustomer
-            ? `Receive Customer Payment / Advance · ${agreement.reference}`
+            ? `Receive Customer Payment · ${agreement.reference}`
             : `Disburse Owner Payment · ${agreement.reference}`;
 
     return (
-        <Modal open={open} title={modalTitle} onClose={onClose} closeDisabled={submitting}>
-            <div className="space-y-5 max-w-4xl max-h-[80vh] overflow-y-auto p-1">
-                <ErrorAlert error={error} inline />
+        <Modal open={open} title={modalTitle} onClose={onClose} closeDisabled={submitting} closeOnBackdrop={false} wide>
+            <div className="space-y-5">
+                {error && <div ref={feedbackRef} tabIndex={-1}><ErrorAlert error={error} inline /></div>}
 
                 {completedPayment ? (
-                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-6 text-center space-y-4">
-                        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-100 text-emerald-600 text-xl font-bold">
-                            ✓
-                        </div>
+                    <div ref={feedbackRef} tabIndex={-1} className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-center space-y-4 sm:p-6">
                         <h4 className="text-lg font-bold text-slate-900">
-                            {isCustomer ? 'Payment Receipt Recorded Successfully!' : 'Disbursement Recorded Successfully!'}
+                            {isCustomer ? 'Customer receipt posted' : 'Owner disbursement posted'}
                         </h4>
                         <p className="text-sm text-slate-600">
                             {completedPayment.payment_number} was posted.
@@ -379,7 +389,7 @@ export function AgreementPaymentModal({
                                 <> <MoneyDisplay value={completedPayment.unapplied_amount} currency={cur} preservePrecision /> remains unapplied.</>
                             )}
                         </p>
-                        <div className="flex justify-center gap-3 pt-2">
+                        <div className="flex flex-wrap justify-center gap-3 pt-2">
                             {canViewReceipts && <Button
                                 variant="secondary"
                                 onClick={() => exportDocument(getPaymentReceiptPrintUrl(completedPayment.id), 'print')}
@@ -392,22 +402,29 @@ export function AgreementPaymentModal({
                         </div>
                     </div>
                 ) : (
-                    <form onSubmit={handleSubmit} className="space-y-6">
+                    <form onSubmit={handleSubmit}>
+                        <fieldset disabled={submitting} className="min-w-0 space-y-6">
+                        <p className="break-words text-sm text-slate-700">
+                            <strong>{agreement.party.name}</strong>{cur && <> · {cur}</>}
+                        </p>
                         {/* Transaction Header Info */}
                         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 bg-slate-50 p-4 rounded-xl border border-slate-200">
                             <Input
                                 label={isAllocateMode ? 'Allocation Date' : 'Payment Date'}
                                 type="date"
-                                min={initialPayment?.payment_date}
+                                min={earliestPaymentDate || undefined}
                                 max={today}
                                 value={paymentDate}
                                 onChange={e => setPaymentDate(e.target.value)}
                                 required
+                                hint={earliestPaymentDate ? `Earliest date is ${formatBusinessDate(earliestPaymentDate)}.` : undefined}
+                                error={paymentDate && !dateIsValid ? 'Enter a date within the allowed range.' : undefined}
                             />
                             {!isAllocateMode && (
                                 <>
                                     <Input
                                         label="Exchange Rate"
+                                        hint={cur ? `${cur} to the workspace base currency` : 'Payment currency to the workspace base currency'}
                                         type="number"
                                         step="0.000001"
                                         min="0.000001"
@@ -416,16 +433,16 @@ export function AgreementPaymentModal({
                                         required
                                     />
                                     <Input
-                                        label="Reference Number (Cheque / Trx #)"
+                                        label="Payment reference"
                                         value={referenceNumber}
                                         onChange={e => setReferenceNumber(e.target.value)}
-                                        placeholder="e.g. CHQ-9912 or Bank Ref"
+                                        maxLength={150}
                                     />
                                 </>
                             )}
                             {isAllocateMode && (
                                 <div className="sm:col-span-2 flex flex-col justify-center">
-                                    <span className="text-xs font-semibold text-slate-500 uppercase">Available Advance Credit</span>
+                                    <span className="text-xs font-semibold text-slate-500 uppercase">Available to allocate</span>
                                     <div className="text-xl font-bold text-emerald-700">
                                         <MoneyDisplay value={initialPayment?.unapplied_amount || '0'} currency={cur} preservePrecision />
                                     </div>
@@ -441,7 +458,7 @@ export function AgreementPaymentModal({
                                         {isCustomer ? 'Apply to Open Customer Invoices' : 'Apply to Open Owner Bills'}
                                     </h4>
                                     <p className="text-xs text-slate-500">
-                                        Posted documents in the payment currency are available here. Any excess payment remains unapplied.
+                                        Posted documents in the payment currency are available here.
                                     </p>
                                 </div>
                                 <div className="flex flex-wrap items-center gap-3">
@@ -459,107 +476,78 @@ export function AgreementPaymentModal({
                                             <Button type="button" variant="ghost" onClick={handleClearAllocations}>
                                                 Clear
                                             </Button>
-                                            <Button type="button" variant="secondary" onClick={handlePayAll}>
-                                                Pay All Invoices
+                                            <Button type="button" variant="secondary" onClick={handlePayAll} disabled={!eligibleInvoices.some(invoice => invoice.invoice_date <= paymentDate)}>
+                                                Fill open balances
                                             </Button>
                                         </div>
                                     )}
                                 </div>
                             </div>
 
-                            {showCrossAgreement && <ErrorAlert error={partyDocsApi.error} inline />}
+                            {showCrossAgreement && partyDocsApi.error && (
+                                <div className="space-y-2">
+                                    <ErrorAlert error={partyDocsApi.error} inline />
+                                    <Button type="button" variant="secondary" onClick={partyDocsApi.reload}>Retry loading documents</Button>
+                                </div>
+                            )}
                             {hasUnavailableAllocation && (
                                 <div role="alert" className="flex items-center gap-2 text-xs text-rose-700">
                                     A selected document is no longer available. Clear allocations and review the open balances.
                                     <Button type="button" variant="ghost" onClick={handleClearAllocations}>Clear allocations</Button>
                                 </div>
                             )}
-                            {!hasUnavailableAllocation && !allocationsAreValid && <p role="alert" className="text-xs text-rose-700">Each allocation must fit the open balance, and the transaction date must be on or after the document date.</p>}
+                            {hasInvalidAllocationAmount && <p role="alert" className="text-xs text-rose-700">Enter positive allocation amounts with up to six decimal places, or clear the amount.</p>}
+                            {!hasUnavailableAllocation && !hasInvalidAllocationAmount && !allocationsAreValid
+                                && <p role="alert" className="text-xs text-rose-700">Each allocation must fit the open balance, and the transaction date must be on or after the document date.</p>}
                             {!targetIsAllocated && <p role="alert" className="text-xs text-rose-700">Enter an allocation for the document you opened.</p>}
+                            {!isAllocateMode && agreement.status === AgreementStatus.Closed && !agreementCanReceivePayment && targetIsAllocated
+                                && <p role="alert" className="text-xs text-rose-700">Select an outstanding document on this closed agreement.</p>}
                             {partyDocsApi.loading && showCrossAgreement ? (
                                 <LoadingState />
                             ) : eligibleInvoices.length > 0 ? (
-                                <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-                                    <table className="w-full text-left text-xs">
-                                        <thead>
-                                            <tr className="border-b border-slate-200 bg-slate-50 font-semibold uppercase text-slate-500">
-                                                <th className="px-3 py-2.5">Document #</th>
-                                                {showCrossAgreement && <th className="px-3 py-2.5">Agreement</th>}
-                                                {showCrossAgreement && <th className="px-3 py-2.5">Vehicle</th>}
-                                                <th className="px-3 py-2.5">Date</th>
-                                                <th className="px-3 py-2.5">Status</th>
-                                                <th className="px-3 py-2.5 text-right">Balance Due</th>
-                                                <th className="px-3 py-2.5 text-right w-44">Allocate ({cur})</th>
-                                                <th className="px-3 py-2.5 text-center w-24">Quick</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody className="divide-y divide-slate-100">
-                                            {eligibleInvoices.map(inv => (
-                                                <tr key={inv.id} className="hover:bg-blue-50/20">
-                                                    <td className="px-3 py-2 font-medium text-slate-900">
-                                                        {inv.invoice_number}
-                                                    </td>
-                                                    {showCrossAgreement && (
-                                                        <td className="px-3 py-2 font-semibold text-blue-700">
-                                                            {inv.agreement_reference || '—'}
-                                                        </td>
-                                                    )}
-                                                    {showCrossAgreement && (
-                                                        <td className="px-3 py-2 text-slate-600">
-                                                            {inv.vehicle_registration || '—'}
-                                                        </td>
-                                                    )}
-                                                    <td className="px-3 py-2 text-slate-600">
-                                                        {formatBusinessDate(inv.invoice_date)}
-                                                    </td>
-                                                    <td className="px-3 py-2">
-                                                        <StatusBadge status={inv.status} />
-                                                    </td>
-                                                    <td className="px-3 py-2 text-right font-semibold text-rose-700">
-                                                        <MoneyDisplay value={inv.balance_due} currency={cur} preservePrecision />
-                                                    </td>
-                                                    <td className="px-3 py-2 text-right">
-                                                        <Input
-                                                            aria-label={`Allocation for ${inv.invoice_number}`}
-                                                            type="number"
-                                                            step="0.000001"
-                                                            min="0"
-                                                            max={inv.balance_due}
-                                                            value={allocations[inv.id] || ''}
-                                                            onChange={e => handleAllocationChange(inv.id, e.target.value)}
-                                                            placeholder="0.00"
-                                                            className="text-right py-1 px-2 text-xs"
-                                                        />
-                                                    </td>
-                                                    <td className="px-3 py-2 text-center">
-                                                        <Button
-                                                            type="button"
-                                                            variant="ghost"
-                                                            onClick={() => handlePayFull(inv)}
-                                                            className="text-xs py-0.5 px-2 text-blue-600 hover:text-blue-800"
-                                                        >
-                                                            Full
-                                                        </Button>
-                                                    </td>
-                                                </tr>
-                                            ))}
-                                        </tbody>
-                                        <tfoot>
-                                            <tr className="bg-slate-50 font-semibold border-t border-slate-200">
-                                                <td colSpan={showCrossAgreement ? 6 : 4} className="px-3 py-2 text-right text-slate-700">
-                                                    Total Allocated Across Invoices:
-                                                </td>
-                                                <td className="px-3 py-2 text-right font-bold text-slate-900">
-                                                    <MoneyDisplay value={totalAllocatedAmount} currency={cur} preservePrecision />
-                                                </td>
-                                                <td />
-                                            </tr>
-                                        </tfoot>
-                                    </table>
-                                </div>
+                                <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white" aria-label={isCustomer ? 'Customer invoice allocations' : 'Owner bill allocations'}>
+                                    {eligibleInvoices.map(inv => (
+                                        <li key={inv.id} className="grid gap-3 px-3 py-3 text-sm sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.5fr)] sm:items-end">
+                                            <div className="space-y-1">
+                                                <p className="break-words font-semibold text-slate-900">{inv.invoice_number}</p>
+                                                {showCrossAgreement && (inv.agreement_reference || inv.vehicle_registration) && (
+                                                    <p className="break-words text-xs text-slate-600">
+                                                        {[inv.agreement_reference, inv.vehicle_registration].filter(Boolean).join(' · ')}
+                                                    </p>
+                                                )}
+                                                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                                                    <span>{formatBusinessDate(inv.invoice_date)}</span>
+                                                    <StatusBadge status={inv.status} />
+                                                </div>
+                                            </div>
+                                            <div>
+                                                <div className="text-xs text-slate-600">Balance due</div>
+                                                <div className="break-words font-semibold">
+                                                    <MoneyDisplay value={inv.balance_due} currency={cur} preservePrecision />
+                                                </div>
+                                            </div>
+                                            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2">
+                                                <Input
+                                                    label="Apply amount"
+                                                    aria-label={`Allocation for ${inv.invoice_number}`}
+                                                    inputMode="decimal"
+                                                    maxLength={21}
+                                                    value={allocations[inv.id] || ''}
+                                                    onChange={e => handleAllocationChange(inv.id, e.target.value)}
+                                                    placeholder="0.00"
+                                                    className="text-right"
+                                                />
+                                                <Button type="button" variant="secondary" onClick={() => handlePayFull(inv)}
+                                                    disabled={inv.invoice_date > paymentDate} aria-label={`Fill open balance for ${inv.invoice_number}`}>
+                                                    Full
+                                                </Button>
+                                            </div>
+                                        </li>
+                                    ))}
+                                </ul>
                             ) : (
                                 <div className="rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500">
-                                    No open invoices pending settlement. Any recorded payment will be held as an Advance Credit.
+                                    {isCustomer ? 'No open customer invoices in this currency.' : 'No open owner bills in this currency.'}
                                 </div>
                             )}
                         </div>}
@@ -568,16 +556,21 @@ export function AgreementPaymentModal({
                         {!isAllocateMode && (
                             <div className="space-y-3">
                                 <ErrorAlert error={methodsApi.error} inline />
-                                <div className="flex items-center justify-between">
+                                {methodsApi.error ? (
+                                    <Button type="button" variant="secondary" onClick={methodsApi.reload}>Retry loading methods</Button>
+                                ) : !methodsApi.loading && paymentMethods.length === 0 && (
+                                    <p role="status" className="text-sm text-amber-800">No active payment methods are available for this transaction direction.</p>
+                                )}
+                                <div className="flex flex-wrap items-center justify-between gap-2">
                                     <div>
                                         <h4 className="text-sm font-bold text-slate-900 uppercase tracking-wider">
-                                            Payment Instruments & Tender
+                                            Payment methods
                                         </h4>
                                         <p className="text-xs text-slate-500">
-                                            Add one or more payment methods (Cash, Bank Transfer, Cheque, Card).
+                                            Add a line for each payment method used.
                                         </p>
                                     </div>
-                                    {isPositiveDecimal(totalAllocatedAmount) && (
+                                    {lines.length === 1 && isPositiveDecimal(totalAllocatedAmount) && (
                                         <Button
                                             type="button"
                                             variant="secondary"
@@ -595,6 +588,7 @@ export function AgreementPaymentModal({
                                     methodsLoading={methodsApi.loading}
                                     total={totalLinesAmount}
                                     maxFractionDigits={PAYMENT_RECORD_FRACTION_DIGITS}
+                                    hideTotal
                                     onLineChange={handleLineChange}
                                     onMetadataChange={handleMetadataChange}
                                     onAddLine={handleAddLine}
@@ -610,6 +604,7 @@ export function AgreementPaymentModal({
                                 value={notes}
                                 onChange={e => setNotes(e.target.value)}
                                 required={requiresBackdateReason}
+                                maxLength={5000}
                                 rows={2}
                             />
                         )}
@@ -617,20 +612,20 @@ export function AgreementPaymentModal({
                         {/* Summary / Reconciliation Footer */}
                         <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
                             <div className="flex justify-between text-xs text-slate-600">
-                                <span>Total Payment Amount:</span>
+                                <span>{isAllocateMode ? 'Available before allocation' : 'Payment total'}</span>
                                 <span className="font-bold text-slate-900">
                                     <MoneyDisplay value={totalLinesAmount} currency={cur} preservePrecision />
                                 </span>
                             </div>
                             <div className="flex justify-between text-xs text-slate-600">
-                                <span>Applied to Invoices / Bills:</span>
+                                <span>{isCustomer ? 'Applied to customer invoices' : 'Applied to owner bills'}</span>
                                 <span className="font-bold text-emerald-700">
                                     <MoneyDisplay value={totalAllocatedAmount} currency={cur} preservePrecision />
                                 </span>
                             </div>
                             {compareDecimalStrings(totalLinesAmount, totalAllocatedAmount) > 0 && (
                                 <div className="flex justify-between text-xs text-indigo-700 font-semibold pt-1 border-t border-slate-200">
-                                    <span>Advance / Unapplied Surplus Credit:</span>
+                                    <span>Remaining unapplied</span>
                                     <span>
                                         <MoneyDisplay
                                             value={subtractDecimal(totalLinesAmount, totalAllocatedAmount)}
@@ -641,14 +636,14 @@ export function AgreementPaymentModal({
                                 </div>
                             )}
                             {compareDecimalStrings(totalAllocatedAmount, totalLinesAmount) > 0 && (
-                                <div className="text-xs text-rose-600 font-semibold pt-1">
-                                    ⚠️ Allocated amount exceeds total payment amount! Please adjust allocation or payment amount.
+                                <div role="alert" className="text-xs text-rose-700 font-semibold pt-1">
+                                    Reduce the allocation or increase the payment amount.
                                 </div>
                             )}
                         </div>
 
                         {/* Modal Action Buttons */}
-                        <div className="flex justify-end gap-2 pt-2">
+                        <div className="sticky bottom-0 z-10 -mx-6 grid grid-cols-[auto_minmax(0,1fr)] gap-2 border-t border-slate-200 bg-white px-3 py-3 sm:flex sm:justify-end sm:px-6">
                             <Button type="button" variant="secondary" onClick={onClose} disabled={submitting}>
                                 Cancel
                             </Button>
@@ -665,6 +660,7 @@ export function AgreementPaymentModal({
                                         : 'Record Owner Disbursement'}
                             </Button>
                         </div>
+                        </fieldset>
                     </form>
                 )}
             </div>

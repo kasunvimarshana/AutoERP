@@ -493,27 +493,27 @@ export default function RentalInvoicesAndBillsPage() {
                                     </td>
                                     {tab === 'ap' && (
                                         <td className="py-3 px-4 text-right font-mono text-slate-700">
-                                            <MoneyDisplay value={doc.gross_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                            <MoneyDisplay value={doc.gross_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                         </td>
                                     )}
                                     {tab === 'ap' && (
                                         <td className="py-3 px-4 text-right font-mono text-amber-700">
                                             {Number(doc.wht_amount) > 0 ? (
-                                                <>- <MoneyDisplay value={doc.wht_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} /></>
+                                                <>- <MoneyDisplay value={doc.wht_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision /></>
                                             ) : (
                                                 '-'
                                             )}
                                         </td>
                                     )}
                                     <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
-                                        <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                        <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                     </td>
                                     <td className="py-3 px-4 text-right font-mono font-medium text-emerald-600">
-                                        <MoneyDisplay value={doc.paid_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                        <MoneyDisplay value={doc.paid_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                     </td>
                                     <td className="py-3 px-4 text-right font-mono font-bold">
                                         <span className={Number(doc.balance_due) > 0 ? 'text-rose-600' : 'text-slate-400'}>
-                                            <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                            <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                         </span>
                                     </td>
                                     <td className="py-3 px-4 text-center">

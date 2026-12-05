@@ -67,7 +67,7 @@ final class RentalPaymentController
         $agreementKind = AgreementKind::from($kind);
         $validated = $request->validate([
             'expected_version' => ['required', 'integer', 'min:1'],
-            'allocations' => ['required', 'array', 'min:1'],
+            'allocations' => ['required', 'array', 'list', 'min:1'],
             'allocations.*.invoice_id' => ['required', 'integer', 'min:1', 'distinct'],
             'allocations.*.amount' => ['required', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
             'allocation_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],
@@ -149,7 +149,7 @@ final class RentalPaymentController
         $agreementKind = AgreementKind::from($kind);
         $validated = $request->validate([
             'expected_version' => ['required', 'integer', 'min:1'],
-            'allocations' => ['required', 'array', 'min:1'],
+            'allocations' => ['required', 'array', 'list', 'min:1'],
             'allocations.*.invoice_id' => ['required', 'integer', 'min:1', 'distinct'],
             'allocations.*.amount' => ['required', 'regex:'.AgreementFields::DECIMAL_PATTERN, 'gt:0'],
             'allocation_date' => ['sometimes', 'date_format:'.AgreementFields::DATE_FORMAT],

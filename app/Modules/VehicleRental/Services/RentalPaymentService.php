@@ -121,6 +121,7 @@ final class RentalPaymentService
                 throw new ConflictHttpException('The agreement has been modified. Please reload before recording payment.');
             }
             $this->assertAgreementAcceptsPayment($agreement, $allocations);
+            $this->assertDateNotFuture($context, $input['payment_date'], 'payment_date');
             if (isset($input['currency_id']) && (int) $input['currency_id'] !== $agreement->currency_id) {
                 throw ValidationException::withMessages(['currency_id' => ['The payment currency must match the agreement currency.']]);
             }
@@ -463,6 +464,7 @@ final class RentalPaymentService
             if ($requestedAgreement !== null) {
                 $this->assertAgreementAcceptsPayment($requestedAgreement, $allocations);
             }
+            $this->assertDateNotFuture($context, $input['payment_date'], 'payment_date');
 
             $this->assertPaymentTotal($lines, $allocations);
 
@@ -484,6 +486,10 @@ final class RentalPaymentService
                     'allocations' => ['All allocated invoices must have the same currency.'],
                 ]);
             }
+            if ($requestedAgreement?->status === AgreementStatus::Closed
+                && ! $this->rentalInvoices->forAgreement($context, $requestedAgreement)->whereKey(array_column($allocations, 'invoice_id'))->exists()) {
+                throw ValidationException::withMessages(['allocations' => ['Select an outstanding document on the closed agreement.']]);
+            }
 
             $invoices = new Collection($validatedInvoices);
             $documents = $this->billingDocumentService->bulkLoadRentalContexts($context, $invoices->load('sources'));
@@ -504,8 +510,8 @@ final class RentalPaymentService
             $resolvedCurrencyId = isset($input['currency_id'])
                 ? (int) $input['currency_id']
                 : ($allocations === [] ? $requestedAgreement?->currency_id : $firstInvoiceCurrencyId);
-            if ($allocations === [] && $requestedAgreement !== null && $resolvedCurrencyId !== $requestedAgreement->currency_id) {
-                throw ValidationException::withMessages(['currency_id' => ['The advance currency must match the agreement currency.']]);
+            if ($requestedAgreement !== null && $resolvedCurrencyId !== $requestedAgreement->currency_id) {
+                throw ValidationException::withMessages(['currency_id' => ['The payment currency must match the selected agreement currency.']]);
             }
             if ($resolvedCurrencyId === null && $allocations === [] && $requestedAgreement === null) {
                 $resolvedCurrencyId = $party->default_currency_id
@@ -673,6 +679,7 @@ final class RentalPaymentService
             }
 
             $refundDate = (string) ($input['refund_date'] ?? $this->calendar->today($context)->toDateString());
+            $this->assertDateNotFuture($context, $refundDate, 'refund_date');
 
             $refundData = new PaymentRefundData(
                 paymentId: $payment->id,

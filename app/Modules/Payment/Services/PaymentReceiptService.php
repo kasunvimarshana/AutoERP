@@ -20,8 +20,13 @@ use Modules\Core\Services\DecimalMath;
 use Modules\Customer\Models\Customer;
 use Modules\Hr\Models\HrEmployee;
 use Modules\Invoice\Contracts\InvoiceBalanceProviderInterface;
+use Modules\Payment\Constants\PaymentPostingMetadata;
 use Modules\Payment\Contracts\PaymentReceiptAgreementReferenceInterface;
+use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentDirection;
+use Modules\Payment\Enums\PaymentDocumentStatus;
+use Modules\Payment\Enums\PaymentMethodType;
+use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\Payment\Models\PaymentLine;
@@ -44,24 +49,41 @@ final class PaymentReceiptService
             'lines.paymentMethod',
             'allocations',
             'unappliedBalance',
+            'tenant.baseCurrency',
+            'organizationUnit',
+            'originalPayment',
         ]);
 
         $direction = $payment->direction instanceof PaymentDirection
             ? $payment->direction
             : PaymentDirection::tryFrom((string) $payment->direction);
         $isInbound = $direction === PaymentDirection::Inbound;
-        $title = $isInbound ? 'OFFICIAL PAYMENT RECEIPT' : 'DISBURSEMENT VOUCHER';
+        $isPosted = $payment->posting_status === PaymentPostingStatus::Posted;
+        $isReversed = $payment->document_status === PaymentDocumentStatus::Reversed;
+        $title = match (true) {
+            $isReversed => $isInbound ? 'REVERSED PAYMENT RECEIPT' : 'REVERSED DISBURSEMENT VOUCHER',
+            ! $isPosted => 'PAYMENT RECORD',
+            default => $isInbound ? 'OFFICIAL PAYMENT RECEIPT' : 'DISBURSEMENT VOUCHER',
+        };
         $partyRole = $isInbound ? 'Received From' : 'Paid To';
 
-        $curCode = $payment->currency_code_snapshot ?? $payment->currency?->code ?? 'LKR';
-        $curSymbol = $payment->currency_symbol_snapshot ?? $payment->currency?->symbol ?? 'Rs.';
-        $precision = $payment->currency?->decimal_places ?? $this->words->decimalPlaces($curCode);
+        $currency = $payment->currency ?? $payment->tenant?->baseCurrency;
+        $curCode = $payment->currency_code_snapshot ?? $currency?->code ?? '';
+        $curSymbol = $payment->currency_symbol_snapshot ?? $currency?->symbol ?? $curCode;
+        $precision = $currency?->decimal_places ?? $this->words->decimalPlaces($curCode);
+        $issuerSnapshot = $payment->metadata[PaymentPostingMetadata::ISSUER_SNAPSHOT] ?? null;
+        $issuer = $issuerSnapshot['name'] ?? $payment->tenant?->name ?? $payment->organizationUnit?->name;
+        $issuerUnit = is_array($issuerSnapshot) ? ($issuerSnapshot['organization_unit'] ?? null) : $payment->organizationUnit?->name;
         $format = fn (mixed $value): string => $this->math->format(
             (string) ($value ?? '0'),
             $this->recordedPrecision((string) ($value ?? '0'), $precision),
         );
 
-        $invoiceIds = $payment->allocations->pluck('invoice_id')->filter()->values()->all();
+        $applied = $payment->allocations
+            ->filter(fn (PaymentAllocation $allocation): bool => $isPosted && $allocation->status === AllocationStatus::Active)
+            ->sortBy([['allocation_date', 'asc'], ['id', 'asc']])
+            ->values();
+        $invoiceIds = $applied->pluck('invoice_id')->unique()->all();
         $references = $invoiceIds === [] ? [] : $this->invoiceReferences->getInvoiceReceiptReferences(
             $invoiceIds, $payment->organization_unit_id,
         );
@@ -80,7 +102,14 @@ final class PaymentReceiptService
                 $details[] = 'Bank: '.$line->external_bank_name.(! empty($line->external_bank_branch) ? ' ('.$line->external_bank_branch.')' : '');
             }
             if (! empty($line->instrument_number)) {
-                $details[] = 'Cheque/Inst #: '.$line->instrument_number.(! empty($line->instrument_date) ? ' dt. '.$line->instrument_date->toDateString() : '');
+                $label = $methodType === PaymentMethodType::Cheque->value ? 'Cheque # ' : 'Instrument reference ';
+                $details[] = $label.$line->instrument_number;
+            }
+            if ($line->instrument_date !== null) {
+                $details[] = 'Instrument date '.$line->instrument_date->toDateString();
+            }
+            if ($methodType === PaymentMethodType::Cheque->value && ! empty($metadata['payee_name'])) {
+                $details[] = 'Payee '.$metadata['payee_name'];
             }
             if (! empty($metadata['card_brand'])) {
                 $details[] = 'Card: '.strtoupper((string) $metadata['card_brand']);
@@ -97,7 +126,7 @@ final class PaymentReceiptService
             ];
         })->all();
 
-        $allocations = $payment->allocations->map(function (PaymentAllocation $alloc) use ($references, $format) {
+        $allocations = $applied->map(function (PaymentAllocation $alloc) use ($references, $format) {
             $legacy = $references[$alloc->invoice_id] ?? [];
             $invNo = ! empty($alloc->invoice_number_snapshot)
                 ? $alloc->invoice_number_snapshot
@@ -116,6 +145,7 @@ final class PaymentReceiptService
                 'invoice_number' => $invNo,
                 'agreement_reference' => $allocAgrRef,
                 'invoice_date' => $invDate,
+                'allocation_date' => $alloc->allocation_date?->toDateString(),
                 'invoice_total' => (string) $alloc->invoice_total,
                 'balance_before' => (string) $alloc->invoice_balance_before,
                 'allocated_amount' => (string) $alloc->allocated_amount,
@@ -150,6 +180,7 @@ final class PaymentReceiptService
         $agreementRef = ! empty($agreementRefs) ? implode(', ', $agreementRefs) : null;
 
         $unapplied = (string) ($payment->unapplied_amount ?? $payment->unappliedBalance?->unapplied_amount ?? '0.000000');
+        $refunded = (string) ($payment->refunded_amount ?? '0.000000');
         $wordsText = '';
         try {
             $wordsText = $this->words->convert(
@@ -186,8 +217,11 @@ final class PaymentReceiptService
 
         return [
             'document_title' => $title,
+            'issuer_name' => $issuer,
+            'issuer_unit' => $issuer !== $issuerUnit ? $issuerUnit : null,
             'party_role' => $partyRole,
             'is_inbound' => $isInbound,
+            'is_posted' => $isPosted,
             'payment_number' => $payment->payment_number,
             'payment_date' => $payment->payment_date->toDateString(),
             'created_at' => $payment->created_at?->toIso8601String(),
@@ -206,6 +240,7 @@ final class PaymentReceiptService
             'agreement_reference' => $agreementRef,
             'agreement_references' => $agreementRefs,
             'reference_number' => $payment->reference_number,
+            'original_payment_number' => $payment->originalPayment?->payment_number,
             'notes' => $payment->notes,
             'total_amount' => (string) $payment->total_amount,
             'allocated_amount' => (string) $payment->allocated_amount,
@@ -213,7 +248,9 @@ final class PaymentReceiptService
             'display_total_amount' => $format($payment->total_amount),
             'display_allocated_amount' => $format($payment->allocated_amount),
             'display_unapplied_amount' => $format($unapplied),
+            'display_refunded_amount' => $format($refunded),
             'has_unapplied_amount' => $this->math->isPositive($unapplied),
+            'has_refunded_amount' => $this->math->isPositive($refunded),
             'amount_in_words' => $wordsText,
             'lines' => $lines,
             'allocations' => $allocations,

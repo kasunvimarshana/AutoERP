@@ -19,6 +19,7 @@ use Modules\Finance\Contracts\FinancePostingInterface;
 use Modules\Finance\DTOs\PostingContext;
 use Modules\Finance\DTOs\PostingLine;
 use Modules\Finance\DTOs\PostingSourceData;
+use Modules\Payment\Constants\PaymentPostingMetadata;
 use Modules\Payment\Constants\PaymentRefundFinanceMetadata;
 use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Enums\PaymentDocumentStatus;
@@ -95,6 +96,11 @@ final class PaymentPostingService
 
             $result = $this->postings->post($this->postingContext($locked), $postedBy);
             $metadata = is_array($locked->metadata) ? $locked->metadata : [];
+            $locked->loadMissing(['tenant', 'organizationUnit']);
+            $metadata[PaymentPostingMetadata::ISSUER_SNAPSHOT] = [
+                'name' => $locked->tenant?->name ?? $locked->organizationUnit?->name,
+                'organization_unit' => $locked->organizationUnit?->name,
+            ];
             $refundFxReference = $this->refundFinance->post($locked, $postedBy);
             if ($refundFxReference !== null) {
                 $metadata[PaymentRefundFinanceMetadata::FX_POSTING_REFERENCE] = $refundFxReference;

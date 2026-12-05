@@ -18,5 +18,7 @@ final class PaymentPostingMetadata
 
     public const COUNTERPARTY_ROLE = 'counterparty_profile_key';
 
+    public const ISSUER_SNAPSHOT = 'issuer_snapshot';
+
     private function __construct() {}
 }

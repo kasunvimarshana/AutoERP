@@ -107,6 +107,10 @@ final class RentalPaymentTest extends TestCase
                 $this->postJson($partyUrl, $payload)->assertUnprocessable()->assertJsonValidationErrors('notes');
             }
             $payload['notes'] = 'Cash recorded from the prior register.';
+            foreach ([$agreementUrl, $partyUrl] as $url) {
+                $this->postJson($url, array_replace($payload, ['payment_date' => '2026-09-11']))
+                    ->assertUnprocessable()->assertJsonValidationErrors('payment_date');
+            }
             $paymentId = $this->postJson($partyUrl, $payload)->assertCreated()
                 ->assertJsonPath('data.payment_type', $type)
                 ->assertJsonPath('data.direction', $direction)
@@ -116,6 +120,19 @@ final class RentalPaymentTest extends TestCase
             $this->postJson($partyUrl, $payload)->assertCreated()->assertJsonPath('data.id', $paymentId);
             $this->getJson($agreementUrl)->assertOk()->assertJsonCount(1, 'data');
             $this->get("/api/v1/payments/{$paymentId}/receipt/export/print")->assertOk();
+            $this->postJson($agreementUrl.'/'.$paymentId.'/refund', [
+                'expected_version' => 1,
+                'amount' => '10.000000',
+                'payment_method_id' => $method->id,
+                'refund_date' => '2026-09-11',
+            ])->assertConflict();
+            $version = $this->getJson($agreementUrl)->assertOk()->json('data.0.row_version');
+            $this->postJson($agreementUrl.'/'.$paymentId.'/refund', [
+                'expected_version' => $version,
+                'amount' => '10.000000',
+                'payment_method_id' => $method->id,
+                'refund_date' => '2026-09-11',
+            ])->assertUnprocessable()->assertJsonValidationErrors('refund_date');
 
             $closed = $this->withTenantExecutionContext($context->tenantId, fn () => app(AgreementService::class)
                 ->change($kind, $context, $active->id, $active->row_version, AgreementAction::Close, reason: 'Contract ended.'));
@@ -127,6 +144,12 @@ final class RentalPaymentTest extends TestCase
                 'allocation_date' => '2026-09-11',
                 'allocations' => [['invoice_id' => 1, 'amount' => '1.000000']],
             ])->assertUnprocessable()->assertJsonValidationErrors('allocation_date');
+            foreach ([$agreementUrl, $partyUrl] as $url) {
+                $this->postJson($url.'/'.$paymentId.'/allocate', [
+                    'expected_version' => $version,
+                    'allocations' => ['document' => ['invoice_id' => 1, 'amount' => '1.000000']],
+                ])->assertUnprocessable()->assertJsonValidationErrors('allocations');
+            }
         }
 
         $this->assertDatabaseCount('payments', 2);

@@ -35,7 +35,7 @@ import { CustomerLookupSelect } from '@/modules/customer/components/CustomerLook
 import { SupplierLookupSelect } from '@/modules/supplier/components/SupplierLookupSelect';
 import { AgreementKind, getPartyOpenRentalDocuments, type PartyOpenDocument } from '@/modules/vehicle-rental/agreementApi';
 import { createPayment, finalizeSellingPayment, getPayment, listUsablePaymentMethods, updatePayment, type Payment } from '../paymentApi';
-import { linePayload, lineIsValid } from '../paymentLineInput';
+import { linePayload, lineIsValid, paymentLineDraft } from '../paymentLineInput';
 import { PAYMENT_AMOUNT_FRACTION_DIGITS, PAYMENT_RECORD_FRACTION_DIGITS, PaymentLineTable, type PaymentLineDraft } from '../components/PaymentLineTable';
 import { SellingPaymentSuccess } from '@/modules/selling/components/SellingPaymentSuccess';
 import { PaymentMethodFields } from '../components/PaymentMethodFields';
@@ -183,7 +183,7 @@ export default function PaymentEntryPage() {
             setPaymentType(nextPaymentType);
             setDirection(nextDirection);
             setParty(invoiceParty(invoice));
-            setReference(`Settlement for ${invoice.invoice_number ?? 'invoice'}`);
+            setReference('');
             setExchangeRate(invoice.exchange_rate ?? '');
             setExchangeRateExpanded(!isPositiveDecimal(invoice.exchange_rate ?? '') || compareDecimalStrings(invoice.exchange_rate ?? ZERO_AMOUNT, BASE_EXCHANGE_RATE) !== 0);
             setLines([{ ...emptyLine(1), amount: balance }]);
@@ -216,19 +216,7 @@ export default function PaymentEntryPage() {
                 });
             }
             if (p.lines && p.lines.length > 0) {
-                setLines(p.lines.map((l, idx) => ({
-                    key: idx + 1,
-                    paymentMethodId: String(l.payment_method?.id ?? l.payment_method_id ?? ''),
-                    amount: l.amount,
-                    reference: l.reference_number ?? '',
-                    metadata: {
-                        card_brand: l.card_brand ?? '',
-                        instrument_direction: l.instrument_direction ?? '',
-                        external_bank_name: l.external_bank_name ?? '',
-                        external_bank_branch: l.external_bank_branch ?? '',
-                        instrument_number: l.instrument_number ?? '',
-                    },
-                })));
+                setLines(p.lines.map((line, index) => paymentLineDraft(line, index + 1)));
                 setNextKey(p.lines.length + 1);
             }
             if (p.allocations && p.allocations.length > 0) {
@@ -255,7 +243,7 @@ export default function PaymentEntryPage() {
     const openRentalDocs = useApi(
         (signal) => getPartyOpenRentalDocuments(partyKind, party?.id ?? 0, signal),
         [partyKind, party?.id],
-        party !== null && !isInvoiceSettlement && !isSellingMode && !busy,
+        party !== null && !isInvoiceSettlement && !isSellingMode,
     );
 
     const partyDocuments = openRentalDocs.data;
@@ -369,6 +357,7 @@ export default function PaymentEntryPage() {
     });
     const canSubmit = !busy
         && completedSellingPayment === null
+        && paymentDate !== '' && paymentDate <= today()
         && invoiceIssue === null
         && invoiceReady
         && (!isEditMode || editPayment.data?.document_status === 'draft')
@@ -450,18 +439,25 @@ export default function PaymentEntryPage() {
                 return linePayload(line, method, direction);
             });
 
+            const savedAllocations = new Map(editPayment.data?.allocations?.map(allocation => [allocation.invoice_id, allocation]));
             const formattedAllocations = settlementInvoice.data ? [{
                 invoice_id: settlementInvoice.data.id,
                 allocated_amount: sellingInvoice ? sellingPaymentTotal : total,
                 allocation_date: paymentDate,
                 allocation_method: ALLOCATION_METHOD_SPECIFIC_INVOICE,
             }] : selectedAllocations
-                .map(([invId, amt]) => ({
-                    invoice_id: Number(invId),
-                    allocated_amount: amt,
-                    allocation_date: paymentDate,
-                    allocation_method: ALLOCATION_METHOD_SPECIFIC_INVOICE,
-                }));
+                .map(([invId, amt]) => {
+                    const invoiceId = Number(invId);
+                    const saved = savedAllocations.get(invoiceId);
+                    const savedDate = typeof saved?.allocation_date === 'string' ? saved.allocation_date : '';
+                    const savedMethod = typeof saved?.allocation_method === 'string' ? saved.allocation_method : ALLOCATION_METHOD_SPECIFIC_INVOICE;
+                    return {
+                        invoice_id: invoiceId,
+                        allocated_amount: amt,
+                        allocation_date: savedDate >= paymentDate ? savedDate : paymentDate,
+                        allocation_method: savedMethod,
+                    };
+                });
 
             if (isEditMode) {
                 if (!editPayment.data) throw new Error('Existing draft payment data is not loaded.');
@@ -643,18 +639,18 @@ export default function PaymentEntryPage() {
                     isEditMode
                         ? `Edit draft payment ${editPayment.data?.payment_number ?? ''}`
                         : settlementInvoice.data
-                            ? 'Invoice settlement'
+                            ? 'Draft invoice settlement'
                             : 'Payment entry'
                 }
                 description={
                     isEditMode
                         ? 'Update payment details, payment lines, and cross-document allocations before posting.'
                         : settlementInvoice.data
-                            ? 'Create the matching customer receipt or supplier payment and allocate it to this invoice atomically.'
-                            : 'Create a payment with one or more configured settlement methods and allocate across open documents.'
+                            ? 'Save the payment and proposed allocation for approval. The invoice balance updates when the payment is posted.'
+                            : 'Save a draft payment with one or more configured methods and optional document allocations.'
                 }
             />
-            <ErrorAlert error={error ?? methods.error ?? settlementInvoice.error ?? editPayment.error ?? openRentalDocs.error} />
+            <ErrorAlert error={error ?? methods.error ?? settlementInvoice.error ?? editPayment.error ?? openRentalDocs.error} inline />
             {settlementInvoice.data && (
                 <Panel title="Invoice to settle">
                     <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
@@ -912,9 +908,9 @@ export default function PaymentEntryPage() {
                         {isEditMode
                             ? 'Save draft payment'
                             : settlementInvoice.data?.direction === PAYMENT_DIRECTION_OUTBOUND
-                                ? 'Create customer receipt'
+                                ? 'Save draft customer receipt'
                                 : settlementInvoice.data
-                                    ? 'Create supplier payment'
+                                    ? 'Save draft supplier payment'
                                     : 'Create payment'}
                     </Button>
                 </div>

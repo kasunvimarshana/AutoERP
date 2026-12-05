@@ -144,6 +144,18 @@ final class RentalMultiAgreementPaymentTest extends TestCase
             }
             $this->assertSame('15000.000000', $inv2->fresh()->balance_due);
 
+            $closed = $agreements->change(AgreementKind::Customer, $context, $agr2->id, $agr2->fresh()->row_version, AgreementAction::Close, reason: 'Agreement concluded');
+            try {
+                $paymentService->recordMultiAgreementPayment($context, AgreementKind::Customer, $customerId, $closed->row_version,
+                    ['agreement_id' => $closed->id, 'payment_date' => '2026-09-05'],
+                    [new PaymentLineData(amount: '10000', paymentMethodId: $method->id)],
+                    [['invoice_id' => $inv1->id, 'amount' => '10000']]);
+                self::fail('A closed agreement was used for a payment on another agreement only.');
+            } catch (ValidationException $exception) {
+                $this->assertSame(['Select an outstanding document on the closed agreement.'], $exception->errors()['allocations']);
+            }
+            $this->assertSame('10000.000000', $inv1->fresh()->balance_due);
+
             // 2. Tender a single payment of 30,000 allocating 10,000 to Inv 1, 15,000 to Inv 2, leaving 5,000 unapplied advance
             $payment = $paymentService->recordMultiAgreementPayment(
                 $context,
@@ -189,6 +201,14 @@ final class RentalMultiAgreementPaymentTest extends TestCase
             $this->assertStringContainsString($agr1->reference, $receiptData['agreement_reference']);
             $this->assertStringContainsString($agr2->reference, $receiptData['agreement_reference']);
             $this->assertCount(2, $receiptData['allocations']);
+            $this->assertNotEmpty($receiptData['issuer_name']);
+            $this->assertNotEmpty($receiptData['issuer_unit']);
+            $tenant = $payment->tenant()->firstOrFail();
+            $tenant->forceFill(['name' => 'Renamed tenant', 'activated_at' => $tenant->activated_at ?? $tenant->status_changed_at])->save();
+            $payment->organizationUnit()->firstOrFail()->forceFill(['name' => 'Renamed organization unit'])->save();
+            $reprint = $receiptService->getReceiptData($payment->fresh());
+            $this->assertSame($receiptData['issuer_name'], $reprint['issuer_name']);
+            $this->assertSame($receiptData['issuer_unit'], $reprint['issuer_unit']);
 
             // 4. Test cross-agreement unapplied advance allocation
             // Issue a third invoice on Agreement 1 for 5,000
@@ -495,6 +515,16 @@ final class RentalMultiAgreementPaymentTest extends TestCase
             // Force different currency on inv2
             $usdCurrencyId = CurrencyFixture::create(['code' => 'USD']);
             $inv2->forceFill(['currency_id' => $usdCurrencyId])->save();
+
+            try {
+                $paymentService->recordMultiAgreementPayment($context, AgreementKind::Customer, (int) $agr->customer_id, $agr->fresh()->row_version,
+                    ['agreement_id' => $agr->id, 'payment_date' => '2026-09-05', 'currency_id' => $usdCurrencyId],
+                    [new PaymentLineData(amount: '5000', paymentMethodId: $method->id)],
+                    [['invoice_id' => $inv2->id, 'amount' => '5000']]);
+                self::fail('A payment in a different currency was attributed to the selected agreement.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('currency_id', $exception->errors());
+            }
 
             $this->expectException(ValidationException::class);
 

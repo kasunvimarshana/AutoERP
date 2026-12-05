@@ -59,7 +59,7 @@ describe('invoice lifecycle handoff', () => {
         expect(detail).toContain("'vehicle_rental_owner_usage_charge'");
         expect(detail).toContain('hasPaymentPermission(auth, paymentPermissions.create)');
         expect(detail).toContain('to={`/payments/create?invoice_id=${id}`}');
-        expect(detail).toContain("value.direction === 'outbound' ? 'Receive customer payment' : 'Pay owner'");
+        expect(detail).toContain("value.direction === 'outbound' ? 'Draft customer receipt' : 'Draft owner payment'");
         expect(payment).toContain("searchParams.get('invoice_id')");
         expect(payment).toContain('PAYMENT_TYPE_CUSTOMER_RECEIPT');
         expect(payment).toContain('PAYMENT_TYPE_SUPPLIER_PAYMENT');

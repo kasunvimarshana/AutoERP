@@ -19,6 +19,7 @@ interface ModalProps {
     canClose?: () => boolean;
     closeDisabled?: boolean;
     closeOnBackdrop?: boolean;
+    wide?: boolean;
 }
 
 export function Modal({
@@ -29,6 +30,7 @@ export function Modal({
     canClose,
     closeDisabled = false,
     closeOnBackdrop = true,
+    wide = false,
 }: ModalProps) {
     const titleId = useId();
     const dialogRef = useRef<HTMLDivElement>(null);
@@ -47,7 +49,7 @@ export function Modal({
                 if (event.target === event.currentTarget) requestClose();
             }}
         >
-            <div ref={dialogRef} tabIndex={-1} className="max-h-[90vh] w-full max-w-2xl overflow-auto rounded-2xl border border-slate-200/80 bg-white shadow-2xl transition-all" role="dialog" aria-modal="true" aria-labelledby={titleId} onSubmit={(event) => event.stopPropagation()}>
+            <div ref={dialogRef} tabIndex={-1} className={`max-h-[90dvh] w-full ${wide ? 'max-w-4xl' : 'max-w-2xl'} overflow-auto rounded-2xl border border-slate-200/80 bg-white shadow-2xl transition-all`} role="dialog" aria-modal="true" aria-labelledby={titleId} onSubmit={(event) => event.stopPropagation()}>
                 <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/50 px-6 py-4">
                     <h2 id={titleId} className="text-lg font-bold tracking-tight text-slate-900">{title}</h2>
                     <Button

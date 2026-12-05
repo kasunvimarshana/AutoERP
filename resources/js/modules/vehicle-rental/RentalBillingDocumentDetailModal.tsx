@@ -8,7 +8,7 @@
 
 import { openSameOriginPreview } from '@/shared/utils/safeNavigation';
 import { exportDocument } from '@/shared/utils/reportExport';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { Modal } from '@/shared/components/Modal';
 import { Button } from '@/shared/components/Button';
@@ -69,6 +69,17 @@ export function RentalBillingDocumentDetailModal({
     const [openPaymentModal, setOpenPaymentModal] = useState(false);
     const [linkedAgreement, setLinkedAgreement] = useState<Agreement | null>(null);
     const [loadingPaymentContext, setLoadingPaymentContext] = useState(false);
+    const paymentContextRequest = useRef<AbortController | null>(null);
+    const paymentButtonRef = useRef<HTMLButtonElement>(null);
+
+    useEffect(() => {
+        queueMicrotask(() => {
+            setOpenPaymentModal(false);
+            setLinkedAgreement(null);
+            setLoadingPaymentContext(false);
+        });
+        return () => paymentContextRequest.current?.abort();
+    }, [open, documentId]);
 
     useEffect(() => {
         if (!open || !documentId) {
@@ -188,18 +199,22 @@ export function RentalBillingDocumentDetailModal({
             return;
         }
 
+        paymentContextRequest.current?.abort();
+        const request = new AbortController();
+        paymentContextRequest.current = request;
         setLoadingPaymentContext(true);
         setError(null);
 
         try {
             const kind = detail.direction === 'outbound' ? AgreementKind.Customer : AgreementKind.Owner;
-            const ag = await getAgreement(kind, detail.agreement.id);
+            const ag = await getAgreement(kind, detail.agreement.id, request.signal);
+            if (request.signal.aborted) return;
             setLinkedAgreement(ag);
             setOpenPaymentModal(true);
         } catch (err) {
-            setError(toApiError(err));
+            if (!request.signal.aborted) setError(toApiError(err));
         } finally {
-            setLoadingPaymentContext(false);
+            if (!request.signal.aborted) setLoadingPaymentContext(false);
         }
     }
 
@@ -221,10 +236,10 @@ export function RentalBillingDocumentDetailModal({
                 closeDisabled={savingEdit || submittingCancel || printing || loadingPaymentContext}
             >
             {loading && <LoadingState label="Loading document details..." />}
+            <ErrorAlert error={error} inline />
 
-            {!loading && detail && (
+            {!loading && detail && detail.id === documentId && (
                 <div className="space-y-6">
-                    <ErrorAlert error={error} inline />
 
                     {/* Document Header & Status Strip */}
                     <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200">
@@ -246,7 +261,12 @@ export function RentalBillingDocumentDetailModal({
                             </div>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                            {detail.can_record_payment && (
+                                <Button ref={paymentButtonRef} type="button" onClick={handleLaunchPayment} loading={loadingPaymentContext}>
+                                    {detail.direction === 'outbound' ? 'Receive customer payment' : 'Disburse owner payment'}
+                                </Button>
+                            )}
                             <StatusBadge status={detail.status} />
                             {!['draft', 'approved', 'cancelled', 'void', 'reversed'].includes(detail.status) && (
                                 <StatusBadge status={detail.balance_status} label={{
@@ -569,16 +589,6 @@ export function RentalBillingDocumentDetailModal({
                             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
                                 {detail.direction === 'outbound' ? 'Customer receipt allocations' : 'Owner disbursement allocations'}
                             </h4>
-                            {detail.can_record_payment && (
-                                <Button
-                                    type="button"
-                                    variant="secondary"
-                                    onClick={handleLaunchPayment}
-                                    loading={loadingPaymentContext}
-                                >
-                                    + Record Payment
-                                </Button>
-                            )}
                         </div>
 
                         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
@@ -591,13 +601,13 @@ export function RentalBillingDocumentDetailModal({
                                         <th className="py-2 px-3">Reference</th>
                                         <th className="py-2 px-3">Status</th>
                                         <th className="py-2 px-3 text-right">Allocated Amount</th>
-                                        <th className="py-2 px-3 text-center">Receipt</th>
+                                        <th className="py-2 px-3 text-center">{detail.direction === 'outbound' ? 'Receipt' : 'Voucher'}</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 text-slate-800">
                                     {detail.payments.map((p, idx) => (
                                         <tr key={p.id || idx}>
-                                            <td className="py-2 px-3 text-slate-600">{p.allocation_date ?? p.payment_date ?? '-'}</td>
+                                            <td className="py-2 px-3 text-slate-600">{p.allocation_date ?? '—'}</td>
                                             <td className="py-2 px-3 font-mono font-medium text-slate-900">{p.payment_number}</td>
                                             <td className="py-2 px-3 capitalize">{p.method_name}</td>
                                             <td className="py-2 px-3 text-slate-500">{p.reference}</td>
@@ -612,7 +622,7 @@ export function RentalBillingDocumentDetailModal({
                                                         onClick={() => exportDocument(p.receipt_url!, 'print')}
                                                         className="text-xs text-blue-600 hover:text-blue-800 font-medium underline"
                                                     >
-                                                        Print Receipt
+                                                        {detail.direction === 'outbound' ? 'Print receipt' : 'Print voucher'}
                                                     </button>
                                                 )}
                                             </td>
@@ -724,16 +734,6 @@ export function RentalBillingDocumentDetailModal({
                                     {['draft', 'approved'].includes(detail.status) ? 'Review in Invoice Register' : 'Open in Invoice Register'}
                                 </Link>
                             )}
-                            {detail.can_record_payment && (
-                                <Button
-                                    type="button"
-                                    variant="primary"
-                                    onClick={handleLaunchPayment}
-                                    loading={loadingPaymentContext}
-                                >
-                                    Record Payment
-                                </Button>
-                            )}
                             <Button type="button" variant="secondary" onClick={onClose}>
                                 Close
                             </Button>
@@ -743,10 +743,13 @@ export function RentalBillingDocumentDetailModal({
             )}
         </Modal>
 
-        {openPaymentModal && linkedAgreement && detail && (
+        {openPaymentModal && linkedAgreement && detail && detail.id === documentId && (
             <AgreementPaymentModal
                 open={openPaymentModal}
-                onClose={() => setOpenPaymentModal(false)}
+                onClose={() => {
+                    setOpenPaymentModal(false);
+                    window.requestAnimationFrame(() => paymentButtonRef.current?.focus());
+                }}
                 kind={detail.direction === 'outbound' ? AgreementKind.Customer : AgreementKind.Owner}
                 agreement={linkedAgreement}
                 initialInvoiceId={detail.id}

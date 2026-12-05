@@ -66,7 +66,7 @@ export default function PaymentListPage() {
         { key: 'date', header: 'Date', render: (row) => formatDate(row.payment_date) },
         { key: 'party', header: 'Party', render: (row) => readableRelation(row.party) },
         { key: 'type', header: 'Type', render: (row) => `${humanize(row.payment_type)} / ${humanize(row.direction)}` },
-        { key: 'total', header: 'Amount', className: 'text-right', render: (row) => <MoneyDisplay value={row.total_amount} /> },
+        { key: 'total', header: 'Amount', className: 'text-right', render: (row) => <MoneyDisplay value={row.total_amount} currency={row.currency?.code ?? ''} preservePrecision /> },
         { key: 'document', header: 'Document', render: (row) => <StatusBadge status={row.document_status} /> },
         { key: 'posting', header: 'Posting', render: (row) => <StatusBadge status={row.posting_status} /> },
         { key: 'allocation', header: 'Allocation', render: (row) => <StatusBadge status={row.allocation_status} /> },
