@@ -51,8 +51,12 @@ final class OwnerAccountStatementService
 
             $date = $bill['posting_date'] ?? $bill['invoice_date'];
             $key = implode('|', [$bill['party_id'], $bill['currency_code'], $byVehicle ? ($vehicle['id'] ?? 'unresolved') : 'all']);
+            $ownerCode = $bill['party_code'];
+            $ownerName = $bill['party_name'];
             $identity = [
-                'owner_name' => $bill['party_name'],
+                'owner_name' => $ownerName,
+                'owner_code' => $ownerCode,
+                'owner_label' => $ownerCode && $ownerCode !== $ownerName ? $ownerCode.' - '.$ownerName : $ownerName,
                 'currency_code' => $bill['currency_code'],
                 'precision' => $bill['precision'],
             ];

@@ -83,6 +83,8 @@ function LicenceRow({ row }: { row: VehicleRevenueLicenseReportData['data'][numb
                 <div>{row.ownership_type}</div>
                 {row.owner_name && <div>{row.owner_name}</div>}
                 {row.owner_agreement && <div>{row.owner_agreement}</div>}
+                {row.ownership_records.filter(name => name !== row.owner_name).map(name =>
+                    <div key={name}>Ownership record {name}</div>)}
             </td>
             <td className="p-3">{row.document_number}</td>
             <td className="whitespace-nowrap p-3">{row.issued_date ?? '—'}</td>

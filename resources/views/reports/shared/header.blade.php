@@ -38,7 +38,7 @@ Phone: +94713525253
 <div class="report-meta avoid-page-break">
     <span><strong>Generated:</strong> {{ $generatedAt->format('Y-m-d H:i:s') }}</span>
     @if (! empty($branding['currency_code']))
-        <span><strong>Currency:</strong> {{ $branding['currency_code'] }}</span>
+        <span><strong>Workspace currency:</strong> {{ $branding['currency_code'] }}</span>
     @endif
     @foreach ($filters as $filter)
         <span><strong>{{ $filter['label'] }}:</strong> {{ $filter['value'] }}</span>

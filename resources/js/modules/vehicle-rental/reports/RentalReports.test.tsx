@@ -129,6 +129,7 @@ const mockLicenseData: rentalReportsApi.VehicleRevenueLicenseReportData = {
             vehicle_status: 'Rented',
             owner_name: 'AutoERP Fleet',
             owner_agreement: null,
+            ownership_records: ['Recorded supplier'],
             ownership_type: 'Company Owned',
             issued_date: '2026-01-01',
             expire_date: '2026-12-31',
@@ -307,6 +308,7 @@ describe('Rental Reports Suite UI/UX Standards', () => {
             expect(screen.getByText('Expired licences')).toBeInTheDocument();
             expect(screen.getByText('WP-CAS-1234')).toBeInTheDocument();
             expect(screen.getByText('AutoERP Fleet')).toBeInTheDocument();
+            expect(screen.getByText('Ownership record Recorded supplier')).toBeInTheDocument();
             expect(screen.getByText('LIC-2026-001')).toBeInTheDocument();
             expect(screen.getByText('2026-01-01')).toBeInTheDocument();
             expect(screen.getByText('Record marked active')).toBeInTheDocument();

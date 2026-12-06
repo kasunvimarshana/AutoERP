@@ -22,7 +22,7 @@ Phone: +94713525253
                 {{ (float) config('reporting.pdf.margins.bottom', 12) }}mm
                 {{ (float) config('reporting.pdf.margins.left', 10) }}mm;
         }
-        html, body { margin: 0; padding: 0; background: #fff; color: #172033; font-family: Arial, Helvetica, sans-serif; }
+        body { margin: 0; padding: 0; background: #fff; color: #172033; font-family: Arial, Helvetica, sans-serif; }
         body { font-size: 11px; line-height: 1.35; }
         .report-shell { width: 100%; }
         .screen-actions { padding: 12px; background: #f8fafc; border-bottom: 1px solid #cbd5e1; text-align: right; }
@@ -60,9 +60,11 @@ Phone: +94713525253
         .report-table th { background: #e9f1f6; color: #123149; text-align: left; font-size: 9px; text-transform: uppercase; letter-spacing: .025em; }
         .report-table td.number, .report-table th.number { text-align: right; white-space: nowrap; }
         .empty-state { padding: 24px; text-align: center; color: #64748b; border: 1px solid #cbd5e1; }
-        .report-footer { width: 100%; border-collapse: collapse; margin-top: 14px; border-top: 1px solid #cbd5e1; color: #64748b; font-size: 9px; }
-        .report-footer td { padding-top: 8px; }
+        .report-footer { margin: 0 20px 24px; border-top: 1px solid #cbd5e1; color: #64748b; font-size: 9px; }
+        .report-footer table { width: 100%; border-collapse: collapse; }
+        .report-footer td { padding-top: 4px; }
         .report-footer .footer-right { text-align: right; }
+        .mode-pdf .report-footer { position: fixed; bottom: -3mm; left: 0; right: 0; margin: 0; }
         .page-break { page-break-before: always; }
         .avoid-page-break { page-break-inside: avoid; }
         @if (count($definition->columns) > 12)
@@ -77,6 +79,7 @@ Phone: +94713525253
         @media print {
             .screen-actions { display: none !important; }
             .report-content { padding: 0; }
+            .report-footer { margin: 6px 0 0; break-inside: avoid; }
         }
         @media screen and (max-width: 760px) {
             .report-header .brand-cell, .report-header .report-title-cell { display: block; width: 100%; }
@@ -100,9 +103,9 @@ Phone: +94713525253
             @include('reports.shared.summary')
             @include('reports.shared.table')
         @show
-        @include('reports.shared.footer')
     </div>
 </div>
+@include('reports.shared.footer')
 @if ($mode === 'print')
     <script>window.addEventListener('load', function () { window.print(); });</script>
 @endif

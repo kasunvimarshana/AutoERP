@@ -1174,8 +1174,8 @@ Open a billing document or billing cycle to review its statement. The statement 
 | Report | Basis |
 | --- | --- |
 | Fleet Utilization | Distinct workspace dates touched by actual custody, and physical distance from finalized Running Charts. Overlapping chart windows count the same odometer movement once. Status uses period end or current time, whichever comes first. Fleet membership uses recorded ownership, owner supply, or rental activity. Use the availability query for dispatch decisions. |
-| Vehicle Revenue Licence Expiry | Current licence evidence, expiry alerts, and renewal follow-up by vehicle. The report can isolate missing dates, invalid records, and vehicles without an eligible licence. [Report rules and filters](../vehicle-rental/revenue-licence-expiry.md) |
-| Vehicle Insurance Expiry | Policy evidence from insurance documents. Filter by expiry, warning window, status, and evidence to find renewals and incomplete records. |
+| Vehicle Revenue Licence Expiry | Current licence evidence, expiry alerts, and renewal follow-up by vehicle. The report can isolate missing dates, invalid records, and vehicles without an eligible licence. It shows vehicle ownership records alongside any Rental lessor. [Report rules and filters](../vehicle-rental/revenue-licence-expiry.md) |
+| Vehicle Insurance Expiry | Policy evidence from insurance documents. Filter by expiry, warning window, status, and evidence to find renewals and incomplete records. Insurance and licence records can be captured during vehicle creation by users with document management permission. |
 | Rental Revenue | Current posted customer invoices, debit notes, and credits selected by invoice date. The report shows net revenue before withholding, recorded tax and withholding, and the final document total. |
 | Lessee Outstanding | Open receivables by invoice age, due date, and document currency. As-of balances use dated activity when reviewing past periods or when later activity has already changed the live balance. Automatically applied rental credits take effect on their posting date. |
 | Owner Disbursements | Posted bills and credits by invoice date, net allocations by allocation and reversal date, bill breakdowns, and recorded withholding. Owner and vehicle statements carry forward opening balances and show postings, credits, adjustments, and settlements through the cutoff. |
@@ -1184,7 +1184,7 @@ Open a billing document or billing cycle to review its statement. The statement 
 | Running Chart Sheet | Up to 31 calendar days in customer, owner, or company fleet format. Open a vehicle assignment for a sheet covering that assignment. |
 | Rental Document Reconciliation | Scoped customer and owner document trace with agreement sources, active posted payment allocations, current balances, and GL control entries. Use the exception filter to review incomplete or inconsistent evidence. |
 
-In **Reporting**, the Vehicle Rental group contains Daily Running Chart, Driver Overtime and Night-Out, Customer Rental Agreements, Owner Rental Agreements, Rental Reservations, Vehicle Lease Installments, and Fleet Rental Expenses. Timestamp filters use workspace calendar dates. Financial register rows include their currency.
+In **Reporting**, the Vehicle Rental group contains Daily Running Chart, Driver Overtime and Night-Out, Customer Rental Agreements, Owner Rental Agreements, Rental Reservations, Vehicle Lease Installments, Fleet Rental Expenses, and Rental Owner Payment Vouchers. Timestamp filters use workspace calendar dates. Financial register rows include their currency. The voucher register filters on the payment date and links each voucher to its Payment record. The owner statements show the applied amount by bill and vehicle.
 
 ---
 

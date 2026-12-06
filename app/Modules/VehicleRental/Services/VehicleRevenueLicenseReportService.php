@@ -45,6 +45,7 @@ final class VehicleRevenueLicenseReportService
         $this->authorization->assertReport($context);
 
         $now = $this->calendar->now($context);
+        $recordedAt = OperationalTime::database($now);
         $today = $now->startOfDay();
         $date = $today->toDateString();
         $start = $params['start_date'] ?? null;
@@ -63,12 +64,19 @@ final class VehicleRevenueLicenseReportService
             ->select(['id', 'vehicle_number', 'registration_number', 'status', 'metadata'])
             ->when($vehicleStatus !== null, fn (Builder $query) => $query->where('status', $vehicleStatus))
             ->when($vehicleId !== null, fn (Builder $query) => $query->whereKey($vehicleId))
-            ->with(['documents' => fn (HasMany $documents) => $documents
-                ->select(['id', 'vehicle_id', 'document_number', 'issued_date', 'expiry_date', 'status'])
-                ->where('document_type', $documentType)
+            ->with(['ownerships' => fn (HasMany $owners) => $owners
+                ->select(['id', 'vehicle_id', 'owner_name_snapshot'])
                 ->where(fn (Builder $scope) => $scope->whereNull('organization_unit_id')
                     ->orWhere('organization_unit_id', $context->organizationUnitId))
-                ->orderByDesc('expiry_date')->orderByDesc('issued_date')->orderByDesc('id')]);
+                ->where('started_at', '<=', $recordedAt)
+                ->where(fn (Builder $scope) => $scope->whereNull('ended_at')->orWhere('ended_at', '>', $recordedAt))
+                ->orderBy('owner_name_snapshot')->orderBy('id'),
+                'documents' => fn (HasMany $documents) => $documents
+                    ->select(['id', 'vehicle_id', 'document_number', 'issued_date', 'expiry_date', 'status'])
+                    ->where('document_type', $documentType)
+                    ->where(fn (Builder $scope) => $scope->whereNull('organization_unit_id')
+                        ->orWhere('organization_unit_id', $context->organizationUnitId))
+                    ->orderByDesc('expiry_date')->orderByDesc('issued_date')->orderByDesc('id')]);
 
         $selectedVehicleLabel = null;
         $rows = [];
@@ -215,9 +223,9 @@ final class VehicleRevenueLicenseReportService
         $expiry = $this->civilDate($rawExpiry, stored: true);
         $evidence = match (true) {
             in_array($document->status, [VehicleDocumentStatus::Pending, VehicleDocumentStatus::Revoked], true) => RevenueLicenceEvidence::Inactive,
-            $issue !== null && $issue > $today => RevenueLicenceEvidence::FutureIssue,
             ($rawIssue !== null && $issue === null) || ($rawExpiry !== null && $expiry === null)
                 || ($issue !== null && $expiry !== null && $expiry < $issue) => RevenueLicenceEvidence::InvalidDates,
+            $issue !== null && $issue > $today => RevenueLicenceEvidence::FutureIssue,
             $expiry === null => RevenueLicenceEvidence::MissingExpiry,
             default => RevenueLicenceEvidence::Document,
         };
@@ -272,6 +280,7 @@ final class VehicleRevenueLicenseReportService
             'vehicle_status' => Str::headline($vehicle->status->value),
             'owner_name' => $owner?->party_name_snapshot ?? '',
             'owner_agreement' => $owner?->reference,
+            'ownership_records' => $vehicle->ownerships->pluck('owner_name_snapshot')->filter()->unique()->values()->all(),
             'ownership_type' => $ownership->label(),
             'document_number' => $document?->document_number ?: '-',
             'issued_date' => $licence['issue'],
@@ -290,12 +299,14 @@ final class VehicleRevenueLicenseReportService
 
     private function matchesSearch(array $row, string $search): bool
     {
-        foreach ([$row['vehicle_no'], $row['fleet_number'], $row['document_number'], $row['owner_name'], $row['owner_agreement']] as $value) {
+        foreach ([$row['vehicle_no'], $row['fleet_number'], $row['document_number'], $row['owner_name'], $row['owner_agreement'], ...$row['ownership_records']] as $value) {
             if ($value !== null && mb_stripos($value, $search) !== false) {
                 return true;
             }
         }
 
-        return false;
+        $registration = Vehicle::normalizeRegistrationSearch($search);
+
+        return $registration !== '' && str_contains(Vehicle::normalizeRegistrationSearch($row['vehicle_no']), $registration);
     }
 }

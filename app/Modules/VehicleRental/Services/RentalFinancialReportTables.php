@@ -95,7 +95,7 @@ final class RentalFinancialReportTables
 
     private function ownerStatement(array $data): array
     {
-        $identity = ['owner_name' => 'Owner', 'vehicle_number' => 'Vehicle'];
+        $identity = ['owner_label' => 'Owner / Code', 'vehicle_number' => 'Vehicle'];
         $bill = ['invoice_number' => 'Document'] + $identity + ['agreement_reference' => 'Agreement'];
         $payment = ['date' => 'Business date', 'reference' => 'Voucher', 'activity' => 'Activity'];
         $tables = [
@@ -117,7 +117,7 @@ final class RentalFinancialReportTables
         }
         if ($data['statement_adjustments'] !== []) {
             $tables[] = $this->table('Recorded document adjustments', $data['statement_adjustments'], $bill + [
-                'name' => 'Adjustment', 'description' => 'Description',
+                'type' => 'Type', 'name' => 'Adjustment', 'description' => 'Description',
             ], ['amount' => 'Effect on document total']);
         }
         if ($data['statement_issues'] !== []) {

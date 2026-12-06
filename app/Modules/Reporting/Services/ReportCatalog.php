@@ -14,6 +14,7 @@ namespace Modules\Reporting\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use InvalidArgumentException;
 use Modules\Configuration\Constants\ConfigurationKey;
 use Modules\Configuration\Contracts\ConfigurationResolverInterface;
@@ -37,9 +38,14 @@ use Modules\Inventory\Models\InventorySerialNumber;
 use Modules\Inventory\Models\InventoryStockBalance;
 use Modules\Inventory\Models\InventoryValuationConsumption;
 use Modules\Inventory\Models\InventoryValuationLayer;
+use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Models\InvoiceBalance;
 use Modules\Item\Models\Item;
+use Modules\Payment\Enums\AllocationStatus;
+use Modules\Payment\Enums\PaymentDirection;
+use Modules\Payment\Enums\PaymentPostingStatus;
+use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\Payment\Models\PaymentLine;
@@ -64,6 +70,7 @@ use Modules\VehicleRental\Models\RentalExpense;
 use Modules\VehicleRental\Models\RentalReservation;
 use Modules\VehicleRental\Models\RunningChart;
 use Modules\VehicleRental\Models\VehicleFinanceInstallment;
+use Modules\VehicleRental\Services\RentalInvoiceQuery;
 use Modules\VehicleService\Enums\VehicleServiceJobStatus;
 use Modules\VehicleService\Models\VehicleServiceJob;
 use Modules\VehicleService\Models\VehicleServiceJobLine;
@@ -85,6 +92,7 @@ final class ReportCatalog
         private readonly ServiceJobsByJobTypeReportService $serviceJobsByJobType,
         private readonly ServiceJobFeedbackReportService $serviceJobFeedbackReport,
         private readonly InventoryAgingRows $inventoryAgingRows,
+        private readonly RentalInvoiceQuery $rentalInvoices,
     ) {}
 
     /**
@@ -418,6 +426,8 @@ final class ReportCatalog
                 $this->col('currency', 'Currency', 'currency_code_snapshot'),
                 $this->col('status', 'Status', format: 'enum', sort: 'status'),
             ], ['reference', 'party_name_snapshot', 'vehicle_registration_snapshot', 'vehicle_number_snapshot'], [], 'starts_on'),
+
+            $this->rentalOwnerVouchers(),
 
             $this->definition('vehicle-rental.reservations', 'Rental Reservations', 'Vehicle Rental', RentalReservation::class, [
                 $this->col('reservation_number', 'Reservation No', sort: 'reservation_number'),
@@ -774,6 +784,78 @@ final class ReportCatalog
             description: 'Voucher presentation register backed by Payment source records.',
             orientation: 'landscape',
         );
+    }
+
+    private function rentalOwnerVouchers(): ReportDefinition
+    {
+        return new ReportDefinition(
+            key: 'vehicle-rental.owner-vouchers',
+            title: 'Rental Owner Payment Vouchers',
+            group: 'Vehicle Rental',
+            model: Payment::class,
+            columns: [
+                $this->col('payment_date', 'Voucher Date', format: 'date', sort: 'payment_date'),
+                new ReportColumn('payment_number', 'Voucher', sortBy: 'payment_number', format: 'link', hrefPath: 'payment_url'),
+                new ReportColumn('payee_name', 'Owner / Payee', value: static fn (Payment $payment): ?string => $payment->payee_name ?: ($payment->party_name_snapshot ?: $payment->party_code_snapshot)),
+                new ReportColumn('bills', 'Rental Bill References', value: static fn (Payment $payment): string => $payment->allocations
+                    ->pluck('invoice_number_snapshot')->filter()->unique()->implode(', ')),
+                new ReportColumn('tender', 'Tender / Reference', value: static function (Payment $payment): ?string {
+                    $tenders = $payment->lines->where('organization_unit_id', $payment->organization_unit_id)
+                        ->map(static fn (PaymentLine $line): string => trim(implode(' ', array_filter([
+                            $line->payment_method_name_snapshot,
+                            $line->instrument_number ?: $line->reference_number,
+                        ]))))->filter()->unique();
+
+                    return $tenders->isEmpty() ? ($payment->cheque_number ?: $payment->reference_number) : $tenders->implode(', ');
+                }),
+                new ReportColumn('currency', 'Currency', value: static fn (Payment $payment): ?string => $payment->currency_code_snapshot ?: $payment->currency?->code),
+                $this->money('total_amount', 'Voucher Amount', false),
+                $this->money('unapplied_amount', 'Unapplied', false),
+                $this->col('posting_status', 'Posting', format: 'enum', sort: 'posting_status'),
+                $this->col('instrument_status', 'Instrument', format: 'enum', sort: 'instrument_status'),
+            ],
+            search: ['payment_number', 'payee_name', 'party_name_snapshot', 'party_code_snapshot', 'reference_number', 'cheque_number'],
+            filters: [
+                $this->filter('posting_status', 'Posting', 'posting_status'),
+                $this->filter('instrument_status', 'Instrument', 'instrument_status'),
+            ],
+            dateColumn: 'payment_date',
+            defaultSort: 'payment_date',
+            scope: fn (Builder $payments): Builder => $payments
+                ->where('direction', PaymentDirection::Outbound)
+                ->where('party_type', 'supplier')
+                ->whereIn('posting_status', [PaymentPostingStatus::Posted, PaymentPostingStatus::Reversed])
+                ->where(fn (Builder $source): Builder => $source->where('source_type', PaymentSourceType::RentalOwnerPayment)
+                    ->orWhereHas('allocations', fn (Builder $allocations): Builder => $this->rentalBillAllocations($allocations)))
+                ->with([
+                    'currency:id,code',
+                    'lines' => fn (HasMany $lines) => $lines->orderBy('line_number'),
+                    'allocations' => fn (HasMany $allocations): Builder => $this->rentalBillAllocations($allocations->getQuery())->orderBy('id'),
+                ]),
+            description: 'One row per posted or reversed voucher, filtered by its original payment date. Voucher amounts cover the whole payment. Rental bills show recorded allocation links, including reversed links. Use the owner statement for allocations by business date and vehicle.',
+            orientation: 'landscape',
+            prepareRows: static function (array $payments): void {
+                foreach ($payments as $payment) {
+                    $payment->setAttribute('payment_url', '/payments/'.$payment->getKey());
+                }
+            },
+        );
+    }
+
+    private function rentalBillAllocations(Builder $allocations): Builder
+    {
+        $bill = $this->rentalInvoices->whereRental(Invoice::query())->select('invoices.id')
+            ->whereColumn('invoices.id', 'payment_allocations.invoice_id')
+            ->whereColumn('invoices.organization_unit_id', 'payment_allocations.organization_unit_id')
+            ->where('invoices.direction', InvoiceDirection::Inbound)
+            ->where('invoices.party_type', 'supplier')
+            ->where('invoices.party_id', '=', Payment::query()->select('party_id')
+                ->whereColumn('payments.id', 'payment_allocations.payment_id'));
+
+        return $allocations->whereIn('payment_allocations.status', [AllocationStatus::Pending, AllocationStatus::Active, AllocationStatus::Reversed])
+            ->whereHas('payment', fn (Builder $payment): Builder => $payment
+                ->whereColumn('payments.organization_unit_id', 'payment_allocations.organization_unit_id'))
+            ->whereExists($bill);
     }
 
     private function voucherPaymentReversal(string $key, string $title): ReportDefinition

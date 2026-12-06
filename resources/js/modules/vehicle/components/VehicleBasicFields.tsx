@@ -55,10 +55,11 @@ export function VehicleBasicFields({
     statusReadOnly?: boolean;
 }) {
     const set = (key: keyof VehiclePayload, next: unknown) => onChange({ ...value, [key]: next });
+    const issue = (key: keyof VehiclePayload) => fieldError(error, key) ?? fieldError(error, `vehicle.${key}`);
     const input = (key: keyof VehiclePayload) => ({
         value: String(value[key] ?? ''),
         onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => set(key, event.target.value),
-        error: fieldError(error, key),
+        error: issue(key),
     });
 
     return (
@@ -76,11 +77,11 @@ export function VehicleBasicFields({
                         onMakeChange(next);
                         if (currentMakeId !== nextMakeId) onModelChange(null);
                     }}
-                    error={fieldError(error, 'vehicle_make_id')}
+                    error={issue('vehicle_make_id')}
                 />
-                <VehicleModelSelect makeId={make?.id} value={model} onChange={onModelChange} error={fieldError(error, 'vehicle_model_id')} />
-                <VehicleTypeSelect value={type} onChange={onTypeChange} error={fieldError(error, 'vehicle_type_id')} />
-                {!creating && <VehicleCategorySelect value={category ?? null} onChange={(next) => onCategoryChange?.(next)} error={fieldError(error, 'vehicle_category_id')} />}
+                <VehicleModelSelect makeId={make?.id} value={model} onChange={onModelChange} error={issue('vehicle_model_id')} />
+                <VehicleTypeSelect value={type} onChange={onTypeChange} error={issue('vehicle_type_id')} />
+                {!creating && <VehicleCategorySelect value={category ?? null} onChange={(next) => onCategoryChange?.(next)} error={issue('vehicle_category_id')} />}
                 {statusReadOnly ? (
                     <div className="block text-sm text-slate-700">
                         <span className="mb-1.5 block font-medium">Status</span>
@@ -91,7 +92,7 @@ export function VehicleBasicFields({
                 ) : (
                     <Select label="Status" options={statusOptions.map((option) => ({ value: option, label: option.replaceAll('_', ' ') }))} {...input('status')} />
                 )}
-                {!creating && <DecimalInput label="Odometer" value={String(value.odometer_reading ?? '')} onChange={(event) => set('odometer_reading', event.target.value)} error={fieldError(error, 'odometer_reading')} />}
+                {!creating && <DecimalInput label="Odometer" value={String(value.odometer_reading ?? '')} onChange={(event) => set('odometer_reading', event.target.value)} error={issue('odometer_reading')} />}
             </fieldset>
 
             <details className="rounded-lg border border-slate-200 bg-slate-50">

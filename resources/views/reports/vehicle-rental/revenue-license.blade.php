@@ -243,6 +243,9 @@ Phone: +94713525253
                     {{ $row['ownership_type'] }}
                     @if ($row['owner_name'])<div>{{ $row['owner_name'] }}</div>@endif
                     @if ($row['owner_agreement'])<div>{{ $row['owner_agreement'] }}</div>@endif
+                    @foreach ($row['ownership_records'] as $name)
+                        @if ($name !== $row['owner_name'])<div>Ownership record {{ $name }}</div>@endif
+                    @endforeach
                 </td>
                 <td>{{ $row['document_number'] }}</td>
                 <td class="align-center">{{ $row['issued_date'] ?? '—' }}</td>

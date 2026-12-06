@@ -225,6 +225,7 @@ export interface VehicleRevenueLicenseReportData {
         vehicle_status: string;
         owner_name: string;
         owner_agreement: string | null;
+        ownership_records: string[];
         ownership_type: string;
         issued_date: string | null;
         expire_date: string;

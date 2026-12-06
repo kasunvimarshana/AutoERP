@@ -64,12 +64,22 @@ final class RentalInvoiceQuery
     /** @return Builder<Invoice> */
     public function forContext(AgreementContext $context): Builder
     {
-        return $this->scoped($context)->where(fn (Builder $invoice) => $invoice
+        return $this->whereRental($this->scoped($context));
+    }
+
+    /** @param Builder<Invoice> $invoices */
+    public function whereRental(Builder $invoices): Builder
+    {
+        $cycles = BillingCycle::query()
+            ->whereColumn('vehicle_rental_billing_cycles.tenant_id', 'invoices.tenant_id')
+            ->whereColumn('vehicle_rental_billing_cycles.organization_unit_id', 'invoices.organization_unit_id');
+
+        return $invoices->where(fn (Builder $invoice) => $invoice
             ->whereHas('sources', fn (Builder $source) => $source
                 ->whereColumn('invoice_sources.organization_unit_id', 'invoices.organization_unit_id')
                 ->where(fn (Builder $type) => $type->where('source_type', 'like', 'vehicle_rental_%')
                     ->orWhere('source_type', 'like', 'rental_%')))
-            ->orWhereExists($this->linkedCycles($this->cycles($context))));
+            ->orWhereExists($this->linkedCycles($cycles)));
     }
 
     /** @return Builder<Invoice> */

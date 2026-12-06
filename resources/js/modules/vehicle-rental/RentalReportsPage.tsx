@@ -9,6 +9,7 @@
 import { Link } from 'react-router-dom';
 import { hasPermission } from '@/modules/auth/accessControl';
 import { useAuth } from '@/modules/auth/AuthProvider';
+import { reportingPermissions } from '@/modules/reporting/reportingPermissions';
 import { LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Panel } from '@/shared/components/Panel';
@@ -116,6 +117,12 @@ export default function RentalReportsPage() {
                     to: '/vehicle-rental/reports/owner-disbursements',
                     badge: 'Lessor Payables',
                     badgeColor: 'bg-blue-100 text-blue-800 border-blue-200',
+                },
+                {
+                    title: 'Rental Owner Payment Vouchers',
+                    description: 'Review each cash or cheque voucher, its status, and the rental bills it covers.',
+                    to: '/reports/vehicle-rental.owner-vouchers',
+                    permission: reportingPermissions.view,
                 },
                 {
                     title: 'Rental Document Reconciliation',

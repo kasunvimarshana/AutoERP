@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\Vehicle\Tests;
 
 use Database\Seeders\DatabaseSeeder;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Testing\File;
 use Illuminate\Support\Facades\DB;
@@ -244,7 +245,7 @@ final class VehicleEngineTest extends TestCase
         [$make, $model, $type, $category] = $this->masterData($tenantId, $organizationUnitId);
         $customer = $this->customer($tenantId, $organizationUnitId, 'API-CUS');
 
-        $create = $this->tenantPostJson($tenantId, '/api/v1/vehicles/with-relations', [
+        $payload = [
             'tenant_id' => $tenantId,
             'organization_unit_id' => $organizationUnitId,
             'vehicle' => [
@@ -256,7 +257,10 @@ final class VehicleEngineTest extends TestCase
                 'registration_number' => 'API-1234',
                 'status' => 'active',
             ],
-            'documents' => [['document_type' => 'insurance', 'document_number' => 'INS-API']],
+            'documents' => [
+                ['document_type' => 'insurance', 'document_number' => 'INS-API', 'issued_date' => '2026-01-01', 'expiry_date' => '2027-01-01'],
+                ['document_type' => 'revenue_license', 'document_number' => 'LIC-API', 'expiry_date' => '2027-03-01'],
+            ],
             'attributes' => [['attribute_key' => 'trim', 'attribute_value' => 'G', 'data_type' => 'text']],
             'ownerships' => [[
                 'owner_type' => 'customer',
@@ -265,13 +269,21 @@ final class VehicleEngineTest extends TestCase
                 'started_at' => now()->toDateString(),
                 'is_current' => true,
             ]],
-        ]);
+        ];
+        $invalid = $payload;
+        $invalid['documents'][0]['expiry_date'] = '2025-12-31';
+        $this->tenantPostJson($tenantId, '/api/v1/vehicles/with-relations', $invalid)
+            ->assertUnprocessable()->assertJsonValidationErrors('documents.0.expiry_date', 'error.details.fields');
+        $this->assertDatabaseMissing('vehicles', ['tenant_id' => $tenantId, 'vehicle_number' => 'VEH-API']);
+
+        $create = $this->tenantPostJson($tenantId, '/api/v1/vehicles/with-relations', $payload);
 
         $create->assertCreated()
             ->assertJsonPath('data.vehicle_number', 'VEH-API')
             ->assertJsonPath('data.make.name', $make->name)
             ->assertJsonPath('data.model.name', $model->name)
             ->assertJsonPath('data.documents.0.document_type', 'insurance')
+            ->assertJsonPath('data.documents.1.document_number', 'LIC-API')
             ->assertJsonPath('data.current_customer.name', $customer->name)
             ->assertJsonPath('data.current_ownerships.0.owner.name', $customer->name)
             ->assertJsonStructure(['data' => ['id', 'row_version', 'vehicle_number', 'make', 'model', 'current_ownerships', 'documents', 'ownerships', 'attributes']]);
@@ -372,6 +384,28 @@ final class VehicleEngineTest extends TestCase
         $this->assertNotSame($generatedCode, $fallbackCode);
     }
 
+    public function test_create_permission_alone_cannot_add_vehicle_documents(): void
+    {
+        $this->withoutMiddleware();
+        [$tenantId, $organizationUnitId] = $this->scopeContext();
+        $this->actingAsTenantUser($tenantId);
+        $this->mock(VehicleAuthorizationService::class, function ($mock) use ($tenantId): void {
+            $mock->shouldReceive('assert')->withAnyArgs()->byDefault();
+            $mock->shouldReceive('assert')->withArgs(
+                fn ($userId, $tenant, $permission): bool => $tenant === $tenantId && $permission === VehicleAuthorizationService::MANAGE_DOCUMENTS,
+            )->once()->andThrow(new AuthorizationException);
+        });
+
+        $this->tenantPostJson($tenantId, '/api/v1/vehicles/with-relations', [
+            'tenant_id' => $tenantId,
+            'organization_unit_id' => $organizationUnitId,
+            'vehicle' => ['vehicle_number' => 'UNAUTHORIZED-DOCUMENT-CREATE'],
+            'documents' => [['document_type' => 'insurance', 'expiry_date' => '2027-01-01']],
+        ])->assertForbidden();
+
+        $this->assertDatabaseMissing('vehicles', ['tenant_id' => $tenantId, 'vehicle_number' => 'UNAUTHORIZED-DOCUMENT-CREATE']);
+    }
+
     public function test_vehicle_document_store_and_update_endpoints_do_not_throw_type_error(): void
     {
         $this->withoutMiddleware();
@@ -393,6 +427,14 @@ final class VehicleEngineTest extends TestCase
 
         $create->assertCreated();
         $docId = (int) $create->json('data.id');
+
+        $this->runInTenant($tenantId, fn () => $this->putJson("/api/v1/vehicles/{$id}/documents/{$docId}", [
+            'tenant_id' => $tenantId,
+            'organization_unit_id' => $organizationUnitId,
+            'document_type' => 'insurance',
+            'issued_date' => '2026-09-01',
+            'expiry_date' => '2026-08-31',
+        ]))->assertUnprocessable()->assertJsonValidationErrors('expiry_date', 'error.details.fields');
 
         // metadata-only update should succeed without requiring a file
         $this->runInTenant($tenantId, fn () => $this->putJson("/api/v1/vehicles/{$id}/documents/{$docId}", [

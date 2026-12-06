@@ -17,6 +17,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Contracts\TimezoneResolverInterface;
+use Modules\Core\Tenancy\TenantFeature;
 use Modules\Finance\Enums\FinancePostingProfileCode;
 use Modules\Finance\Models\FinanceJournalEntry;
 use Modules\Invoice\Constants\InvoiceTaxMetadata;
@@ -25,6 +26,7 @@ use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Payment\Enums\AllocationStatus;
+use Modules\Reporting\Services\ReportingAuthorizationService;
 use Modules\Reporting\Services\ReportService;
 use Modules\Vehicle\Enums\VehicleDocumentStatus;
 use Modules\Vehicle\Enums\VehicleDocumentType;
@@ -272,6 +274,7 @@ final class RentalReportsTest extends TestCase
 
         $this->withTenantExecutionContext($context->tenantId, function () use ($context): void {
             $vehicle = Vehicle::query()->where('vehicle_number', 'TODAY')->firstOrFail();
+            $vehicle->forceFill(['registration_number' => 'CAB-0242'])->save();
             $vehicle->documents()->forceCreate([
                 'tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId,
                 'document_type' => VehicleDocumentType::Insurance, 'document_number' => 'POLICY-TODAY',
@@ -283,15 +286,34 @@ final class RentalReportsTest extends TestCase
                 'document_type' => VehicleDocumentType::Insurance, 'document_number' => 'OTHER-BRANCH-POLICY',
                 'issued_date' => '2026-01-01', 'expiry_date' => '2027-01-01', 'status' => VehicleDocumentStatus::Active,
             ]);
+            foreach ([
+                [$context->organizationUnitId, 'Documented owner', '2026-01-01 00:00:00', null],
+                [$otherUnit, 'Other branch owner', '2026-01-01 00:00:00', null],
+                [$context->organizationUnitId, 'Former owner', '2025-01-01 00:00:00', '2026-01-01 00:00:00'],
+                [$context->organizationUnitId, 'Future owner', '2027-01-01 00:00:00', null],
+            ] as $index => [$branch, $name, $startedAt, $endedAt]) {
+                $vehicle->ownerships()->forceCreate([
+                    'tenant_id' => $context->tenantId, 'organization_unit_id' => $branch,
+                    'owner_type' => 'supplier', 'owner_id' => $index + 1, 'owner_key' => 'supplier:'.($index + 1),
+                    'owner_code_snapshot' => 'SUP-'.$index, 'owner_name_snapshot' => $name, 'ownership_type' => 'owned',
+                    'started_at' => $startedAt, 'ended_at' => $endedAt,
+                ]);
+            }
         });
         $insurance = self::ROOT.'/reports/insurance-expiry';
         $this->getJson($insurance.'?status=expiring_soon&warning_days=0')->assertOk()
             ->assertJsonPath('header.report_title', 'Vehicle Insurance Expiry Report')
-            ->assertJsonPath('summary.total_vehicles', 1)->assertJsonPath('data.0.document_number', 'POLICY-TODAY');
+            ->assertJsonPath('summary.total_vehicles', 1)->assertJsonPath('data.0.document_number', 'POLICY-TODAY')
+            ->assertJsonPath('data.0.ownership_records', ['Documented owner']);
+        foreach (['cab0242', 'CAB 0242', 'Documented owner'] as $search) {
+            $this->getJson($insurance.'?'.http_build_query(['search' => $search]))->assertOk()
+                ->assertJsonPath('summary.total_vehicles', 1)->assertJsonPath('data.0.vehicle_no', 'CAB-0242');
+        }
         $this->getJson($insurance.'?search=LEGACY-LICENCE')->assertOk()
             ->assertJsonPath('data.0.evidence_label', 'No insurance policy on file');
         $this->get($insurance.'/export/print?status=expiring_soon&warning_days=0')
-            ->assertOk()->assertSee(['Policy number', 'POLICY-TODAY'])->assertDontSee(['LIC-TODAY', 'OTHER-BRANCH-POLICY']);
+            ->assertOk()->assertSee(['Policy number', 'POLICY-TODAY', 'Documented owner'])
+            ->assertDontSee(['LIC-TODAY', 'OTHER-BRANCH-POLICY', 'Other branch owner', 'Former owner', 'Future owner']);
     }
 
     public function test_licence_report_paginates_scoped_rows_and_exports_the_full_filtered_result(): void
@@ -773,7 +795,10 @@ final class RentalReportsTest extends TestCase
 
     public function test_owner_statement_combines_vouchers_and_preserves_vehicle_allocations(): void
     {
-        [$context, , $ownerInput] = $this->loginFixture();
+        [$context, , $ownerInput] = $this->loginFixture(
+            [...array_keys(RentalAuthorization::descriptions()), ReportingAuthorizationService::REPORTS_VIEW, ReportingAuthorizationService::REPORTS_EXPORT],
+            [TenantFeature::VEHICLE_RENTAL, TenantFeature::REPORTING],
+        );
         $vehicleId = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerInput): int {
             $scope = ['tenant_id' => $context->tenantId, 'organization_unit_id' => $context->organizationUnitId];
             $secondVehicle = Vehicle::query()->forceCreate($scope + [
@@ -798,6 +823,7 @@ final class RentalReportsTest extends TestCase
             ] as [$agreement, $number, $date, $amount, $type, $payment]) {
                 $invoice = Invoice::query()->forceCreate($scope + [
                     'invoice_number' => $number, 'direction' => 'inbound', 'party_type' => 'supplier',
+                    'party_code_snapshot' => 'OWNER-QA',
                     'party_id' => $ownerInput['party_id'], 'invoice_type' => $type, 'invoice_date' => $date,
                     'grand_total' => $amount, 'currency_id' => $ownerInput['currency_id'], 'status' => InvoiceStatus::Posted,
                 ]);
@@ -844,6 +870,7 @@ final class RentalReportsTest extends TestCase
             ->assertJsonPath('balances.0.bills', '200.000000')
             ->assertJsonPath('balances.0.credits', '-10.000000')
             ->assertJsonPath('balances.0.closing', '140.000000')
+            ->assertJsonPath('balances.0.owner_code', 'OWNER-QA')
             ->assertJsonCount(1, 'statement_payments')
             ->assertJsonPath('statement_payments.0.amount', '-150.000000')
             ->assertJsonPath('statement_payments.0.tender', 'CHEQUE-STATEMENT')
@@ -855,6 +882,7 @@ final class RentalReportsTest extends TestCase
             ->assertJsonPath('statement_lines.1.description', 'Recorded repair deduction')
             ->assertJsonPath('statement_lines.1.line_total', '-10.000000')
             ->assertJsonPath('statement_adjustments.0.name', 'Recorded workshop offset')
+            ->assertJsonPath('statement_adjustments.0.type', 'Discount')
             ->assertJsonPath('statement_adjustments.0.amount', '-20.000000');
         $this->getJson($endpoint.$period)->assertOk()
             ->assertJsonPath('tables.1.title', 'Net allocations by currency')
@@ -867,7 +895,47 @@ final class RentalReportsTest extends TestCase
             ->assertJsonCount(1, 'balances')->assertJsonPath('balances.0.vehicle_number', 'STATEMENT-V02')
             ->assertJsonPath('balances.0.closing', '30.000000')->assertJsonPath('statement_payments.0.amount', '-90.000000');
         $this->get($endpoint.'/export/print'.$period.'&report_type=vehicle_statement')->assertOk()
-            ->assertSee(['A4 portrait', 'Balance brought forward', 'Recorded repair deduction', 'Recorded workshop offset', 'CHEQUE-STATEMENT']);
+            ->assertSee(['A4 portrait', 'Balance brought forward', 'Recorded repair deduction', 'Recorded workshop offset', 'CHEQUE-STATEMENT', 'OWNER-QA']);
+
+        $register = '/api/v1/reports/vehicle-rental.owner-vouchers';
+        $voucherDate = '?date_from=2026-10-03&date_to=2026-10-03';
+        $this->getJson($register.'/run'.$voucherDate)->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.payment_number', 'OWNER-MULTI-VOUCHER')
+            ->assertJsonPath('data.0.payment_number_url', fn (string $url): bool => str_starts_with($url, '/payments/'))
+            ->assertJsonPath('data.0.bills', 'OCT-A, OCT-B')
+            ->assertJsonPath('data.0.tender', 'CHEQUE-STATEMENT');
+        $this->getJson($register.'/run?date_from=2026-10-04&date_to=2026-10-04')->assertOk()->assertJsonCount(0, 'data');
+        $this->get($register.'/export/print'.$voucherDate)->assertOk()
+            ->assertSee(['OWNER-MULTI-VOUCHER', 'OCT-A, OCT-B', 'CHEQUE-STATEMENT']);
+
+        $this->withTenantExecutionContext($context->tenantId, function () use ($context, $ownerInput): void {
+            $otherUnit = OrganizationUnitFixture::create(['tenant_id' => $context->tenantId, 'code' => 'VOUCHER-BRANCH', 'name' => 'Other voucher branch']);
+            foreach ([
+                ['OWNER-CASH', $context->organizationUnitId, 'vehicle_rental_owner_payment', 'posted'],
+                ['OWNER-REVERSED', $context->organizationUnitId, 'vehicle_rental_owner_payment', 'reversed'],
+                ['UNRELATED-SUPPLIER', $context->organizationUnitId, null, 'posted'],
+                ['OWNER-DRAFT', $context->organizationUnitId, 'vehicle_rental_owner_payment', 'not_posted'],
+                ['HIDDEN-BRANCH-VOUCHER', $otherUnit, 'vehicle_rental_owner_payment', 'posted'],
+            ] as [$number, $branch, $source, $status]) {
+                DB::table('payments')->insert([
+                    'tenant_id' => $context->tenantId, 'organization_unit_id' => $branch,
+                    'payment_number' => $number, 'payment_type' => 'supplier_payment', 'source_type' => $source,
+                    'direction' => 'outbound', 'party_type' => 'supplier', 'party_id' => $ownerInput['party_id'],
+                    'payment_date' => '2026-10-05', 'reference_number' => 'CASH-REFERENCE',
+                    'total_amount' => '12.120001', 'posting_status' => $status,
+                ]);
+            }
+        });
+        $date = '?date_from=2026-10-05&date_to=2026-10-05';
+        $this->getJson($register.'/run'.$date)->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.payment_number', 'OWNER-REVERSED')
+            ->assertJsonPath('data.1.payment_number', 'OWNER-CASH')
+            ->assertJsonPath('data.1.tender', 'CASH-REFERENCE')
+            ->assertJsonPath('data.1.total_amount', '12.120001');
+        $this->get($register.'/export/print'.$date)->assertOk()
+            ->assertSee(['OWNER-CASH', 'OWNER-REVERSED', '12.120001'])
+            ->assertDontSee(['UNRELATED-SUPPLIER', 'OWNER-DRAFT', 'HIDDEN-BRANCH-VOUCHER']);
     }
 
     public function test_posted_reports_reconcile_currency_credit_and_ambiguous_vehicle_attribution(): void

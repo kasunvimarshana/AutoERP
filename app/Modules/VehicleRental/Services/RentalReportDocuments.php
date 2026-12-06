@@ -124,6 +124,7 @@ final class RentalReportDocuments
                     ])->values()->all();
                     $row['statement_adjustments'] = $invoice->adjustments->sortBy('id')->map(fn (InvoiceAdjustment $adjustment): array => [
                         'name' => $adjustment->name,
+                        'type' => str($adjustment->adjustment_type->value)->headline()->toString(),
                         'description' => $adjustment->description,
                         'amount' => ($adjustment->effect === AdjustmentEffect::Decrease) !== ($invoice->invoice_type === InvoiceType::Credit)
                             ? $this->math->sub('0', $adjustment->amount) : $adjustment->amount,

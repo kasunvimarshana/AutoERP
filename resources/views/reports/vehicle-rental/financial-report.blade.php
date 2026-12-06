@@ -22,7 +22,9 @@ Phone: +94713525253
         tr { break-inside: avoid; }
         .numeric { text-align: right; font-variant-numeric: tabular-nums; }
         td.numeric { white-space: nowrap; }
+        .portrait h2 { margin-top: 12px; }
         .portrait table { table-layout: fixed; }
+        .portrait th, .portrait td { line-height: 1.25; }
         .portrait td.numeric { white-space: normal; }
         @media print { .toolbar { display: none; } }
     </style>
