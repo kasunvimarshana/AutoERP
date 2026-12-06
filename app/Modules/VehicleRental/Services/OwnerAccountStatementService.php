@@ -40,7 +40,7 @@ final class OwnerAccountStatementService
             ->where('invoice_date', '<', CarbonImmutable::parse($end)->addDay()->toDateString())
             ->when($supplierId !== null, fn (Builder $bills) => $bills->where('party_id', $supplierId));
 
-        $groups = $documents = $payments = $allocations = $lines = $issues = [];
+        $groups = $documents = $payments = $allocations = $lines = $adjustments = $issues = [];
         foreach ($this->documents->rows($context, $query, settlementPeriod: [null, $end], withStatementEvidence: true) as $bill) {
             $vehicle = $bill['vehicle'];
             $agreement = $bill['agreement'];
@@ -50,10 +50,6 @@ final class OwnerAccountStatementService
             }
 
             $date = $bill['posting_date'] ?? $bill['invoice_date'];
-            if ($date > $end) {
-                continue;
-            }
-
             $key = implode('|', [$bill['party_id'], $bill['currency_code'], $byVehicle ? ($vehicle['id'] ?? 'unresolved') : 'all']);
             $identity = [
                 'owner_name' => $bill['party_name'],
@@ -79,8 +75,10 @@ final class OwnerAccountStatementService
             $group = &$groups[$key];
             $amount = $bill['document_total'];
             $field = $bill['invoice_type'] === InvoiceType::Credit->value ? 'credits' : 'bills';
-            $this->addMovement($group, $field, $amount, $date, $start);
-            if ($date >= $start) {
+            if ($date <= $end) {
+                $this->addMovement($group, $field, $amount, $date, $start);
+            }
+            if ($date >= $start && $date <= $end) {
                 $documents[] = $billIdentity + [
                     'date' => $date, 'invoice_date' => $bill['invoice_date'],
                     'activity' => $bill['document_title'], 'amount' => $amount,
@@ -89,9 +87,12 @@ final class OwnerAccountStatementService
                 foreach ($bill['statement_lines'] as $line) {
                     $lines[] = $billIdentity + $line;
                 }
+                foreach ($bill['statement_adjustments'] as $adjustment) {
+                    $adjustments[] = $billIdentity + $adjustment;
+                }
             }
 
-            if ($bill['status'] === InvoiceStatus::Reversed->value && ! $this->math->isZero($amount)) {
+            if ($date <= $end && $bill['status'] === InvoiceStatus::Reversed->value && ! $this->math->isZero($amount)) {
                 $reversalDate = $bill['reversal_date'];
                 if ($reversalDate === null || $reversalDate < $date) {
                     $this->flag($group, $issues, $billIdentity, $date, $start, 'Invoice reversal date is missing or precedes the posting date');
@@ -109,8 +110,8 @@ final class OwnerAccountStatementService
 
             foreach ($bill['settlements'] as $settlement) {
                 $settlementDate = $settlement['date'];
-                if ($settlementDate === null || $settlementDate < $date) {
-                    $this->flag($group, $issues, $billIdentity, $date, $start, 'Settlement '.$settlement['reference'].' has an unverified business date');
+                if ($settlementDate === null || $settlementDate < $bill['invoice_date']) {
+                    $this->flag($group, $issues, $billIdentity, $settlement['allocation_date'], $start, 'Settlement '.$settlement['reference'].' has an unverified business date');
 
                     continue;
                 }
@@ -169,6 +170,7 @@ final class OwnerAccountStatementService
             'statement_payments' => collect($payments)->sortBy(['owner_name', 'date', 'reference', 'activity', 'vehicle_number'])->values()->all(),
             'statement_allocations' => collect($allocations)->sortBy(['owner_name', 'date', 'reference', 'activity', 'invoice_number'])->values()->all(),
             'statement_lines' => collect($lines)->sortBy(['owner_name', 'invoice_number'])->values()->all(),
+            'statement_adjustments' => collect($adjustments)->sortBy(['owner_name', 'invoice_number'])->values()->all(),
             'statement_issues' => collect($issues)->sortBy(['owner_name', 'invoice_number', 'issue'])->values()->all(),
         ];
     }

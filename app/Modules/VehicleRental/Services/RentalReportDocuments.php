@@ -10,7 +10,9 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
+use DateTimeImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Modules\Core\Services\DecimalMath;
 use Modules\Finance\Enums\JournalStatus;
 use Modules\Finance\Models\FinanceJournalEntry;
@@ -21,10 +23,13 @@ use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
+use Modules\Invoice\Models\InvoiceAdjustment;
 use Modules\Invoice\Models\InvoiceLine;
 use Modules\Invoice\Services\InvoiceFinancialPresentation;
+use Modules\Payment\Constants\PaymentAllocationFinanceMetadata;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentPostingStatus;
+use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Payment\Models\PaymentAllocation;
 use Modules\Payment\Models\PaymentLine;
 use Modules\VehicleRental\Data\AgreementContext;
@@ -77,22 +82,18 @@ final class RentalReportDocuments
             'balance',
             'documentSnapshot',
         ]);
+        if ($withPosting || $withStatementEvidence) {
+            $query->with(['postingPlan' => fn ($plan) => $plan->where('organization_unit_id', $context->organizationUnitId)]);
+        }
         if ($withPosting) {
             $query->with([
-                'postingPlan',
                 'creditAllocations' => fn ($credits) => $credits->where('organization_unit_id', $context->organizationUnitId),
                 'creditApplications' => fn ($credits) => $credits->where('organization_unit_id', $context->organizationUnitId)
                     ->whereIn('credit_source_type', ['invoice', 'credit_note', '']),
             ]);
         }
         if ($withStatementEvidence) {
-            $query->with('postingPlan')->addSelect(['statement_reversal_date' => FinanceJournalEntry::query()
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
-                ->where('source_module', InvoiceFinanceSource::MODULE)->where('source_type', InvoiceFinanceSource::POSTING_TYPE)
-                ->whereColumn('source_id', 'invoices.id')->whereNotNull('reversal_of_id')
-                ->where('status', JournalStatus::Posted)
-                ->oldest('journal_date')->oldest('id')->select('journal_date')->limit(1)])
+            $query->addSelect(['statement_reversal_date' => $this->journalReversalDate($context, InvoiceFinanceSource::MODULE, InvoiceFinanceSource::POSTING_TYPE, 'invoices.id')])
                 ->withCasts(['statement_reversal_date' => 'immutable_date']);
         }
         foreach ($query->lazyById(200, 'invoices.id', 'id')->chunk(200) as $chunk) {
@@ -102,7 +103,11 @@ final class RentalReportDocuments
             if ($withSettlements || $settlementPeriod !== null) {
                 $allocationQuery = $settlementPeriod === null ? $this->settlements($context) : $this->settlementActivity($context, ...$settlementPeriod);
                 $allocations = $allocationQuery->whereIn('invoice_id', $batch->pluck('id'))
-                    ->with($settlementPeriod === null ? 'payment' : 'payment.reversals')
+                    ->with('payment')
+                    ->when($settlementPeriod !== null, fn (Builder $records) => $records
+                        ->with(['payment.reversals' => fn ($reversals) => $reversals->where('organization_unit_id', $context->organizationUnitId)])
+                        ->addSelect(['allocation_reversal_date' => $this->journalReversalDate($context, 'payment', PaymentSourceType::PaymentAllocation->value, 'payment_allocations.id')])
+                        ->withCasts(['allocation_reversal_date' => 'immutable_date']))
                     ->when($withStatementEvidence, fn (Builder $records) => $records->with('payment.lines'))
                     ->orderBy('allocation_date')->orderBy('id')->get()->groupBy('invoice_id');
             }
@@ -116,6 +121,12 @@ final class RentalReportDocuments
                         'unit_rate' => $line->unit_price,
                         'line_total' => $invoice->invoice_type === InvoiceType::Credit
                             ? $this->math->sub('0', $line->line_total) : $line->line_total,
+                    ])->values()->all();
+                    $row['statement_adjustments'] = $invoice->adjustments->sortBy('id')->map(fn (InvoiceAdjustment $adjustment): array => [
+                        'name' => $adjustment->name,
+                        'description' => $adjustment->description,
+                        'amount' => ($adjustment->effect === AdjustmentEffect::Decrease) !== ($invoice->invoice_type === InvoiceType::Credit)
+                            ? $this->math->sub('0', $adjustment->amount) : $adjustment->amount,
                     ])->values()->all();
                 }
                 if ($withPosting) {
@@ -151,13 +162,46 @@ final class RentalReportDocuments
     {
         return $this->settlements($context, includeReversed: true)
             ->where('allocation_date', '<', CarbonImmutable::parse($through)->addDay()->toDateString())
-            ->when($from !== null, fn (Builder $query) => $query->where(fn (Builder $q) => $q->where('allocation_date', '>=', $from)->orWhere(
-                fn (Builder $reversed) => $reversed->where('status', AllocationStatus::Reversed)
-                    ->where(fn (Builder $date) => $date->whereBetween('metadata->reversal->reversal_date', [$from, $through])
-                        ->orWhere(fn (Builder $payment) => $payment->whereNull('metadata->reversal->reversal_date')
-                            ->where(fn (Builder $history) => $history->whereDoesntHave('payment.reversals')
-                                ->orWhereHas('payment.reversals', fn (Builder $record) => $this->inPeriod($record, 'reversal_date', $from, $through))))),
-            )));
+            // An earlier allocation can reverse in this period, and an undated reversal needs review.
+            ->when($from !== null, fn (Builder $query) => $query->where(fn (Builder $q) => $q
+                ->where('allocation_date', '>=', $from)->orWhere('status', AllocationStatus::Reversed)));
+    }
+
+    public function hasSettlementsAfter(AgreementContext $context, QueryBuilder $invoiceIds, string $nextDate): bool
+    {
+        $journalDate = $this->journalReversalDate($context, 'payment', PaymentSourceType::PaymentAllocation->value, 'payment_allocations.id');
+
+        return $this->settlements($context, includeReversed: true)
+            ->whereIn('invoice_id', $invoiceIds)
+            ->where(fn (Builder $query) => $query
+                ->where(fn (Builder $active) => $active->where('status', AllocationStatus::Active)
+                    ->where('allocation_date', '>=', $nextDate))
+                ->orWhere(fn (Builder $reversed) => $reversed->where('status', AllocationStatus::Reversed)
+                    ->where('allocation_date', '<', $nextDate)
+                    ->where(fn (Builder $date) => $date->where('metadata->reversal->reversal_date', '>=', $nextDate)
+                        ->orWhere($journalDate, '>=', $nextDate)
+                        ->orWhere(fn (Builder $legacy) => $legacy
+                            ->whereNull('metadata->'.PaymentAllocationFinanceMetadata::POSTING_REFERENCE)
+                            ->whereHas('payment.reversals', fn (Builder $reversal) => $reversal
+                                ->where('organization_unit_id', $context->organizationUnitId)->where('reversal_date', '>=', $nextDate))))))
+            ->exists();
+    }
+
+    private function journalReversalDate(AgreementContext $context, string $module, string $type, string $sourceIdColumn): Builder
+    {
+        return FinanceJournalEntry::query()
+            ->where('tenant_id', $context->tenantId)
+            ->where('organization_unit_id', $context->organizationUnitId)
+            ->where('source_module', $module)->where('source_type', $type)
+            ->whereColumn('source_id', $sourceIdColumn)
+            ->where('status', JournalStatus::Posted)
+            ->whereHas('reversalOf', fn (Builder $original) => $original
+                ->where('tenant_id', $context->tenantId)
+                ->where('organization_unit_id', $context->organizationUnitId)
+                ->where('source_module', $module)->where('source_type', $type)
+                ->whereColumn($original->qualifyColumn('source_id'), $sourceIdColumn)
+                ->whereNull('reversal_of_id'))
+            ->oldest('journal_date')->oldest('id')->select('journal_date')->limit(1);
     }
 
     /** @param array{?string, string}|null $period */
@@ -185,10 +229,10 @@ final class RentalReportDocuments
         }
 
         [$from, $through] = $period;
+        $item['allocation_date'] = $item['date'];
         $entries = $from === null || $item['date'] >= $from ? [$item + ['activity' => 'Allocation']] : [];
         if ($allocation->status === AllocationStatus::Reversed) {
-            $reversalDate = $allocation->metadata['reversal']['reversal_date']
-                ?? $allocation->payment->reversals->min('reversal_date')?->toDateString();
+            $reversalDate = $this->allocationReversalDate($allocation);
             if ($reversalDate === null) {
                 return [...$entries, array_replace($item, ['date' => null, 'activity' => 'Allocation reversal'])];
             }
@@ -202,6 +246,28 @@ final class RentalReportDocuments
         }
 
         return $entries;
+    }
+
+    private function allocationReversalDate(PaymentAllocation $allocation): ?string
+    {
+        $recorded = $allocation->metadata['reversal']['reversal_date'] ?? null;
+        $posted = $allocation->allocation_reversal_date?->toDateString();
+        if ($recorded === null && $posted === null
+            && empty($allocation->metadata[PaymentAllocationFinanceMetadata::POSTING_REFERENCE])
+            && $allocation->payment->posting_status === PaymentPostingStatus::Reversed
+            && $allocation->payment->reversals->count() === 1) {
+            $posted = $allocation->payment->reversals->first()->reversal_date->toDateString();
+        }
+        if ($recorded !== null && $posted !== null && $recorded !== $posted) {
+            return null;
+        }
+
+        $date = $recorded ?? $posted;
+        $parsed = is_string($date) && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
+            ? DateTimeImmutable::createFromFormat('!Y-m-d', $date) : false;
+
+        return $parsed !== false && $parsed->format('Y-m-d') === $date
+            && $date >= $allocation->allocation_date->toDateString() ? $date : null;
     }
 
     /** @return array<string, mixed> */

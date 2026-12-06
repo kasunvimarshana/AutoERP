@@ -96,12 +96,18 @@ final class RentalReconciliationReportService
                     continue;
                 }
 
-                $pageCount++;
-                if ($export || ($pageCount > ($page - 1) * $pageSize && $pageCount <= $page * $pageSize)) {
+                $pageOffset = $pageCount % $pageSize;
+                $rowPage = intdiv($pageCount++, $pageSize) + 1;
+                if ($export || $rowPage <= $page) {
+                    if (! $export && $pageOffset === 0) {
+                        $rows = [];
+                    }
                     $rows[] = $row;
                 }
             }
         }
+
+        $lastPage = max(1, (int) ceil($pageCount / $pageSize));
 
         return [
             'header' => [
@@ -114,7 +120,7 @@ final class RentalReconciliationReportService
             ],
             'filters' => ['direction' => $side, 'exceptions_only' => $exceptions],
             'summary' => ['outbound' => $counts['outbound'], 'inbound' => $counts['inbound'], 'exceptions' => $exceptionCount],
-            'pagination' => ['page' => $page, 'per_page' => $pageSize, 'total' => $pageCount],
+            'pagination' => ['page' => min($page, $lastPage), 'per_page' => $pageSize, 'total' => $pageCount],
             'rows' => $rows,
         ];
     }

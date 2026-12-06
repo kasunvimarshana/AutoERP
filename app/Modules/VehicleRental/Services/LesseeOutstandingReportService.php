@@ -81,30 +81,40 @@ final class LesseeOutstandingReportService
             ->with(['balance', 'customer.contacts', 'documentSnapshot', 'sources', 'currency'])
             ->select('invoices.*');
 
-        if ($date < $today) {
-            $invoiceIds = (clone $invoices)->select('invoices.id')->toBase();
-            // Rental credits issued and allocated atomically take effect on their posting plan's business date.
-            $rentalCredits = InvoiceCreditAllocation::query()
-                ->where('organization_unit_id', $context->organizationUnitId)
-                ->where('credit_source_type', 'invoice')
-                ->whereHas('creditNote', fn (Builder $credit) => $credit->where('invoice_type', InvoiceType::Credit)
-                    ->where('direction', InvoiceDirection::Outbound)
-                    ->whereColumn('invoices.organization_unit_id', 'invoice_credit_allocations.organization_unit_id')
-                    ->whereIn('status', $liveStatuses)
-                    ->whereRelation('postingPlan', 'status', InvoicePostingPlanStatus::Posted)
-                    ->whereHas('sources', fn (Builder $source) => $source->whereIn('source_type', [
-                        RentalInvoiceQuery::ADJUSTMENT, 'vehicle_rental_billing_cycle_credit_note',
-                    ])))
-                ->select('invoice_credit_allocations.id')->toBase();
+        $invoiceIds = (clone $invoices)->select('invoices.id')->toBase();
+        $invoiceReversals = $this->historicalBalances->invoiceReversalDates($context->tenantId);
+        // Rental credits issued and allocated atomically take effect on their posting plan's business date.
+        $rentalCredits = InvoiceCreditAllocation::query()
+            ->where('organization_unit_id', $context->organizationUnitId)
+            ->where('credit_source_type', 'invoice')
+            ->whereHas('creditNote', fn (Builder $credit) => $credit->where('invoice_type', InvoiceType::Credit)
+                ->where('direction', InvoiceDirection::Outbound)
+                ->whereColumn('invoices.organization_unit_id', 'invoice_credit_allocations.organization_unit_id')
+                ->whereIn('status', $liveStatuses)
+                ->whereRelation('postingPlan', 'status', InvoicePostingPlanStatus::Posted)
+                ->whereHas('sources', fn (Builder $source) => $source->whereIn('source_type', [
+                    RentalInvoiceQuery::ADJUSTMENT, 'vehicle_rental_billing_cycle_credit_note',
+                ])));
+        // Today's stored balance can already include a journal or settlement dated after the cutoff.
+        $useHistorical = $date < $today
+            || $this->money->hasSettlementsAfter($context, $invoiceIds, $nextDate)
+            || (clone $invoices)->where('invoices.status', InvoiceStatus::Reversed)
+                ->joinSub($invoiceReversals, 'reversals', 'reversals.invoice_id', '=', 'invoices.id')
+                ->where('reversals.reversal_date', '>=', $nextDate)->exists()
+            || (clone $rentalCredits)->whereIn('invoice_id', $invoiceIds)
+                ->whereRelation('creditNote.postingPlan', 'posting_date', '>=', $nextDate)->exists();
+
+        if ($useHistorical) {
+            $rentalCreditIds = $rentalCredits->select('invoice_credit_allocations.id')->toBase();
             $this->historicalBalances->assertCoverage(
                 $context->tenantId,
                 $date,
                 fn ($query) => $query->whereIn('invoices.id', $invoiceIds),
-                $rentalCredits,
+                $rentalCreditIds,
             );
 
             $invoices->joinSub($this->historicalBalances->balances($context->tenantId, $date), 'historical', 'historical.invoice_id', '=', 'invoices.id')
-                ->leftJoinSub($this->historicalBalances->invoiceReversalDates($context->tenantId), 'reversals', 'reversals.invoice_id', '=', 'invoices.id')
+                ->leftJoinSub($invoiceReversals, 'reversals', 'reversals.invoice_id', '=', 'invoices.id')
                 ->where(function (Builder $query) use ($liveStatuses, $nextDate): void {
                     $query->whereIn('invoices.status', $liveStatuses)
                         ->orWhere(fn (Builder $reversed) => $reversed
@@ -113,7 +123,7 @@ final class LesseeOutstandingReportService
                 })
                 ->addSelect('historical.paid_amount as historical_paid', 'historical.credit_allocated_amount as historical_credits')
                 ->withCasts(['historical_paid' => 'decimal:6', 'historical_credits' => 'decimal:6'])
-                ->with(['creditAllocations' => fn ($credits) => $credits->whereIn('invoice_credit_allocations.id', $rentalCredits)->with('creditNote.postingPlan')]);
+                ->with(['creditAllocations' => fn ($credits) => $credits->whereIn('invoice_credit_allocations.id', $rentalCreditIds)->with('creditNote.postingPlan')]);
         } else {
             $invoices->whereIn('invoices.status', $liveStatuses)
                 ->whereRelation('balance', 'remaining_amount', '>', 0);
@@ -138,7 +148,7 @@ final class LesseeOutstandingReportService
 
                 $originalAmount = $inv->grand_total;
                 $balanceAmount = $inv->balance->remaining_amount;
-                if ($date < $today) {
+                if ($useHistorical) {
                     $appliedCredits = $inv->creditAllocations->filter(fn (InvoiceCreditAllocation $credit): bool => $credit->creditNote->postingPlan->posting_date->toDateString() <= $date);
                     $balanceAmount = $this->math->sub($inv->balance->invoice_total, $this->math->sum([
                         $inv->historical_paid, $inv->historical_credits, ...$appliedCredits->pluck('allocated_amount'),

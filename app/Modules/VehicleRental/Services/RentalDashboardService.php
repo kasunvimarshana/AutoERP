@@ -34,7 +34,11 @@ use Modules\VehicleRental\Models\VehicleUse;
 
 final class RentalDashboardService
 {
-    public function __construct(private readonly RentalFleetCoverage $coverage, private readonly TimezoneResolverInterface $timezones) {}
+    public function __construct(
+        private readonly RentalFleetCoverage $coverage,
+        private readonly TimezoneResolverInterface $timezones,
+        private readonly RentalReportDistance $distance,
+    ) {}
 
     public function getSummary(int $tenantId, ?int $organizationUnitId): array
     {
@@ -119,7 +123,7 @@ final class RentalDashboardService
                 'customer_reference' => $c->vehicleUse?->customerAgreement?->reference,
                 'starts_at' => $c->starts_at->toIso8601String(),
                 'ends_at' => $c->ends_at->toIso8601String(),
-                'total_km' => $c->totalKm() ?? $c->commercial_km ?? '0.000000',
+                'total_km' => $this->distance->physicalDistance($c),
                 'status' => $c->status instanceof RunningChartStatus ? $c->status->value : $c->status,
             ]);
 

@@ -78,9 +78,9 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
                     event.preventDefault();
                     run({ ...filters, page: undefined });
                 }}>
-                    <Input label={dateLabels[0]} type="date" required value={filters.start_date} max={filters.end_date}
+                    <Input label={dateLabels[0]} type="date" required value={filters.start_date} max={filters.end_date} error={error?.fields.start_date?.[0]}
                         onChange={event => setFilters(previous => ({ ...previous, start_date: event.target.value }))} />
-                    <Input label={dateLabels[1]} type="date" required value={filters.end_date} min={filters.start_date}
+                    <Input label={dateLabels[1]} type="date" required value={filters.end_date} min={filters.start_date} error={error?.fields.end_date?.[0]}
                         onChange={event => setFilters(previous => ({ ...previous, end_date: event.target.value }))} />
                     {renderFilters?.(filters, setFilters)}
                     <div><Button type="submit" loading={loading}>Generate Report</Button></div>
@@ -91,7 +91,7 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
             {loading && <p role="status" className="text-sm text-slate-600">Generating report…</p>}
             {data && <div className="space-y-5" role={tab ? 'tabpanel' : undefined}
                 id={tab ? `${endpoint}-${tab}-panel` : undefined} aria-labelledby={tab ? `${endpoint}-${tab}-tab` : undefined}>
-                <p className="text-sm text-slate-600">{data.header.company_name} · {data.header.duration}</p>
+                <p className="text-sm text-slate-600">{data.header.company_name} · {data.header.duration} · Generated {data.header.report_date}</p>
                 <p className="text-sm text-slate-700">{data.description}</p>
                 {pending && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
                 {data.tables.map(table => <Panel key={table.title} title={table.title}>

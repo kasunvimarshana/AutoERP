@@ -6,6 +6,7 @@
  * Phone: +94713525253
  */
 
+import { isAxiosError } from 'axios';
 import { apiClient } from '@/shared/api/apiClient';
 import { toApiError } from '@/shared/api/apiError';
 import { notifyError } from '@/shared/notifications/appToast';
@@ -74,6 +75,12 @@ export async function exportReportBlob({
     } catch (error) {
         if (previewWindow && !previewWindow.closed) {
             previewWindow.close();
+        }
+        if (isAxiosError(error) && error.response?.data instanceof Blob && error.response.data.type.includes('json')) {
+            const payload: unknown = await error.response.data.text().then(JSON.parse).catch(() => null);
+            if (payload && typeof payload === 'object') {
+                error.response.data = payload;
+            }
         }
         throw error;
     }

@@ -981,17 +981,19 @@ Open **Vehicle Rental > Reports & Matrix Sheet**. Choose a report, apply the fil
 
 - **Fleet Utilization** shows days in actual custody and distance from finalized charts. The custody status is measured at the period end or current time, whichever comes first. Use **Vehicle Availability** to decide whether a vehicle can be dispatched.
 - **Revenue Licence Expiry** shows valid, expiring, expired, and incomplete road revenue licence records. Use **Needs review** and leave the expiry dates blank to find documentation gaps. Use **Evidence** to isolate missing expiry dates, invalid dates, or licences that are pending, revoked, or future-issued. Search by vehicle, licence number, or owner, or filter by ownership and vehicle status. A warning window of zero days shows licences due today when **Expiring soon** is selected. [Report rules and filters](../vehicle-rental/revenue-licence-expiry.md)
+- **Insurance Expiry** uses recorded insurance policies. Filter by expiry date or warning window to review renewals. Use **Needs review** to find vehicles with missing or incomplete policy evidence.
 - **Running Chart Sheet** shows up to 31 calendar days. Choose a customer or owner agreement, or open **Running Chart Sheet** from a vehicle assignment in the Vehicle Use Register. Use **Generate Sheet**, then **Print Sheet** or **Download PDF**.
 
 ### 11.2 Revenue and receivables
 
 - **Rental Revenue** shows posted customer charges and credits by invoice date and currency. Withholding appears separately from net revenue. Use **Invoices and Credits** to see individual documents.
-- **Lessee Outstanding** groups open invoices by customer and currency. Age buckets start at the invoice date. The contractual due date appears on the invoice row. Automatically applied rental credit notes reduce historical balances from their posting date. A missing business date can prevent calculation of a reliable as-of balance.
+- **Lessee Outstanding** groups open invoices by customer and currency. Age buckets start at the invoice date. The contractual due date appears on the invoice row. Settlements, reversals, and automatically applied rental credits affect the cutoff balance on their recorded business dates. A missing business date can prevent calculation of a reliable as-of balance.
 
 ### 11.3 Owner payables, profitability, and reconciliation
 
-- **Owner Disbursements** shows current balances for bills in the selected invoice-date range. **Payment Allocations** shows allocations and reversals on their recorded business dates, including activity on older bills. A top-up shows the replacement amount and the reversal of the prior amount, so the net movement is the top-up. **Recorded Withholding** shows stored amounts and bill references.
-- **Fleet Vehicle Profitability** reports by vehicle and currency. Review **Unattributed amounts** when document evidence covers several vehicles.
+- **Owner Disbursements** shows current balances for bills in the selected invoice-date range and net allocations in the selected period. **Payment Allocations** shows allocations and reversals on their recorded business dates, including activity on older bills. A top-up shows the replacement amount and the reversal of the prior amount, so the net movement is the top-up. **Recorded Withholding** shows stored amounts and bill references.
+- **Owner Statement** and **Vehicle Statement** show the balance brought forward, bills, credits, adjustments, and settlement vouchers through the selected end date. Select an owner, agreement, or vehicle to narrow the statement. When a balance requires reconciliation, review the evidence table for the affected document and reason.
+- **Fleet Vehicle Profitability** reports by vehicle and currency. Review **Unattributed amounts** for documents without a unique vehicle in the workspace.
 - **Rental Document Reconciliation** traces customer and owner documents through rental sources, payments, balances, and posted Finance entries. Use **Exceptions only** to review mismatches and missing links.
 - **Rental Incident and Damage Risk** shows recorded evidence, review status, and attachment counts. Incident-view permission is required.
 

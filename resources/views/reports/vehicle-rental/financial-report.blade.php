@@ -16,15 +16,18 @@ Phone: +94713525253
         p { margin: 6px 0 10px; }
         table { width: 100%; border-collapse: collapse; font-size: 11px; }
         th, td { padding: 3px; border-bottom: 1px solid #d8e0eb; text-align: left; }
-        td { overflow-wrap: break-word; }
+        th, td { overflow-wrap: break-word; }
         th { background: #f1f5f9; }
         thead { display: table-header-group; }
         tr { break-inside: avoid; }
-        .numeric { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .numeric { text-align: right; font-variant-numeric: tabular-nums; }
+        td.numeric { white-space: nowrap; }
+        .portrait table { table-layout: fixed; }
+        .portrait td.numeric { white-space: normal; }
         @media print { .toolbar { display: none; } }
     </style>
 </head>
-<body>
+<body @class(['portrait' => ($orientation ?? 'landscape') === 'portrait'])>
     @if ($mode !== 'pdf')
         <div class="toolbar"><button type="button" onclick="window.print()">Print</button></div>
     @endif
@@ -32,6 +35,7 @@ Phone: +94713525253
         <div>{{ $header['company_name'] }}</div>
         <h1>{{ $header['report_title'] }}</h1>
         <div>{{ $header['duration'] }}</div>
+        <div>Generated {{ $header['report_date'] }}</div>
         <p>{{ $description }}</p>
     </header>
     @foreach ($tables as $table)

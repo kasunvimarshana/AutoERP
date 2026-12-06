@@ -9,6 +9,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { exportReportBlob } from './reportExport';
 import { apiClient } from '@/shared/api/apiClient';
+import { toApiError } from '@/shared/api/apiError';
 
 vi.mock('@/shared/api/apiClient', () => ({
     apiClient: {
@@ -102,5 +103,18 @@ describe('exportReportBlob', () => {
         })).rejects.toThrow('Network error');
 
         expect(mockWindow.close).toHaveBeenCalled();
+    });
+
+    it('preserves validation messages returned by a binary export request', async () => {
+        const message = 'The allocation reversal has an unverified business date.';
+        const payload = { message, errors: { start_date: [message] } };
+        const blob = Object.assign(new Blob([JSON.stringify(payload)], { type: 'application/json' }), {
+            text: async () => JSON.stringify(payload),
+        });
+        vi.mocked(apiClient.get).mockRejectedValue({ isAxiosError: true, response: { status: 422, data: blob } });
+
+        const result = await exportReportBlob({ url: '/api/v1/test/export/pdf', format: 'pdf' }).catch(toApiError);
+
+        expect(result).toMatchObject({ message, status: 422, fields: payload.errors });
     });
 });

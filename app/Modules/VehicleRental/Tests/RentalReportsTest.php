@@ -444,6 +444,7 @@ final class RentalReportsTest extends TestCase
                 'payment_type' => 'customer_receipt',
                 'payment_date' => '2026-10-02',
                 'total_amount' => '10000.000000',
+                'posting_status' => 'posted',
             ]);
             DB::table('payment_allocations')->insert($scope + [
                 'payment_id' => $paymentId,
@@ -474,6 +475,12 @@ final class RentalReportsTest extends TestCase
             self::assertSame('INV-TEST-001', $group['invoices'][0]['invoice_number']);
             self::assertSame('50000.00', $group['invoices'][0]['balance_amount']);
             self::assertSame(21, $group['invoices'][0]['age_days']);
+
+            $this->travelTo(CarbonImmutable::parse('2026-10-01 12:00:00 UTC'), function () use ($service, $context): void {
+                $current = $service->generate($context, []);
+                self::assertSame('2026-10-01', $current['header']['as_of_date']);
+                self::assertSame('50000.00', $current['groups'][0]['invoices'][0]['balance_amount']);
+            });
 
             $afterPayment = $service->generate($context, ['as_of_date' => '2026-10-11', 'aging_bucket' => '31_60']);
             self::assertSame('40000.00', $afterPayment['groups'][0]['invoices'][0]['balance_amount']);
@@ -521,6 +528,21 @@ final class RentalReportsTest extends TestCase
                 ]);
             }
             self::assertSame(2, $service->generate($context, ['as_of_date' => '2026-10-12'])['summary']['total_invoices_count']);
+
+            DB::table('payments')->where('id', $paymentId)->update(['posting_status' => 'reversed']);
+            DB::table('payment_allocations')->where('payment_id', $paymentId)->update(['status' => AllocationStatus::Reversed->value]);
+            DB::table('invoice_balances')->where('invoice_id', $invoiceId)->update(['paid_amount' => '0', 'remaining_amount' => '50000']);
+            DB::table('payment_reversals')->insert($scope + [
+                'payment_id' => $paymentId, 'reversal_number' => 'FUTURE-RECEIPT-REVERSAL',
+                'finance_reversal_reference' => 'FUTURE-RECEIPT-JOURNAL', 'reversal_date' => '2026-10-04',
+                'original_amount' => '10000', 'reversed_amount' => '10000', 'reason' => 'Fixture reversal',
+            ]);
+            $this->travelTo(CarbonImmutable::parse('2026-10-03 12:00:00 UTC'), function () use ($service, $context): void {
+                self::assertSame('40000.00', $service->generate($context, [])['groups'][0]['invoices'][0]['balance_amount']);
+            });
+            $this->travelTo(CarbonImmutable::parse('2026-10-04 12:00:00 UTC'), function () use ($service, $context): void {
+                self::assertSame('50000.00', $service->generate($context, [])['groups'][0]['invoices'][0]['balance_amount']);
+            });
         });
     }
 
@@ -689,6 +711,7 @@ final class RentalReportsTest extends TestCase
             $bills = $ownerService->generate($context, $params);
             self::assertFalse($bills['summary']['settlement_coverage_complete']);
             self::assertSame([], $bills['summary']['settlements_by_currency']);
+            self::assertStringContainsString('Net settlements require reconciliation', app(RentalFinancialReportTables::class)->owner($bills)['description']);
             self::assertSame(['RENTAL-BILL-001'], array_column($bills['rows'], 'invoice_number'));
             self::assertSame([], $ownerService->generate($context, $params + ['report_type' => 'wht_ledger'])['wht_ledger']);
             try {
@@ -697,6 +720,35 @@ final class RentalReportsTest extends TestCase
             } catch (ValidationException $error) {
                 self::assertArrayHasKey('start_date', $error->errors());
             }
+
+            // An independently posted allocation may have been reversed before the voucher itself.
+            DB::table('payment_reversals')->insert($scope + [
+                'payment_id' => $paymentId,
+                'reversal_number' => 'OWNER-REVERSAL-002',
+                'finance_reversal_reference' => 'REV-JRN-002',
+                'reversal_date' => '2026-11-04',
+                'original_amount' => '1500', 'reversed_amount' => '1500', 'reason' => 'Later voucher reversal',
+            ]);
+            $independent = DB::table('payment_allocations')->where('payment_id', $paymentId)->where('id', '!=', $allocation->id)->first();
+            DB::table('payment_allocations')->where('id', $independent->id)->update([
+                'metadata' => json_encode(['finance_posting_reference' => 'ALLOC-ORIGINAL']),
+            ]);
+            $incomplete = $statement('2026-10-01', '2026-11-30');
+            self::assertSame('2000.000000', $incomplete['balances'][0]['opening']);
+            self::assertNull($incomplete['balances'][0]['closing']);
+            $journalData = $scope + [
+                'source_module' => 'payment', 'source_type' => 'payment_allocation', 'source_id' => $independent->id,
+            ];
+            $original = FinanceJournalEntry::query()->forceCreate($journalData + [
+                'journal_number' => 'ALLOC-ORIGINAL', 'journal_date' => '2026-10-03', 'status' => 'reversed',
+            ]);
+            FinanceJournalEntry::query()->forceCreate($journalData + [
+                'journal_number' => 'ALLOC-REVERSAL', 'journal_date' => '2026-10-20',
+                'journal_type' => 'reversal', 'status' => 'posted', 'reversal_of_id' => $original->id,
+            ]);
+            self::assertSame('-750.000001', $activity('2026-10-20')['summary']['settlements_by_currency'][0]['amount']);
+            self::assertSame([], $activity('2026-11-04')['settlements']);
+            self::assertSame('2500.000000', $statement('2026-10-01', '2026-10-31')['balances'][0]['closing']);
 
             // Test Rental Revenue - Lessee's All Invoice Listing (Summary)
             $revService = app(RentalRevenueReportService::class);
@@ -708,6 +760,14 @@ final class RentalReportsTest extends TestCase
             self::assertSame('Rental Invoice and Credit Note Listing', $invoiceListingData['header']['report_title']);
             self::assertArrayHasKey('invoices', $invoiceListingData);
             self::assertArrayHasKey('invoice_grand_total', $invoiceListingData['summary']);
+
+            $otherUnit = OrganizationUnitFixture::create([
+                'tenant_id' => $context->tenantId, 'code' => 'MOVED-REPORT-VEHICLE', 'name' => 'Vehicle destination branch',
+            ]);
+            Vehicle::query()->whereKey($use->vehicle_id)->update(['organization_unit_id' => $otherUnit]);
+            $movedVehicle = $profitService->generate($context, $params);
+            self::assertSame([], $movedVehicle['rows']);
+            self::assertSame('2500.000000', $movedVehicle['summary']['unattributed_by_currency'][0]['owner_lease_cost']);
         });
     }
 
@@ -747,7 +807,13 @@ final class RentalReportsTest extends TestCase
                 if ($number === 'OCT-A') {
                     $invoice->postingPlan()->forceCreate($scope + [
                         'posting_profile_code' => FinancePostingProfileCode::SupplierRentalInvoice,
-                        'posting_date' => '2026-10-02', 'lines' => [], 'status' => InvoicePostingPlanStatus::Posted,
+                        'posting_date' => '2026-10-06', 'lines' => [], 'status' => InvoicePostingPlanStatus::Posted,
+                    ]);
+                    $invoice->lines()->forceCreate($scope + [
+                        'line_number' => 1, 'description' => 'Rental charge', 'quantity' => '1', 'unit_price' => '100', 'line_total' => '100',
+                    ]);
+                    $invoice->adjustments()->forceCreate($scope + [
+                        'name' => 'Recorded workshop offset', 'adjustment_type' => 'discount', 'effect' => 'decrease', 'amount' => '20',
                     ]);
                 }
                 if ($number === 'REPAIR-CREDIT') {
@@ -786,13 +852,22 @@ final class RentalReportsTest extends TestCase
             ->assertJsonCount(2, 'statement_allocations');
         $this->getJson($endpoint.$period.'&report_type=vehicle_statement')->assertOk()
             ->assertJsonCount(2, 'balances')->assertJsonCount(2, 'statement_payments')
-            ->assertJsonPath('statement_lines.0.description', 'Recorded repair deduction')
-            ->assertJsonPath('statement_lines.0.line_total', '-10.000000');
+            ->assertJsonPath('statement_lines.1.description', 'Recorded repair deduction')
+            ->assertJsonPath('statement_lines.1.line_total', '-10.000000')
+            ->assertJsonPath('statement_adjustments.0.name', 'Recorded workshop offset')
+            ->assertJsonPath('statement_adjustments.0.amount', '-20.000000');
+        $this->getJson($endpoint.$period)->assertOk()
+            ->assertJsonPath('tables.1.title', 'Net allocations by currency')
+            ->assertJsonPath('summary.settlements_by_currency.0.amount', '150.000000');
+        $this->getJson($endpoint.'?start_date=2026-10-01&end_date=2026-10-04&report_type=owner_statement')->assertOk()
+            ->assertJsonPath('balances.0.bills', '120.000000')
+            ->assertJsonPath('balances.0.settlements', '-150.000000')
+            ->assertJsonPath('balances.0.closing', '60.000000');
         $this->getJson($endpoint.$period.'&report_type=vehicle_statement&vehicle_id='.$vehicleId)->assertOk()
             ->assertJsonCount(1, 'balances')->assertJsonPath('balances.0.vehicle_number', 'STATEMENT-V02')
             ->assertJsonPath('balances.0.closing', '30.000000')->assertJsonPath('statement_payments.0.amount', '-90.000000');
         $this->get($endpoint.'/export/print'.$period.'&report_type=vehicle_statement')->assertOk()
-            ->assertSee(['A4 portrait', 'Balance brought forward', 'Recorded repair deduction', 'CHEQUE-STATEMENT']);
+            ->assertSee(['A4 portrait', 'Balance brought forward', 'Recorded repair deduction', 'Recorded workshop offset', 'CHEQUE-STATEMENT']);
     }
 
     public function test_posted_reports_reconcile_currency_credit_and_ambiguous_vehicle_attribution(): void
@@ -889,6 +964,9 @@ final class RentalReportsTest extends TestCase
 
             $reconcile = app(RentalReconciliationReportService::class);
             $trace = $reconcile->generate($context, $filters);
+            $outOfRange = $reconcile->generate($context, $filters + ['page' => 2]);
+            self::assertSame(1, $outOfRange['pagination']['page']);
+            self::assertSame($trace['rows'], $outOfRange['rows']);
             self::assertSame(3, $trace['summary']['outbound']);
             self::assertSame(3, $trace['summary']['exceptions']);
             self::assertSame('JRN-REPORT-CHARGE', $trace['rows'][0]['journals'][0]['reference']);

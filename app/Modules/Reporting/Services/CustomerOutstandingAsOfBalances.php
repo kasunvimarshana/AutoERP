@@ -166,7 +166,7 @@ final class CustomerOutstandingAsOfBalances implements HistoricalReceivableBalan
 
         if ($missingPaymentReversal || $unknownCredit || $missingInvoiceReversal || $missingCancellationDate) {
             throw ValidationException::withMessages([
-                'as_of_date' => ['Historical balance cannot be verified for some older transactions. Select today or reconcile the missing transaction dates.'],
+                'as_of_date' => ['Some transaction dates need reconciliation before balances can be verified at this cutoff.'],
             ]);
         }
     }

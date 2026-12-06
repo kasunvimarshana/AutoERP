@@ -123,4 +123,9 @@ final class RentalReportDistance
 
         return $this->math->add($chart->commercial_km, $chart->garage_km ?? '0', self::SCALE);
     }
+
+    public function physicalDistance(RunningChart $chart): ?string
+    {
+        return $chart->totalKm() ?? $this->reportedPhysicalDistance($chart);
+    }
 }

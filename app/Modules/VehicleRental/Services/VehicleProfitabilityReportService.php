@@ -71,11 +71,11 @@ final class VehicleProfitabilityReportService
             $customer = $document['direction'] === InvoiceDirection::Outbound->value;
             $field = $customer ? 'customer_revenue' : 'owner_lease_cost';
             $amount = $document['net_before_withholding'];
-            if ($vehicleId === null) {
+            if ($vehicleId === null || ! $vehicles->has($vehicleId)) {
                 if ($selectedVehicle === null && $ownership === 'all') {
                     $this->record($unattributed, $document['currency_code'], $document['precision'], $field, $amount);
                 }
-            } elseif ($vehicles->has($vehicleId)) {
+            } else {
                 $amounts[$vehicleId] ??= [];
                 $this->record($amounts[$vehicleId], $document['currency_code'], $document['precision'], $field, $amount);
             }

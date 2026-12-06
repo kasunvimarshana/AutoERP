@@ -74,13 +74,21 @@ final class RentalFinancialReportTables
             ],
             default => [
                 $this->table('Bill totals by currency', $data['summary']['by_currency'], [], self::OWNER),
+                ...($data['summary']['settlement_coverage_complete'] ? [
+                    $this->table('Net allocations by currency', $data['summary']['settlements_by_currency'], [], ['amount' => 'Net allocated']),
+                ] : []),
                 $this->table('Totals by owner and agreement', $data['owner_totals'], ['owner_name' => 'Owner', 'agreement_reference' => 'Agreement', 'vehicle_number' => 'Vehicle'], self::OWNER),
                 $this->table('Bills and credits', $data['rows'], ['invoice_date' => 'Bill date'] + $identity, self::OWNER),
             ],
         };
 
+        $description = 'Bills and withholding use the invoice date. Settlement activity includes allocations and reversals by business date, including those on earlier bills. Current unpaid reflects today’s recorded balances for bills in the period.';
+        if ($type === OwnerReportType::Summary->value && ! $data['summary']['settlement_coverage_complete']) {
+            $description .= ' Net settlements require reconciliation because at least one allocation reversal has an unverified business date.';
+        }
+
         return $data + [
-            'description' => 'Bills and withholding use the invoice date. Settlement activity includes allocations and reversals by business date, including those on earlier bills. Current unpaid reflects today’s recorded balances for bills in the period.',
+            'description' => $description,
             'tables' => $tables,
         ];
     }
@@ -96,23 +104,28 @@ final class RentalFinancialReportTables
                 'reversals' => 'Document reversals', 'settlements' => 'Net settlements', 'closing' => 'Closing balance',
             ], ['status' => 'Balance status']),
             $this->table('Rental bills, credits and deductions', $data['statement_documents'], [
-                'date' => 'Posting date', 'invoice_date' => 'Document date',
+                'date' => 'Business date', 'invoice_date' => 'Document date',
             ] + $bill + ['activity' => 'Type', 'supply_period' => 'Supply period'], ['amount' => 'Movement']),
             $this->table('Settlement vouchers', $data['statement_payments'], $payment
                 + ['payment_date' => 'Payment date'] + $identity + ['tender' => 'Tender and reference'], ['amount' => 'Applied movement']),
             $this->table('Voucher allocations by bill', $data['statement_allocations'], $payment + $bill, ['amount' => 'Movement']),
         ];
         if ($data['header']['report_type'] === OwnerReportType::VehicleStatement->value) {
-            $tables[] = $this->table('Recorded bill lines', $data['statement_lines'], $bill + ['description' => 'Charge or adjustment'], [
+            $tables[] = $this->table('Recorded bill lines', $data['statement_lines'], $bill + ['description' => 'Charge'], [
                 'quantity' => 'Quantity', 'unit_rate' => 'Unit rate', 'line_total' => 'Line total',
             ]);
+        }
+        if ($data['statement_adjustments'] !== []) {
+            $tables[] = $this->table('Recorded document adjustments', $data['statement_adjustments'], $bill + [
+                'name' => 'Adjustment', 'description' => 'Description',
+            ], ['amount' => 'Effect on document total']);
         }
         if ($data['statement_issues'] !== []) {
             $tables[] = $this->table('Evidence needing reconciliation', $data['statement_issues'], $bill, [], ['issue' => 'Reason']);
         }
 
         return $data + [
-            'description' => 'Opening balances include activity before the period. Bills and credits use posting dates where recorded. Settlements use allocation and reversal dates. Voucher amounts show allocations to the selected rental documents in their document currency. Missing dates leave affected balances blank.',
+            'description' => 'Opening balances include activity before the period. Bills and credits use posting dates where recorded. Settlements use allocation and reversal dates. Voucher amounts show allocations to the selected rental documents in their document currency. Unverified dates leave affected balances blank.',
             'tables' => $tables,
         ];
     }
@@ -132,7 +145,7 @@ final class RentalFinancialReportTables
         }
 
         return $data + [
-            'description' => 'Revenue and owner cost come from posted documents before withholding and excluding invoice tax. Direct expenses use approved gross amounts. Distance uses finalized commercial kilometres or odometer movement when commercial distance is missing. Customer and combined charts take precedence over overlapping owner charts. Multi-vehicle documents without a unique vehicle stay unattributed.',
+            'description' => 'Revenue and owner cost come from posted documents before withholding and excluding invoice tax. Direct expenses use approved gross amounts. Distance uses finalized commercial kilometres or odometer movement when commercial distance is missing. Customer and combined charts take precedence over overlapping owner charts. Amounts without a unique vehicle in this workspace appear under unattributed amounts.',
             'tables' => [
                 $this->table('Fleet totals by currency', $data['summary']['by_currency'], [], self::PROFIT, ['margin_percentage' => 'Margin %']),
                 $this->table('Unattributed amounts', $data['summary']['unattributed_by_currency'], [], ['customer_revenue' => 'Net revenue', 'owner_lease_cost' => 'Owner cost']),

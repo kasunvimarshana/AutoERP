@@ -73,7 +73,7 @@ final class OwnerDisbursementReportService
             foreach ($document['settlements'] as $settlement) {
                 if ($settlement['date'] === null) {
                     if ($type === OwnerReportType::PaymentAllocations) {
-                        throw ValidationException::withMessages(['start_date' => ['The settlement period cannot be verified because a reversed allocation is missing its business date.']]);
+                        throw ValidationException::withMessages(['start_date' => ['The settlement period cannot be verified because a reversed allocation has a missing or conflicting business date.']]);
                     }
                     $settlementCoverageComplete = false;
 
