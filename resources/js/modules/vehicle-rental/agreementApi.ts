@@ -83,9 +83,10 @@ export interface AgreementFinancialSummary {
         total_unallocated_credit: string;
         total_unposted_charges: string;
         total_unposted_credits: string;
-        total_unapplied_advance?: string;
+        total_unapplied_advance?: string | null;
         party_unapplied_advance?: string | null;
-        net_account_balance?: string;
+        net_account_balance?: string | null;
+        net_document_balance?: string;
     };
     base_charges: Array<{
         id: number;
@@ -137,6 +138,7 @@ export interface AgreementFinancialSummary {
         document_title: string;
         status: string;
         balance_status: RentalDocumentBalanceStatus;
+        balance_status_label?: string;
         can_settle: boolean;
         grand_total: string;
         paid_total: string;
@@ -151,6 +153,7 @@ export interface AgreementFinancialSummary {
         requirement: string | null;
         net_receipts: string;
         pending_receipts: string;
+        unapplied_receipts?: string;
         remaining: string | null;
         receipts_count: number;
         payments?: Array<{

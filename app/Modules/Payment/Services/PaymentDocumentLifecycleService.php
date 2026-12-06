@@ -15,6 +15,7 @@ namespace Modules\Payment\Services;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Modules\Payment\Enums\AllocationStatus;
+use Modules\Payment\Enums\PaymentAllocationState;
 use Modules\Payment\Enums\PaymentDocumentStatus;
 use Modules\Payment\Enums\PaymentLifecycleDimension;
 use Modules\Payment\Enums\PaymentPostingStatus;
@@ -22,7 +23,10 @@ use Modules\Payment\Models\Payment;
 
 final class PaymentDocumentLifecycleService
 {
-    public function __construct(private readonly PaymentLifecycleEventRecorder $events) {}
+    public function __construct(
+        private readonly PaymentLifecycleEventRecorder $events,
+        private readonly PaymentUnappliedBalanceService $unappliedBalances,
+    ) {}
 
     public function submit(Payment $payment, int $expectedVersion, ?int $actorId = null): Payment
     {
@@ -55,11 +59,24 @@ final class PaymentDocumentLifecycleService
                 throw new InvalidArgumentException('Allocated payments must be reversed before they can be voided.');
             }
 
-            return $this->persistTransition($locked, PaymentDocumentStatus::Voided, $actorId, $reason, [
+            $voided = $this->persistTransition($locked, PaymentDocumentStatus::Voided, $actorId, $reason, [
                 'voided_by' => $actorId,
                 'voided_at' => now(),
                 'void_reason' => $reason,
+                'allocation_status' => PaymentAllocationState::Unallocated->value,
+                'allocated_amount' => '0.000000',
+                'unapplied_amount' => '0.000000',
             ]);
+            foreach ($voided->allocations()->where('status', AllocationStatus::Pending)->lockForUpdate()->get() as $allocation) {
+                $allocation->forceFill([
+                    'status' => AllocationStatus::Void->value,
+                    'active_identity_slot' => null,
+                    'row_version' => (int) $allocation->row_version + 1,
+                ])->save();
+            }
+            $this->unappliedBalances->cancel($voided);
+
+            return $voided;
         });
     }
 
@@ -70,6 +87,10 @@ final class PaymentDocumentLifecycleService
         ?int $actorId = null,
         ?string $reason = null,
     ): Payment {
+        if ($to === PaymentDocumentStatus::Voided) {
+            return $this->void($payment, $expectedVersion, $actorId, $reason);
+        }
+
         return DB::transaction(function () use ($payment, $to, $expectedVersion, $actorId, $reason): Payment {
             $locked = $this->lock($payment, $expectedVersion);
             $updates = [];

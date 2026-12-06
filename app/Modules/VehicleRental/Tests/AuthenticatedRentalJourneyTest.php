@@ -180,10 +180,14 @@ final class AuthenticatedRentalJourneyTest extends TestCase
             'lines' => [['payment_method_id' => $method, 'amount' => '1000']]];
         $this->postJson($url, $payload)->assertUnprocessable();
         $this->withHeader('Idempotency-Key', 'deposit-a');
+        $this->postJson($url, array_replace($payload, ['payment_date' => '2099-01-01']))
+            ->assertUnprocessable()->assertJsonValidationErrors('payment_date');
         $payment = $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.total_amount', '1000.000000')
             ->assertJsonPath('data.party.id', $input['party_id'])->assertJsonPath('data.currency.id', $input['currency_id'])->json('data');
         $this->postJson($url, $payload)->assertCreated()->assertJsonPath('data.id', $payment['id']);
-        $this->getJson($url)->assertOk()->assertJsonPath('data.remaining_to_receive', '0.000000')->assertJsonCount(1, 'data.payments');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.remaining_to_receive', '0.000000')
+            ->assertJsonPath('data.posted_receipts', '0.000000')->assertJsonPath('data.pending_receipts', '1000.000000')
+            ->assertJsonPath('data.unapplied_receipts', '0.000000')->assertJsonCount(1, 'data.payments');
         $financialSummary = self::ROOT.'/customer/agreements/'.$agreement['id'].'/financial-summary';
         $this->getJson($financialSummary)->assertOk()
             ->assertJsonPath('data.deposit.net_receipts', '0.000000')
@@ -204,6 +208,7 @@ final class AuthenticatedRentalJourneyTest extends TestCase
             ->assertOk()
             ->assertJsonPath('data.deposit.net_receipts', '1000.000000')
             ->assertJsonPath('data.deposit.pending_receipts', '0.000000')
+            ->assertJsonPath('data.deposit.unapplied_receipts', '1000.000000')
             ->assertJsonPath('data.deposit.receipts_count', 1)
             ->assertJsonPath('data.summary.total_unapplied_advance', '0.000000')
             ->assertJsonPath('data.summary.net_account_balance', '0.000000');
@@ -226,12 +231,18 @@ final class AuthenticatedRentalJourneyTest extends TestCase
             $row = $statuses->transitionIfVersion($row, InvoiceStatus::Approved, $row->row_version, $context->actorId);
             $statuses->transitionIfVersion($row, InvoiceStatus::Posted, $row->row_version, $context->actorId);
         });
+        $this->postJson($url.'/allocate', [
+            'expected_version' => $payment['row_version'], 'payment_id' => $payment['id'],
+            'invoice_id' => $invoice['id'], 'amount' => '300', 'allocation_date' => '2099-01-01',
+        ])->assertUnprocessable()->assertJsonValidationErrors('allocation_date');
         $payment = $this->postJson($path.'/allocations', ['expected_version' => $payment['row_version'],
             'allocations' => [['invoice_id' => $invoice['id'], 'allocated_amount' => '300', 'allocation_date' => '2026-09-09', 'allocation_method' => 'specific_invoice']],
         ])->assertOk()->assertJsonPath('data.allocated_amount', '300.000000')->json('data');
         $this->getJson($financialSummary)->assertOk()
             ->assertJsonPath('data.documents.0.id', $invoice['id'])
             ->assertJsonPath('data.documents.0.balance_status', 'paid')
+            ->assertJsonPath('data.deposit.net_receipts', '1000.000000')
+            ->assertJsonPath('data.deposit.unapplied_receipts', '700.000000')
             ->assertJsonPath('data.summary.total_remaining_balance', '0.000000');
         $this->getJson(self::ROOT.'/reports/reconciliation?start_date=2026-09-09&end_date=2026-09-09')
             ->assertOk()

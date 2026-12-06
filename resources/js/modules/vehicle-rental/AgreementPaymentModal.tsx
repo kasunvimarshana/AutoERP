@@ -69,7 +69,7 @@ interface Props {
 const FIRST_LINE = 1;
 const METHOD_PAGE_SIZE = 100;
 const NO_INVOICES: OpenInvoiceDoc[] = [];
-const POSTED_DOCUMENT_STATUSES = ['posted', 'partially_paid'];
+const POSTED_DOCUMENT_STATUSES = ['posted', 'partially_paid', 'paid'];
 const ALLOCATION_AMOUNT = /^(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$/;
 
 const emptyLine = (key: number): PaymentLineDraft => ({

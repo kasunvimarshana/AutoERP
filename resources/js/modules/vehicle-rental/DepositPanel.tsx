@@ -78,7 +78,13 @@ export function DepositPanel({ agreement, canCreate }: { agreement: Agreement; c
         <Button variant="secondary" disabled={busy || summaryRequest.loading} onClick={() => { setError(null); summaryRequest.reload(); }}>Refresh deposits</Button>
         {summaryRequest.loading ? <LoadingState label="Loading deposit summary…" /> : summary && <>
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                <p className="text-sm text-slate-700">Agreed: {summary.requirement === null ? 'Not specified' : <MoneyDisplay value={summary.requirement} currency={agreement.currency.code} />} · Net receipts including drafts: <MoneyDisplay value={summary.net_receipts} currency={agreement.currency.code} /> · Remaining collection capacity: {summary.remaining_to_receive === null ? 'Not specified' : <MoneyDisplay value={summary.remaining_to_receive} currency={agreement.currency.code} />}</p>
+                <p className="text-sm text-slate-700">
+                    Agreed {summary.requirement === null ? 'Not specified' : <MoneyDisplay value={summary.requirement} currency={agreement.currency.code} />}
+                    {summary.posted_receipts != null && <> · Collected <MoneyDisplay value={summary.posted_receipts} currency={agreement.currency.code} /></>}
+                    {summary.pending_receipts != null && <> · Unposted reservations <MoneyDisplay value={summary.pending_receipts} currency={agreement.currency.code} /></>}
+                    {summary.unapplied_receipts != null && <> · Unapplied <MoneyDisplay value={summary.unapplied_receipts} currency={agreement.currency.code} /></>}
+                    {' · Remaining collection capacity '}{summary.remaining_to_receive === null ? 'Not specified' : <MoneyDisplay value={summary.remaining_to_receive} currency={agreement.currency.code} />}
+                </p>
             </div>
             {canCreate && agreement.status === AgreementStatus.Active && isPositiveDecimal(summary.remaining_to_receive ?? '0') && <fieldset disabled={busy} className="space-y-3">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

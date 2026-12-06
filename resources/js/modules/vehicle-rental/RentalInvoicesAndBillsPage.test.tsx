@@ -156,11 +156,15 @@ const mockDetail: rentalBillingApi.RentalBillingDetail = {
             payment_id: 88,
             payment_number: 'REC-0088',
             payment_date: '2026-09-10',
+            allocation_date: '2026-09-11',
             method_name: 'Bank Transfer',
             reference: 'REF-77221',
             allocated_amount: '20000.000000',
             realized_at: '2026-09-10T12:00:00Z',
-            status: 'posted',
+            status: 'active',
+            status_label: 'Applied',
+            applied: true,
+            payment_posted: true,
             receipt_url: '/api/v1/payments/88/receipt',
         },
     ],
@@ -311,6 +315,26 @@ describe('RentalInvoicesAndBillsPage', () => {
             expect(screen.getByText('Customer receipt allocations')).toBeInTheDocument();
             expect(screen.getByText('REC-0088')).toBeInTheDocument();
         });
+        expect(screen.getByRole('columnheader', { name: 'Payment date' })).toBeInTheDocument();
+        expect(screen.getByRole('columnheader', { name: 'Allocation date' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Print receipt' })).toBeInTheDocument();
+    });
+
+    it('labels unposted allocation documents as payment records', async () => {
+        vi.mocked(rentalBillingApi.getRentalBillingDetail).mockResolvedValueOnce({
+            ...mockDetail,
+            balance_status: 'overdue',
+            balance_status_label: 'Overdue · partially settled',
+            can_view_payment_receipt: true,
+            payments: [{ ...mockDetail.payments[0], status: 'pending', status_label: 'Awaiting posting', applied: false, payment_posted: false }],
+        });
+        renderPage();
+        fireEvent.click(await screen.findByRole('button', { name: 'View' }));
+
+        expect(await screen.findByText('Overdue · partially settled')).toBeInTheDocument();
+        expect(screen.getByRole('cell', { name: 'Awaiting posting' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Print payment record' })).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Print receipt' })).toBeNull();
     });
 
     it.each([

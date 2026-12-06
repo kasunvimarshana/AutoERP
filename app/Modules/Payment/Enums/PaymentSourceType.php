@@ -27,6 +27,12 @@ enum PaymentSourceType: string
 
     public function isRentalDeposit(): bool
     {
-        return in_array($this, [self::RentalDepositRequirement, self::RentalAgreementDeposit], true);
+        return in_array($this, self::rentalDeposits(), true);
+    }
+
+    /** @return list<self> */
+    public static function rentalDeposits(): array
+    {
+        return [self::RentalDepositRequirement, self::RentalAgreementDeposit];
     }
 }

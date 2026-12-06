@@ -38,8 +38,14 @@ use Modules\Invoice\Services\InvoicePostingPlanFactory;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Invoice\Services\TaxedSourceInvoiceFactory;
 use Modules\Payment\Constants\PaymentPermission;
+use Modules\Payment\DTOs\CreatePaymentData;
+use Modules\Payment\DTOs\PaymentAllocationData;
 use Modules\Payment\DTOs\PaymentLineData;
+use Modules\Payment\Enums\PaymentDirection;
+use Modules\Payment\Enums\PaymentSourceType;
+use Modules\Payment\Enums\PaymentType;
 use Modules\Payment\Models\PaymentMethod;
+use Modules\Payment\Services\PaymentCreationService;
 use Modules\Supplier\Models\Supplier;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Enums\AgreementAction;
@@ -85,6 +91,7 @@ final class RentalBillingDocumentTest extends TestCase
 
     public function test_signed_rental_templates_show_only_their_own_charges_and_posted_payments(): void
     {
+        $this->travelTo(now()->setDate(2026, 10, 20)->setTime(12, 0));
         [$context, $customerData, $ownerData] = $this->loginFixture([
             ...array_keys(RentalAuthorization::descriptions()),
             ...array_keys(PaymentPermission::descriptions()),
@@ -93,10 +100,11 @@ final class RentalBillingDocumentTest extends TestCase
             InvoicePermission::POST,
         ], [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE, TenantFeature::PAYMENT]);
 
-        [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit, $cycleId] = $this->withTenantExecutionContext(
+        [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit, $cycleId, $draft, $customerAgreementId, $legacyDeposit] = $this->withTenantExecutionContext(
             $context->tenantId,
             function () use ($context, $customerData, $ownerData): array {
                 FinancePostingFixture::seedRentalInvoiceProfiles($context->tenantId, $context->organizationUnitId);
+                FinancePostingFixture::seedRentalDepositProfile($context->tenantId, $context->organizationUnitId);
                 FinancePostingFixture::seedCustomerPaymentProfiles($context->tenantId, $context->organizationUnitId);
                 FinancePostingFixture::seedSupplierPaymentProfiles($context->tenantId, $context->organizationUnitId);
                 $method = PaymentMethod::query()->create([
@@ -202,10 +210,41 @@ final class RentalBillingDocumentTest extends TestCase
                 $payments = app(RentalPaymentService::class);
                 $input = ['payment_date' => '2026-09-30', 'exchange_rate' => '1.000000', 'notes' => 'Cash recorded from the September register.'];
                 $receipt = $payments->recordCustomerReceipt(
-                    $context, $customer->id, $customer->row_version, $input,
-                    [new PaymentLineData(amount: '10000', paymentMethodId: $method->id)],
-                    [['invoice_id' => $customerInvoice->id, 'amount' => '10000']],
+                    $context, $customer->id, $customer->row_version, $input + ['reference_number' => 'CUSTOMER-PAYMENT'],
+                    [new PaymentLineData(amount: '10000', paymentMethodId: $method->id, referenceNumber: 'TENDER-ONE'),
+                        new PaymentLineData(amount: '2000', paymentMethodId: $method->id, referenceNumber: 'TENDER-TWO')],
                 );
+                $receipt = $payments->allocateUnappliedFunds($context, AgreementKind::Customer, $customer->id, $receipt->id,
+                    [['invoice_id' => $customerInvoice->id, 'amount' => '10000']], '2026-10-01', $receipt->row_version);
+                $draft = app(PaymentCreationService::class)->create(new CreatePaymentData(
+                    tenantId: $context->tenantId,
+                    paymentType: PaymentType::CustomerReceipt,
+                    direction: PaymentDirection::Inbound,
+                    paymentDate: '2026-10-02',
+                    organizationUnitId: $context->organizationUnitId,
+                    partyType: 'customer',
+                    partyId: $customer->customer_id,
+                    currencyId: $customer->currency_id,
+                    notes: 'Cash recorded from the October register.',
+                    createdBy: $context->actorId,
+                    lines: [new PaymentLineData(amount: '500', paymentMethodId: $method->id)],
+                    allocations: [new PaymentAllocationData(invoiceId: $customerInvoice->id, allocatedAmount: '500', allocationDate: '2026-10-02')],
+                ));
+                $legacyDeposit = app(PaymentCreationService::class)->create(new CreatePaymentData(
+                    tenantId: $context->tenantId,
+                    paymentType: PaymentType::Advance,
+                    direction: PaymentDirection::Inbound,
+                    paymentDate: '2026-10-02',
+                    organizationUnitId: $context->organizationUnitId,
+                    partyType: 'customer',
+                    partyId: $customer->customer_id,
+                    sourceType: PaymentSourceType::RentalDepositRequirement->value,
+                    sourceId: $customer->id,
+                    currencyId: $customer->currency_id,
+                    notes: 'Legacy deposit recorded from the October register.',
+                    createdBy: $context->actorId,
+                    lines: [new PaymentLineData(amount: '750', paymentMethodId: $method->id)],
+                ));
                 $disbursement = $payments->recordOwnerDisbursement(
                     $context, $owner->id, $owner->fresh()->row_version, $input,
                     [new PaymentLineData(amount: '5000', paymentMethodId: $method->id)],
@@ -234,7 +273,7 @@ final class RentalBillingDocumentTest extends TestCase
                 $this->assertSame('100.000000', $creditSides[$chargeDebit->account_id]->credit);
                 $this->assertSame('0.000000', $creditSides[$chargeDebit->account_id]->debit);
 
-                return [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit, $cycle->id];
+                return [$customerInvoice, $ownerBill, $receipt, $disbursement, $credit, $cycle->id, $draft, $customer->id, $legacyDeposit];
             },
         );
 
@@ -271,7 +310,27 @@ final class RentalBillingDocumentTest extends TestCase
         $this->get("/api/v1/vehicle-rental/billing/documents/{$customerInvoice->id}/statement?format=print")
             ->assertOk()
             ->assertSee(['Documents and customer receivables', '9.375', '20646.001234', 'Posted amount due from customer', 'Customer service discount', $receipt->payment_number, $credit->invoice_number])
-            ->assertDontSee(['Withholding deducted', $disbursement->payment_number, 'Internal driver follow-up']);
+            ->assertSee(['Overdue · partially settled', 'CUSTOMER-PAYMENT, TENDER-ONE, TENDER-TWO'])
+            ->assertDontSee(['Withholding deducted', $disbursement->payment_number, $draft->payment_number, 'Internal driver follow-up']);
+        $documentPath = $this->rentalRoot.'/billing/documents/'.$customerInvoice->id;
+        $summaryPath = $this->rentalRoot.'/customer/agreements/'.$customerAgreementId.'/financial-summary';
+        $legacyPath = '/api/v1/payments/'.$legacyDeposit->id;
+        $legacyVersion = $legacyDeposit->row_version;
+        foreach (['submit-approval', 'approve', 'post'] as $action) {
+            $legacyVersion = $this->postJson($legacyPath.'/'.$action, ['expected_version' => $legacyVersion])->assertOk()->json('data.row_version');
+        }
+        $this->postJson($legacyPath.'/allocations', ['expected_version' => $legacyVersion, 'allocations' => [[
+            'invoice_id' => $customerInvoice->id, 'allocated_amount' => '750', 'allocation_date' => '2026-10-03', 'allocation_method' => 'specific_invoice',
+        ]]])->assertUnprocessable();
+        $summary = $this->getJson($summaryPath)->assertOk()
+            ->assertJsonPath('data.summary.net_account_balance', '18646.001234')
+            ->assertJsonPath('data.summary.party_unapplied_advance', '2000.000000');
+        $this->assertSame('Overdue · partially settled', collect($summary->json('data.documents'))->firstWhere('id', $customerInvoice->id)['balance_status_label']);
+        $this->getJson($documentPath.'/statement')->assertOk()
+            ->assertJsonCount(1, 'data.document_payments')
+            ->assertJsonPath('data.document_payments.0.payment_date', '2026-09-30')
+            ->assertJsonPath('data.document_payments.0.date', '2026-10-01')
+            ->assertJsonPath('data.document_payments.0.amount', '10000.000000');
         $this->get("/api/v1/vehicle-rental/billing-cycles/{$cycleId}/export/print")->assertOk()
             ->assertSee(['Billing Cycle Period', 'Triple OT (h)', 'Triple OT (min)', 'SHARED-PRINT-CHART'])
             ->assertDontSee('Internal driver follow-up');
@@ -291,11 +350,24 @@ final class RentalBillingDocumentTest extends TestCase
             ->assertJsonPath('data.financial_breakdown.additions_amount', '0.001234')
             ->assertJsonPath('data.supply_period_start', '2026-09-01')
             ->assertJsonPath('data.supply_period_end', '2026-09-30')
-            ->assertJsonPath('data.payments.0.applied', true)
+            ->assertJsonPath('data.balance_status_label', 'Overdue · partially settled')
+            ->assertJsonPath('data.payments.0.status_label', 'Awaiting posting')
+            ->assertJsonPath('data.payments.0.payment_posted', false)
+            ->assertJsonPath('data.payments.0.applied', false)
+            ->assertJsonPath('data.payments.1.applied', true)
+            ->assertJsonPath('data.payments.1.reference', 'CUSTOMER-PAYMENT, TENDER-ONE, TENDER-TWO')
             ->assertJsonPath('data.credits.0.label', $credit->invoice_number)
             ->assertJsonPath('data.document_totals.line_discounts', '-200.000000')
             ->assertJsonPath('data.document_totals.net_before_tax', '30746.001234')
             ->json('data.lines');
+        $this->postJson("/api/v1/payments/{$draft->id}/void", ['expected_version' => $draft->row_version, 'reason' => 'Duplicate draft'])
+            ->assertOk()->assertJsonPath('data.document_status', 'voided')->assertJsonPath('data.unapplied_amount', '0.000000');
+        $this->getJson($documentPath)->assertOk()->assertJsonPath('data.paid_total', '10000.000000')
+            ->assertJsonPath('data.payments.0.status', 'void')->assertJsonPath('data.payments.0.status_label', 'Void');
+        $this->withTenantExecutionContext($context->tenantId, function () use ($draft): void {
+            $this->assertNull($draft->allocations()->firstOrFail()->active_identity_slot);
+            $this->assertSame('cancelled', $draft->unappliedBalance()->firstOrFail()->status->value);
+        });
         $this->assertSame('29800.000000', $lines[0]['grand_total']);
         $driverLine = collect($lines)->firstWhere('description', 'Customer driver service');
         $this->assertSame('600.000000', $driverLine['grand_total']);
@@ -311,13 +383,14 @@ final class RentalBillingDocumentTest extends TestCase
                 ->where('name', PaymentPermission::PAYMENTS_VIEW)->select('id'))
             ->delete();
         app(UserAccessResolver::class)->forgetForUserTenant($context->actorId, $context->tenantId);
-        $documentPath = $this->rentalRoot.'/billing/documents/'.$customerInvoice->id;
         $this->getJson($documentPath)->assertOk()
             ->assertJsonPath('data.paid_total', '10000.000000')
             ->assertJsonPath('data.can_view_payment_receipt', false)
             ->assertJsonCount(0, 'data.payments');
         $this->get($documentPath.'/statement?format=print')->assertOk()
             ->assertDontSee($receipt->payment_number);
+        $this->getJson($summaryPath)->assertOk()->assertJsonPath('data.summary.net_account_balance', null)
+            ->assertJsonPath('data.summary.total_remaining_balance', '20646.001234');
     }
 
     public function test_billing_review_routes_apply_only_selected_lines_and_hide_unused_sections(): void
@@ -774,7 +847,7 @@ final class RentalBillingDocumentTest extends TestCase
             ->assertJsonPath('data.documents.0.balance_status', 'overpaid')
             ->assertJsonPath('data.summary.total_remaining_balance', '0.000000')
             ->assertJsonPath('data.summary.total_overpayments', '100.000000')
-            ->assertJsonPath('data.summary.net_account_balance', '-100.000000');
+            ->assertJsonPath('data.summary.net_document_balance', '-100.000000');
     }
 
     public function test_document_detail_endpoint_and_draft_update(): void

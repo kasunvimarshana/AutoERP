@@ -26,7 +26,6 @@ use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Payment\Enums\PaymentType;
 use Modules\Payment\Models\Payment;
-use Modules\Payment\Services\PaymentSourceService;
 use Modules\Tenant\Services\TenantEntitlementService;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Data\AgreementContext;
@@ -49,7 +48,7 @@ final class AgreementFinancialSummaryService
         private readonly RentalAuthorization $authorization,
         private readonly DecimalMath $math,
         private readonly InvoiceSourceService $invoiceSources,
-        private readonly PaymentSourceService $paymentSources,
+        private readonly DepositReceipts $deposits,
         private readonly RentalPaymentService $rentalPaymentService,
         private readonly RentalInvoiceQuery $rentalInvoices,
         private readonly UserAccessResolver $access,
@@ -179,6 +178,7 @@ final class AgreementFinancialSummaryService
             }
 
             $docKind = $this->financialPresentation->rentalDocumentKind($inv);
+            $balanceStatus = $this->settlement->status($inv, $today);
 
             $documents[$inv->id] = [
                 'id' => $inv->id,
@@ -189,7 +189,8 @@ final class AgreementFinancialSummaryService
                 'document_kind' => $docKind->value,
                 'document_title' => $docKind->title(),
                 'status' => $status->value,
-                'balance_status' => $this->settlement->status($inv, $today)->value,
+                'balance_status' => $balanceStatus->value,
+                'balance_status_label' => $this->settlement->label($inv, $balanceStatus),
                 'can_settle' => $this->settlement->isOpenCharge($inv),
                 'grand_total' => $grand,
                 'paid_total' => $paid,
@@ -205,25 +206,21 @@ final class AgreementFinancialSummaryService
         // 5. Deposit Summary (for customer agreements)
         $depositSummary = null;
         if ($isCustomer && $canViewPayments) {
-            $paymentDocs = $this->paymentSources->documents($context->tenantId, $context->organizationUnitId, PaymentSourceType::RentalAgreementDeposit, $agreement->id)
-                ->where('currency_id', $agreement->currency_id)
-                ->values();
-            $postedReceipts = $paymentDocs->where('posting_status', PaymentPostingStatus::Posted);
-            $netDeposit = $this->paymentSources->netReceipts($postedReceipts);
-            $requiredDeposit = $agreement->terms['deposit_requirement'] ?? null;
+            $deposit = $this->deposits->summary($context, $agreement->id);
             $depositSummary = [
-                'requirement' => $requiredDeposit,
-                'net_receipts' => $netDeposit,
-                'remaining' => $requiredDeposit !== null ? $this->math->sub((string) $requiredDeposit, $netDeposit) : null,
-                'pending_receipts' => $this->math->sub($this->paymentSources->netReceipts($paymentDocs), $netDeposit),
-                'receipts_count' => $postedReceipts->count(),
-                'payments' => $paymentDocs->map(fn ($p) => [
+                'requirement' => $deposit['requirement'],
+                'net_receipts' => $deposit['posted_receipts'],
+                'remaining' => $deposit['remaining_requirement'],
+                'pending_receipts' => $deposit['pending_receipts'],
+                'unapplied_receipts' => $deposit['unapplied_receipts'],
+                'receipts_count' => $deposit['receipts_count'],
+                'payments' => $deposit['payments']->map(fn (Payment $p) => [
                     'id' => $p->id,
                     'row_version' => (int) $p->row_version,
                     'posting_status' => $p->posting_status->value,
                     'document_status' => $p->document_status->value,
                     'payment_number' => $p->payment_number,
-                    'unapplied_amount' => (string) ($p->unapplied_amount ?? $p->unappliedBalance?->unapplied_amount ?? '0.000000'),
+                    'unapplied_amount' => (string) $p->unapplied_amount,
                     'total_amount' => (string) $p->total_amount,
                 ])->all(),
             ];
@@ -258,15 +255,13 @@ final class AgreementFinancialSummaryService
             ->where('currency_id', $agreement->currency_id)
             ->where('direction', $isCustomer ? 'inbound' : 'outbound')
             ->where('payment_type', '!=', PaymentType::Refund)
-            ->where(fn ($query) => $query->whereNull('source_type')->orWhere('source_type', '!=', PaymentSourceType::RentalAgreementDeposit))
+            ->where(fn ($query) => $query->whereNull('source_type')->orWhereNotIn('source_type', PaymentSourceType::rentalDeposits()))
             ->where('posting_status', PaymentPostingStatus::Posted)
             ->where('unapplied_amount', '>', 0)
             ->pluck('unapplied_amount')->all()) : null;
 
-        $netAccountBalance = $this->math->sub(
-            $totalRemainingBalance,
-            $this->math->sum([$totalUnallocatedCredit, $totalOverpayments, $totalUnappliedAdvance]),
-        );
+        $netDocumentBalance = $this->math->sub($totalRemainingBalance, $this->math->add($totalUnallocatedCredit, $totalOverpayments));
+        $netAccountBalance = $canViewPayments ? $this->math->sub($netDocumentBalance, $totalUnappliedAdvance) : null;
 
         return [
             'payment_capabilities' => [
@@ -307,8 +302,9 @@ final class AgreementFinancialSummaryService
                 'total_unallocated_credit' => $totalUnallocatedCredit,
                 'total_unposted_charges' => $totalUnpostedCharges,
                 'total_unposted_credits' => $totalUnpostedCredits,
-                'total_unapplied_advance' => $totalUnappliedAdvance,
+                'total_unapplied_advance' => $canViewPayments ? $totalUnappliedAdvance : null,
                 'party_unapplied_advance' => $partyUnappliedAdvance,
+                'net_document_balance' => $netDocumentBalance,
                 'net_account_balance' => $netAccountBalance,
             ],
             'base_charges' => $baseCharges->map(fn (RentalCharge $c) => [

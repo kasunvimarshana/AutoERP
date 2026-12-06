@@ -502,7 +502,7 @@ export default function RentalInvoicesAndBillsPage() {
                                     </td>
                                     <td className="py-3 px-4 text-center">
                                         <div className="flex flex-col items-center gap-1">
-                                            <RentalDocumentStatusBadge status={doc.status} balance_status={doc.balance_status} />
+                                            <RentalDocumentStatusBadge {...doc} />
                                         </div>
                                     </td>
                                     <td className="py-3 px-4 text-right" onClick={e => e.stopPropagation()}>

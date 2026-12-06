@@ -291,6 +291,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const isCustomer = kind === AgreementKind.Customer;
     const permissions = summary?.payment_capabilities;
     const canRecordPayment = permissions?.record;
+    const netAccountBalance = summary?.summary.net_account_balance;
+    const netBalance = netAccountBalance ?? summary?.summary.net_document_balance;
     const settleableDocuments = (summary?.documents ?? []).filter(document => document.can_settle);
     const openDocuments = settleableDocuments.filter(document => document.currency_id === agreement.currency.id);
     const openDocumentIds = new Set(openDocuments.map(document => document.id));
@@ -379,13 +381,13 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             <span className="text-[11px] text-slate-400">Available credit balance</span>
                         </div>
 
-                        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Net Account Standing</span>
-                            <div className={`mt-1 text-lg font-bold ${Number(summary.summary.net_account_balance ?? summary.summary.total_remaining_balance) > 0 ? 'text-rose-600' : Number(summary.summary.net_account_balance ?? 0) < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
-                                <MoneyDisplay value={summary.summary.net_account_balance ?? summary.summary.total_remaining_balance} currency={cur} preservePrecision />
+                        {netBalance != null && <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+                            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">{netAccountBalance != null ? 'Net Account Standing' : 'Net Document Balance'}</span>
+                            <div className={`mt-1 text-lg font-bold ${Number(netBalance) > 0 ? 'text-rose-600' : Number(netBalance) < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
+                                <MoneyDisplay value={netBalance} currency={cur} preservePrecision />
                             </div>
-                            <span className="text-[11px] text-slate-400">{permissions?.view ? 'Open balance less credits, overpayments and agreement advances' : 'Open balance less credits and overpayments'}</span>
-                        </div>
+                            <span className="text-[11px] text-slate-400">{netAccountBalance != null ? 'Open balance less credits, overpayments and agreement advances' : 'Open balance less credits and overpayments'}</span>
+                        </div>}
                     </div>
 
                     {(isPositiveDecimal(summary.summary.total_unposted_charges) || isPositiveDecimal(summary.summary.total_unposted_credits)) && (
@@ -404,8 +406,11 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     <span>Required: <span className="font-semibold">{summary.deposit.requirement ? <MoneyDisplay value={summary.deposit.requirement} currency={cur} preservePrecision /> : 'None'}</span></span>
                                     <span>·</span>
                                     <span>Collected: <span className="font-semibold text-emerald-700"><MoneyDisplay value={summary.deposit.net_receipts} currency={cur} preservePrecision /></span> ({summary.deposit.receipts_count} receipt{summary.deposit.receipts_count === 1 ? '' : 's'})</span>
+                                    {summary.deposit.unapplied_receipts != null && (
+                                        <span>Unapplied <MoneyDisplay value={summary.deposit.unapplied_receipts} currency={cur} preservePrecision /></span>
+                                    )}
                                     {isPositiveDecimal(summary.deposit.pending_receipts) && (
-                                        <span>Awaiting posting <MoneyDisplay value={summary.deposit.pending_receipts} currency={cur} preservePrecision /></span>
+                                        <span>Unposted reservations <MoneyDisplay value={summary.deposit.pending_receipts} currency={cur} preservePrecision /></span>
                                     )}
                                     {summary.deposit.remaining && isPositiveDecimal(summary.deposit.remaining) && (
                                         <>
@@ -689,7 +694,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                         </td>
                                         <td className="px-4 py-3 text-slate-600">{formatBusinessDate(doc.invoice_date)}</td>
                                         <td className="px-4 py-3 text-slate-600">{doc.due_date ? formatBusinessDate(doc.due_date) : '—'}</td>
-                                        <td className="px-4 py-3"><RentalDocumentStatusBadge status={doc.status} balance_status={doc.balance_status} /></td>
+                                        <td className="px-4 py-3"><RentalDocumentStatusBadge {...doc} /></td>
                                         <td className="px-4 py-3 text-slate-600">{doc.currency_code ?? '—'}</td>
                                         <td className="px-4 py-3 text-right font-semibold text-slate-900">
                                             <MoneyDisplay value={doc.grand_total} currency={doc.currency_code ?? ''} preservePrecision />
@@ -862,7 +867,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                         onClick={() => exportDocument(getPaymentReceiptPrintUrl(p.id), 'print')}
                                                         className="text-xs py-1 px-2"
                                                     >
-                                                        {p.posting_status === 'posted' ? (p.direction === 'inbound' ? 'Receipt' : 'Voucher') : 'Payment record'}
+                                                        {p.document_status === 'reversed' ? (p.direction === 'inbound' ? 'Reversed receipt' : 'Reversed voucher')
+                                                            : p.posting_status === 'posted' ? (p.direction === 'inbound' ? 'Receipt' : 'Voucher') : 'Payment record'}
                                                     </Button>
                                                     {p.can_manage_from_agreement !== false && p.posting_status === 'posted' && permissions.reverse && (
                                                         <Button

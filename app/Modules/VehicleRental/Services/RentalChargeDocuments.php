@@ -67,6 +67,7 @@ final class RentalChargeDocuments
         private readonly InvoiceCreationService $invoices,
         private readonly InvoiceSourceService $sources,
         private readonly InvoiceStatusService $invoiceStatusService,
+        private readonly RentalDocumentSettlement $settlement,
         private readonly InvoiceBalanceUpdater $balanceUpdater,
         private readonly DecimalMath $math,
         private readonly RentalCalendar $calendar,
@@ -271,11 +272,8 @@ final class RentalChargeDocuments
                 throw ValidationException::withMessages(['target_invoice_id' => ['Only a credit note can be applied to an existing document.']]);
             }
             $this->authorization->assertInvoicePosting($context);
-            $targetInvoice = $this->rentalInvoices->forAgreement($context, $agreement)
-                ->where('invoice_type', '!=', InvoiceType::Credit)
+            $targetInvoice = $this->settlement->whereOpenCharge($this->rentalInvoices->forAgreement($context, $agreement))
                 ->where('currency_id', $agreement->currency_id)
-                ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
-                ->has('balance')
                 ->with('balance')
                 ->lockForUpdate()
                 ->find($targetInvoiceId);

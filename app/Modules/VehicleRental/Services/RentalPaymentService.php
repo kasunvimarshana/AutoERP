@@ -77,6 +77,7 @@ final class RentalPaymentService
         private readonly RentalBillingDocumentService $billingDocumentService,
         private readonly DecimalMath $math,
         private readonly RentalInvoiceQuery $rentalInvoices,
+        private readonly RentalDocumentSettlement $settlement,
         private readonly IdempotencyService $idempotency,
         private readonly RentalCalendar $calendar,
     ) {}
@@ -329,16 +330,10 @@ final class RentalPaymentService
             ? $this->rentalInvoices->forContext($context)
             : Invoice::query()->forTenant($context->tenantId)->where('organization_unit_id', $context->organizationUnitId);
 
-        $statuses = [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid];
-        if (! $settlementOnly) {
-            $statuses = [...$statuses, InvoiceStatus::Draft, InvoiceStatus::Approved];
-        }
-        $openInvoices = $query->where('party_type', $partyType)
+        $openInvoices = $this->settlement->whereOpenCharge($query, includeUnposted: ! $settlementOnly)
+            ->where('party_type', $partyType)
             ->where('party_id', $partyId)
             ->where('direction', $invoiceDirection)
-            ->where('invoice_type', '!=', InvoiceType::Credit)
-            ->whereIn('status', $statuses)
-            ->whereHas('balance', fn (Builder $q) => $q->where('remaining_amount', '>', 0))
             ->with(['balance', 'currency', 'sources'])
             ->orderBy('invoice_date')
             ->orderBy('id')
@@ -383,7 +378,7 @@ final class RentalPaymentService
             ->where('party_id', $partyId)
             ->where('direction', $isCustomer ? PaymentDirection::Inbound : PaymentDirection::Outbound)
             ->where('payment_type', '!=', PaymentType::Refund)
-            ->where(fn (Builder $q) => $q->whereNull('source_type')->orWhere('source_type', '!=', PaymentSourceType::RentalAgreementDeposit))
+            ->where(fn (Builder $q) => $q->whereNull('source_type')->orWhereNotIn('source_type', PaymentSourceType::rentalDeposits()))
             ->where('posting_status', PaymentPostingStatus::Posted)
             ->where('unapplied_amount', '>', 0)
             ->get(['currency_id', 'unapplied_amount'])

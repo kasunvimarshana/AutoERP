@@ -488,7 +488,7 @@ export default function SupplierBillsPage() {
                                         </td>
                                         <td className="px-4 py-3">
                                             <div className="flex flex-col gap-1 items-start">
-                                                <RentalDocumentStatusBadge status={doc.status} balance_status={doc.balance_status} />
+                                                <RentalDocumentStatusBadge {...doc} />
                                             </div>
                                         </td>
                                         <td className="px-4 py-3 text-right">

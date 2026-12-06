@@ -155,7 +155,7 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
             $this->assertSame('0.000000', $afterAllocation['summary']['total_unallocated_credit']);
             $this->assertSame('2500.000000', $afterAllocation['summary']['total_credit_allocated']);
             $this->assertSame('2500.000000', $afterAllocation['summary']['total_remaining_balance']);
-            $this->assertSame('2500.000000', $afterAllocation['summary']['net_account_balance']);
+            $this->assertSame('2500.000000', $afterAllocation['summary']['net_document_balance']);
         });
     }
 
@@ -275,6 +275,26 @@ final class AgreementFinancialAdjustmentsTest extends TestCase
             ->assertOk()->assertJsonPath('data.agreement.id', $originalId);
         $this->getJson(self::ROOT.'/billing/documents?search=OTHER-UNIT-SOURCE')
             ->assertOk()->assertJsonCount(0, 'data');
+
+        $otherCreditId = $this->withTenantExecutionContext($context->tenantId, function () use ($context, $otherId, $creditId): int {
+            $other = app(AgreementService::class)->find(AgreementKind::Customer, $context, $otherId);
+            $other = app(AgreementService::class)->change(AgreementKind::Customer, $context, $other->id, $other->row_version, AgreementAction::Activate);
+            $otherCredit = app(RentalChargeDocuments::class)->issueAdjustment(
+                AgreementKind::Customer, $context, $other, 'credit_note', '10', 'Second agreement credit',
+                ['invoice_date' => '2026-09-15', 'exchange_rate' => '1'],
+            );
+            $source = $otherCredit->sources()->where('source_type', RentalInvoiceQuery::ADJUSTMENT)->sole();
+            $source->replicate()->forceFill(['invoice_id' => $creditId])->save();
+
+            return $otherCredit->id;
+        });
+
+        $this->getJson(self::ROOT."/customer/agreements/{$originalId}/financial-summary")
+            ->assertOk()->assertJsonCount(0, 'data.documents');
+        $this->getJson(self::ROOT."/customer/agreements/{$otherId}/financial-summary")
+            ->assertOk()->assertJsonCount(1, 'data.documents')->assertJsonPath('data.documents.0.id', $otherCreditId);
+        $this->getJson(self::ROOT."/billing/documents/{$creditId}")
+            ->assertOk()->assertJsonPath('data.agreement', null)->assertJsonPath('data.can_record_payment', false);
     }
 
     public function test_linked_document_status_matches_detail_statement_and_register_through_settlement(): void

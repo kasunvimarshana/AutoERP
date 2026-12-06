@@ -35,9 +35,32 @@ final class RentalDocumentSettlement
     public function isOpenCharge(Invoice $invoice): bool
     {
         return $invoice->invoice_type !== InvoiceType::Credit
-            && in_array($invoice->status, [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid], true)
+            && in_array($invoice->status->value, $this->statuses->settlementStatuses(), true)
             && $invoice->balance !== null
             && $this->math->isPositive($invoice->balance->remaining_amount);
+    }
+
+    /** @param Builder<Invoice> $query */
+    public function whereOpenCharge(Builder $query, bool $includeUnposted = false): Builder
+    {
+        $statuses = $this->statuses->settlementStatuses();
+        if ($includeUnposted) {
+            $statuses = [...$statuses, InvoiceStatus::Draft, InvoiceStatus::Approved];
+        }
+
+        return $query->where('invoices.invoice_type', '!=', InvoiceType::Credit)
+            ->whereIn('invoices.status', $statuses)
+            ->whereRelation('balance', 'remaining_amount', '>', 0);
+    }
+
+    public function label(Invoice $invoice, BalanceStatus $status): string
+    {
+        return match ($status) {
+            BalanceStatus::Unposted, BalanceStatus::Cancelled => ucfirst($invoice->status->value),
+            BalanceStatus::Overdue => $this->isPartial($invoice, $this->remaining($invoice))
+                ? 'Overdue · partially settled' : $status->label(),
+            default => $status->label(),
+        };
     }
 
     public function status(Invoice $invoice, string $today): BalanceStatus
@@ -50,7 +73,7 @@ final class RentalDocumentSettlement
         }
 
         $remaining = $this->remaining($invoice);
-        $partial = $this->math->compare($remaining, (string) $invoice->grand_total) < 0;
+        $partial = $this->isPartial($invoice, $remaining);
         if ($invoice->invoice_type === InvoiceType::Credit) {
             return match (true) {
                 ! $this->math->isPositive($remaining) => BalanceStatus::CreditApplied,
@@ -106,9 +129,14 @@ final class RentalDocumentSettlement
 
         $query->where(fn (Builder $amount) => $amount
             ->whereHas('balance', fn (Builder $balance) => $balance->where('remaining_amount', $sign, 0)
-                ->when($portion !== null, fn (Builder $partial) => $partial->whereColumn('remaining_amount', $portion, 'invoices.grand_total')))
+                ->when($portion !== null, fn (Builder $partial) => $partial->whereColumn('remaining_amount', $portion, 'invoice_total')))
             ->orWhere(fn (Builder $header) => $header->whereDoesntHave('balance')
                 ->where('invoices.balance_due', $sign, 0)
                 ->when($portion !== null, fn (Builder $partial) => $partial->whereColumn('invoices.balance_due', $portion, 'invoices.grand_total'))));
+    }
+
+    private function isPartial(Invoice $invoice, string $remaining): bool
+    {
+        return $this->math->compare($remaining, (string) ($invoice->balance?->invoice_total ?? $invoice->grand_total)) < 0;
     }
 }

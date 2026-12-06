@@ -19,6 +19,7 @@ export interface RentalBillingDocument {
     direction: 'outbound' | 'inbound';
     status: string;
     balance_status: RentalDocumentBalanceStatus;
+    balance_status_label?: string;
     invoice_date: string | null;
     due_date: string | null;
     currency: {
@@ -107,14 +108,18 @@ export interface RentalBillingPayment {
     payment_id: number;
     payment_number: string;
     payment_date: string | null;
+    payment_document_status?: string;
     allocation_date?: string | null;
     method_name: string;
     reference: string;
+    description?: string | null;
     allocated_amount: string;
     realized_at: string | null;
     status: string;
+    status_label?: string;
     receipt_url: string | null;
     applied?: boolean;
+    payment_posted?: boolean;
 }
 
 export interface RentalTelematicsSummary {

@@ -8,6 +8,7 @@
 
 import { openSameOriginPreview } from '@/shared/utils/safeNavigation';
 import { exportDocument } from '@/shared/utils/reportExport';
+import { formatBusinessDate } from '@/shared/utils/businessDate';
 import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { Modal } from '@/shared/components/Modal';
@@ -267,7 +268,7 @@ export function RentalBillingDocumentDetailModal({
                                     {detail.direction === 'outbound' ? 'Receive customer payment' : 'Disburse owner payment'}
                                 </Button>
                             )}
-                            <RentalDocumentStatusBadge status={detail.status} balance_status={detail.balance_status} />
+                            <RentalDocumentStatusBadge {...detail} />
                         </div>
                     </div>
 
@@ -571,7 +572,7 @@ export function RentalBillingDocumentDetailModal({
                     )}
 
                     {/* Payment History & Allocations */}
-                    {detail.invoice_type !== 'credit' && <div className="space-y-2">
+                    {detail.invoice_type !== 'credit' && (detail.can_view_payment_receipt ?? detail.payments.length > 0) && <div className="space-y-2">
                         <div className="flex items-center justify-between">
                             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
                                 {detail.direction === 'outbound' ? 'Customer receipt allocations' : 'Owner disbursement allocations'}
@@ -582,23 +583,28 @@ export function RentalBillingDocumentDetailModal({
                             <table className="min-w-full text-xs text-left">
                                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
                                     <tr>
+                                        <th className="py-2 px-3">Payment date</th>
                                         <th className="py-2 px-3">Allocation date</th>
                                         <th className="py-2 px-3">Payment #</th>
                                         <th className="py-2 px-3">Method</th>
                                         <th className="py-2 px-3">Reference</th>
                                         <th className="py-2 px-3">Status</th>
-                                        <th className="py-2 px-3 text-right">Allocated Amount</th>
-                                        <th className="py-2 px-3 text-center">{detail.direction === 'outbound' ? 'Receipt' : 'Voucher'}</th>
+                                        <th className="py-2 px-3 text-right">Allocation amount</th>
+                                        <th className="py-2 px-3 text-center">Document</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 text-slate-800">
                                     {detail.payments.map((p, idx) => (
                                         <tr key={p.id || idx}>
-                                            <td className="py-2 px-3 text-slate-600">{p.allocation_date ?? '—'}</td>
-                                            <td className="py-2 px-3 font-mono font-medium text-slate-900">{p.payment_number}</td>
+                                            <td className="py-2 px-3 text-slate-600">{p.payment_date ? formatBusinessDate(p.payment_date) : '—'}</td>
+                                            <td className="py-2 px-3 text-slate-600">{p.allocation_date ? formatBusinessDate(p.allocation_date) : '—'}</td>
+                                            <td className="py-2 px-3 text-slate-900">
+                                                <span className="font-mono font-medium">{p.payment_number}</span>
+                                                {p.description && <div className="text-slate-600">{p.description}</div>}
+                                            </td>
                                             <td className="py-2 px-3 capitalize">{p.method_name}</td>
-                                            <td className="py-2 px-3 text-slate-500">{p.reference}</td>
-                                            <td className="py-2 px-3 capitalize text-slate-600">{p.applied ? 'Applied' : p.status === 'active' ? 'Awaiting posting' : p.status}</td>
+                                            <td className="py-2 px-3 text-slate-500">{p.reference || '—'}</td>
+                                            <td className="py-2 px-3 text-slate-600">{p.status_label ?? p.status}</td>
                                             <td className="py-2 px-3 text-right font-mono font-semibold">
                                                 <MoneyDisplay value={p.allocated_amount} currency={currency} />
                                             </td>
@@ -609,7 +615,9 @@ export function RentalBillingDocumentDetailModal({
                                                         onClick={() => exportDocument(p.receipt_url!, 'print')}
                                                         className="text-xs text-blue-600 hover:text-blue-800 font-medium underline"
                                                     >
-                                                        {detail.direction === 'outbound' ? 'Print receipt' : 'Print voucher'}
+                                                        {p.payment_document_status === 'reversed'
+                                                            ? (detail.direction === 'outbound' ? 'Print reversed receipt' : 'Print reversed voucher')
+                                                            : (p.payment_posted ?? p.applied) ? (detail.direction === 'outbound' ? 'Print receipt' : 'Print voucher') : 'Print payment record'}
                                                     </button>
                                                 )}
                                             </td>
@@ -617,7 +625,7 @@ export function RentalBillingDocumentDetailModal({
                                     ))}
                                     {detail.payments.length === 0 && (
                                         <tr>
-                                            <td colSpan={7} className="py-4 text-center text-slate-400">
+                                            <td colSpan={8} className="py-4 text-center text-slate-400">
                                                 No payments have been allocated to this document yet.
                                             </td>
                                         </tr>

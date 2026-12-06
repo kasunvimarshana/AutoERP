@@ -14,6 +14,7 @@ namespace Modules\Payment\Services;
 
 use Modules\Core\Services\DecimalMath;
 use Modules\Payment\DTOs\PaymentBalanceResult;
+use Modules\Payment\Enums\PaymentAllocationState;
 use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Payment\Enums\PaymentType;
 use Modules\Payment\Enums\UnappliedBalanceStatus;
@@ -86,6 +87,23 @@ final class PaymentUnappliedBalanceService
                 ? $balance->status
                 : UnappliedBalanceStatus::from((string) $balance->status),
         );
+    }
+
+    /** Close the unapplied balance while the owning payment is locked. */
+    public function cancel(Payment $payment): void
+    {
+        $balance = $payment->unappliedBalance()->lockForUpdate()->first();
+        if ($balance === null) {
+            return;
+        }
+
+        $balance->forceFill([
+            'allocation_status' => PaymentAllocationState::Unallocated->value,
+            'allocated_amount' => '0.000000',
+            'remaining_amount' => '0.000000',
+            'status' => UnappliedBalanceStatus::Cancelled->value,
+            'row_version' => (int) $balance->row_version + 1,
+        ])->save();
     }
 
     public function statusForAmounts(
