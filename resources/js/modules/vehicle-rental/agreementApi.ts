@@ -12,6 +12,7 @@ import type { ApiCollection, ApiResource } from '@/shared/types/api';
 import type { NamedResource } from '@/shared/types/common';
 import type { LookupLoadParams, LookupResult } from '@/shared/types/lookup';
 import { AGREEMENT_API, PAGE_SIZE, AgreementKind, AgreementAction, AgreementStatus, type Agreement, type AgreementHistory, type AgreementPayload, type AgreementSuccessorPayload } from './agreements';
+import type { RentalDocumentBalanceStatus } from './rentalDocumentStatuses';
 export { AgreementKind, AgreementAction, AgreementStatus, type Agreement, type AgreementHistory, type AgreementPayload, type AgreementSuccessorPayload };
 
 const url = (kind: AgreementKind) => `${AGREEMENT_API}/${kind}/agreements`;
@@ -78,6 +79,7 @@ export interface AgreementFinancialSummary {
         total_paid: string;
         total_credit_allocated: string;
         total_remaining_balance: string;
+        total_overpayments: string;
         total_unallocated_credit: string;
         total_unposted_charges: string;
         total_unposted_credits: string;
@@ -122,6 +124,7 @@ export interface AgreementFinancialSummary {
             id: number;
             invoice_number: string;
             status: string;
+            balance_status: RentalDocumentBalanceStatus;
         } | null;
     }>;
     documents: Array<{
@@ -133,6 +136,8 @@ export interface AgreementFinancialSummary {
         document_kind: string;
         document_title: string;
         status: string;
+        balance_status: RentalDocumentBalanceStatus;
+        can_settle: boolean;
         grand_total: string;
         paid_total: string;
         credit_total: string;
@@ -353,7 +358,7 @@ export const getAgreementFinancialSummary = (kind: AgreementKind, id: number, si
     apiClient.get<ApiResource<AgreementFinancialSummary>>(`${url(kind)}/${id}/financial-summary`, { signal }).then(r => r.data.data);
 
 export const createAgreementFinancialAdjustment = (kind: AgreementKind, id: number, payload: FinancialAdjustmentPayload) =>
-    apiClient.post<ApiResource<{ id: number; invoice_number: string }>>(`${url(kind)}/${id}/financial-adjustments`, payload).then(r => r.data.data);
+    apiClient.post<ApiResource<{ id: number; invoice_number: string; status: string }>>(`${url(kind)}/${id}/financial-adjustments`, payload).then(r => r.data.data);
 
 
 // -------------------------------------------------------------------------

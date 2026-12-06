@@ -229,6 +229,10 @@ final class AuthenticatedRentalJourneyTest extends TestCase
         $payment = $this->postJson($path.'/allocations', ['expected_version' => $payment['row_version'],
             'allocations' => [['invoice_id' => $invoice['id'], 'allocated_amount' => '300', 'allocation_date' => '2026-09-09', 'allocation_method' => 'specific_invoice']],
         ])->assertOk()->assertJsonPath('data.allocated_amount', '300.000000')->json('data');
+        $this->getJson($financialSummary)->assertOk()
+            ->assertJsonPath('data.documents.0.id', $invoice['id'])
+            ->assertJsonPath('data.documents.0.balance_status', 'paid')
+            ->assertJsonPath('data.summary.total_remaining_balance', '0.000000');
         $this->getJson(self::ROOT.'/reports/reconciliation?start_date=2026-09-09&end_date=2026-09-09')
             ->assertOk()
             ->assertJsonPath('summary.outbound', 1)
@@ -269,6 +273,9 @@ final class AuthenticatedRentalJourneyTest extends TestCase
         $payment = $this->getJson($path)->assertOk()->json('data');
         $this->postJson($path.'/reverse', ['expected_version' => $payment['row_version'], 'reversal_date' => '2026-09-09', 'reason' => 'Receipt correction'])->assertOk();
         $this->getJson($url)->assertOk()->assertJsonPath('data.remaining_to_receive', '1000.000000')->assertJsonPath('data.payments.0.document_status', 'reversed');
+        $this->getJson($financialSummary)->assertOk()
+            ->assertJsonPath('data.documents.0.balance_status', 'unpaid')
+            ->assertJsonPath('data.summary.total_remaining_balance', '300.000000');
         $this->loginFixture(modules: [TenantFeature::VEHICLE_RENTAL, TenantFeature::PAYMENT]);
         $this->getJson($url)->assertForbidden();
         $this->loginFixture($permissions, [TenantFeature::VEHICLE_RENTAL, TenantFeature::PAYMENT]);

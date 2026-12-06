@@ -41,6 +41,7 @@ use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\DTOs\PaymentLineData;
 use Modules\Payment\Models\PaymentMethod;
 use Modules\Supplier\Models\Supplier;
+use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Enums\AgreementAction;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
@@ -303,6 +304,20 @@ final class RentalBillingDocumentTest extends TestCase
         $this->assertSame('minutes', $normalOvertime['unit']);
         $this->assertSame('5.000000', $normalOvertime['quantity']);
         $this->assertSame('1.000000', $normalOvertime['unit_price']);
+
+        DB::table('user_permissions')
+            ->where('tenant_id', $context->tenantId)->where('user_id', $context->actorId)
+            ->whereIn('permission_id', DB::table('permissions')->where('tenant_id', $context->tenantId)
+                ->where('name', PaymentPermission::PAYMENTS_VIEW)->select('id'))
+            ->delete();
+        app(UserAccessResolver::class)->forgetForUserTenant($context->actorId, $context->tenantId);
+        $documentPath = $this->rentalRoot.'/billing/documents/'.$customerInvoice->id;
+        $this->getJson($documentPath)->assertOk()
+            ->assertJsonPath('data.paid_total', '10000.000000')
+            ->assertJsonPath('data.can_view_payment_receipt', false)
+            ->assertJsonCount(0, 'data.payments');
+        $this->get($documentPath.'/statement?format=print')->assertOk()
+            ->assertDontSee($receipt->payment_number);
     }
 
     public function test_billing_review_routes_apply_only_selected_lines_and_hide_unused_sections(): void
@@ -677,7 +692,7 @@ final class RentalBillingDocumentTest extends TestCase
                     new InvoiceSourceData(
                         tenantId: $context->tenantId,
                         organizationUnitId: $context->organizationUnitId,
-                        sourceType: 'vehicle_rental_customer_base_charge',
+                        sourceType: 'vehicle_rental_legacy_charge',
                         sourceId: 1,
                         sourceDocumentNumber: $custAg->reference,
                         sourceDocumentDate: '2026-08-01',
@@ -752,7 +767,14 @@ final class RentalBillingDocumentTest extends TestCase
         $this->getJson('/api/v1/vehicle-rental/billing/summary')->assertOk()
             ->assertJsonPath('data.customer_ar.total_outstanding', '0.000000');
         $this->getJson('/api/v1/vehicle-rental/billing/documents?balance_status=overpaid')->assertOk()
-            ->assertJsonPath('data.0.balance_due', '-100.000000');
+            ->assertJsonPath('data.0.balance_due', '-100.000000')
+            ->assertJsonPath('data.0.balance_status', 'overpaid');
+        $agreementId = $this->withTenantExecutionContext($context->tenantId, fn () => CustomerAgreement::query()->sole()->id);
+        $this->getJson("/api/v1/vehicle-rental/customer/agreements/{$agreementId}/financial-summary")->assertOk()
+            ->assertJsonPath('data.documents.0.balance_status', 'overpaid')
+            ->assertJsonPath('data.summary.total_remaining_balance', '0.000000')
+            ->assertJsonPath('data.summary.total_overpayments', '100.000000')
+            ->assertJsonPath('data.summary.net_account_balance', '-100.000000');
     }
 
     public function test_document_detail_endpoint_and_draft_update(): void
@@ -854,6 +876,28 @@ final class RentalBillingDocumentTest extends TestCase
         ]);
         $invalidDateRes->assertUnprocessable();
         $invalidDateRes->assertJsonValidationErrors(['due_date']);
+
+        $legacy = $this->withTenantExecutionContext($context->tenantId, function () use ($invoiceId): Invoice {
+            $invoice = Invoice::query()->findOrFail($invoiceId);
+            $invoice->forceFill(['invoice_type' => InvoiceType::Rental])->save();
+
+            return $invoice;
+        });
+        $path = $this->rentalRoot.'/billing/documents/'.$invoiceId;
+        $this->getJson($path)->assertOk()
+            ->assertJsonPath('data.status', 'draft')
+            ->assertJsonPath('data.can_edit', false)
+            ->assertJsonPath('data.can_cancel', false);
+        $this->putJson($path, [
+            'expected_version' => $legacy->row_version, 'notes' => 'Should not replace the legacy notes',
+        ])->assertUnprocessable();
+        $this->postJson($path.'/cancel', [
+            'expected_version' => $legacy->row_version, 'reason' => 'Should not cancel archived document',
+        ])->assertUnprocessable();
+        $this->getJson($path)->assertOk()
+            ->assertJsonPath('data.status', 'draft')
+            ->assertJsonPath('data.notes', 'Updated terms for rental')
+            ->assertJsonPath('data.row_version', $legacy->row_version);
     }
 
     public function test_cancel_draft_document_with_audit_reason(): void

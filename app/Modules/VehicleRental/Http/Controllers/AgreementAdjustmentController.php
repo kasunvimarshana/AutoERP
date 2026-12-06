@@ -16,7 +16,6 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
-use Modules\Invoice\Models\Invoice;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Enums\AgreementAdjustmentCategory;
 use Modules\VehicleRental\Enums\AgreementAdjustmentStatus;
@@ -30,6 +29,7 @@ use Modules\VehicleRental\Models\AgreementAdjustmentHistory;
 use Modules\VehicleRental\Models\CustomerAgreement;
 use Modules\VehicleRental\Models\OwnerAgreement;
 use Modules\VehicleRental\Services\RentalAuthorization;
+use Modules\VehicleRental\Services\RentalInvoiceQuery;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
@@ -38,6 +38,7 @@ final class AgreementAdjustmentController
 {
     public function __construct(
         private readonly RentalAuthorization $authorization,
+        private readonly RentalInvoiceQuery $documents,
     ) {}
 
     public function index(AgreementAdjustmentRequest $request): AnonymousResourceCollection
@@ -52,17 +53,15 @@ final class AgreementAdjustmentController
             $this->authorization->assert($context, AgreementKind::Customer, false);
         }
 
+        $agreementKey = $kind === 'owner' ? 'owner_agreement_id' : 'customer_agreement_id';
         $query = AgreementAdjustment::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
+            ->whereNotNull($agreementKey)
             ->with(['invoice', 'customerAgreement.customer', 'ownerAgreement.supplier', 'authorizedBy'])
             ->orderByDesc('id');
 
         if ($agreementId !== null) {
-            if ($kind === 'owner') {
-                $query->where('owner_agreement_id', (int) $agreementId);
-            } else {
-                $query->where('customer_agreement_id', (int) $agreementId);
-            }
+            $query->where($agreementKey, (int) $agreementId);
         }
 
         if ($request->filled('status')) {
@@ -107,9 +106,7 @@ final class AgreementAdjustmentController
         }
 
         if (! empty($data['invoice_id'])) {
-            Invoice::query()
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
+            $this->documents->forAgreement($context, $agreement)
                 ->findOrFail((int) $data['invoice_id']);
         }
 

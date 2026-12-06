@@ -88,6 +88,7 @@ const mockSummaryData: AgreementFinancialSummary = {
         total_paid: '40000.000000',
         total_credit_allocated: '1000.000000',
         total_remaining_balance: '15200.000000',
+        total_overpayments: '0.000000',
         total_unallocated_credit: '1000.000000',
         total_unposted_charges: '0.000000',
         total_unposted_credits: '0.000000',
@@ -135,7 +136,8 @@ const mockSummaryData: AgreementFinancialSummary = {
             invoice: {
                 id: 88,
                 invoice_number: 'INV-0088',
-                status: 'issued',
+                status: 'posted',
+                balance_status: 'overdue',
             },
         },
     ],
@@ -149,6 +151,8 @@ const mockSummaryData: AgreementFinancialSummary = {
             document_kind: 'debit_note',
             document_title: 'Debit Note',
             status: 'posted',
+            balance_status: 'overdue',
+            can_settle: true,
             currency_id: 1,
             currency_code: 'USD',
             grand_total: '1200.000000',
@@ -189,6 +193,7 @@ it('renders financial summary metrics and linked documents', async () => {
 
     expect(screen.getByText('Total invoiced')).toBeInTheDocument();
     expect(screen.getAllByText('INV-0088')).toHaveLength(2);
+    expect(within(screen.getByRole('button', { name: 'INV-0088' }).closest('tr')!).getByText('Overdue')).toBeInTheDocument();
     expect(screen.getByText('EXP-45')).toBeInTheDocument();
     expect(screen.getByText('Customer Recovery')).toBeInTheDocument();
     expect(screen.getByText('+ Issue Credit / Debit Note')).toBeInTheDocument();
@@ -203,6 +208,8 @@ it('uses the stored document title and refreshes agreement balances after docume
             document_kind: 'owner_payable_voucher',
             document_title: 'Owner Payable Voucher',
             status: 'approved',
+            balance_status: 'unposted',
+            can_settle: false,
         }],
     });
     render(<MemoryRouter><AgreementFinancialSummaryPanel kind={AgreementKind.Owner} agreement={mockAgreement} canManageAdjustments /></MemoryRouter>);
@@ -224,14 +231,18 @@ it('offers only open same-currency documents for targeted credits and clears the
         documents: [
             original,
             { ...original, id: 89, invoice_number: 'FOREIGN', currency_id: 2, currency_code: 'EUR' },
-            { ...original, id: 90, invoice_number: 'DRAFT', status: 'draft' },
-            { ...original, id: 91, invoice_number: 'PAID', status: 'paid', balance_due: '0.000000' },
-            { ...original, id: 92, invoice_number: 'CREDIT', invoice_type: 'credit' },
+            { ...original, id: 90, invoice_number: 'DRAFT', status: 'draft', balance_status: 'unposted', can_settle: false },
+            { ...original, id: 91, invoice_number: 'PAID', status: 'paid', balance_status: 'paid', balance_due: '0.000000', can_settle: false },
+            { ...original, id: 92, invoice_number: 'CREDIT', invoice_type: 'credit', status: 'partially_paid', balance_status: 'credit_partially_applied', can_settle: false },
+            { ...original, id: 93, invoice_number: 'LEGACY', can_settle: false },
         ],
     });
     render(<MemoryRouter><AgreementFinancialSummaryPanel kind={AgreementKind.Customer} agreement={mockAgreement} canManageAdjustments /></MemoryRouter>);
 
     fireEvent.click(await screen.findByRole('button', { name: '+ Issue Credit / Debit Note' }));
+    const creditRow = within(screen.getByRole('button', { name: 'CREDIT' }).closest('tr')!);
+    expect(creditRow.getByText('Credit partially applied')).toBeInTheDocument();
+    expect(creditRow.queryByRole('button', { name: 'Receive Payment' })).not.toBeInTheDocument();
     const target = screen.getByLabelText('Apply Credit to Document (Optional)');
     expect(within(target).getAllByRole('option')).toHaveLength(2);
     fireEvent.change(target, { target: { value: '88' } });
@@ -281,7 +292,7 @@ it('recalculates the deposit cap for the selected receipt and invoice and reject
 it('reuses the adjustment request key after an interrupted submission and reloads on success', async () => {
     vi.mocked(createAgreementFinancialAdjustment)
         .mockRejectedValueOnce(new Error('Request interrupted'))
-        .mockResolvedValue({ id: 99, invoice_number: 'CN-0099' });
+        .mockResolvedValue({ id: 99, invoice_number: 'CN-0099', status: 'draft' });
 
     render(
         <MemoryRouter>
@@ -323,7 +334,7 @@ it('reuses the adjustment request key after an interrupted submission and reload
         );
     });
 
-    expect(await screen.findByText(/Successfully issued Credit Note CN-0099/)).toBeInTheDocument();
+    expect(await screen.findByText(/Created draft CN-0099/)).toBeInTheDocument();
     expect(createAgreementFinancialAdjustment).toHaveBeenCalledTimes(2);
     expect(vi.mocked(createAgreementFinancialAdjustment).mock.calls[1][2])
         .toEqual(vi.mocked(createAgreementFinancialAdjustment).mock.calls[0][2]);

@@ -121,14 +121,8 @@ final class InvoiceStatusService
             $type = $invoice->invoice_type instanceof InvoiceType
                 ? $invoice->invoice_type
                 : InvoiceType::from((string) $invoice->invoice_type);
-            if (
-                $type->belongsToRetiredSourceModule()
-                && ! in_array($to, [InvoiceStatus::PartiallyPaid, InvoiceStatus::Paid], true)
-            ) {
-                throw new InvalidArgumentException(sprintf(
-                    'Historical %s invoices are read-only except for settlement updates.',
-                    $type->retiredSourceLabel(),
-                ));
+            if (! in_array($to, [InvoiceStatus::PartiallyPaid, InvoiceStatus::Paid], true)) {
+                $this->assertSourceAllowsLifecycleChanges($type);
             }
 
             $this->assertCanTransition($from, $to);
@@ -182,11 +176,22 @@ final class InvoiceStatusService
 
     public function assertEditable(Invoice $invoice): void
     {
+        $this->assertSourceAllowsLifecycleChanges($invoice->invoice_type);
         $status = $invoice->status instanceof InvoiceStatus
             ? $invoice->status
             : InvoiceStatus::from((string) $invoice->status);
         if ($status !== InvoiceStatus::Draft) {
             throw new InvalidArgumentException('Only draft invoices can be edited directly.');
+        }
+    }
+
+    private function assertSourceAllowsLifecycleChanges(InvoiceType $type): void
+    {
+        if ($type->belongsToRetiredSourceModule()) {
+            throw new InvalidArgumentException(sprintf(
+                'Historical %s invoices are read-only except for settlement updates.',
+                $type->retiredSourceLabel(),
+            ));
         }
     }
 

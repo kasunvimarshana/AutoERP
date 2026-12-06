@@ -626,8 +626,7 @@ final class OwnerSettlementBillingService
             ->where('tenant_id', $context->tenantId)
             ->where('organization_unit_id', $context->organizationUnitId)
             ->where('owner_agreement_id', $agreement->id)
-            ->where('status', AgreementAdjustmentStatus::Authorized->value)
-            ->whereNull('invoice_id')
+            ->pendingCycleBilling()
             ->orderBy('id')
             ->when($lockExpenseAllocations, fn (Builder $query) => $query->lockForUpdate())
             ->get();

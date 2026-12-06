@@ -295,7 +295,7 @@ Phone: +94713525253
                     <strong>Date:</strong> {{ $header['as_of_date'] }}<br>
                     <strong>Status:</strong>
                     <span class="badge {{ $header['status'] === 'FINALIZED' ? 'badge-finalized' : 'badge-stage1' }}">
-                        {{ $header['status'] }}
+                        {{ $header['status_label'] ?? $header['status'] }}
                     </span>
                 </div>
             </td>

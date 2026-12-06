@@ -52,6 +52,16 @@ final class AgreementAdjustment extends TenantOwnedModel
         return $query->forTenant($tenant)->where('organization_unit_id', $organization);
     }
 
+    public function scopePendingCycleBilling(Builder $query): Builder
+    {
+        return $query->where('status', AgreementAdjustmentStatus::Authorized)
+            ->whereNull('invoice_id')
+            // Earlier releases could restore cancelled standalone notes to the billing queue.
+            ->whereDoesntHave('history', fn (Builder $history) => $history
+                ->where('from_status', AgreementAdjustmentStatus::Draft)
+                ->where('to_status', AgreementAdjustmentStatus::Applied));
+    }
+
     public function customerAgreement(): BelongsTo
     {
         return $this->belongsTo(CustomerAgreement::class, 'customer_agreement_id');

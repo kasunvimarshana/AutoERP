@@ -2016,8 +2016,7 @@ final class TwoStageInvoicingService
             ->where('tenant_id', $cycle->tenant_id)
             ->where('organization_unit_id', $cycle->organization_unit_id)
             ->where($cycle->customer_agreement_id !== null ? 'customer_agreement_id' : 'owner_agreement_id', $cycle->customer_agreement_id ?? $cycle->owner_agreement_id)
-            ->where('status', AgreementAdjustmentStatus::Authorized->value)
-            ->whereNull('invoice_id')
+            ->pendingCycleBilling()
             ->orderBy('id');
     }
 
@@ -3679,8 +3678,7 @@ final class TwoStageInvoicingService
             ->where('tenant_id', $context->tenantId)
             ->where('organization_unit_id', $context->organizationUnitId)
             ->where('customer_agreement_id', $agreement->id)
-            ->where('status', AgreementAdjustmentStatus::Authorized->value)
-            ->whereNull('invoice_id')
+            ->pendingCycleBilling()
             ->get();
 
         foreach ($adjustments as $adj) {

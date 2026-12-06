@@ -893,7 +893,10 @@ final class RentalPaymentService
 
     private function assertOpenAmount(Invoice $invoice, string $amount): void
     {
-        $remaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due);
+        if ($invoice->balance === null) {
+            throw ValidationException::withMessages(['allocations' => ["Invoice {$invoice->invoice_number} is missing a settlement balance."]]);
+        }
+        $remaining = (string) $invoice->balance->remaining_amount;
         if ($this->math->compare($amount, $remaining) > 0) {
             throw ValidationException::withMessages(['allocations' => ["Allocation amount ({$amount}) exceeds the open balance ({$remaining}) on {$invoice->invoice_number}."]]);
         }

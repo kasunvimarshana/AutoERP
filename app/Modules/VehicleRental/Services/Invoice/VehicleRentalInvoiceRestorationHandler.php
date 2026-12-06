@@ -138,13 +138,21 @@ final class VehicleRentalInvoiceRestorationHandler implements InvoiceSourceResto
             ->where('tenant_id', $context->tenantId)
             ->where('organization_unit_id', $context->organizationUnitId)
             ->where('invoice_id', $context->invoiceId)
+            ->where('status', '!=', AgreementAdjustmentStatus::Voided)
+            ->with(['history' => fn ($history) => $history
+                ->where('from_status', AgreementAdjustmentStatus::Draft)
+                ->where('to_status', AgreementAdjustmentStatus::Applied)])
             ->lockForUpdate()
             ->get();
 
         foreach ($adjustments as $adj) {
             $fromStatus = $adj->status;
-            $adj->invoice_id = null;
-            $adj->status = AgreementAdjustmentStatus::Authorized;
+            if ($adj->history->isNotEmpty()) {
+                $adj->status = AgreementAdjustmentStatus::Voided;
+            } else {
+                $adj->invoice_id = null;
+                $adj->status = AgreementAdjustmentStatus::Authorized;
+            }
             $adj->row_version += 1;
             $adj->save();
 
@@ -152,8 +160,8 @@ final class VehicleRentalInvoiceRestorationHandler implements InvoiceSourceResto
             $history->tenant_id = $context->tenantId;
             $history->adjustment_id = $adj->id;
             $history->from_status = $fromStatus;
-            $history->to_status = AgreementAdjustmentStatus::Authorized;
-            $history->reason = "Restored on invoice #{$context->invoiceId} {$action}: {$reason}";
+            $history->to_status = $adj->status;
+            $history->reason = "Invoice #{$context->invoiceId} {$action}: {$reason}";
             $history->user_id = $context->actorId;
             $history->save();
         }

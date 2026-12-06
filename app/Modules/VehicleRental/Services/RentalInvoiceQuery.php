@@ -88,7 +88,8 @@ final class RentalInvoiceQuery
         $customer = $agreement instanceof CustomerAgreement;
         $partyId = $customer ? $agreement->customer_id : $agreement->supplier_id;
         $agreementKey = $customer ? 'customer_agreement_id' : 'owner_agreement_id';
-        $cycles = $this->cycles($context)->where($agreementKey, $agreement->id);
+        $scopedCycles = $this->cycles($context);
+        $cycles = (clone $scopedCycles)->where($agreementKey, $agreement->id);
         $records = [
             ($customer ? BaseChargeSource::Customer : BaseChargeSource::Owner)->value => $this->scoped($context, $customer ? CustomerBaseCharge::class : OwnerBaseCharge::class)->where('agreement_id', $agreement->id),
             ($customer ? UsageChargeSource::Customer : UsageChargeSource::Owner)->value => $this->scoped($context, $customer ? CustomerUsageCharge::class : OwnerUsageCharge::class)->where('agreement_id', $agreement->id),
@@ -99,34 +100,44 @@ final class RentalInvoiceQuery
                 ->where('target_customer_agreement_id', $agreement->id);
         }
 
+        $inBranch = fn (Builder $sources) => $sources->whereColumn('invoice_sources.organization_unit_id', 'invoices.organization_unit_id');
+        $rentalSource = fn (Builder $sources) => $inBranch($sources)
+            ->where(fn (Builder $type) => $type->where('source_type', 'like', 'vehicle_rental_%')
+                ->orWhere('source_type', 'like', 'rental_%'));
+        $typedMatch = function (Builder $sources) use ($inBranch, $agreement, $customer, $cycles, $records): void {
+            $inBranch($sources)->where(function (Builder $matches) use ($agreement, $customer, $cycles, $records): void {
+                $matches->where(fn (Builder $q) => $q->whereIn('source_type', self::CYCLE_SOURCES)
+                    ->whereIn('source_id', $cycles->select('id')));
+                foreach ($records as $type => $record) {
+                    $matches->orWhere(fn (Builder $q) => $q->where('source_type', $type)
+                        ->whereIn('source_id', $record->select('id')));
+                }
+                if (! $customer) {
+                    $matches->orWhere(fn (Builder $q) => $q->where('source_type', OwnerSettlementBillingService::SOURCE_TYPE)
+                        ->where('source_id', $agreement->id));
+                }
+            });
+        };
+        $otherReferences = $this->scoped($context, $agreement::class)
+            ->where($customer ? 'customer_id' : 'supplier_id', $partyId)
+            ->whereKeyNot($agreement->id)
+            ->select('reference');
+        $legacyMatch = fn (Builder $legacy) => $legacy
+            ->whereDoesntHave('sources', fn (Builder $sources) => $inBranch($sources)->whereIn('source_type', self::TYPED_AGREEMENT_SOURCES))
+            ->whereHas('sources', fn (Builder $sources) => $rentalSource($sources)
+                ->where('source_document_number', $agreement->reference))
+            ->whereDoesntHave('sources', fn (Builder $sources) => $rentalSource($sources)
+                ->whereIn('source_document_number', $otherReferences));
+
         return $this->scoped($context)
             ->where('invoices.direction', $customer ? InvoiceDirection::Outbound : InvoiceDirection::Inbound)
             ->where('invoices.party_type', $customer ? InvoicePartyType::Customer : InvoicePartyType::Supplier)
             ->where('invoices.party_id', $partyId)
-            ->where(function (Builder $invoice) use ($agreement, $customer, $cycles, $records): void {
+            ->where(function (Builder $invoice) use ($scopedCycles, $cycles, $typedMatch, $legacyMatch): void {
                 $invoice->whereExists($this->linkedCycles(clone $cycles))
-                    ->orWhereHas('sources', function (Builder $sources) use ($agreement, $customer, $cycles, $records): void {
-                        $sources->whereColumn('invoice_sources.organization_unit_id', 'invoices.organization_unit_id')
-                            ->where(function (Builder $sources) use ($agreement, $customer, $cycles, $records): void {
-                                $sources->where(fn (Builder $q) => $q->whereIn('source_type', self::CYCLE_SOURCES)
-                                    ->whereIn('source_id', $cycles->select('id')));
-                                foreach ($records as $sourceType => $record) {
-                                    $sources->orWhere(fn (Builder $q) => $q->where('source_type', $sourceType)
-                                        ->whereIn('source_id', $record->select('id')));
-                                }
-                                if (! $customer) {
-                                    $sources->orWhere(fn (Builder $q) => $q->where('source_type', OwnerSettlementBillingService::SOURCE_TYPE)
-                                        ->where('source_id', $agreement->id));
-                                }
-
-                                // Historical Rental sources can have only the exact agreement reference.
-                                $sources->orWhere(fn (Builder $q) => $q
-                                    ->where('source_document_number', $agreement->reference)
-                                    ->where(fn (Builder $type) => $type->where('source_type', 'like', 'vehicle_rental_%')
-                                        ->orWhere('source_type', 'like', 'rental_%'))
-                                    ->whereNotIn('source_type', self::TYPED_AGREEMENT_SOURCES));
-                            });
-                    });
+                    ->orWhere(fn (Builder $fallback) => $fallback
+                        ->whereNotExists($this->linkedCycles($scopedCycles))
+                        ->where(fn (Builder $source) => $source->whereHas('sources', $typedMatch)->orWhere($legacyMatch)));
             });
     }
 
@@ -134,6 +145,11 @@ final class RentalInvoiceQuery
     {
         return (str_starts_with($type, 'vehicle_rental_') || str_starts_with($type, 'rental_'))
             && ! in_array($type, self::TYPED_AGREEMENT_SOURCES, true);
+    }
+
+    public static function isTypedAgreementSource(string $type): bool
+    {
+        return in_array($type, self::TYPED_AGREEMENT_SOURCES, true);
     }
 
     private function scoped(AgreementContext $context, string $model = Invoice::class): Builder

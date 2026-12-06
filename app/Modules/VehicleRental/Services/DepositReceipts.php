@@ -131,6 +131,7 @@ final class DepositReceipts
                 ->where('invoice_type', '!=', InvoiceType::Credit)
                 ->where('currency_id', $payment->currency_id)
                 ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
+                ->has('balance')
                 ->with('balance')
                 ->lockForUpdate()
                 ->find($invoiceId);
@@ -159,7 +160,7 @@ final class DepositReceipts
                 throw ValidationException::withMessages(['amount' => ['Allocation amount cannot exceed the unapplied security deposit balance ('.$unappliedPayment.').']]);
             }
 
-            $invoiceRemaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due ?? '0.000000');
+            $invoiceRemaining = (string) $invoice->balance->remaining_amount;
             if ($this->math->compare($amount, $invoiceRemaining) > 0) {
                 throw ValidationException::withMessages(['amount' => ['Allocation amount cannot exceed the open invoice balance ('.$invoiceRemaining.').']]);
             }

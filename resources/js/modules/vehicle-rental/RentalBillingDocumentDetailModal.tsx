@@ -17,7 +17,7 @@ import { Textarea } from '@/shared/components/Textarea';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { MoneyDisplay as CurrencyMoneyDisplay } from '@/shared/components/MoneyDisplay';
-import { StatusBadge } from '@/shared/components/StatusBadge';
+import { RentalDocumentStatusBadge } from './RentalDocumentStatusBadge';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { getInvoiceSignedPrintLink } from '@/modules/invoice/invoiceApi';
 import { AgreementKind, type Agreement } from './agreements';
@@ -267,20 +267,7 @@ export function RentalBillingDocumentDetailModal({
                                     {detail.direction === 'outbound' ? 'Receive customer payment' : 'Disburse owner payment'}
                                 </Button>
                             )}
-                            <StatusBadge status={detail.status} />
-                            {!['draft', 'approved', 'cancelled', 'void', 'reversed'].includes(detail.status) && (
-                                <StatusBadge status={detail.balance_status} label={{
-                                    paid: 'Settled',
-                                    overdue: 'Overdue',
-                                    partially_paid: 'Partially settled',
-                                    cancelled: 'Closed',
-                                    unposted: 'Awaiting posting',
-                                    credit_available: 'Credit available',
-                                    credit_applied: 'Credit applied',
-                                    overpaid: 'Overpaid',
-                                    unpaid: 'Unpaid',
-                                }[detail.balance_status]} />
-                            )}
+                            <RentalDocumentStatusBadge status={detail.status} balance_status={detail.balance_status} />
                         </div>
                     </div>
 
@@ -672,9 +659,9 @@ export function RentalBillingDocumentDetailModal({
                     {/* Cancellation Form Prompt */}
                     {cancelling && (
                         <form onSubmit={handleConfirmCancel} className="p-4 rounded-xl border border-rose-200 bg-rose-50 space-y-3">
-                            <h4 className="text-xs font-bold text-rose-900">Void / Cancel Document</h4>
+                            <h4 className="text-xs font-bold text-rose-900">Cancel document</h4>
                             <p className="text-xs text-rose-800">
-                                Cancelling will mark this document as void and release any reserved running charts or charges. A mandatory reason is required for accounting audit compliance.
+                                Cancellation closes this document and keeps it in the agreement history. It also voids any standalone base-rent charge or adjustment issued with the document.
                             </p>
                             <Input
                                 label="Mandatory Reason for Cancellation"

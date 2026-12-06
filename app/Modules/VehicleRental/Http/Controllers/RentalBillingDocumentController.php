@@ -96,13 +96,13 @@ final class RentalBillingDocumentController
 
     public function statement(RentalBillingDocumentRequest $request, int $invoice): Response
     {
-        $format = (string) $request->input('format', 'html');
+        $format = (string) $request->input('format', $request->wantsJson() ? 'json' : 'html');
         $data = $this->billingService->getStatementData($request->context(), $invoice);
 
         $viewName = 'reports.vehicle-rental.billing-cycle-statement';
         $filename = "billing-statement-{$data['header']['cycle_number']}.pdf";
 
-        if ($format === 'json' || $request->wantsJson()) {
+        if ($format === 'json') {
             return response()->json(['data' => $data]);
         }
 

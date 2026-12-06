@@ -19,6 +19,7 @@ use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\RentalDocumentBalanceStatus;
 
 final class RentalBillingDocumentRequest extends TenantScopedRequest
 {
@@ -94,7 +95,7 @@ final class RentalBillingDocumentRequest extends TenantScopedRequest
             'direction' => ['sometimes', 'nullable', 'string', Rule::enum(InvoiceDirection::class)],
             'search' => ['sometimes', 'nullable', 'string', 'max:100'],
             'status' => ['sometimes', 'nullable', 'string', Rule::enum(InvoiceStatus::class)],
-            'balance_status' => ['sometimes', 'nullable', 'string', 'in:unpaid,partially_paid,paid,overdue,overpaid'],
+            'balance_status' => ['sometimes', 'nullable', 'string', Rule::enum(RentalDocumentBalanceStatus::class)],
             'date_from' => ['sometimes', 'nullable', 'date_format:'.AgreementFields::DATE_FORMAT],
             'date_to' => ['sometimes', 'nullable', 'date_format:'.AgreementFields::DATE_FORMAT, 'after_or_equal:date_from'],
             'agreement_id' => ['sometimes', 'nullable', 'integer', 'min:1'],

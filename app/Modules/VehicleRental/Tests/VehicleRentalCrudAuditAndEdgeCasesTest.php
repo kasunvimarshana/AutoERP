@@ -149,6 +149,10 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
             ->assertOk();
         $this->assertCount(1, $ownerListRes->json('data'));
         $this->assertSame($ownerAdjId, $ownerListRes->json('data.0.id'));
+        $this->getJson(self::ROOT.'/adjustments')->assertOk()
+            ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $adjId);
+        $this->getJson(self::ROOT.'/adjustments?kind=owner')->assertOk()
+            ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $ownerAdjId);
 
         // 5. Show Detail
         $showRes = $this->getJson(self::ROOT.'/adjustments/'.$adjId)

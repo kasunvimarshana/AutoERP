@@ -55,6 +55,8 @@ final class AgreementFinancialSummaryService
         private readonly UserAccessResolver $access,
         private readonly InvoiceStatusService $invoiceStatuses,
         private readonly InvoiceFinancialPresentation $financialPresentation,
+        private readonly RentalCalendar $calendar,
+        private readonly RentalDocumentSettlement $settlement,
         private readonly TenantEntitlementService $entitlements,
     ) {}
 
@@ -62,6 +64,7 @@ final class AgreementFinancialSummaryService
     {
         $this->authorization->assert($context, $kind, false);
         $agreement = $this->agreements->find($kind, $context, $agreementId);
+        $today = $this->calendar->today($context)->toDateString();
 
         $isCustomer = $kind === AgreementKind::Customer;
         $permits = fn (string $permission): bool => $this->access->can($context->actorId, $context->tenantId, $permission);
@@ -99,7 +102,9 @@ final class AgreementFinancialSummaryService
         $allocationsQuery = RentalExpenseAllocation::query()
             ->where('tenant_id', $context->tenantId)
             ->where('organization_unit_id', $context->organizationUnitId)
-            ->with(['expense.currency', 'invoice']);
+            ->withWhereHas('expense', fn ($expense) => $expense
+                ->where('organization_unit_id', $context->organizationUnitId)
+                ->with('currency'));
         if ($isCustomer) {
             $allocationsQuery->where('target_customer_agreement_id', $agreement->id)
                 ->where('allocation_type', RentalExpenseAllocationType::CustomerRecovery->value);
@@ -130,6 +135,7 @@ final class AgreementFinancialSummaryService
         $totalPaid = '0.000000';
         $totalCreditAllocated = '0.000000';
         $totalRemainingBalance = '0.000000';
+        $totalOverpayments = '0.000000';
         $totalUnallocatedCredit = '0.000000';
         $totalUnpostedCharges = '0.000000';
         $totalUnpostedCredits = '0.000000';
@@ -141,7 +147,7 @@ final class AgreementFinancialSummaryService
             $grand = (string) $inv->grand_total;
             $paid = (string) ($inv->balance?->paid_amount ?? $inv->paid_total ?? '0.000000');
             $credit = (string) ($inv->balance?->credit_allocated_amount ?? $inv->credit_total ?? '0.000000');
-            $rem = (string) ($inv->balance?->remaining_amount ?? $inv->balance_due ?? '0.000000');
+            $rem = $this->settlement->remaining($inv);
             $status = $inv->status;
             $isPosted = in_array($status->value, $postedStatuses, true);
             $isUnposted = in_array($status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
@@ -164,13 +170,17 @@ final class AgreementFinancialSummaryService
                     $totalInvoiced = $this->math->add($totalInvoiced, $grand);
                     $totalPaid = $this->math->add($totalPaid, $paid);
                     $totalCreditAllocated = $this->math->add($totalCreditAllocated, $credit);
-                    $totalRemainingBalance = $this->math->add($totalRemainingBalance, $rem);
+                    if ($this->math->isNegative($rem)) {
+                        $totalOverpayments = $this->math->sub($totalOverpayments, $rem);
+                    } else {
+                        $totalRemainingBalance = $this->math->add($totalRemainingBalance, $rem);
+                    }
                 }
             }
 
             $docKind = $this->financialPresentation->rentalDocumentKind($inv);
 
-            $documents[] = [
+            $documents[$inv->id] = [
                 'id' => $inv->id,
                 'invoice_number' => $inv->invoice_number,
                 'invoice_date' => $inv->invoice_date->toDateString(),
@@ -179,6 +189,8 @@ final class AgreementFinancialSummaryService
                 'document_kind' => $docKind->value,
                 'document_title' => $docKind->title(),
                 'status' => $status->value,
+                'balance_status' => $this->settlement->status($inv, $today)->value,
+                'can_settle' => $this->settlement->isOpenCharge($inv),
                 'grand_total' => $grand,
                 'paid_total' => $paid,
                 'credit_total' => $credit,
@@ -252,8 +264,8 @@ final class AgreementFinancialSummaryService
             ->pluck('unapplied_amount')->all()) : null;
 
         $netAccountBalance = $this->math->sub(
-            $this->math->sub($totalRemainingBalance, $totalUnallocatedCredit),
-            $totalUnappliedAdvance
+            $totalRemainingBalance,
+            $this->math->sum([$totalUnallocatedCredit, $totalOverpayments, $totalUnappliedAdvance]),
         );
 
         return [
@@ -291,6 +303,7 @@ final class AgreementFinancialSummaryService
                 'total_paid' => $totalPaid,
                 'total_credit_allocated' => $totalCreditAllocated,
                 'total_remaining_balance' => $totalRemainingBalance,
+                'total_overpayments' => $totalOverpayments,
                 'total_unallocated_credit' => $totalUnallocatedCredit,
                 'total_unposted_charges' => $totalUnpostedCharges,
                 'total_unposted_credits' => $totalUnpostedCredits,
@@ -331,13 +344,11 @@ final class AgreementFinancialSummaryService
                     'expense_date' => $a->expense->expense_date->toDateString(),
                     'currency_code' => $a->expense->currency_code_snapshot ?? $a->expense->currency?->code,
                 ],
-                'invoice' => $a->invoice ? [
-                    'id' => $a->invoice->id,
-                    'invoice_number' => $a->invoice->invoice_number,
-                    'status' => $a->invoice->status instanceof InvoiceStatus ? $a->invoice->status->value : (string) $a->invoice->status,
-                ] : null,
+                'invoice' => isset($documents[$a->invoice_id])
+                    ? array_intersect_key($documents[$a->invoice_id], array_flip(['id', 'invoice_number', 'status', 'balance_status']))
+                    : null,
             ]),
-            'documents' => $documents,
+            'documents' => array_values($documents),
             'deposit' => $depositSummary,
             'payments' => $payments,
         ];

@@ -275,13 +275,14 @@ final class RentalChargeDocuments
                 ->where('invoice_type', '!=', InvoiceType::Credit)
                 ->where('currency_id', $agreement->currency_id)
                 ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
+                ->has('balance')
                 ->with('balance')
                 ->lockForUpdate()
                 ->find($targetInvoiceId);
             if ($targetInvoice === null) {
                 throw ValidationException::withMessages(['target_invoice_id' => ['Select an open posted document in this agreement currency.']]);
             }
-            $targetRemaining = (string) ($targetInvoice->balance?->remaining_amount ?? $targetInvoice->balance_due);
+            $targetRemaining = (string) $targetInvoice->balance->remaining_amount;
             if (! $this->math->isPositive($targetRemaining)) {
                 throw ValidationException::withMessages(['target_invoice_id' => ['The selected document no longer has an open balance.']]);
             }

@@ -19,7 +19,6 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
-use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Invoice\Constants\InvoicePermission;
@@ -34,7 +33,6 @@ use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Models\InvoiceAdjustment;
 use Modules\Invoice\Models\InvoiceLine;
-use Modules\Invoice\Services\InvoiceBalanceService;
 use Modules\Invoice\Services\InvoiceFinancialPresentation;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Payment\Constants\PaymentPermission;
@@ -54,6 +52,7 @@ use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\RentalBasis;
+use Modules\VehicleRental\Enums\RentalDocumentBalanceStatus;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\UsageChargeSource;
@@ -78,7 +77,7 @@ final class RentalBillingDocumentService
         private readonly RentalCalendar $calendar,
         private readonly RentalAuthorization $authorization,
         private readonly InvoiceStatusService $statusService,
-        private readonly InvoiceBalanceService $balanceService,
+        private readonly RentalDocumentSettlement $settlement,
         private readonly TwoStageInvoicingService $invoicingService,
         private readonly InvoiceFinancialPresentation $financialPresentation,
         private readonly InvoicePaymentMethodProviderInterface $paymentMethods,
@@ -88,7 +87,6 @@ final class RentalBillingDocumentService
         private readonly RentalAirConditioningPricing $airConditioningPricing,
         private readonly OwnerSettlementBillingService $ownerSettlementBillingService,
         private readonly TenantEntitlementService $entitlements,
-        private readonly ?TimezoneResolverInterface $timezoneResolver = null,
     ) {}
 
     /**
@@ -101,6 +99,7 @@ final class RentalBillingDocumentService
 
     public function listDocuments(AgreementContext $context, array $filters, int $perPage = 25): LengthAwarePaginator
     {
+        $today = $this->calendar->today($context)->toDateString();
         $direction = $filters['direction'] ?? null;
         $query = $this->baseRentalInvoiceQuery($context)
             ->whereIn('direction', $this->visibleDirections($context, $direction));
@@ -157,22 +156,7 @@ final class RentalBillingDocumentService
         }
 
         if (! empty($filters['balance_status'])) {
-            $today = $this->timezoneResolver !== null
-                ? $this->timezoneResolver->todayDateString($context->tenantId, $context->organizationUnitId)
-                : CarbonImmutable::now()->toDateString();
-            $query->whereIn('status', $this->statusService->settlementStatuses())
-                ->where('invoice_type', '!=', InvoiceType::Credit);
-            match ($filters['balance_status']) {
-                'paid' => $query->where('balance_due', 0),
-                'overpaid' => $query->where('balance_due', '<', 0),
-                'unpaid', 'partially_paid' => $query->where('balance_due', '>', 0)
-                    ->where('status', $filters['balance_status'] === 'unpaid' ? InvoiceStatus::Posted : InvoiceStatus::PartiallyPaid)
-                    ->where(function (Builder $b) use ($today): void {
-                        $b->whereNull('due_date')->orWhereDate('due_date', '>=', $today);
-                    }),
-                'overdue' => $query->where('balance_due', '>', 0)->whereDate('due_date', '<', $today),
-                default => null,
-            };
+            $this->settlement->filter($query, RentalDocumentBalanceStatus::from($filters['balance_status']), $today);
         }
 
         $query->with([
@@ -190,16 +174,15 @@ final class RentalBillingDocumentService
 
         $contexts = $this->bulkLoadRentalContexts($context, $paginated->getCollection());
 
-        return $paginated->through(function (Invoice $invoice) use ($contexts): array {
-            return $this->formatDocumentItem($invoice, $contexts[$invoice->id] ?? null);
+        return $paginated->through(function (Invoice $invoice) use ($contexts, $today): array {
+            return $this->formatDocumentItem($invoice, $contexts[$invoice->id] ?? null, $today);
         });
     }
 
     public function getSummary(AgreementContext $context): array
     {
         $directions = $this->visibleDirections($context);
-        $today = $this->timezoneResolver?->todayDateString($context->tenantId, $context->organizationUnitId)
-            ?? CarbonImmutable::now()->toDateString();
+        $today = $this->calendar->today($context)->toDateString();
 
         $outbound = [
             'total_invoiced' => '0.000000',
@@ -235,10 +218,10 @@ final class RentalBillingDocumentService
                 'currency_code' => $code,
                 'decimal_places' => $invoice->currency?->decimal_places,
             ] + ($side === InvoiceDirection::Outbound->value ? $outbound : $inbound) + $defaults;
-            $remaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due);
+            $remaining = $this->settlement->remaining($invoice);
             if (! in_array($invoice->status->value, $settlementStatuses, true)) {
                 $counts[$side]['draft_count'] = ($counts[$side]['draft_count'] ?? 0) + 1;
-                $bucket['draft_amount'] = $this->math->add($bucket['draft_amount'], $remaining);
+                $bucket['draft_amount'] = $this->math->add($bucket['draft_amount'], $invoice->grand_total);
                 unset($bucket);
 
                 continue;
@@ -257,7 +240,7 @@ final class RentalBillingDocumentService
 
             if ($this->math->isPositive($remaining)) {
                 $bucket['total_outstanding'] = $this->math->add($bucket['total_outstanding'], $remaining);
-                if ($invoice->due_date !== null && $invoice->due_date->toDateString() < $today) {
+                if ($this->settlement->status($invoice, $today) === RentalDocumentBalanceStatus::Overdue) {
                     $counts[$side]['overdue_count'] = ($counts[$side]['overdue_count'] ?? 0) + 1;
                     $bucket['overdue_amount'] = $this->math->add($bucket['overdue_amount'], $remaining);
                 }
@@ -308,7 +291,8 @@ final class RentalBillingDocumentService
         $contexts = $this->bulkLoadRentalContexts($context, collect([$invoice]));
         $rentalContext = $contexts[$invoice->id] ?? null;
 
-        $allocations = PaymentAllocation::query()
+        $canViewPaymentReceipt = $this->canViewPayments($context);
+        $allocations = $canViewPaymentReceipt ? PaymentAllocation::query()
             ->where('tenant_id', $context->tenantId)
             ->where('organization_unit_id', $context->organizationUnitId)
             ->where('invoice_id', $invoice->id)
@@ -321,11 +305,9 @@ final class RentalBillingDocumentService
             ->with(['payment.lines'])
             ->orderByDesc('allocation_date')
             ->orderByDesc('id')
-            ->get();
+            ->get() : collect();
 
-        $canViewPaymentReceipt = $this->entitlements->featureEnabled($context->tenantId, TenantFeature::PAYMENT)
-            && $this->access->can($context->actorId, $context->tenantId, PaymentPermission::PAYMENTS_VIEW);
-        $payments = $allocations->map(function (PaymentAllocation $alloc) use ($canViewPaymentReceipt): array {
+        $payments = $allocations->map(function (PaymentAllocation $alloc): array {
             $payment = $alloc->payment;
             $firstLine = $payment?->lines?->first();
 
@@ -342,17 +324,15 @@ final class RentalBillingDocumentService
                 'status' => $alloc->status instanceof AllocationStatus ? $alloc->status->value : (string) $alloc->status,
                 'applied' => $alloc->status === AllocationStatus::Active
                     && $payment?->posting_status === PaymentPostingStatus::Posted,
-                'receipt_url' => $canViewPaymentReceipt ? "/api/v1/payments/{$alloc->payment_id}/receipt/export/print" : null,
+                'receipt_url' => "/api/v1/payments/{$alloc->payment_id}/receipt/export/print",
             ];
         })->values()->all();
 
         $status = $invoice->status instanceof InvoiceStatus ? $invoice->status : InvoiceStatus::from((string) $invoice->status);
         $isDraft = $status === InvoiceStatus::Draft;
         $isUnposted = in_array($status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
-        $balanceDue = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due ?? '0.000000');
-        $hasOpenBalance = $this->math->compare($balanceDue, '0.000000') > 0;
-        $isPosted = in_array($status, [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid], true);
-        $canRecordPayment = $isPosted && $hasOpenBalance && $invoice->invoice_type !== InvoiceType::Credit
+        $balanceDue = $this->settlement->remaining($invoice);
+        $canRecordPayment = $this->settlement->isOpenCharge($invoice)
             && isset($rentalContext['agreement']['id'])
             && ($rentalContext['agreement']['status'] ?? null) !== AgreementStatus::Draft->value
             && ($rentalContext['agreement']['currency_id'] ?? null) === $invoice->currency_id
@@ -365,7 +345,7 @@ final class RentalBillingDocumentService
         $canBill = false;
         try {
             $this->authorization->assertBilling($context, $kind);
-            $canBill = true;
+            $canBill = ! $invoice->invoice_type->belongsToRetiredSourceModule();
         } catch (AuthorizationException) {
             $canBill = false;
         }
@@ -405,7 +385,7 @@ final class RentalBillingDocumentService
         $financialBreakdown = $this->documentBreakdown($invoice, $documentTotals);
         $financialBreakdown['balance_due'] = $balanceDue;
 
-        $baseItem = $this->formatDocumentItem($invoice, $rentalContext);
+        $baseItem = $this->formatDocumentItem($invoice, $rentalContext, $this->calendar->today($context)->toDateString());
         $snapshot = $invoice->documentSnapshot;
         $customer = $invoice->direction === InvoiceDirection::Outbound;
         $canViewInvoice = $this->access->can($context->actorId, $context->tenantId, InvoicePermission::VIEW)
@@ -475,7 +455,7 @@ final class RentalBillingDocumentService
         $organizationName = $isCustomerInvoice ? $snapshot?->seller_legal_name : $snapshot?->buyer_legal_name;
         $partyAddress = $isCustomerInvoice ? $snapshot?->buyer_address : $snapshot?->seller_address;
         $currencyCode = $invoice->currency_code_snapshot ?? $invoice->currency?->code ?? '';
-        $remaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due);
+        $remaining = $this->settlement->remaining($invoice);
         $paid = (string) ($invoice->balance?->paid_amount ?? $invoice->paid_total ?? '0.000000');
         $posted = in_array($invoice->status->value, $this->statusService->settlementStatuses(), true);
         $unposted = in_array($invoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
@@ -483,6 +463,9 @@ final class RentalBillingDocumentService
         $documentTotals = $this->financialPresentation->totals($invoice);
         $breakdown = $this->documentBreakdown($invoice, $documentTotals);
         $generated = $this->calendar->now($context);
+        $statusLabel = $posted
+            ? $this->settlement->status($invoice, $generated->toDateString())->label()
+            : ucfirst($invoice->status->value);
 
         return [
             'header' => [
@@ -494,6 +477,7 @@ final class RentalBillingDocumentService
                 'as_of_date' => $generated->toDateString(),
                 'generated_at' => $generated->format('d/m/Y H:i:s T'),
                 'status' => strtoupper($invoice->status instanceof InvoiceStatus ? $invoice->status->value : (string) $invoice->status),
+                'status_label' => $statusLabel,
                 'mode' => 'Single document',
                 'finalization_mode' => 'Invoice or bill',
             ],
@@ -577,7 +561,7 @@ final class RentalBillingDocumentService
                     ? $this->math->sub('0', $adjustment->amount)
                     : (string) $adjustment->amount,
             ])->values()->all(),
-            'document_payments' => $invoice->party_id === null ? [] : $this->paymentMethods->settledAllocationsForInvoice(
+            'document_payments' => $invoice->party_id === null || ! $this->canViewPayments($context) ? [] : $this->paymentMethods->settledAllocationsForInvoice(
                 (int) $invoice->id,
                 (int) $invoice->tenant_id,
                 $invoice->organization_unit_id,
@@ -590,6 +574,12 @@ final class RentalBillingDocumentService
             'document_payment_heading' => $isCustomerInvoice ? 'Payments received' : 'Disbursements to owner',
             'reassignments' => [],
         ];
+    }
+
+    private function canViewPayments(AgreementContext $context): bool
+    {
+        return $this->entitlements->featureEnabled($context->tenantId, TenantFeature::PAYMENT)
+            && $this->access->can($context->actorId, $context->tenantId, PaymentPermission::PAYMENTS_VIEW);
     }
 
     private function documentBreakdown(Invoice $invoice, array $totals): array
@@ -766,14 +756,10 @@ final class RentalBillingDocumentService
                 reason: $reason,
             );
 
-            $refreshed = $invoice->fresh(['balance', 'sources']);
-            if ($refreshed->balance !== null) {
-                $this->balanceService->cancel($refreshed);
-            }
-
             // A standalone base-rent document owns the charge created with it.
             // Usage assessments and sources adopted by a settlement have separate correction workflows.
-            $source = $refreshed->sources->count() === 1 ? $refreshed->sources->first() : null;
+            $sources = $invoice->sources()->where('organization_unit_id', $context->organizationUnitId)->get();
+            $source = $sources->count() === 1 ? $sources->first() : null;
             $baseSource = BaseChargeSource::forKind($kind)->value;
             if ($source?->source_type === $baseSource) {
                 $model = $kind === AgreementKind::Customer ? CustomerBaseCharge::class : OwnerBaseCharge::class;
@@ -819,35 +805,14 @@ final class RentalBillingDocumentService
         return $visible;
     }
 
-    private function formatDocumentItem(Invoice $invoice, ?array $context): array
+    private function formatDocumentItem(Invoice $invoice, ?array $context, string $today): array
     {
-        $today = $this->timezoneResolver !== null
-            ? $this->timezoneResolver->todayDateString((int) $invoice->tenant_id, $invoice->organization_unit_id === null ? null : (int) $invoice->organization_unit_id)
-            : CarbonImmutable::now()->toDateString();
-        $balanceDue = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due ?? '0.000000');
+        $balanceDue = $this->settlement->remaining($invoice);
         $paidTotal = (string) ($invoice->balance?->paid_amount ?? $invoice->paid_total ?? '0.000000');
         $grandTotal = (string) $invoice->grand_total;
 
         $status = $invoice->status instanceof InvoiceStatus ? $invoice->status : InvoiceStatus::from((string) $invoice->status);
         $direction = $invoice->direction instanceof InvoiceDirection ? $invoice->direction : InvoiceDirection::from((string) $invoice->direction);
-
-        if (in_array($status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true)) {
-            $balanceStatus = 'cancelled';
-        } elseif (in_array($status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true)) {
-            $balanceStatus = 'unposted';
-        } elseif ($invoice->invoice_type === InvoiceType::Credit) {
-            $balanceStatus = $this->math->isPositive($balanceDue) ? 'credit_available' : 'credit_applied';
-        } elseif ($this->math->isNegative($balanceDue)) {
-            $balanceStatus = 'overpaid';
-        } elseif ($this->math->isZero($balanceDue)) {
-            $balanceStatus = 'paid';
-        } elseif ($invoice->due_date !== null && $invoice->due_date->toDateString() < $today && $this->math->compare($balanceDue, '0.000000') > 0) {
-            $balanceStatus = 'overdue';
-        } elseif ($status === InvoiceStatus::PartiallyPaid) {
-            $balanceStatus = 'partially_paid';
-        } else {
-            $balanceStatus = 'unpaid';
-        }
 
         $whtAmount = $this->financialPresentation->withholdingDeducted($invoice);
         $maintenanceAmount = '0.000000';
@@ -879,7 +844,7 @@ final class RentalBillingDocumentService
             'invoice_type' => $invoice->invoice_type instanceof InvoiceType ? $invoice->invoice_type->value : (string) $invoice->invoice_type,
             'direction' => $direction->value,
             'status' => $status->value,
-            'balance_status' => $balanceStatus,
+            'balance_status' => $this->settlement->status($invoice, $today)->value,
             'invoice_date' => $invoice->invoice_date?->toDateString(),
             'due_date' => $invoice->due_date?->toDateString(),
             'currency' => [
@@ -1103,9 +1068,14 @@ final class RentalBillingDocumentService
             $veh = null;
             $drvName = null;
             $kind = $inv->direction === InvoiceDirection::Outbound ? 'customer' : 'owner';
+            $expectedPartyType = $kind === 'customer' ? InvoicePartyType::Customer : InvoicePartyType::Supplier;
+            if ($inv->party_type !== $expectedPartyType->value) {
+                continue;
+            }
 
             // Check if from direct cycle
             $cycle = $invoiceToCycle[$inv->id] ?? null;
+            $hasDirectCycle = $cycle !== null;
 
             // Check from sources if not direct
             if ($cycle === null) {
@@ -1146,7 +1116,7 @@ final class RentalBillingDocumentService
 
             // If not found via cycle, look via sources or document numbers
             $ambiguousAgreement = false;
-            if ($agr === null) {
+            if ($agr === null && ! $hasDirectCycle) {
                 $typedAgreements = [];
                 $legacyAgreements = [];
                 foreach ($sources as $source) {
@@ -1178,7 +1148,8 @@ final class RentalBillingDocumentService
                         }
                     }
                 }
-                $matches = $typedAgreements ?: $legacyAgreements;
+                $hasTypedEvidence = $sources->contains(fn ($source) => RentalInvoiceQuery::isTypedAgreementSource($source->source_type));
+                $matches = $hasTypedEvidence ? $typedAgreements : $legacyAgreements;
                 $ambiguousAgreement = count($matches) > 1;
                 $agr = count($matches) === 1 ? reset($matches) : null;
             }

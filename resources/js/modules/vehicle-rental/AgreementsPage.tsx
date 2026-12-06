@@ -283,7 +283,7 @@ export default function AgreementsPage({ kind }: { kind: AgreementKind }) {
 
             {activeReviewTab === 'financials' && invoiceEnabled && (
                 <AgreementFinancialSummaryPanel
-                    key={`financials-${selected.id}-${selected.row_version}`}
+                    key={`financials-${kind}-${selected.id}-${selected.row_version}`}
                     kind={kind}
                     agreement={selected}
                     canManageAdjustments={canBill}

@@ -8,6 +8,7 @@
 
 import { apiClient } from '@/shared/api/apiClient';
 import type { PaginationMeta } from '@/shared/types/pagination';
+import type { RentalDocumentBalanceStatus } from './rentalDocumentStatuses';
 
 export const RENTAL_BILLING_API = '/api/v1/vehicle-rental/billing';
 
@@ -17,7 +18,7 @@ export interface RentalBillingDocument {
     invoice_type: string;
     direction: 'outbound' | 'inbound';
     status: string;
-    balance_status: 'unpaid' | 'partially_paid' | 'paid' | 'overdue' | 'cancelled' | 'unposted' | 'credit_available' | 'credit_applied' | 'overpaid';
+    balance_status: RentalDocumentBalanceStatus;
     invoice_date: string | null;
     due_date: string | null;
     currency: {
