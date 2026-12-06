@@ -233,7 +233,8 @@ Phone: +94713525253
         </div>
         <div class="kpi-card">
             <div class="kpi-title">Fleet Utilization</div>
-            <div class="kpi-value">{{ $summary['average_utilization_rate'] }}%</div>
+            <div class="kpi-value">{{ $summary['average_utilization_rate'] === null ? '—' : $summary['average_utilization_rate'].'%' }}</div>
+            <div>{{ $summary['covered_custody_days'] }} of {{ $summary['supply_days'] }} supply days used</div>
         </div>
         <div class="kpi-card">
             <div class="kpi-title">Period Mileage</div>
@@ -254,7 +255,8 @@ Phone: +94713525253
                 <th>Agreement</th>
                 <th>Driver</th>
                 <th>Odometer</th>
-                <th>Days Used</th>
+                <th>Custody Days</th>
+                <th>Supply Days</th>
                 <th>Period KM</th>
                 <th>Utilization</th>
             </tr>
@@ -272,12 +274,13 @@ Phone: +94713525253
                 <td class="text-left">{{ $row['current_driver'] }}</td>
                 <td class="text-right">{{ $row['current_odometer'] }}</td>
                 <td class="text-right">{{ $row['days_in_custody'] }}</td>
+                <td class="text-right">{{ $row['supply_days'] }}</td>
                 <td class="text-right font-bold">{{ $row['period_distance_km'] }}</td>
-                <td class="text-right font-bold">{{ $row['utilization_rate'] }}%</td>
+                <td class="text-right font-bold">{{ $row['utilization_rate'] === null ? '—' : $row['utilization_rate'].'%' }}</td>
             </tr>
             @empty
             <tr>
-                <td colspan="12" class="text-center" style="padding: 15px;">No fleet vehicles match the selected criteria.</td>
+                <td colspan="13" class="text-center" style="padding: 15px;">No fleet vehicles match the selected criteria.</td>
             </tr>
             @endforelse
         </tbody>
@@ -286,22 +289,25 @@ Phone: +94713525253
                 <td colspan="8" class="text-right" style="padding: 6px 4px;">
                     Fleet Totals ({{ $summary['total_vehicles'] }} vehicles)
                 </td>
-                <td colspan="2" class="text-right" style="padding: 6px 4px;">
+                <td colspan="3" class="text-right" style="padding: 6px 4px;">
                     Total Distance:
                 </td>
                 <td class="text-right font-bold" style="padding: 6px 4px;">
                     {{ $summary['total_distance_km'] }} km
                 </td>
                 <td class="text-right font-bold" style="padding: 6px 4px;">
-                    {{ $summary['average_utilization_rate'] }}%
+                    {{ $summary['average_utilization_rate'] === null ? '—' : $summary['average_utilization_rate'].'%' }}
                 </td>
             </tr>
         </tfoot>
     </table>
 
-    <p>Utilization is the share of report days with physical custody. Each workspace calendar day counts once per vehicle, from actual handover to return. Status uses the period end or current time, whichever comes first. Distance comes from finalized Running Charts that start in the period.</p>
+    <p>Utilization divides custody days within verified supply by recorded company or lease supply days. Each workspace date counts once per vehicle through the status cutoff. Distance comes from finalized Running Charts that start in the period.</p>
     @if (($summary['unverified_supply_count'] ?? 0) > 0)
         <p>{{ $summary['unverified_supply_count'] }} vehicles have rental activity with unverified supply.</p>
+    @endif
+    @if ($summary['uncovered_custody_days'] > 0)
+        <p>{{ $summary['uncovered_custody_days'] }} custody days lack matching supply evidence.</p>
     @endif
 
     <div class="footer-branding">

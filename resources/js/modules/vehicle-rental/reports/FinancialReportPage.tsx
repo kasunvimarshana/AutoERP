@@ -16,6 +16,7 @@ import { useRentalReport } from './useRentalReport';
 
 interface Props<Filters extends RentalPeriodFilters, Tab extends string> {
     endpoint: string;
+    filenamePrefix?: string;
     title: string;
     initialFilters: Filters;
     fetchReport: (filters: Filters, signal?: AbortSignal) => Promise<RentalFinancialReportData>;
@@ -26,7 +27,7 @@ interface Props<Filters extends RentalPeriodFilters, Tab extends string> {
 }
 
 export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab extends string>({
-    endpoint, title, initialFilters, fetchReport, dateLabels = ['Start date', 'End date'], renderFilters, tabs, activeTab,
+    endpoint, filenamePrefix = endpoint, title, initialFilters, fetchReport, dateLabels = ['Start date', 'End date'], renderFilters, tabs, activeTab,
 }: Props<Filters, Tab>) {
     const [filters, setFilters] = useState(initialFilters);
     const [tab, setTab] = useState(activeTab);
@@ -53,7 +54,7 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
         try {
             const params = Object.fromEntries(Object.entries(appliedFilters).filter(([key]) => key !== 'page'));
             const variant = tab ? `-${tab.replaceAll('_', '-')}` : '';
-            await exportRentalReport(endpoint, params, format, preview, `${endpoint}${variant}-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
+            await exportRentalReport(endpoint, params, format, preview, `${filenamePrefix}${variant}-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
         } catch (failure) {
             preview?.close();
             setError(toApiError(failure));

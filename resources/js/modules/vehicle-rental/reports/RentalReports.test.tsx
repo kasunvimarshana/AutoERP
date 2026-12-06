@@ -9,11 +9,12 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import FleetUtilizationReportPage from './FleetUtilizationReportPage';
 import OwnerDisbursementReportPage from './OwnerDisbursementReportPage';
 import LesseeOutstandingReportPage from './LesseeOutstandingReportPage';
 import RentalIncidentReportPage from './RentalIncidentReportPage';
+import RentalWorkReportPage from './RentalWorkReportPage';
 import VehicleRevenueLicenseReportPage from './VehicleRevenueLicenseReportPage';
 import * as rentalReportsApi from '../rentalReportsApi';
 
@@ -24,11 +25,16 @@ vi.mock('../rentalReportsApi', () => ({
     fetchRentalIncidentReport: vi.fn(),
     fetchVehicleRevenueLicenseReport: vi.fn(),
     fetchVehicleInsuranceExpiryReport: vi.fn(),
+    fetchRentalWorkReport: vi.fn(),
     exportRentalReport: vi.fn(),
     getFleetUtilizationReportExportUrl: vi.fn(),
     getOwnerDisbursementReportExportUrl: vi.fn(),
     getLesseeOutstandingReportExportUrl: vi.fn(),
     getVehicleRevenueLicenseReportExportUrl: vi.fn(),
+}));
+
+vi.mock('@/modules/auth/AuthProvider', () => ({
+    useAuth: () => ({ roles: [], permissions: ['vehicle-rental.vehicle-use.view'], permissionsLoaded: true }),
 }));
 
 const mockFleetData: rentalReportsApi.FleetUtilizationReportData = {
@@ -52,6 +58,9 @@ const mockFleetData: rentalReportsApi.FleetUtilizationReportData = {
         planned_count: 0,
         available_count: 3,
         average_utilization_rate: 75.0,
+        supply_days: 360,
+        covered_custody_days: 270,
+        uncovered_custody_days: 0,
         total_distance_km: 15420,
     },
     rows: [
@@ -70,6 +79,8 @@ const mockFleetData: rentalReportsApi.FleetUtilizationReportData = {
             current_odometer: '45,200 km',
             period_distance_km: 1850,
             days_in_custody: 28,
+            supply_days: 30,
+            covered_custody_days: 28,
             utilization_rate: 93.3,
         },
     ],
@@ -175,6 +186,30 @@ describe('Rental Reports Suite UI/UX Standards', () => {
             expect(screen.getByText('WP-CAS-1234')).toBeInTheDocument();
             expect(screen.getByText('Apex Logistics')).toBeInTheDocument();
         });
+    });
+
+    it('runs and exports an authorized work report with the applied filters', async () => {
+        vi.mocked(rentalReportsApi.fetchRentalWorkReport).mockResolvedValue({
+            header: mockFleetData.header,
+            description: 'Open assignments with a planned return or no recorded return date.',
+            tables: [{ title: 'Matching records (1)', columns: ['Vehicle', 'Timing'], numeric: [false, false], rows: [['WP-CAS-1234', 'No return date']] }],
+        });
+        render(<MemoryRouter initialEntries={['/vehicle-rental/reports/work/return-schedule']}>
+            <Routes><Route path="/vehicle-rental/reports/work/:report" element={<RentalWorkReportPage />} /></Routes>
+        </MemoryRouter>);
+
+        expect(await screen.findByText('No return date')).toBeInTheDocument();
+        expect(rentalReportsApi.fetchRentalWorkReport).toHaveBeenLastCalledWith(
+            'return-schedule', expect.objectContaining({ include_earlier: 1 }), expect.any(AbortSignal),
+        );
+        fireEvent.change(screen.getByLabelText('Earlier records'), { target: { value: '0' } });
+        expect(screen.getByRole('button', { name: 'Download PDF' })).toBeDisabled();
+        fireEvent.click(screen.getByRole('button', { name: 'Generate Report' }));
+        await screen.findByText('No return date');
+        fireEvent.click(screen.getByRole('button', { name: 'Download PDF' }));
+        await waitFor(() => expect(rentalReportsApi.exportRentalReport).toHaveBeenCalledWith(
+            'work/return-schedule', expect.objectContaining({ include_earlier: 0 }), 'pdf', null, expect.stringMatching(/^return-schedule-.*\.pdf$/),
+        ));
     });
 
     it('renders OwnerDisbursementReportPage and navigates accessible Tabs', async () => {

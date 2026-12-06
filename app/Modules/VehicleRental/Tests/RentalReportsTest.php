@@ -396,6 +396,14 @@ final class RentalReportsTest extends TestCase
             $row = $report->generate($context, array_replace($params, ['start_date' => '2026-09-07']))['rows'][0];
             self::assertSame(2, $row['days_in_custody']);
             self::assertSame(66.7, $row['utilization_rate']);
+
+            $longer = $report->generate($context, array_replace($params, ['start_date' => '2026-09-01', 'end_date' => '2026-09-30']));
+            self::assertSame(4, $longer['summary']['supply_days']);
+            self::assertSame(2, $longer['summary']['covered_custody_days']);
+            self::assertSame(50.0, $longer['summary']['average_utilization_rate']);
+            $future = $report->generate($context, array_replace($params, ['start_date' => '2026-09-11', 'end_date' => '2026-09-30']));
+            self::assertNull($future['rows'][0]['utilization_rate']);
+            self::assertNull($future['summary']['average_utilization_rate']);
         });
     }
 

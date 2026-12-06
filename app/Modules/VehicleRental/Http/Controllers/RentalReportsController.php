@@ -17,12 +17,14 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Modules\Vehicle\Enums\VehicleDocumentType;
 use Modules\VehicleRental\Enums\OwnerReportType;
+use Modules\VehicleRental\Enums\RentalWorkReport;
 use Modules\VehicleRental\Http\Requests\FleetUtilizationReportRequest;
 use Modules\VehicleRental\Http\Requests\LesseeOutstandingReportRequest;
 use Modules\VehicleRental\Http\Requests\OwnerDisbursementReportRequest;
 use Modules\VehicleRental\Http\Requests\RentalIncidentReportRequest;
 use Modules\VehicleRental\Http\Requests\RentalReconciliationReportRequest;
 use Modules\VehicleRental\Http\Requests\RentalRevenueReportRequest;
+use Modules\VehicleRental\Http\Requests\RentalWorkReportRequest;
 use Modules\VehicleRental\Http\Requests\VehicleProfitabilityReportRequest;
 use Modules\VehicleRental\Http\Requests\VehicleRevenueLicenseReportRequest;
 use Modules\VehicleRental\Services\FleetUtilizationReportService;
@@ -32,6 +34,7 @@ use Modules\VehicleRental\Services\RentalFinancialReportTables;
 use Modules\VehicleRental\Services\RentalIncidentReportService;
 use Modules\VehicleRental\Services\RentalReconciliationReportService;
 use Modules\VehicleRental\Services\RentalRevenueReportService;
+use Modules\VehicleRental\Services\RentalWorkReportService;
 use Modules\VehicleRental\Services\VehicleProfitabilityReportService;
 use Modules\VehicleRental\Services\VehicleRevenueLicenseReportService;
 use Spatie\LaravelPdf\Facades\Pdf;
@@ -48,6 +51,7 @@ final class RentalReportsController
         private readonly RentalIncidentReportService $incidentReportService,
         private readonly RentalReconciliationReportService $reconciliationService,
         private readonly RentalFinancialReportTables $tables,
+        private readonly RentalWorkReportService $workReports,
     ) {}
 
     public function fleetUtilization(FleetUtilizationReportRequest $request): JsonResponse
@@ -225,6 +229,18 @@ final class RentalReportsController
         $data = $this->reconciliationService->generate($request->context(), $request->validated(), export: true);
 
         return $this->respondExport('reports.vehicle-rental.financial-report', 'reconciliation', $this->tables->reconciliation($data), $format, $request);
+    }
+
+    public function workReport(RentalWorkReportRequest $request, RentalWorkReport $report): JsonResponse
+    {
+        return response()->json($this->workReports->generate($request->context(), $report, $request->validated()));
+    }
+
+    public function exportWorkReport(RentalWorkReportRequest $request, RentalWorkReport $report, string $format): Response
+    {
+        $data = $this->workReports->generate($request->context(), $report, $request->validated(), export: true);
+
+        return $this->respondExport('reports.vehicle-rental.financial-report', $report->value, $data, $format, $request);
     }
 
     private function respondExport(string $viewName, string $filenamePrefix, array $data, string $format, Request $request, string $orientation = 'landscape'): Response

@@ -46,7 +46,10 @@ export interface FleetUtilizationReportData {
         in_custody_count: number;
         available_count: number;
         planned_count: number;
-        average_utilization_rate: number;
+        average_utilization_rate: number | null;
+        supply_days: number;
+        covered_custody_days: number;
+        uncovered_custody_days: number;
         total_distance_km: number;
     };
     rows: Array<{
@@ -64,7 +67,9 @@ export interface FleetUtilizationReportData {
         current_odometer: string;
         period_distance_km: number;
         days_in_custody: number;
-        utilization_rate: number;
+        utilization_rate: number | null;
+        supply_days: number;
+        covered_custody_days: number;
     }>;
     footer: ReportFooter;
 }
@@ -92,9 +97,17 @@ export interface RentalPeriodFilters {
 export interface RentalFinancialReportData {
     header: ReportHeader;
     description: string;
-    tables: Array<{ title: string; columns: string[]; numeric: boolean[]; rows: string[][] }>;
+    tables: Array<{ title: string; columns: string[]; numeric: boolean[]; rows: Array<Array<string | number>> }>;
     pagination?: { page: number; per_page: number; total: number };
 }
+
+export interface RentalWorkReportParams extends RentalPeriodFilters {
+    include_earlier?: 0 | 1;
+    unfinished_only?: 0 | 1;
+}
+
+export const fetchRentalWorkReport = (report: string, params: RentalWorkReportParams, signal?: AbortSignal) =>
+    apiClient.get<RentalFinancialReportData>(`/api/v1/vehicle-rental/reports/work/${report}`, { params, signal }).then(r => r.data);
 
 export interface RentalRevenueReportParams extends RentalPeriodFilters {
     customer_id?: number;

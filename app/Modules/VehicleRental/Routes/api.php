@@ -234,6 +234,9 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
     Route::get('vehicles/available', [VehicleUseController::class, 'available']);
 
     Route::prefix('reports')->middleware('tenant.permission:'.RentalAuthorization::REPORT_VIEW)->group(function (): void {
+        Route::get('work/{report}', [RentalReportsController::class, 'workReport']);
+        Route::get('work/{report}/export/{format}', [RentalReportsController::class, 'exportWorkReport'])->whereIn('format', ['pdf', 'print', 'html']);
+
         Route::get('running-chart-sheet', [RunningChartReportController::class, 'show']);
         Route::get('running-chart-sheet/export/{format}', [RunningChartReportController::class, 'export'])->whereIn('format', ['pdf', 'print', 'html']);
 
