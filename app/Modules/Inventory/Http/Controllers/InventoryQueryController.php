@@ -13,14 +13,14 @@ declare(strict_types=1);
 namespace Modules\Inventory\Http\Controllers;
 
 use Illuminate\Database\Eloquent\Builder;
+use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\Inventory\Http\Requests\InventoryLookupRequest;
-use Modules\Inventory\Http\Requests\ReleaseQuantityRequest;
 
 abstract class InventoryQueryController
 {
     protected function scope(
         Builder $query,
-        InventoryLookupRequest|ReleaseQuantityRequest $request,
+        TenantScopedRequest $request,
     ): Builder {
         $query->where('tenant_id', $request->tenantId());
 

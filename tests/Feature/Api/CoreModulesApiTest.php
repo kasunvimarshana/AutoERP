@@ -18,10 +18,14 @@ use Illuminate\Support\Str;
 use Modules\Core\Contracts\TenantExecutionContextInterface;
 use Modules\Finance\Constants\FinancePermission;
 use Modules\Finance\Services\FinanceStatementService;
+use Modules\Inventory\DTOs\StockAdjustmentData;
+use Modules\Inventory\DTOs\StockAdjustmentLineData;
 use Modules\Inventory\DTOs\StockMovementData;
+use Modules\Inventory\Enums\AdjustmentType;
 use Modules\Inventory\Enums\InventoryDirection;
 use Modules\Inventory\Enums\InventoryMovementType;
 use Modules\Inventory\Services\ConsumableUsageService;
+use Modules\Inventory\Services\StockAdjustmentService;
 use Modules\Inventory\Services\StockMovementService;
 use Modules\Invoice\Constants\InvoicePermission;
 use Modules\Invoice\Models\Invoice;
@@ -176,6 +180,29 @@ final class CoreModulesApiTest extends TestCase
             'warehouse_id' => $warehouseId,
             'quantity_reserved' => '1.000000',
         ])->assertSuccessful()->assertJsonPath('data.quantity_reserved', '1.000000');
+    }
+
+    public function test_inventory_adjustment_posts_through_workflow_api(): void
+    {
+        [$tenantId, $organizationUnitId] = $this->scope();
+        $this->actingAsSuperAdministrator($tenantId, $organizationUnitId, [], 'Inventory');
+        $warehouseId = $this->warehouse($tenantId, $organizationUnitId);
+        $uomId = $this->uom($tenantId, $organizationUnitId);
+        $item = $this->createItemDirect($tenantId, $organizationUnitId, $uomId, 'ADJ-API');
+
+        $adjustment = $this->withTenantExecutionContext($tenantId, fn () => app(StockAdjustmentService::class)->create(new StockAdjustmentData(
+            tenantId: $tenantId,
+            adjustmentDate: '2026-06-06',
+            adjustmentType: AdjustmentType::OpeningBalance,
+            warehouseId: $warehouseId,
+            organizationUnitId: $organizationUnitId,
+            lines: [new StockAdjustmentLineData((int) $item['id'], '0.000000', '5.000000', '5.000000', '10.000000')],
+        )));
+
+        $this->tenantPostJson($tenantId, '/api/v1/inventory/adjustments/'.$adjustment->getKey().'/post', [
+            'tenant_id' => $tenantId,
+            'organization_unit_id' => $organizationUnitId,
+        ])->assertSuccessful()->assertJsonPath('data.status', 'posted');
     }
 
     public function test_invoice_preview_create_and_lifecycle_api(): void
