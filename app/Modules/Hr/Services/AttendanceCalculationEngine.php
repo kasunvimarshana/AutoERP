@@ -29,7 +29,6 @@ use Modules\Hr\Models\HrAttendancePunch;
 use Modules\Hr\Models\HrAttendanceRecord;
 use Modules\Hr\Models\HrEmployee;
 use Modules\Hr\Models\HrLeaveRequest;
-use Modules\Hr\Models\HrShiftBreak;
 
 final class AttendanceCalculationEngine
 {
@@ -125,16 +124,14 @@ final class AttendanceCalculationEngine
             throw new InvalidArgumentException('Cannot record a punch for finalized attendance.');
         }
 
-        // A near-identical tap is only a duplicate if no other punch separates the two.
-        $nearbyPunches = $employee->attendancePunches()
+        // Multi-punch deduplication within 120 seconds for same type
+        $recentDuplicate = $employee->attendancePunches()
             ->whereDate('attendance_date', $civilDate)
+            ->where('punch_type', $data->punchType)
             ->where('is_ignored', false)
-            ->whereBetween('punch_time', [$storageTime->subSeconds(120), $storageTime->addSeconds(120)]);
-        $previous = (clone $nearbyPunches)->where('punch_time', '<=', $storageTime)
-            ->orderByDesc('punch_time')->orderByDesc('id')->first(['punch_type']);
-        $recentDuplicate = $previous?->punch_type === $data->punchType
-            || $nearbyPunches->where('punch_time', '>', $storageTime)
-                ->orderBy('punch_time')->orderBy('id')->first(['punch_type'])?->punch_type === $data->punchType;
+            ->where('punch_time', '>=', $storageTime->subSeconds(120))
+            ->where('punch_time', '<=', $storageTime->addSeconds(120))
+            ->exists();
 
         $punch = $employee->attendancePunches()->create([
             'tenant_id' => $tenantId,
@@ -161,7 +158,7 @@ final class AttendanceCalculationEngine
         ]);
 
         if (! $recentDuplicate) {
-            $this->calculateDailyRecord($employee, $civilDate, $record, punchRecorded: true);
+            $this->calculateDailyRecord($employee, $civilDate, $record);
         }
 
         return $punch->refresh();
@@ -243,13 +240,8 @@ final class AttendanceCalculationEngine
             ->first();
     }
 
-    private function calculateDailyRecord(
-        HrEmployee $employee,
-        string $attendanceDate,
-        ?HrAttendanceRecord $record,
-        bool $scanAnomalies = false,
-        bool $punchRecorded = false,
-    ): HrAttendanceRecord {
+    private function calculateDailyRecord(HrEmployee $employee, string $attendanceDate, ?HrAttendanceRecord $record, bool $scanAnomalies = false): HrAttendanceRecord
+    {
         $tenantId = (int) $employee->tenant_id;
         $employeeId = (int) $employee->getKey();
         $timezone = $this->timezones->resolve($tenantId, $employee->organization_unit_id);
@@ -265,14 +257,6 @@ final class AttendanceCalculationEngine
 
         if ($record->lock_status === AttendanceLockStatus::Finalized) {
             throw new InvalidArgumentException('Cannot recalculate finalized attendance records.');
-        }
-
-        if ($record->manualOverride()->sharedLock()->first(['id']) !== null) {
-            if ($punchRecorded) {
-                $record->update(['row_version' => $record->row_version + 1]);
-            }
-
-            return $record;
         }
 
         $resolvedShift = $this->rosterService->resolveShift($tenantId, $employeeId, $attendanceDate);
@@ -307,12 +291,9 @@ final class AttendanceCalculationEngine
             }
         }
 
-        $organizationUnitId = $record->organization_unit_id ?? $employee->organization_unit_id;
-        $shiftBreaks = $shift?->breaks()
-            ->forTenant($tenantId, $organizationUnitId)
-            ->when($organizationUnitId === null, static fn ($breaks) => $breaks->whereNull('organization_unit_id'))
-            ->orderBy('id')
-            ->get() ?? collect();
+        $shiftBreaks = $shift !== null
+            ? ($shift->relationLoaded('breaks') ? $shift->breaks : $shift->breaks()->get())
+            : collect();
 
         $firstIn = null;
         $lastOut = null;
@@ -370,10 +351,7 @@ final class AttendanceCalculationEngine
 
             $duration = (int) $activeBreak['time']->diffInMinutes($time);
             $breakMinutes += $duration;
-            $eligibleBreaks = $shiftBreaks->filter(static fn (HrShiftBreak $break): bool => ($break->break_type === 'meal') === $isMeal);
-            $breakStartTime = $activeBreak['time']->toTimeString();
-            $scheduledBreaks = $eligibleBreaks->filter(static fn (HrShiftBreak $break): bool => $break->includesStartTime($breakStartTime));
-            $matchedBreak = $scheduledBreaks->count() === 1 ? $scheduledBreaks->first() : $eligibleBreaks->first();
+            $matchedBreak = $shiftBreaks->first(static fn ($break): bool => ($break->break_type === 'meal') === $isMeal);
             if (! ($matchedBreak?->is_paid ?? $shift?->is_break_paid ?? false)) {
                 $unpaidBreakMinutes += $duration;
             }

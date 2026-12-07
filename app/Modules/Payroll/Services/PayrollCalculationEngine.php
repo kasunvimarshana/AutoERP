@@ -13,8 +13,6 @@ declare(strict_types=1);
 namespace Modules\Payroll\Services;
 
 use Carbon\CarbonImmutable;
-use Illuminate\Validation\ValidationException;
-use Modules\Core\Services\DecimalMath;
 use Modules\Hr\Models\HrEmployee;
 use Modules\Payroll\DTOs\CalculatedLineItemDTO;
 use Modules\Payroll\DTOs\CalculatedPayslipDTO;
@@ -27,20 +25,16 @@ use Modules\Payroll\Enums\SalaryComponentType;
 use Modules\Payroll\Models\PayrollAdjustment;
 use Modules\Payroll\Models\PayrollEmployeeSalaryAssignment;
 use Modules\Payroll\Models\PayrollPayPeriod;
-use Modules\Payroll\Models\PayrollPayslipItem;
 use Modules\Payroll\Models\PayrollSalaryStructure;
 
 final class PayrollCalculationEngine
 {
-    private const MINUTES_PER_HOUR = 60;
-
     public function __construct(
         private readonly PayrollProrationService $prorationService,
         private readonly PayrollAttendanceIntegrationService $attendanceService,
         private readonly PayrollStatutoryService $statutoryService,
         private readonly PayrollTaxService $taxService,
         private readonly PayrollLoanService $loanService,
-        private readonly DecimalMath $math,
     ) {}
 
     public function calculateForEmployee(
@@ -57,13 +51,12 @@ final class PayrollCalculationEngine
         }
 
         $baseSalary = (string) $assignment->base_salary;
-        $standardDays = $proration['standard_days'];
-        $hasWorkingDays = $this->math->isPositive($standardDays);
-        $dailyRate = $hasWorkingDays ? $this->math->div($baseSalary, $standardDays, 4) : '0.0000';
+        $standardDays = (float) $proration['standard_days'];
+        $dailyRate = $standardDays > 0 ? bcdiv($baseSalary, (string) $standardDays, 4) : '0.0000';
 
         $hourlyRate = bccomp((string) $assignment->hourly_rate, '0.0000', 4) > 0
             ? (string) $assignment->hourly_rate
-            : ($hasWorkingDays ? $this->math->div($baseSalary, $this->math->mul($standardDays, 8), 4) : '0.0000');
+            : ($standardDays > 0 ? bcdiv($baseSalary, (string) ($standardDays * 8), 4) : '0.0000');
 
         $proratedBasic = bcmul($baseSalary, $proration['proration_factor'], 4);
 
@@ -87,8 +80,8 @@ final class PayrollCalculationEngine
         $attendance = $this->attendanceService->aggregateAttendance(
             $tenantId,
             (int) $employee->id,
-            $period->period_start->toDateString(),
-            $period->period_end->toDateString(),
+            (string) $period->period_start,
+            (string) $period->period_end,
         );
 
         $unpaidLeaveDeduction = '0.0000';
@@ -124,11 +117,10 @@ final class PayrollCalculationEngine
         }
 
         // 3. Overtime Earnings
-        $normalOtRate = $this->math->mul($hourlyRate, '1.5', 4);
+        $normalOtRate = bcmul($hourlyRate, '1.5', 4);
         $normalOtAmount = '0.0000';
-        $normalMinutes = $attendance['overtime_minutes'];
-        if ($normalMinutes > 0) {
-            $normalOtAmount = $this->math->div($this->math->mul($normalMinutes, $normalOtRate, 4), self::MINUTES_PER_HOUR, 4);
+        if (bccomp($attendance['overtime_hours'], '0.00', 2) > 0) {
+            $normalOtAmount = bcmul($attendance['overtime_hours'], $normalOtRate, 4);
             $items[] = new CalculatedLineItemDTO(
                 itemType: PayslipItemType::Overtime,
                 itemCode: 'OT_NORMAL',
@@ -138,15 +130,15 @@ final class PayrollCalculationEngine
                 amount: $normalOtAmount,
                 isTaxable: true,
                 isStatutory: false,
-                calculationBasis: "{$normalMinutes} minutes @ {$normalOtRate}/hr (1.5x)",
+                calculationBasis: sprintf('%s hrs @ %s/hr (1.5x)', $attendance['overtime_hours'], $normalOtRate),
             );
         }
 
         $holidayOvertimeAmount = '0.0000';
         foreach ($attendance['holiday_overtime_minutes_by_multiplier'] as $multiplier => $minutes) {
-            $hours = $this->math->div($minutes, self::MINUTES_PER_HOUR, 2);
-            $rate = $this->math->mul($hourlyRate, (string) $multiplier, 4);
-            $amount = $this->math->div($this->math->mul($minutes, $rate, 4), self::MINUTES_PER_HOUR, 4);
+            $hours = bcdiv((string) $minutes, '60', 2);
+            $rate = bcmul($hourlyRate, (string) $multiplier, 4);
+            $amount = bcdiv(bcmul((string) $minutes, $rate, 4), '60', 4);
             $holidayOvertimeAmount = bcadd($holidayOvertimeAmount, $amount, 4);
             $items[] = new CalculatedLineItemDTO(
                 itemType: PayslipItemType::Overtime,
@@ -163,10 +155,8 @@ final class PayrollCalculationEngine
 
         // 4. Structure Items (Allowances & Deductions)
         $totalAllowances = '0.0000';
-        $nonTaxableAllowances = '0.0000';
         $structureDeductions = '0.0000';
         $statutoryBase = $proratedBasic;
-        $componentAmounts = [];
 
         foreach ($structure->items as $structItem) {
             $component = $structItem->component;
@@ -174,23 +164,17 @@ final class PayrollCalculationEngine
                 continue;
             }
 
+            $amount = '0.0000';
             $calcType = $structItem->calculation_type;
-            if (! in_array($component->type, [SalaryComponentType::Earning, SalaryComponentType::Deduction], true)
-                || ! in_array($calcType, [CalculationType::Fixed, CalculationType::Percentage], true)) {
-                throw ValidationException::withMessages(['salary_structure' => "Component {$component->code} requires a supported earning or deduction with a fixed amount or percentage."]);
-            }
 
             if ($calcType === CalculationType::Fixed) {
-                $amount = $this->math->mul((string) $structItem->amount_or_rate, $proration['proration_factor'], 4);
-            } else {
-                $basisId = $structItem->percentage_basis_component_id;
-                $basisAmount = $basisId === null ? $proratedBasic : ($componentAmounts[$basisId] ?? null);
-                if ($basisAmount === null) {
-                    throw ValidationException::withMessages(['salary_structure' => "Component {$component->code} needs an active calculation basis earlier in the salary structure."]);
-                }
-                $amount = $this->math->div($this->math->mul($basisAmount, (string) $structItem->amount_or_rate), '100', 4);
+                // Fixed allowance prorated if mid-joiner/leaver
+                $amount = bcmul((string) $structItem->amount_or_rate, $proration['proration_factor'], 4);
+            } elseif ($calcType === CalculationType::Percentage) {
+                $basisAmount = $proratedBasic;
+                $rateDecimal = bcdiv((string) $structItem->amount_or_rate, '100', 4);
+                $amount = bcmul($basisAmount, $rateDecimal, 4);
             }
-            $componentAmounts[$component->id] = $amount;
 
             if (bccomp($amount, '0.0000', 4) <= 0) {
                 continue;
@@ -198,9 +182,6 @@ final class PayrollCalculationEngine
 
             if ($component->type === SalaryComponentType::Earning) {
                 $totalAllowances = bcadd($totalAllowances, $amount, 4);
-                if (! $component->is_taxable) {
-                    $nonTaxableAllowances = $this->math->add($nonTaxableAllowances, $amount, 4);
-                }
                 if ($component->is_statutory_base) {
                     $statutoryBase = bcadd($statutoryBase, $amount, 4);
                 }
@@ -235,11 +216,9 @@ final class PayrollCalculationEngine
 
         // 5. Pending Adjustments (Retro-pay, bonuses, corrections)
         $adjustments = PayrollAdjustment::query()
-            ->forTenant($tenantId, $period->organization_unit_id)
+            ->where('tenant_id', $tenantId)
             ->where('employee_id', $employee->id)
             ->where('status', AdjustmentStatus::Pending->value)
-            ->where('adjustment_type', '!=', AdjustmentType::Bonus)
-            ->notScheduledForOffCycle()
             ->where(function ($q) use ($period): void {
                 $q->whereNull('effective_pay_period_id')
                     ->orWhere('effective_pay_period_id', $period->id);
@@ -248,10 +227,10 @@ final class PayrollCalculationEngine
 
         $adjustmentAdditions = '0.0000';
         $adjustmentDeductions = '0.0000';
-        $adjustmentVersions = [];
+        $appliedAdjustmentIds = [];
 
         foreach ($adjustments as $adjustment) {
-            $adjustmentVersions[(int) $adjustment->id] = (int) $adjustment->row_version;
+            $appliedAdjustmentIds[] = (int) $adjustment->id;
             $adjAmount = (string) $adjustment->amount;
 
             if (in_array($adjustment->adjustment_type, [AdjustmentType::Addition, AdjustmentType::RetroPay, AdjustmentType::Reimbursement], true)) {
@@ -288,26 +267,25 @@ final class PayrollCalculationEngine
         $loanDeductions = '0.0000';
         foreach ($activeLoans as $loan) {
             $remaining = (string) $loan->balance_remaining;
-            $deduction = $this->loanService->calculatedInstallment($loan);
+            $installment = (string) $loan->monthly_installment;
+            $deduction = bccomp($installment, $remaining, 4) > 0 ? $remaining : $installment;
 
-            if ($this->math->compare($deduction, '0') <= 0) {
+            if (bccomp($deduction, '0.0000', 4) <= 0) {
                 continue;
             }
 
-            $loanDeductions = $this->math->add($loanDeductions, $deduction);
+            $loanDeductions = bcadd($loanDeductions, $deduction, 4);
             $isAdvance = $loan->loan_type === LoanType::Advance;
             $items[] = new CalculatedLineItemDTO(
                 itemType: PayslipItemType::Deduction,
-                itemCode: $isAdvance ? PayrollPayslipItem::SALARY_ADVANCE_RECOVERY : PayrollPayslipItem::LOAN_REPAYMENT,
+                itemCode: $isAdvance ? 'SALARY_ADVANCE_RECOVERY' : 'LOAN_REPAYMENT',
                 itemName: ($isAdvance ? 'Salary Advance Recovery: ' : 'Loan Installment: ').$loan->loan_reference,
                 rate: $deduction,
                 hoursOrQuantity: '1.00',
                 amount: $deduction,
                 isTaxable: false,
                 isStatutory: false,
-                calculationBasis: sprintf('%s installment. Balance before deduction: %s', $loan->loan_reference, $remaining),
-                loanId: (int) $loan->id,
-                loanVersion: $loan->row_version,
+                calculationBasis: sprintf('Loan #%d (%s) installment (Balance: %s)', $loan->id, $loan->loan_reference, $remaining),
             );
         }
 
@@ -319,8 +297,7 @@ final class PayrollCalculationEngine
         $grossPay = bcadd($grossPay, $adjustmentAdditions, 4);
 
         // 7. Statutory Contributions
-        $workspaceId = $employee->organization_unit_id ?? $period->organization_unit_id;
-        $statutoryResult = $this->statutoryService->calculateStatutory($tenantId, $statutoryBase, $proratedBasic, $workspaceId);
+        $statutoryResult = $this->statutoryService->calculateStatutory($tenantId, $statutoryBase);
         $employeeStatutory = $statutoryResult['total_employee_deduction'];
         $employerStatutory = $statutoryResult['total_employer_contribution'];
         foreach ($statutoryResult['items'] as $statutoryItem) {
@@ -335,11 +312,10 @@ final class PayrollCalculationEngine
         $totalDeductions = bcadd($totalDeductions, $loanDeductions, 4);
 
         // 9. Tax Calculation (PAYE / Progressive APIT)
-        $excludedFromTax = $this->math->add($nonTaxableAllowances, $this->math->add($unpaidLeaveDeduction, $absenceDeduction, 4), 4);
-        $excludedFromTax = $this->math->add($excludedFromTax, $employeeStatutory, 4);
-        $taxableBase = $this->math->sub($grossPay, $excludedFromTax, 4);
+        // Taxable Base = max(0, GrossPay - EmployeeStatutory - Deductions)
+        $taxableBase = bcsub($grossPay, $employeeStatutory, 4);
         $taxYear = CarbonImmutable::parse($period->payout_date)->year;
-        $taxDeduction = $this->taxService->calculateTax($tenantId, $taxableBase, $taxYear, $workspaceId);
+        $taxDeduction = $this->taxService->calculateTax($tenantId, $taxableBase, $taxYear);
 
         if (bccomp($taxDeduction, '0.0000', 4) > 0) {
             $items[] = new CalculatedLineItemDTO(
@@ -361,8 +337,8 @@ final class PayrollCalculationEngine
         $netPay = bcsub($netPay, $employeeStatutory, 4);
         $netPay = bcsub($netPay, $taxDeduction, 4);
 
-        if ($this->math->compare($netPay, '0') < 0) {
-            throw ValidationException::withMessages(['net_pay' => "Employee {$employee->employee_number} has deductions and withholdings above gross pay. Review the amounts before recalculating."]);
+        if (bccomp($netPay, '0.0000', 4) < 0) {
+            $netPay = '0.0000';
         }
 
         return new CalculatedPayslipDTO(
@@ -386,7 +362,7 @@ final class PayrollCalculationEngine
             netPay: $netPay,
             paymentMethod: $assignment->payment_method->value,
             items: $items,
-            adjustmentVersions: $adjustmentVersions,
+            appliedAdjustmentIds: $appliedAdjustmentIds,
         );
     }
 }

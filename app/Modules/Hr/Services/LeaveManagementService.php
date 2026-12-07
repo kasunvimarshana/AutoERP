@@ -16,18 +16,15 @@ use Carbon\CarbonImmutable;
 use Carbon\CarbonPeriod;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Hr\DTOs\CompOffClaimData;
-use Modules\Hr\DTOs\EmployeeDocumentData;
 use Modules\Hr\DTOs\LeavePolicyData;
 use Modules\Hr\DTOs\LeaveRequestData;
 use Modules\Hr\DTOs\LeaveTypeData;
 use Modules\Hr\Enums\AttendanceLockStatus;
 use Modules\Hr\Enums\AttendanceStatus;
 use Modules\Hr\Enums\CompOffStatus;
-use Modules\Hr\Enums\EmployeeDocumentType;
 use Modules\Hr\Enums\EmployeeStatus;
 use Modules\Hr\Enums\LeaveAccrualFrequency;
 use Modules\Hr\Enums\LeaveDurationType;
@@ -35,9 +32,7 @@ use Modules\Hr\Enums\LeaveRequestStatus;
 use Modules\Hr\Enums\ShiftAssignmentType;
 use Modules\Hr\Models\HrAttendanceRecord;
 use Modules\Hr\Models\HrCompOffClaim;
-use Modules\Hr\Models\HrDepartment;
 use Modules\Hr\Models\HrEmployee;
-use Modules\Hr\Models\HrEmploymentType;
 use Modules\Hr\Models\HrLeaveBalance;
 use Modules\Hr\Models\HrLeavePolicy;
 use Modules\Hr\Models\HrLeaveRequest;
@@ -56,7 +51,6 @@ final class LeaveManagementService
         private readonly LeaveCarryForwardService $carryForward,
         private readonly TimezoneResolverInterface $timezones,
         private readonly AttendancePeriodService $periods,
-        private readonly EmployeeDocumentService $documents,
     ) {}
 
     public function createLeaveType(int $tenantId, LeaveTypeData $data): HrLeaveType
@@ -124,37 +118,30 @@ final class LeaveManagementService
 
     public function createLeavePolicy(int $tenantId, LeavePolicyData $data): HrLeavePolicy
     {
-        return DB::transaction(function () use ($tenantId, $data): HrLeavePolicy {
-            $this->lockPolicyReferences($tenantId, $data, $data->organizationUnitId);
-
-            return HrLeavePolicy::query()->create([
-                'tenant_id' => $tenantId,
-                'organization_unit_id' => $data->organizationUnitId,
-                'leave_type_id' => $data->leaveTypeId,
-                'department_id' => $data->departmentId,
-                'employment_type_id' => $data->employmentTypeId,
-                'name' => $data->name,
-                'annual_allocation_days' => $data->annualAllocationDays,
-                'accrual_frequency' => $data->accrualFrequency,
-                'max_carry_forward_days' => $data->maxCarryForwardDays,
-                'carry_forward_expiry_months' => $data->carryForwardExpiryMonths,
-                'max_consecutive_days' => $data->maxConsecutiveDays,
-                'probation_restricted' => $data->probationRestricted,
-                'effective_from' => $data->effectiveFrom,
-                'effective_to' => $data->effectiveTo,
-                'row_version' => 1,
-            ])->refresh();
-        });
+        return HrLeavePolicy::create([
+            'tenant_id' => $tenantId,
+            'organization_unit_id' => $data->organizationUnitId,
+            'leave_type_id' => $data->leaveTypeId,
+            'department_id' => $data->departmentId,
+            'employment_type_id' => $data->employmentTypeId,
+            'name' => $data->name,
+            'annual_allocation_days' => $data->annualAllocationDays,
+            'accrual_frequency' => $data->accrualFrequency,
+            'max_carry_forward_days' => $data->maxCarryForwardDays,
+            'carry_forward_expiry_months' => $data->carryForwardExpiryMonths,
+            'max_consecutive_days' => $data->maxConsecutiveDays,
+            'probation_restricted' => $data->probationRestricted,
+            'effective_from' => $data->effectiveFrom,
+            'effective_to' => $data->effectiveTo,
+            'row_version' => 1,
+        ])->refresh();
     }
 
     public function updateLeavePolicy(HrLeavePolicy $policy, LeavePolicyData $data): HrLeavePolicy
     {
-        $workspaceId = $data->organizationUnitId ?? $policy->organization_unit_id;
-        $this->lockPolicyReferences((int) $policy->tenant_id, $data, $workspaceId);
-
         $policy->update([
             'row_version' => $policy->row_version + 1,
-            'organization_unit_id' => $workspaceId,
+            'organization_unit_id' => $data->organizationUnitId ?? $policy->organization_unit_id,
             'leave_type_id' => $data->leaveTypeId,
             'department_id' => $data->departmentId,
             'employment_type_id' => $data->employmentTypeId,
@@ -170,25 +157,6 @@ final class LeaveManagementService
         ]);
 
         return $policy->refresh();
-    }
-
-    private function lockPolicyReferences(int $tenantId, LeavePolicyData $data, ?int $workspaceId): void
-    {
-        $errors = [];
-        if (HrLeaveType::query()->forTenant($tenantId, $workspaceId)->lockForUpdate()->find($data->leaveTypeId, ['id']) === null) {
-            $errors['leave_type_id'] = 'Choose a leave type available in this workspace.';
-        }
-        if ($data->departmentId !== null
-            && HrDepartment::query()->forTenant($tenantId, $workspaceId)->lockForUpdate()->find($data->departmentId, ['id']) === null) {
-            $errors['department_id'] = 'Choose a department available in this workspace.';
-        }
-        if ($data->employmentTypeId !== null
-            && HrEmploymentType::query()->forTenant($tenantId, $workspaceId)->lockForUpdate()->find($data->employmentTypeId, ['id']) === null) {
-            $errors['employment_type_id'] = 'Choose an employment type available in this workspace.';
-        }
-        if ($errors !== []) {
-            throw ValidationException::withMessages($errors);
-        }
     }
 
     public function deleteLeavePolicy(HrLeavePolicy $policy): void
@@ -227,7 +195,7 @@ final class LeaveManagementService
         );
     }
 
-    public function applyLeave(int $tenantId, LeaveRequestData $data, ?string $uploadedAttachment = null): HrLeaveRequest
+    public function applyLeave(int $tenantId, LeaveRequestData $data): HrLeaveRequest
     {
         $startDate = CarbonImmutable::parse($data->startDate);
         $endDate = CarbonImmutable::parse($data->endDate);
@@ -238,7 +206,7 @@ final class LeaveManagementService
             throw new InvalidArgumentException('A leave request can cover at most 999 calendar days.');
         }
 
-        return DB::transaction(function () use ($tenantId, $data, $startDate, $endDate, $uploadedAttachment): HrLeaveRequest {
+        return DB::transaction(function () use ($tenantId, $data, $startDate, $endDate): HrLeaveRequest {
             $employee = HrEmployee::query()
                 ->forTenant($tenantId, $data->organizationUnitId)
                 ->where('id', $data->employeeId)
@@ -252,9 +220,8 @@ final class LeaveManagementService
                 ->where('status', 'active')
                 ->firstOrFail();
 
-            if ($data->attachmentDocumentId !== null
-                && $employee->documents()->find($data->attachmentDocumentId)?->uploadedFileKey() === null) {
-                throw new InvalidArgumentException('Select a document with an uploaded file for the employee applying for leave.');
+            if ($data->attachmentDocumentId !== null && ! $employee->documents()->whereKey($data->attachmentDocumentId)->exists()) {
+                throw new InvalidArgumentException('The supporting document must belong to the employee applying for leave.');
             }
 
             if (in_array($data->durationType, [LeaveDurationType::HalfDayMorning, LeaveDurationType::HalfDayAfternoon], true) && ! $leaveType->allow_half_day) {
@@ -304,7 +271,7 @@ final class LeaveManagementService
 
             if ($leaveType->requires_attachment
                 && bccomp($computedTotalDays, (string) $leaveType->attachment_mandatory_after_days, 2) >= 0
-                && $data->attachmentDocumentId === null && $uploadedAttachment === null) {
+                && $data->attachmentDocumentId === null) {
                 throw new InvalidArgumentException("Supporting document attachment is required for [{$leaveType->name}] of {$computedTotalDays} days.");
             }
 
@@ -360,12 +327,6 @@ final class LeaveManagementService
                 ]);
             }
 
-            $attachmentId = $uploadedAttachment === null ? $data->attachmentDocumentId : $this->documents->create(
-                $employee,
-                new EmployeeDocumentData(EmployeeDocumentType::Other, notes: 'Leave supporting document'),
-                $uploadedAttachment,
-            )->id;
-
             $request = HrLeaveRequest::query()->create([
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $data->organizationUnitId ?? $employee->organization_unit_id,
@@ -376,7 +337,7 @@ final class LeaveManagementService
                 'duration_type' => $data->durationType,
                 'total_days' => $computedTotalDays,
                 'reason' => $data->reason,
-                'attachment_document_id' => $attachmentId,
+                'attachment_document_id' => $data->attachmentDocumentId,
                 'status' => LeaveRequestStatus::Pending,
                 'row_version' => 1,
             ]);
@@ -583,7 +544,7 @@ final class LeaveManagementService
 
     public function cancelLeaveRequest(HrLeaveRequest $request, int $cancellerUserId, string $reason): HrLeaveRequest
     {
-        return DB::transaction(function () use ($request, $cancellerUserId, $reason): HrLeaveRequest {
+        return DB::transaction(function () use ($request, $reason): HrLeaveRequest {
             /** @var HrLeaveRequest $lockedRequest */
             $lockedRequest = HrLeaveRequest::query()
                 ->where('tenant_id', $request->tenant_id)
@@ -637,17 +598,10 @@ final class LeaveManagementService
                 }
             }
 
-            $lockedRequest->cancellation()->create([
-                'tenant_id' => $tenantId,
-                'cancelled_by' => $cancellerUserId,
-                'previous_status' => $lockedRequest->status,
-                'reason' => $reason,
-                'cancelled_at' => now(),
-            ]);
-
             $lockedRequest->update([
                 'row_version' => $lockedRequest->row_version + 1,
                 'status' => LeaveRequestStatus::Cancelled,
+                'action_notes' => 'Cancelled: '.$reason,
             ]);
 
             $this->expireReleasedCarry($employee, (int) $lockedRequest->leave_type_id, array_keys($daysByYear));
@@ -657,7 +611,7 @@ final class LeaveManagementService
                 $this->refreshLeaveAttendance($tenantId, $employeeId, $requestDays);
             }
 
-            return $lockedRequest->refresh()->load('cancellation.actor:id,first_name,last_name');
+            return $lockedRequest->refresh();
         });
     }
 

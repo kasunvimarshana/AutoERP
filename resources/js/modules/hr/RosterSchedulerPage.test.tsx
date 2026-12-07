@@ -7,7 +7,7 @@
  */
 
 import type { ReactNode } from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/shared/api/apiError';
 import { configureBusinessTimeZone } from '@/shared/utils/businessDate';
@@ -139,7 +139,6 @@ describe('RosterSchedulerPage (Phase 1B Shift Management)', () => {
         });
         hrApiMocks.updateShift.mockResolvedValue({});
         hrApiMocks.listShiftAssignments.mockResolvedValue({ data: [] });
-        hrApiMocks.listShiftBreaks.mockResolvedValue([]);
         hrApiMocks.listShiftSwaps.mockResolvedValue({ data: [] });
         hrApiMocks.listShiftReallocations.mockResolvedValue({ data: [] });
         hrApiMocks.listShiftRotations.mockResolvedValue({ data: [] });
@@ -289,44 +288,9 @@ describe('RosterSchedulerPage (Phase 1B Shift Management)', () => {
 
         const dialog = await screen.findByRole('dialog');
         await waitFor(() => {
-            expect(hrApiMocks.listShiftBreaks).toHaveBeenCalledWith(10, expect.any(AbortSignal));
+            expect(hrApiMocks.listShiftBreaks).toHaveBeenCalledWith(10);
             expect(within(dialog).getByText('Lunch')).toBeInTheDocument();
         });
-        expect(within(dialog).getByRole('button', { name: 'Edit Lunch' })).toBeEnabled();
-        expect(within(dialog).getByRole('button', { name: 'Delete Lunch' })).toBeEnabled();
-        fireEvent.change(within(dialog).getByLabelText('Break name'), { target: { value: 'Tea break' } });
-        fireEvent.click(within(dialog).getByRole('button', { name: 'Add Break' }));
-        await waitFor(() => expect(hrApiMocks.createShiftBreak).toHaveBeenCalledWith(10, expect.objectContaining({ name: 'Tea break' })));
-    });
-
-    it('discards a late break response after another shift is opened', async () => {
-        hrApiMocks.listShifts.mockResolvedValueOnce({
-            data: [
-                { id: 10, code: 'AM', name: 'Morning Shift', start_time: '08:00', end_time: '16:00', status: 'active', breaks: [] },
-                { id: 11, code: 'PM', name: 'Evening Shift', start_time: '16:00', end_time: '23:00', status: 'active', breaks: [] },
-            ],
-        });
-        let resolveMorning!: (breaks: unknown[]) => void;
-        hrApiMocks.listShiftBreaks.mockImplementationOnce(() => new Promise((resolve) => { resolveMorning = resolve; }));
-        hrApiMocks.listShiftBreaks.mockResolvedValueOnce([
-            { id: 44, name: 'Evening meal', duration_minutes: 30, break_type: 'meal' },
-        ]);
-        render(<RosterSchedulerPage />);
-        fireEvent.click(screen.getByRole('tab', { name: 'Shifts & Breaks' }));
-        const morning = await screen.findByRole('row', { name: /Morning Shift/ });
-        fireEvent.click(within(morning).getByRole('button', { name: /^Breaks$/ }));
-        await waitFor(() => expect(hrApiMocks.listShiftBreaks).toHaveBeenCalledTimes(1));
-        const morningSignal: AbortSignal = hrApiMocks.listShiftBreaks.mock.calls[0][1];
-        fireEvent.click(screen.getByRole('button', { name: 'Close modal' }));
-
-        const evening = screen.getByRole('row', { name: /Evening Shift/ });
-        fireEvent.click(within(evening).getByRole('button', { name: /^Breaks$/ }));
-        const dialog = screen.getByRole('dialog', { name: /Evening Shift/ });
-        expect(await within(dialog).findByText('Evening meal')).toBeInTheDocument();
-        expect(morningSignal.aborted).toBe(true);
-        await act(async () => resolveMorning([{ id: 31, name: 'Morning meal', duration_minutes: 30, break_type: 'meal' }]));
-        expect(within(dialog).getByText('Evening meal')).toBeInTheDocument();
-        expect(within(dialog).queryByText('Morning meal')).not.toBeInTheDocument();
     });
 
     it('renders shift swaps queue and supports manager approval with expected_version', async () => {

@@ -451,7 +451,6 @@ const PayrollLoanManagementPage = lazy(() =>
     import("@/modules/payroll/PayrollLoanManagementPage").then((m) => ({ default: m.PayrollLoanManagementPage })),
 );
 const EmployeePayslipPage = lazy(() => import("@/modules/payroll/EmployeePayslipPage"));
-const PayrollAdjustmentPage = lazy(() => import("@/modules/payroll/PayrollAdjustmentPage"));
 const VehicleServiceJobListPage = lazy(
     () => import("@/modules/vehicle-service/pages/VehicleServiceJobListPage"),
 );
@@ -1170,10 +1169,6 @@ const appRouter = createBrowserRouter(
                         <Route
                             path="/payroll/loans"
                             element={<PayrollLoanManagementPage />}
-                        />
-                        <Route
-                            path="/payroll/adjustments"
-                            element={<PayrollAdjustmentPage />}
                         />
                         <Route
                             path="/payroll/payslips"

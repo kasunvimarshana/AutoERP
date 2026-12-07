@@ -19,25 +19,18 @@ export function Breadcrumbs({
     homePath?: string;
     homeLabel?: string;
 }) {
-    const items = navigationBreadcrumbs(match).filter((item) => item !== 'Dashboard' && item !== homeLabel);
+    const items = navigationBreadcrumbs(match);
 
     return (
         <nav aria-label="Breadcrumb" className="min-w-0">
             <ol className="flex min-w-0 items-center gap-2 text-sm text-slate-500">
-                <li className={items.length > 0 ? 'hidden shrink-0 sm:block' : undefined}>
-                    <Link to={homePath} className="font-medium text-slate-600 transition-colors hover:text-blue-600">{homeLabel}</Link>
-                </li>
-                {items.map((item, index) => {
-                    const current = index === items.length - 1;
-                    return (
-                        <li key={`${item}-${index}`} className={`${current ? 'flex' : 'hidden sm:flex'} min-w-0 items-center gap-2`}>
-                            <span className="hidden text-slate-300 sm:inline" aria-hidden="true">/</span>
-                            <span className={`truncate ${current ? 'font-semibold text-slate-800' : 'text-slate-500'}`}
-                                aria-current={current ? 'page' : undefined}
-                            >{item}</span>
-                        </li>
-                    );
-                })}
+                <li><Link to={homePath} className="font-medium text-slate-600 transition-colors hover:text-blue-600">{homeLabel}</Link></li>
+                {items.filter((item) => item !== 'Dashboard' && item !== homeLabel).map((item, index, visibleItems) => (
+                    <li key={`${item}-${index}`} className="flex min-w-0 items-center gap-2">
+                        <span className="text-slate-300" aria-hidden="true">/</span>
+                        <span className={`truncate ${index === visibleItems.length - 1 ? 'font-semibold text-slate-800' : 'text-slate-500'}`}>{item}</span>
+                    </li>
+                ))}
             </ol>
         </nav>
     );

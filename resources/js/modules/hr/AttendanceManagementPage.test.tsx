@@ -10,7 +10,7 @@ import type { ReactNode } from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/shared/api/apiError';
-import { configureBusinessTimeZone, formatBusinessDate } from '@/shared/utils/businessDate';
+import { configureBusinessTimeZone } from '@/shared/utils/businessDate';
 import AttendanceManagementPage from './AttendanceManagementPage';
 import { EmployeeCredentialTab } from './components/EmployeeCredentialTab';
 import AttendanceKioskPunchPage from './components/KioskPunchForm';
@@ -33,7 +33,6 @@ const hrApiMocks = vi.hoisted(() => ({
     deleteEmployeeCredential: vi.fn(),
     directAdjustAttendanceRecord: vi.fn(),
     getKioskQrToken: vi.fn(),
-    listAttendanceAdjustments: vi.fn(),
     listAttendanceAnomalies: vi.fn(),
     listAttendanceGeofences: vi.fn(),
     listAttendanceKiosks: vi.fn(),
@@ -51,7 +50,6 @@ const hrApiMocks = vi.hoisted(() => ({
     updateAttendanceGeofence: vi.fn(),
     updateAttendanceKiosk: vi.fn(),
     updateEmployeeCredentialStatus: vi.fn(),
-    recalculateAttendanceFromPunches: vi.fn(),
 }));
 
 vi.mock('@/modules/auth/AuthProvider', () => ({
@@ -133,49 +131,13 @@ describe('AttendanceManagementPage & EmployeeCredentialTab (Phase 3)', () => {
         expect(screen.queryByRole('button', { name: 'Lock Period' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Scan Missing Punches' })).not.toBeInTheDocument();
 
-        fireEvent.click(screen.getByRole('tab', { name: 'Geofences & Kiosks' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Geofences & Kiosks' }));
 
         await waitFor(() => {
             expect(hrApiMocks.listAttendanceGeofences).toHaveBeenCalled();
         });
         expect(screen.queryByRole('button', { name: 'New Geofence' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'New Kiosk' })).not.toBeInTheDocument();
-    });
-
-    it('reviews preserved punches and requires a fresh version before recalculating', async () => {
-        const record = {
-            id: 44, row_version: 7, attendance_date: '2026-11-20T00:00:00.000000Z', status: 'present', lock_status: 'open',
-            total_worked_minutes: 420, overtime_minutes: 0, manual_override_exists: true,
-            employee: { display_name: 'Review Employee' },
-            punches: [{ id: 22, punch_type: 'out', punch_time: '2026-11-20T17:00:00Z', punch_source: 'biometric', is_ignored: false }],
-        };
-        hrApiMocks.listAttendanceRecords.mockResolvedValue({ ...emptyCollection, data: [record] });
-        hrApiMocks.recalculateAttendanceFromPunches.mockRejectedValueOnce(new ApiError('Reload and review the punches before retrying.', 409));
-
-        render(<AttendanceManagementPage />);
-
-        fireEvent.click(await screen.findByRole('button', { name: 'Review punches' }));
-        const dialog = within(screen.getByRole('dialog', { name: 'Review recorded punches' }));
-        expect(dialog.getByText(formatBusinessDate('2026-11-20'), { exact: true })).toBeInTheDocument();
-        expect(dialog.getByText('Reviewed total of 420 minutes')).toBeInTheDocument();
-        expect(dialog.getByRole('list', { name: 'Recorded punches' })).toHaveTextContent('Biometric');
-        expect(dialog.getByRole('button', { name: 'Use recorded punches' })).toBeDisabled();
-        fireEvent.change(dialog.getByLabelText('Reason for recalculating'), { target: { value: 'Reviewed late punch' } });
-        hrApiMocks.listAttendanceRecords.mockResolvedValue({ ...emptyCollection, data: [{ ...record, row_version: 8 }] });
-        fireEvent.click(dialog.getByRole('button', { name: 'Use recorded punches' }));
-        expect(await dialog.findByText('Reload and review the punches before retrying.')).toBeInTheDocument();
-        expect(dialog.getByRole('button', { name: 'Use recorded punches' })).toBeDisabled();
-        expect(hrApiMocks.recalculateAttendanceFromPunches).toHaveBeenCalledWith(44, 7, 'Reviewed late punch');
-        fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
-
-        fireEvent.click(await screen.findByRole('button', { name: 'Review punches' }));
-        const refreshedDialog = within(screen.getByRole('dialog', { name: 'Review recorded punches' }));
-        fireEvent.change(refreshedDialog.getByLabelText('Reason for recalculating'), { target: { value: 'Reviewed the refreshed log' } });
-        hrApiMocks.recalculateAttendanceFromPunches.mockResolvedValue({ id: 44 });
-        hrApiMocks.listAttendanceRecords.mockResolvedValue({ ...emptyCollection, data: [{ ...record, manual_override_exists: false }] });
-        fireEvent.click(refreshedDialog.getByRole('button', { name: 'Use recorded punches' }));
-        expect(await screen.findByText('Attendance recalculated from recorded punches.')).toBeInTheDocument();
-        expect(hrApiMocks.recalculateAttendanceFromPunches).toHaveBeenLastCalledWith(44, 8, 'Reviewed the refreshed log');
     });
 
     it('supports locking an attendance period and displays errors inside the modal', async () => {
@@ -196,25 +158,6 @@ describe('AttendanceManagementPage & EmployeeCredentialTab (Phase 3)', () => {
         await waitFor(() => {
             expect(screen.getByText(/Closed attendance .* Finalized 14 existing records/)).toBeInTheDocument();
         });
-    });
-
-    it('invalidates a preview when the source rows change and reports actual import totals', async () => {
-        const source = 'employee_code,date,time,punch_type\nEMP-009,2026-11-20,08:00:00,in';
-        hrApiMocks.previewAttendanceImport.mockResolvedValue({ total_rows: 1, valid_rows: 1, invalid_rows: 0, rows: [] });
-        hrApiMocks.commitAttendanceImport.mockResolvedValue({ processed_rows: 0, skipped_rows: 1 });
-
-        render(<AttendanceManagementPage />);
-        fireEvent.click(screen.getByRole('tab', { name: 'Import' }));
-        const csv = screen.getByLabelText('Or paste CSV rows');
-        fireEvent.change(csv, { target: { value: source } });
-        fireEvent.click(screen.getByRole('button', { name: 'Preview import' }));
-        await screen.findByRole('button', { name: 'Import punches' });
-
-        fireEvent.change(csv, { target: { value: source.replace('08:00', '09:00') } });
-        expect(screen.queryByRole('button', { name: 'Import punches' })).not.toBeInTheDocument();
-        fireEvent.click(screen.getByRole('button', { name: 'Preview import' }));
-        fireEvent.click(await screen.findByRole('button', { name: 'Import punches' }));
-        expect(await screen.findByText('Imported 0 punches. Skipped 1 duplicates.')).toBeInTheDocument();
     });
 
     it('passes row_version OCC on regularization approve and withdraw', async () => {
@@ -239,7 +182,7 @@ describe('AttendanceManagementPage & EmployeeCredentialTab (Phase 3)', () => {
 
         render(<AttendanceManagementPage />);
 
-        fireEvent.click(screen.getByRole('tab', { name: /Regularization Requests/ }));
+        fireEvent.click(screen.getByRole('button', { name: /Regularization Requests/ }));
 
         await waitFor(() => {
             expect(screen.getByText('Kasun Perera')).toBeInTheDocument();
@@ -342,7 +285,7 @@ describe('AttendanceManagementPage & EmployeeCredentialTab (Phase 3)', () => {
         hrApiMocks.updateAttendanceGeofence.mockResolvedValue({});
 
         const { unmount } = render(<AttendanceManagementPage />);
-        fireEvent.click(screen.getByRole('tab', { name: 'Geofences & Kiosks' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Geofences & Kiosks' }));
 
         await waitFor(() => {
             expect(screen.getByText('HQ Gate')).toBeInTheDocument();
@@ -364,9 +307,9 @@ describe('AttendanceManagementPage & EmployeeCredentialTab (Phase 3)', () => {
 
         authState.canManage = false;
         render(<AttendanceManagementPage />);
-        fireEvent.click(screen.getByRole('tab', { name: 'QR Kiosk' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Dynamic QR Kiosk' }));
         await waitFor(() => {
-            expect(screen.getByText(/Attendance QR kiosk/)).toBeInTheDocument();
+            expect(screen.getByText(/Stationary Kiosk Rotating QR Terminal/)).toBeInTheDocument();
         });
         expect(hrApiMocks.getKioskQrToken).not.toHaveBeenCalled();
     });
@@ -376,7 +319,7 @@ describe('AttendanceManagementPage & EmployeeCredentialTab (Phase 3)', () => {
         hrApiMocks.getKioskQrToken.mockResolvedValue({ token: 'signed-token', expires_in_seconds: 20, kiosk_code: 'KIOSK-1' });
         hrApiMocks.scanKioskQr.mockResolvedValue({});
         const first = render(<AttendanceManagementPage />);
-        fireEvent.click(screen.getByRole('tab', { name: 'QR Kiosk' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Dynamic QR Kiosk' }));
         const qr = await screen.findByRole('img', { name: 'Scan with your phone to open the attendance punch form' });
         expect(qr.querySelectorAll('path').length).toBeGreaterThan(0);
         expect(screen.queryByText('signed-token')).not.toBeInTheDocument();

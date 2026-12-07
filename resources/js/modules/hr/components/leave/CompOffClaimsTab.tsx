@@ -6,23 +6,19 @@
  * Phone: +94713525253
  */
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/shared/components/Button';
-import { ErrorAlert } from '@/shared/components/ErrorAlert';
-import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Modal } from '@/shared/components/Modal';
 import { Pagination } from '@/shared/components/Pagination';
-import { Select } from '@/shared/components/Select';
 import { StatusBadge } from '@/shared/components/StatusBadge';
-import { Textarea } from '@/shared/components/Textarea';
-import { useApi } from '@/shared/hooks/useApi';
+import type { PaginationMeta } from '@/shared/types/pagination';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
 import { EmployeeLookupSelect } from '../EmployeeLookupSelect';
 import { extractHrApiError } from '../roster/rosterError';
 import { actionCompOffClaim, claimCompOff, listCompOffClaims } from '../../hrApi';
 import { COMP_OFF_STATUS_OPTIONS } from '../../hrConstants';
-import type { EmployeeIdentity, HrCompOffClaim } from '../../hrTypes';
+import type { EmployeeSummary, HrCompOffClaim } from '../../hrTypes';
 
 interface CompOffClaimsTabProps {
     canApply: boolean;
@@ -30,32 +26,48 @@ interface CompOffClaimsTabProps {
 }
 
 export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps) {
-    const [selectedEmployee, setSelectedEmployee] = useState<EmployeeIdentity | null>(null);
+    const [selectedEmployee, setSelectedEmployee] = useState<EmployeeSummary | null>(null);
     const [statusFilter, setStatusFilter] = useState('');
+    const [claims, setClaims] = useState<HrCompOffClaim[]>([]);
+    const [meta, setMeta] = useState<PaginationMeta | undefined>();
     const [page, setPage] = useState(1);
+    const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
     // Claim Modal
     const [showClaimModal, setShowClaimModal] = useState(false);
-    const [claimEmployee, setClaimEmployee] = useState<EmployeeIdentity | null>(null);
+    const [claimEmployee, setClaimEmployee] = useState<EmployeeSummary | null>(null);
     const [workedDate, setWorkedDate] = useState(() => businessDateInputValue());
     const [claimedDays, setClaimedDays] = useState('1.00');
     const [reason, setReason] = useState('');
     const [modalError, setModalError] = useState<string | null>(null);
     const [submitting, setSubmitting] = useState(false);
 
-    const employeeFilter = canManage ? selectedEmployee?.id : undefined;
-    const claimsList = useApi((signal) => listCompOffClaims({
-        employee_id: employeeFilter,
-        status: statusFilter || undefined,
-        page,
-        per_page: 25,
-    }, signal), [employeeFilter, statusFilter, page]);
-    const claims = claimsList.data?.data ?? [];
-    const meta = claimsList.data?.meta;
+    const fetchClaims = useCallback((targetPage = page) => {
+        setLoading(true);
+        setError(null);
+        listCompOffClaims({
+            employee_id: selectedEmployee?.id,
+            status: statusFilter || undefined,
+            page: targetPage,
+            per_page: 25,
+        })
+            .then((res) => {
+                setClaims(res.data);
+                setMeta(res.meta);
+            })
+            .catch((err) => setError(extractHrApiError(err, 'Failed to load comp-off claims')))
+            .finally(() => setLoading(false));
+    }, [page, selectedEmployee?.id, statusFilter]);
+
+    useEffect(() => {
+        queueMicrotask(() => {
+            fetchClaims(page);
+        });
+    }, [fetchClaims, page]);
 
     const openClaimModal = () => {
-        setClaimEmployee(canManage ? selectedEmployee : null);
+        setClaimEmployee(selectedEmployee);
         setWorkedDate(businessDateInputValue());
         setClaimedDays('1.00');
         setReason('');
@@ -65,7 +77,7 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
 
     const handleClaimSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!claimEmployee || submitting) return;
+        if (!claimEmployee) return;
         setSubmitting(true);
         setModalError(null);
         try {
@@ -76,8 +88,8 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
                 reason,
             });
             setShowClaimModal(false);
-            if (page === 1) claimsList.reload();
-            else setPage(1);
+            fetchClaims(1);
+            setPage(1);
         } catch (err) {
             setModalError(extractHrApiError(err, 'Comp-off claim failed'));
         } finally {
@@ -89,7 +101,7 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
         setError(null);
         try {
             await actionCompOffClaim(claim.id, approve, claim.row_version);
-            claimsList.reload();
+            fetchClaims(page);
         } catch (err) {
             setError(extractHrApiError(err, 'Failed to action comp-off claim'));
         }
@@ -99,14 +111,34 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
         <div className="space-y-6">
             <div className="flex flex-wrap items-end justify-between gap-4 rounded-lg bg-white p-4 shadow-sm dark:bg-gray-800">
                 <div className="flex flex-wrap items-end gap-4">
-                    {canManage && (
-                        <div className="w-full sm:w-64">
-                            <EmployeeLookupSelect label="Filter by Employee" value={selectedEmployee}
-                                onChange={(employee) => { setSelectedEmployee(employee); setPage(1); setError(null); }} />
-                        </div>
-                    )}
-                    <Select label="Claim status" value={statusFilter} placeholder="All statuses" options={[...COMP_OFF_STATUS_OPTIONS]}
-                        onChange={(event) => { setStatusFilter(event.target.value); setPage(1); setError(null); }} />
+                    <div className="w-72">
+                        <EmployeeLookupSelect
+                            label="Filter by Employee"
+                            value={selectedEmployee}
+                            onChange={(emp) => {
+                                setSelectedEmployee(emp);
+                                setPage(1);
+                            }}
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Status</label>
+                        <select
+                            className="mt-1 rounded-md border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
+                            value={statusFilter}
+                            onChange={(e) => {
+                                setStatusFilter(e.target.value);
+                                setPage(1);
+                            }}
+                        >
+                            <option value="">All Statuses</option>
+                            {COMP_OFF_STATUS_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                </option>
+                            ))}
+                        </select>
+                    </div>
                     {(selectedEmployee || statusFilter) && (
                         <Button
                             variant="secondary"
@@ -114,7 +146,6 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
                                 setSelectedEmployee(null);
                                 setStatusFilter('');
                                 setPage(1);
-                                setError(null);
                             }}
                         >
                             Clear Filters
@@ -129,7 +160,7 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
             </div>
 
             {error && (
-                <div role="alert" className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+                <div className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
                     {error}
                 </div>
             )}
@@ -138,12 +169,7 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
                 <div className="border-b border-gray-200 p-4 dark:border-gray-700">
                     <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">Compensatory Off Claims</h3>
                 </div>
-                {claimsList.error ? (
-                    <div className="space-y-3 p-4">
-                        <ErrorAlert error={claimsList.error} inline />
-                        <Button variant="secondary" size="sm" onClick={claimsList.reload}>Retry</Button>
-                    </div>
-                ) : claimsList.loading ? (
+                {loading ? (
                     <LoadingState label="Loading comp-off claims..." />
                 ) : (
                     <div className="overflow-x-auto">
@@ -209,10 +235,10 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
                 {meta && <Pagination meta={meta} onPageChange={setPage} />}
             </div>
 
-            <Modal open={showClaimModal} onClose={() => setShowClaimModal(false)} title="Claim Compensatory Off" closeDisabled={submitting}>
+            <Modal open={showClaimModal} onClose={() => setShowClaimModal(false)} title="Claim Compensatory Off">
                 <form onSubmit={handleClaimSubmit} className="space-y-4">
                     {modalError && (
-                        <div role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+                        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
                             {modalError}
                         </div>
                     )}
@@ -220,16 +246,44 @@ export function CompOffClaimsTab({ canApply, canManage }: CompOffClaimsTabProps)
                         label="Employee"
                         value={claimEmployee}
                         onChange={setClaimEmployee}
-                        selfOnly={!canManage}
                     />
-                    <Input label="Date worked" hint="Choose the holiday or rest day you worked." type="date"
-                        max={businessDateInputValue()} value={workedDate} onChange={(event) => setWorkedDate(event.target.value)} required />
-                    <Input label="Claimed days" type="number" step="0.01" min="0.50" max="1.00"
-                        value={claimedDays} onChange={(event) => setClaimedDays(event.target.value)} required />
-                    <Textarea label="Duties performed" rows={2} value={reason}
-                        onChange={(event) => setReason(event.target.value)} required />
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                            Date Worked (Holiday / Rest Day)
+                        </label>
+                        <input
+                            type="date"
+                            className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
+                            value={workedDate}
+                            onChange={(e) => setWorkedDate(e.target.value)}
+                            required
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Claimed Days</label>
+                        <input
+                            type="number"
+                            step="0.5"
+                            min="0.5"
+                            className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
+                            value={claimedDays}
+                            onChange={(e) => setClaimedDays(e.target.value)}
+                            required
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Reason / Duties Performed</label>
+                        <textarea
+                            className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
+                            rows={2}
+                            value={reason}
+                            onChange={(e) => setReason(e.target.value)}
+                            placeholder="Duties performed on rest day or holiday..."
+                            required
+                        />
+                    </div>
                     <div className="flex justify-end gap-2 pt-2">
-                        <Button variant="secondary" disabled={submitting} onClick={() => setShowClaimModal(false)}>
+                        <Button variant="secondary" onClick={() => setShowClaimModal(false)}>
                             Cancel
                         </Button>
                         <Button variant="primary" type="submit" disabled={submitting || !claimEmployee || !reason.trim()}>

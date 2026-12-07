@@ -165,18 +165,13 @@ final class BiometricLogIngestionService
             return 'failed';
         }
 
-        $status = $punch->is_ignored ? RawPunchSyncStatus::Duplicate : RawPunchSyncStatus::Processed;
         $raw->update([
             'employee_id' => $employee->getKey(),
             'attendance_punch_id' => $punch->getKey(),
-            'sync_status' => $status,
+            'sync_status' => RawPunchSyncStatus::Processed,
             'error_message' => null,
             'row_version' => $raw->row_version + 1,
         ]);
-        if ($status === RawPunchSyncStatus::Duplicate) {
-            return 'duplicates';
-        }
-
         $device->increment('total_punches_synced');
 
         return 'processed';

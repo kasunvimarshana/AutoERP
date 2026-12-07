@@ -13,23 +13,11 @@ export type PayRunType = 'standard' | 'supplementary' | 'correction' | 'bonus';
 export type PayRunStatus = 'draft' | 'calculated' | 'verified' | 'approved' | 'paid' | 'reversed';
 export type PayslipStatus = 'draft' | 'approved' | 'paid' | 'reversed';
 export type PayslipItemType = 'earning' | 'allowance' | 'overtime' | 'deduction' | 'employee_statutory' | 'employer_statutory' | 'tax' | 'adjustment';
-export type AdjustmentType = 'addition' | 'deduction' | 'retro_pay' | 'reimbursement' | 'correction' | 'bonus';
-export type OffCyclePayRunType = Extract<PayRunType, 'supplementary' | 'bonus'>;
-
-export interface OffCyclePayRunInput {
-    pay_period_id: number;
-    pay_run_type: OffCyclePayRunType;
-    adjustments: { id: number; expected_version: number }[];
-    employee_contribution: string;
-    employer_contribution: string;
-    withholding_tax: string;
-    assessment_reference: string;
-}
+export type AdjustmentType = 'addition' | 'deduction' | 'retro_pay' | 'reimbursement' | 'correction';
 export type AdjustmentStatus = 'pending' | 'applied' | 'cancelled';
 
 export interface SalaryComponent {
     id: number;
-    row_version: number;
     tenant_id: number;
     organization_unit_id: number | null;
     code: string;
@@ -41,8 +29,6 @@ export interface SalaryComponent {
     is_active: boolean;
     gl_account_name: string | null;
     description: string | null;
-    structure_items_exists?: boolean;
-    percentage_basis_items_exists?: boolean;
     created_at?: string;
     updated_at?: string;
 }
@@ -61,7 +47,6 @@ export interface SalaryStructureItem {
 
 export interface SalaryStructure {
     id: number;
-    row_version: number;
     tenant_id: number;
     organization_unit_id: number | null;
     code: string;
@@ -71,15 +56,12 @@ export interface SalaryStructure {
     is_active: boolean;
     description: string | null;
     items?: SalaryStructureItem[];
-    assignments_exists?: boolean;
-    pay_runs_exists?: boolean;
     created_at?: string;
     updated_at?: string;
 }
 
 export interface EmployeeSalaryAssignment {
     id: number;
-    row_version: number;
     tenant_id: number;
     organization_unit_id: number | null;
     employee_id: number;
@@ -113,7 +95,6 @@ export interface TaxBracket {
 
 export interface TaxTable {
     id: number;
-    row_version: number;
     tenant_id: number;
     code: string;
     name: string;
@@ -125,7 +106,6 @@ export interface TaxTable {
 
 export interface StatutoryRule {
     id: number;
-    row_version: number;
     tenant_id: number;
     code: string;
     name: string;
@@ -149,7 +129,6 @@ export interface PayPeriod {
 
 export interface PayRun {
     id: number;
-    row_version: number;
     tenant_id: number;
     organization_unit_id: number | null;
     pay_run_number: string;
@@ -158,7 +137,6 @@ export interface PayRun {
     salary_structure_id: number | null;
     structure?: SalaryStructure;
     pay_run_type: PayRunType;
-    replacement_source?: { original?: { id: number; pay_run_number: string } } | null;
     status: PayRunStatus;
     total_gross_pay: string | number;
     total_deductions: string | number;
@@ -243,7 +221,6 @@ export interface Payslip {
 
 export interface PayrollAdjustment {
     id: number;
-    row_version: number;
     tenant_id: number;
     organization_unit_id: number | null;
     employee_id: number;
@@ -276,7 +253,6 @@ export interface PayrollLoanRepayment {
     payroll_employee_loan_id: number;
     pay_run_id: number | null;
     payslip_id: number | null;
-    payslip?: { id: number; payslip_number: string };
     repayment_date: string;
     principal_amount: string | number;
     interest_amount: string | number;
@@ -289,7 +265,6 @@ export interface PayrollLoanRepayment {
 
 export interface PayrollLoan {
     id: number;
-    row_version: number;
     tenant_id: number;
     organization_unit_id: number | null;
     employee_id: number;

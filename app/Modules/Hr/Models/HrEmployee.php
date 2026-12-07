@@ -29,8 +29,6 @@ final class HrEmployee extends TenantOwnedModel
     use ScopesHrTenant;
     use SoftDeletes;
 
-    public const DISPLAY_COLUMNS = 'id,employee_number,display_name';
-
     protected $table = 'hr_employees';
 
     protected $guarded = ['id'];

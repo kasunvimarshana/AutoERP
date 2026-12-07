@@ -83,7 +83,15 @@ final class EmployeeStatusService
         if ($from === $to) {
             return;
         }
-        if (! in_array($to, $from->allowedTransitions(), true)) {
+        $allowed = [
+            EmployeeStatus::PendingApproval->value => [EmployeeStatus::Active, EmployeeStatus::Inactive],
+            EmployeeStatus::Active->value => [EmployeeStatus::Inactive, EmployeeStatus::OnLeave, EmployeeStatus::Suspended, EmployeeStatus::Terminated],
+            EmployeeStatus::Inactive->value => [EmployeeStatus::Active, EmployeeStatus::Terminated],
+            EmployeeStatus::OnLeave->value => [EmployeeStatus::Active, EmployeeStatus::Inactive, EmployeeStatus::Terminated],
+            EmployeeStatus::Suspended->value => [EmployeeStatus::Active, EmployeeStatus::Inactive, EmployeeStatus::Terminated],
+            EmployeeStatus::Terminated->value => [],
+        ];
+        if (! in_array($to, $allowed[$from->value] ?? [], true)) {
             throw new InvalidArgumentException('Invalid employee status transition.');
         }
     }

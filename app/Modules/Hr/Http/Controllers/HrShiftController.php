@@ -51,17 +51,12 @@ final class HrShiftController
 
     public function index(TenantScopedRequest $request): JsonResponse
     {
-        $search = trim((string) ($request->validate(['search' => ['nullable', 'string', 'max:100']])['search'] ?? ''));
         $perPage = min(100, max(1, (int) $request->input('per_page', 25)));
 
         $shifts = HrShift::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->when($search !== '', static fn ($query) => $query->where(static fn ($matches) => $matches
-                ->where('code', 'like', "%{$search}%")
-                ->orWhere('name', 'like', "%{$search}%")))
-            ->with(['breaks' => fn ($breaks) => $breaks->forTenant($request->tenantId(), $request->organizationUnitId())])
+            ->with('breaks')
             ->orderBy('name')
-            ->orderBy('id')
             ->paginate($perPage);
 
         return response()->json($shifts);
@@ -137,7 +132,7 @@ final class HrShiftController
         $shiftModel = HrShift::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $shift)
-            ->with(['breaks' => fn ($breaks) => $breaks->forTenant($request->tenantId(), $request->organizationUnitId())])
+            ->with('breaks')
             ->firstOrFail();
 
         return response()->json(['data' => $shiftModel]);
@@ -301,10 +296,11 @@ final class HrShiftController
     public function indexBreaks(TenantScopedRequest $request, int $shift): JsonResponse
     {
         $tenantId = $request->tenantId();
-        $shiftModel = HrShift::query()->forTenant($tenantId, $request->organizationUnitId())->findOrFail($shift);
+        HrShift::query()->forTenant($tenantId, $request->organizationUnitId())->where('id', $shift)->firstOrFail();
 
-        $breaks = $shiftModel->breaks()
+        $breaks = HrShiftBreak::query()
             ->forTenant($tenantId, $request->organizationUnitId())
+            ->where('shift_id', $shift)
             ->orderBy('start_time')
             ->orderBy('id')
             ->get();
@@ -315,6 +311,7 @@ final class HrShiftController
     public function storeBreak(TenantScopedRequest $request, int $shift): JsonResponse
     {
         $tenantId = $request->tenantId();
+        $shiftModel = HrShift::query()->forTenant($tenantId, $request->organizationUnitId())->where('id', $shift)->firstOrFail();
 
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:50'],
@@ -326,31 +323,29 @@ final class HrShiftController
             'is_mandatory' => ['nullable', 'boolean'],
         ]);
 
-        $break = DB::transaction(function () use ($request, $tenantId, $shift, $validated): HrShiftBreak {
-            $shiftModel = HrShift::query()->forTenant($tenantId, $request->organizationUnitId())->lockForUpdate()->findOrFail($shift);
-
-            return $shiftModel->breaks()->create([
-                'tenant_id' => $tenantId,
-                'organization_unit_id' => $request->organizationUnitId() ?? $shiftModel->organization_unit_id,
-                'name' => $validated['name'],
-                'break_type' => $validated['break_type'] ?? 'meal',
-                'start_time' => $validated['start_time'] ?? null,
-                'end_time' => $validated['end_time'] ?? null,
-                'duration_minutes' => (int) $validated['duration_minutes'],
-                'is_paid' => (bool) ($validated['is_paid'] ?? false),
-                'is_mandatory' => (bool) ($validated['is_mandatory'] ?? true),
-            ]);
-        });
+        $break = HrShiftBreak::create([
+            'tenant_id' => $tenantId,
+            'organization_unit_id' => $request->organizationUnitId() ?? $shiftModel->organization_unit_id,
+            'shift_id' => $shiftModel->id,
+            'name' => $validated['name'],
+            'break_type' => $validated['break_type'] ?? 'meal',
+            'start_time' => $validated['start_time'] ?? null,
+            'end_time' => $validated['end_time'] ?? null,
+            'duration_minutes' => (int) $validated['duration_minutes'],
+            'is_paid' => (bool) ($validated['is_paid'] ?? false),
+            'is_mandatory' => (bool) ($validated['is_mandatory'] ?? true),
+        ]);
 
         return response()->json(['data' => $break], 201);
     }
 
     public function showBreak(TenantScopedRequest $request, int $shift, int $shiftBreak): JsonResponse
     {
-        $shiftModel = HrShift::query()->forTenant($request->tenantId(), $request->organizationUnitId())->findOrFail($shift);
-        $break = $shiftModel->breaks()
+        $break = HrShiftBreak::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->findOrFail($shiftBreak);
+            ->where('shift_id', $shift)
+            ->where('id', $shiftBreak)
+            ->firstOrFail();
 
         return response()->json(['data' => $break]);
     }
@@ -372,11 +367,12 @@ final class HrShiftController
         $expectedVersion = (int) $validated['expected_version'];
 
         $updated = DB::transaction(function () use ($request, $tenantId, $shift, $shiftBreak, $validated, $expectedVersion): ?HrShiftBreak {
-            $shiftModel = HrShift::query()->forTenant($tenantId, $request->organizationUnitId())->lockForUpdate()->findOrFail($shift);
-            $breakModel = $shiftModel->breaks()
+            $breakModel = HrShiftBreak::query()
                 ->forTenant($tenantId, $request->organizationUnitId())
+                ->where('shift_id', $shift)
+                ->where('id', $shiftBreak)
                 ->lockForUpdate()
-                ->findOrFail($shiftBreak);
+                ->firstOrFail();
 
             if ((int) $breakModel->row_version !== $expectedVersion) {
                 return null;
@@ -412,11 +408,12 @@ final class HrShiftController
         $expectedVersion = (int) $validated['expected_version'];
 
         $result = DB::transaction(function () use ($request, $shift, $shiftBreak, $expectedVersion): string {
-            $shiftModel = HrShift::query()->forTenant($request->tenantId(), $request->organizationUnitId())->lockForUpdate()->findOrFail($shift);
-            $breakModel = $shiftModel->breaks()
+            $breakModel = HrShiftBreak::query()
                 ->forTenant($request->tenantId(), $request->organizationUnitId())
+                ->where('shift_id', $shift)
+                ->where('id', $shiftBreak)
                 ->lockForUpdate()
-                ->findOrFail($shiftBreak);
+                ->firstOrFail();
 
             if ((int) $breakModel->row_version !== $expectedVersion) {
                 return 'conflict';
@@ -445,7 +442,7 @@ final class HrShiftController
 
         $query = HrShiftAssignment::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'shift'])
+            ->with(['employee', 'shift'])
             ->orderByDesc('created_at');
 
         if (! empty($validated['employee_id'])) {
@@ -504,7 +501,7 @@ final class HrShiftController
         $assignmentModel = HrShiftAssignment::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $assignment)
-            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'shift'])
+            ->with(['employee', 'shift'])
             ->firstOrFail();
 
         return response()->json(['data' => $assignmentModel]);
@@ -575,7 +572,7 @@ final class HrShiftController
                     organizationUnitId: $request->organizationUnitId(),
                 );
 
-                return $this->rosterService->updateAssignment($assignmentModel, $data)->load(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'shift']);
+                return $this->rosterService->updateAssignment($assignmentModel, $data)->load(['employee', 'shift']);
             });
         } catch (InvalidArgumentException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
@@ -705,7 +702,7 @@ final class HrShiftController
 
         $query = HrShiftSwap::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->with(['requesterEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'targetEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'requesterShift', 'targetShift'])
+            ->with(['requesterEmployee', 'targetEmployee', 'requesterShift', 'targetShift'])
             ->orderByDesc('created_at');
 
         if (! empty($validated['status'])) {
@@ -724,7 +721,7 @@ final class HrShiftController
         $swapModel = HrShiftSwap::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $swap)
-            ->with(['requesterEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'targetEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'requesterShift', 'targetShift'])
+            ->with(['requesterEmployee', 'targetEmployee', 'requesterShift', 'targetShift'])
             ->firstOrFail();
 
         return response()->json(['data' => $swapModel]);
@@ -926,7 +923,7 @@ final class HrShiftController
 
         $query = HrShiftReallocation::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->with(['absentEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'coverEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'shift'])
+            ->with(['absentEmployee', 'coverEmployee', 'shift'])
             ->orderByDesc('reallocation_date');
 
         if (! empty($validated['reallocation_date'])) {
@@ -979,7 +976,7 @@ final class HrShiftController
         $reallocationModel = HrShiftReallocation::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $reallocation)
-            ->with(['absentEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'coverEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'shift'])
+            ->with(['absentEmployee', 'coverEmployee', 'shift'])
             ->firstOrFail();
 
         return response()->json(['data' => $reallocationModel]);
@@ -1039,7 +1036,7 @@ final class HrShiftController
                     'row_version' => ((int) $reallocationModel->row_version) + 1,
                 ]);
 
-                return $reallocationModel->fresh(['absentEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'coverEmployee:'.HrEmployee::DISPLAY_COLUMNS, 'shift']);
+                return $reallocationModel->fresh(['absentEmployee', 'coverEmployee', 'shift']);
             }, attempts: 3);
         } catch (InvalidArgumentException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
@@ -1086,20 +1083,14 @@ final class HrShiftController
     public function indexRotations(TenantScopedRequest $request): JsonResponse
     {
         $validated = $request->validate([
-            'search' => ['nullable', 'string', 'max:100'],
             'status' => ['nullable', 'string', Rule::in(['active', 'inactive'])],
             'per_page' => ['nullable', 'integer', 'between:1,100'],
         ]);
-        $search = trim((string) ($validated['search'] ?? ''));
 
         $query = HrShiftRotation::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->when($search !== '', static fn ($query) => $query->where(static fn ($matches) => $matches
-                ->where('code', 'like', "%{$search}%")
-                ->orWhere('name', 'like', "%{$search}%")))
             ->with(['steps.shift'])
-            ->orderBy('name')
-            ->orderBy('id');
+            ->orderBy('name');
 
         if (! empty($validated['status'])) {
             $query->where('status', $validated['status']);
@@ -1350,7 +1341,7 @@ final class HrShiftController
 
         $query = HrShiftRotationAssignment::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'rotation'])
+            ->with(['employee', 'rotation'])
             ->orderByDesc('anchor_date');
 
         if (! empty($validated['employee_id'])) {
@@ -1389,7 +1380,7 @@ final class HrShiftController
             return response()->json(['message' => $e->getMessage()], 422);
         }
 
-        return response()->json(['data' => $assignment->load(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'rotation'])], 201);
+        return response()->json(['data' => $assignment->load(['employee', 'rotation'])], 201);
     }
 
     public function showRotationAssignment(TenantScopedRequest $request, int $assignment): JsonResponse
@@ -1397,7 +1388,7 @@ final class HrShiftController
         $assignmentModel = HrShiftRotationAssignment::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $assignment)
-            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'rotation'])
+            ->with(['employee', 'rotation'])
             ->firstOrFail();
 
         return response()->json(['data' => $assignmentModel]);
@@ -1450,7 +1441,7 @@ final class HrShiftController
                     'row_version' => ((int) $assignmentModel->row_version) + 1,
                 ]);
 
-                return $assignmentModel->fresh(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'rotation']);
+                return $assignmentModel->fresh(['employee', 'rotation']);
             }, attempts: 3);
         } catch (InvalidArgumentException $e) {
             return response()->json(['message' => $e->getMessage()], 422);

@@ -27,7 +27,5 @@ final readonly class CalculatedLineItemDTO
         public bool $isStatutory,
         public ?string $calculationBasis = null,
         public ?int $salaryComponentId = null,
-        public ?int $loanId = null,
-        public ?int $loanVersion = null,
     ) {}
 }

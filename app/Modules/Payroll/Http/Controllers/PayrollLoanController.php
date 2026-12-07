@@ -15,7 +15,6 @@ namespace Modules\Payroll\Http\Controllers;
 use App\Http\Controllers\Controller;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Http\JsonResponse;
-use Modules\Hr\Models\HrEmployee;
 use Modules\Payroll\Enums\LoanType;
 use Modules\Payroll\Http\Requests\PayrollRequest;
 use Modules\Payroll\Models\PayrollEmployeeLoan;
@@ -32,8 +31,8 @@ final class PayrollLoanController extends Controller
         $tenantId = $request->tenantId();
 
         $query = PayrollEmployeeLoan::query()
-            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'deductionStartPeriod'])
-            ->forTenant($tenantId, $request->organizationUnitId());
+            ->with(['employee', 'deductionStartPeriod', 'repayments'])
+            ->where('tenant_id', $tenantId);
 
         if ($request->filled('employee_id')) {
             $query->where('employee_id', (int) $request->input('employee_id'));
@@ -48,7 +47,7 @@ final class PayrollLoanController extends Controller
         }
 
         return response()->json([
-            'data' => $query->orderByDesc('id')->paginate(min(100, max(1, (int) $request->input('per_page', 20)))),
+            'data' => $query->orderByDesc('id')->paginate((int) $request->input('per_page', 20)),
         ]);
     }
 
@@ -57,6 +56,7 @@ final class PayrollLoanController extends Controller
         $tenantId = $request->tenantId();
 
         $validated = $request->validate([
+            'organization_unit_id' => ['nullable', 'integer'],
             'employee_id' => ['required', 'integer'],
             'loan_type' => ['required', 'string', 'in:'.implode(',', array_column(LoanType::cases(), 'value'))],
             'principal_amount' => ['required', 'numeric', 'min:0.01'],
@@ -68,7 +68,7 @@ final class PayrollLoanController extends Controller
 
         $loan = $this->loanService->applyLoan([
             'tenant_id' => $tenantId,
-            'organization_unit_id' => $request->organizationUnitId(),
+            'organization_unit_id' => $validated['organization_unit_id'] ?? null,
             'employee_id' => (int) $validated['employee_id'],
             'loan_type' => $validated['loan_type'],
             'principal_amount' => $validated['principal_amount'],
@@ -80,7 +80,7 @@ final class PayrollLoanController extends Controller
 
         return response()->json([
             'message' => 'Loan application created successfully.',
-            'data' => $loan->load(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'deductionStartPeriod']),
+            'data' => $loan->load(['employee', 'deductionStartPeriod']),
         ], 201);
     }
 
@@ -89,8 +89,8 @@ final class PayrollLoanController extends Controller
         $tenantId = $request->tenantId();
 
         $loan = PayrollEmployeeLoan::query()
-            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'deductionStartPeriod', 'repayments.payslip:id,payslip_number'])
-            ->forTenant($tenantId, $request->organizationUnitId())
+            ->with(['employee', 'deductionStartPeriod', 'repayments.payslip'])
+            ->where('tenant_id', $tenantId)
             ->findOrFail($id);
 
         return response()->json([
@@ -101,21 +101,20 @@ final class PayrollLoanController extends Controller
     public function approve(PayrollRequest $request, int $id): JsonResponse
     {
         $tenantId = $request->tenantId();
-        $validated = $request->validate(['expected_version' => ['required', 'integer', 'min:1']]);
         $userId = $request->currentUserId();
         if ($userId === null) {
             throw new AuthenticationException('Authenticated user context is required.');
         }
 
         $loan = PayrollEmployeeLoan::query()
-            ->forTenant($tenantId, $request->organizationUnitId())
+            ->where('tenant_id', $tenantId)
             ->findOrFail($id);
 
-        $approved = $this->loanService->approveLoan($loan, $userId, (int) $validated['expected_version']);
+        $approved = $this->loanService->approveLoan($loan, $userId);
 
         return response()->json([
             'message' => 'Loan approved successfully.',
-            'data' => $approved->load(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'deductionStartPeriod']),
+            'data' => $approved->load(['employee', 'deductionStartPeriod']),
         ]);
     }
 
@@ -126,23 +125,21 @@ final class PayrollLoanController extends Controller
         $validated = $request->validate([
             'disbursed_date' => ['required', 'date'],
             'deduction_start_period_id' => ['nullable', 'integer'],
-            'expected_version' => ['required', 'integer', 'min:1'],
         ]);
 
         $loan = PayrollEmployeeLoan::query()
-            ->forTenant($tenantId, $request->organizationUnitId())
+            ->where('tenant_id', $tenantId)
             ->findOrFail($id);
 
         $disbursed = $this->loanService->disburseLoan(
             $loan,
             $validated['disbursed_date'],
             isset($validated['deduction_start_period_id']) ? (int) $validated['deduction_start_period_id'] : null,
-            (int) $validated['expected_version'],
         );
 
         return response()->json([
             'message' => 'Loan disbursed successfully.',
-            'data' => $disbursed->load(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'deductionStartPeriod']),
+            'data' => $disbursed->load(['employee', 'deductionStartPeriod']),
         ]);
     }
 
@@ -152,14 +149,13 @@ final class PayrollLoanController extends Controller
 
         $validated = $request->validate([
             'reason' => ['required', 'string', 'max:500'],
-            'expected_version' => ['required', 'integer', 'min:1'],
         ]);
 
         $loan = PayrollEmployeeLoan::query()
-            ->forTenant($tenantId, $request->organizationUnitId())
+            ->where('tenant_id', $tenantId)
             ->findOrFail($id);
 
-        $cancelled = $this->loanService->cancelLoan($loan, $validated['reason'], (int) $validated['expected_version']);
+        $cancelled = $this->loanService->cancelLoan($loan, $validated['reason']);
 
         return response()->json([
             'message' => 'Loan cancelled successfully.',

@@ -18,8 +18,6 @@ export type HrSkill = HrMaster;
 export type HrCertification = HrMaster;
 export type HrLicense = HrMaster;
 
-export type EmployeeIdentity = Pick<EmployeeSummary, 'id' | 'display_name' | 'employee_number'>;
-
 export interface EmployeeSummary extends NamedResource {
     id: number; row_version: number; tenant_id: number; organization_unit_id?: number | null; employee_number: string; code?: string | null;
     display_name: string; first_name: string; middle_name?: string | null; last_name?: string | null;
@@ -27,7 +25,6 @@ export interface EmployeeSummary extends NamedResource {
     availability_status: EmployeeAvailabilityStatus; department?: HrDepartment | null; designation?: HrDesignation | null; employment_type?: HrEmploymentType | null;
 }
 export interface Employee extends EmployeeSummary {
-    allowed_status_transitions: EmployeeStatus[];
     department_id?: number | null; designation_id?: number | null; employment_type_id?: number | null; reporting_manager_id?: number | null;
     reporting_manager?: EmployeeSummary | null; joined_date?: string | null; resigned_date?: string | null; date_of_birth?: string | null;
     gender?: 'male' | 'female' | 'other' | 'not_specified' | null; default_hourly_rate: string; default_daily_rate: string;
@@ -44,8 +41,8 @@ export interface EmployeeContact { id: number; row_version: number; contact_name
 export type EmployeeContactPayload = Omit<EmployeeContact, 'id' | 'row_version'>;
 export interface EmployeeAddress { id: number; row_version: number; address_type: string; address_line_1: string; address_line_2?: string | null; city?: string | null; state?: string | null; postal_code?: string | null; country?: string | null; is_primary: boolean; is_active: boolean; }
 export type EmployeeAddressPayload = Omit<EmployeeAddress, 'id' | 'row_version'>;
-export interface EmployeeDocument { id: number; row_version: number; document_type: string; document_number?: string | null; issued_date?: string | null; expiry_date?: string | null; file_path?: string | null; has_file?: boolean; can_download_file?: boolean; status: string; notes?: string | null; }
-export type EmployeeDocumentPayload = Omit<EmployeeDocument, 'id' | 'row_version' | 'has_file' | 'can_download_file'> & { file?: File | null };
+export interface EmployeeDocument { id: number; row_version: number; document_type: string; document_number?: string | null; issued_date?: string | null; expiry_date?: string | null; file_path?: string | null; status: string; notes?: string | null; }
+export type EmployeeDocumentPayload = Omit<EmployeeDocument, 'id' | 'row_version'>;
 export interface EmployeeSkillAssignment { id: number; row_version: number; skill_id: number; skill?: HrSkill; proficiency_level: string; years_of_experience: string; is_primary: boolean; }
 export type EmployeeSkillPayload = Omit<EmployeeSkillAssignment, 'id' | 'row_version' | 'skill'>;
 export interface EmployeeCertificationAssignment { id: number; row_version: number; certification_id: number; certification?: HrCertification; certificate_number?: string | null; issued_date?: string | null; expiry_date?: string | null; status: string; }
@@ -113,7 +110,7 @@ export interface HrShiftAssignment {
     day_of_week?: number | null; start_date?: string | null; end_date?: string | null;
     is_custom_timing: boolean; custom_start_time?: string | null; custom_end_time?: string | null;
     is_cancelled: boolean; cancellation_reason?: string | null;
-    shift?: HrShift; employee?: EmployeeIdentity;
+    shift?: HrShift; employee?: EmployeeSummary;
 }
 
 export interface HrShiftAssignmentPayload {
@@ -136,7 +133,7 @@ export interface HrShiftSwap {
     manager_action_notes?: string | null;
     peer_responded_at?: string | null;
     manager_actioned_at?: string | null;
-    requester_employee?: EmployeeIdentity; target_employee?: EmployeeIdentity;
+    requester_employee?: EmployeeSummary; target_employee?: EmployeeSummary;
     requester_shift?: HrShift; target_shift?: HrShift;
 }
 
@@ -151,8 +148,8 @@ export interface HrShiftReallocation {
     reallocation_date: string;
     reason_code: ShiftReallocationReason;
     notes?: string | null;
-    absent_employee?: EmployeeIdentity;
-    cover_employee?: EmployeeIdentity;
+    absent_employee?: EmployeeSummary;
+    cover_employee?: EmployeeSummary;
     shift?: HrShift;
 }
 
@@ -190,22 +187,8 @@ export interface HrAttendanceRecord {
     unpaid_break_minutes: number; regular_minutes: number; overtime_minutes: number;
     double_time_minutes: number; late_arrival_minutes: number; early_departure_minutes: number;
     status: AttendanceStatus; lock_status: 'open' | 'locked' | 'finalized';
-    manual_override_exists?: boolean; adjustments_exists?: boolean;
     is_regularized: boolean; anomaly_type?: AnomalyType | null; requires_regularization?: boolean; notes?: string | null;
-    shift?: HrShift; employee?: EmployeeIdentity; punches?: HrAttendancePunch[];
-}
-
-export interface HrAttendanceAdjustment {
-    id: number;
-    created_at: string;
-    adjustment_reason: string;
-    previous_status: AttendanceStatus;
-    new_status: AttendanceStatus;
-    previous_worked_minutes: number;
-    new_worked_minutes: number;
-    previous_overtime_minutes: number;
-    new_overtime_minutes: number;
-    adjuster?: { first_name?: string | null; last_name?: string | null } | null;
+    shift?: HrShift; employee?: EmployeeSummary; punches?: HrAttendancePunch[];
 }
 
 export interface HrEmployeeAttendanceCredential {
@@ -272,7 +255,7 @@ export interface HrAttendanceRegularization {
     proposed_clock_in?: string | null; proposed_clock_out?: string | null; reason_code: string;
     employee_notes: string; status: 'pending' | 'approved' | 'rejected' | 'cancelled';
     actioned_at?: string | null; action_notes?: string | null;
-    employee?: EmployeeIdentity; attendance_record?: HrAttendanceRecord;
+    employee?: EmployeeSummary; attendance_record?: HrAttendanceRecord;
 }
 
 // --- Leave Types & Policies ---
@@ -334,28 +317,22 @@ export interface HrLeaveBalance {
     pending_approval_days: string; expired_days: string; current_balance: string;
     transferred_days?: string | number | null;
     carryover?: { days: string; expired_days: string; expires_on: string } | null;
-    leave_type?: HrLeaveType; employee?: EmployeeIdentity;
+    leave_type?: HrLeaveType; employee?: EmployeeSummary;
 }
 
 export interface HrLeaveRequest {
     id: number; row_version: number; employee_id: number; leave_type_id: number;
     start_date: string; end_date: string; duration_type: LeaveDurationType;
-    total_days: string; reason: string; attachment_document_id?: number | null; can_download_attachment?: boolean;
+    total_days: string; reason: string; attachment_document_id?: number | null;
     status: LeaveRequestStatus; approved_at?: string | null; action_notes?: string | null;
-    cancellation?: {
-        reason: string;
-        cancelled_at: string;
-        previous_status: LeaveRequestStatus;
-        actor?: { first_name: string; last_name?: string | null } | null;
-    } | null;
-    leave_type?: HrLeaveType; employee?: EmployeeIdentity;
+    leave_type?: HrLeaveType; employee?: EmployeeSummary;
 }
 
 export interface HrCompOffClaim {
     id: number; row_version: number; employee_id: number; worked_date: string;
     attendance_record_id?: number | null;
     claimed_days: string; reason: string; status: CompOffClaimStatus;
-    expiry_date?: string | null; employee?: EmployeeIdentity;
+    expiry_date?: string | null; employee?: EmployeeSummary;
 }
 
 // --- Shift Rotations ---
@@ -404,7 +381,7 @@ export interface HrShiftRotationAssignment {
     anchor_date: string;
     end_date?: string | null;
     is_active: boolean;
-    employee?: EmployeeIdentity;
+    employee?: EmployeeSummary;
     rotation?: HrShiftRotation;
 }
 
@@ -487,7 +464,6 @@ export type HrBiometricDevicePayload = Omit<HrBiometricDevice, 'id' | 'tenant_id
 
 export interface HrBiometricDeviceUser {
     id: number;
-    row_version: number;
     tenant_id: number;
     device_id: number;
     biometric_user_id: string;
@@ -495,7 +471,7 @@ export interface HrBiometricDeviceUser {
     employee_id: number;
     is_active: boolean;
     sync_status: string;
-    employee?: EmployeeIdentity | null;
+    employee?: EmployeeSummary | null;
 }
 
 export interface HrBiometricRawPunch {
@@ -509,9 +485,10 @@ export interface HrBiometricRawPunch {
     received_at: string;
     punch_state: BiometricPunchState;
     verify_method: BiometricVerifyMethod;
+    idempotency_hash: string;
     sync_status: RawPunchSyncStatus;
     error_message?: string | null;
-    employee?: EmployeeIdentity | null;
+    employee?: EmployeeSummary | null;
     attendance_punch?: HrAttendancePunch | null;
 }
 

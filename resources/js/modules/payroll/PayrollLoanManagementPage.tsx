@@ -6,30 +6,18 @@
  * Phone: +94713525253
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { hasPermission } from '@/modules/auth/accessControl';
-import { useAuth } from '@/modules/auth/AuthProvider';
-import type { EmployeeIdentity } from '@/modules/hr/hrTypes';
-import { toApiError } from '@/shared/api/apiError';
-import { Button } from '@/shared/components/Button';
-import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
-import { Input } from '@/shared/components/Input';
-import { Modal } from '@/shared/components/Modal';
-import { Pagination } from '@/shared/components/Pagination';
-import { Select } from '@/shared/components/Select';
-import { Textarea } from '@/shared/components/Textarea';
-import type { PaginationMeta } from '@/shared/types/pagination';
-import { businessDateInputValue, formatBusinessDate } from '@/shared/utils/businessDate';
-import { formatMoney } from '@/shared/utils/formatMoney';
+import React, { useCallback, useEffect, useState } from 'react';
+import { EmployeeLookupSelect } from '@/modules/hr/components/EmployeeLookupSelect';
+import type { EmployeeSummary } from '@/modules/hr/hrTypes';
+import { businessDateInputValue } from '@/shared/utils/businessDate';
 import { PayPeriodSelect } from './components/PayPeriodSelect';
-import { PayrollEmployeeSelect } from './components/PayrollEmployeeSelect';
 import {
     approveLoan,
     cancelLoan,
     createLoan,
     disburseLoan,
     getLoan,
-    getLoanPage,
+    listLoans,
 } from './payrollApi';
 import type {
     LoanStatus,
@@ -39,72 +27,63 @@ import type {
 } from './payrollTypes';
 
 export function PayrollLoanManagementPage() {
-    const canManage = hasPermission(useAuth(), 'payroll.loans.manage');
-    const { confirm, confirmDialog } = useConfirmDialog();
     const [loans, setLoans] = useState<PayrollLoan[]>([]);
     const [loading, setLoading] = useState(true);
-    const [page, setPage] = useState(1);
-    const [meta, setMeta] = useState<PaginationMeta>();
-    const [refreshKey, setRefreshKey] = useState(0);
-    const [listError, setListError] = useState<string | null>(null);
     const [statusFilter, setStatusFilter] = useState<string>('all');
     const [typeFilter, setTypeFilter] = useState<string>('all');
 
     // Dialog & Form State
     const [isApplyModalOpen, setIsApplyModalOpen] = useState(false);
-    const [selectedEmployee, setSelectedEmployee] = useState<EmployeeIdentity | null>(null);
+    const [selectedEmployee, setSelectedEmployee] = useState<EmployeeSummary | null>(null);
     const [loanType, setLoanType] = useState<LoanType>('loan');
-    const [principalAmount, setPrincipalAmount] = useState('');
-    const [interestRate, setInterestRate] = useState('0');
-    const [termMonths, setTermMonths] = useState(0);
+    const [principalAmount, setPrincipalAmount] = useState<string>('50000');
+    const [interestRate, setInterestRate] = useState<string>('5.00');
+    const [termMonths, setTermMonths] = useState<number>(12);
     const [startPeriod, setStartPeriod] = useState<PayPeriod | null>(null);
     const [notes, setNotes] = useState<string>('');
     const [formSubmitting, setFormSubmitting] = useState(false);
     const [formError, setFormError] = useState<string | null>(null);
-    const [actionError, setActionError] = useState<string | null>(null);
-    const [cancelTarget, setCancelTarget] = useState<PayrollLoan | null>(null);
-    const [cancelReason, setCancelReason] = useState('');
 
     // Detail & Disbursement Dialogs
     const [activeLoanDetail, setActiveLoanDetail] = useState<PayrollLoan | null>(null);
-    const detailRequest = useRef<AbortController | null>(null);
-    const [disburseTarget, setDisburseTarget] = useState<PayrollLoan | null>(null);
+    const [isDisburseModalOpen, setIsDisburseModalOpen] = useState(false);
     const [disburseDate, setDisburseDate] = useState<string>(() => businessDateInputValue());
     const [disbursePeriod, setDisbursePeriod] = useState<PayPeriod | null>(null);
 
-    const loadLoans = useCallback(() => {
-        setLoading(true);
-        setListError(null);
-        setPage(1);
-        setRefreshKey((key) => key + 1);
-    }, []);
+    const loadLoans = useCallback(async () => {
+        try {
+            const data = await listLoans({
+                status: statusFilter === 'all' ? undefined : statusFilter,
+                loan_type: typeFilter === 'all' ? undefined : typeFilter,
+            });
+            setLoans(data);
+        } catch {
+            setLoans([]);
+        } finally {
+            setLoading(false);
+        }
+    }, [statusFilter, typeFilter]);
 
     useEffect(() => {
-        const controller = new AbortController();
-        getLoanPage({
+        let isMounted = true;
+        listLoans({
             status: statusFilter === 'all' ? undefined : statusFilter,
             loan_type: typeFilter === 'all' ? undefined : typeFilter,
-            page,
-        }, controller.signal)
-            .then(({ data, meta }) => {
-                if (controller.signal.aborted) return;
-                setLoans(data);
-                setMeta(meta);
+        })
+            .then((data) => {
+                if (isMounted) setLoans(data);
             })
-            .catch((error: unknown) => {
-                if (controller.signal.aborted) return;
-                setLoans([]);
-                setMeta(undefined);
-                setListError(toApiError(error).message);
+            .catch(() => {
+                if (isMounted) setLoans([]);
             })
             .finally(() => {
-                if (!controller.signal.aborted) setLoading(false);
+                if (isMounted) setLoading(false);
             });
 
-        return () => controller.abort();
-    }, [statusFilter, typeFilter, page, refreshKey]);
-
-    useEffect(() => () => detailRequest.current?.abort(), []);
+        return () => {
+            isMounted = false;
+        };
+    }, [statusFilter, typeFilter]);
 
     // Estimated Installment calculation preview
     const calculateEstimatedEMI = () => {
@@ -149,97 +128,68 @@ export function PayrollLoanManagementPage() {
             setIsApplyModalOpen(false);
             // Reset form
             setSelectedEmployee(null);
-            setPrincipalAmount('');
-            setInterestRate('0');
-            setTermMonths(0);
-            setStartPeriod(null);
+            setPrincipalAmount('50000');
             setNotes('');
             loadLoans();
         } catch (err: unknown) {
-            setFormError(toApiError(err).message);
+            const error = err as { response?: { data?: { message?: string } } };
+            setFormError(error.response?.data?.message ?? 'Failed to apply for loan.');
         } finally {
             setFormSubmitting(false);
         }
     };
 
-    const handleApprove = async (loan: PayrollLoan) => {
-        if (!await confirm({ title: 'Approve loan application', message: `Approve ${loan.loan_reference}?`, confirmLabel: 'Approve' })) return;
-        setFormSubmitting(true);
-        setActionError(null);
+    const handleApprove = async (loanId: number) => {
+        if (!confirm('Are you sure you want to approve this loan application?')) return;
         try {
-            await approveLoan(loan.id, loan.row_version);
+            await approveLoan(loanId);
             loadLoans();
-        } catch (error: unknown) {
-            setActionError(toApiError(error).message);
-            loadLoans();
-        } finally {
-            setFormSubmitting(false);
+            if (activeLoanDetail?.id === loanId) {
+                const refreshed = await getLoan(loanId);
+                setActiveLoanDetail(refreshed);
+            }
+        } catch {
+            alert('Failed to approve loan.');
         }
     };
 
-    const handleDisburse = async (event: React.FormEvent) => {
-        event.preventDefault();
-        if (!disburseTarget || !disburseDate) return;
-        setFormSubmitting(true);
-        setActionError(null);
-        setFormError(null);
+    const handleDisburse = async () => {
+        if (!activeLoanDetail) return;
         try {
-            const disbursed = await disburseLoan(disburseTarget.id, {
+            await disburseLoan(activeLoanDetail.id, {
                 disbursed_date: disburseDate,
                 deduction_start_period_id: disbursePeriod?.id,
-                expected_version: disburseTarget.row_version,
             });
-            setDisburseTarget(null);
+            setIsDisburseModalOpen(false);
             loadLoans();
-            setActiveLoanDetail(disbursed);
-        } catch (error: unknown) {
-            const failure = toApiError(error);
-            if (failure.status === 409) {
-                setDisburseTarget(null);
-                setActionError(failure.message);
-                loadLoans();
-            } else {
-                setFormError(failure.message);
-            }
-        } finally {
-            setFormSubmitting(false);
+            const refreshed = await getLoan(activeLoanDetail.id);
+            setActiveLoanDetail(refreshed);
+        } catch {
+            alert('Failed to disburse loan.');
         }
     };
 
-    const handleCancel = async (event: React.FormEvent) => {
-        event.preventDefault();
-        if (!cancelTarget || !cancelReason.trim()) return;
-        setFormSubmitting(true);
-        setFormError(null);
-        setActionError(null);
+    const handleCancel = async (loanId: number) => {
+        const reason = prompt('Please enter the cancellation reason:');
+        if (!reason) return;
         try {
-            await cancelLoan(cancelTarget.id, cancelReason.trim(), cancelTarget.row_version);
-            setCancelTarget(null);
+            await cancelLoan(loanId, reason);
             loadLoans();
-        } catch (error: unknown) {
-            const failure = toApiError(error);
-            if (failure.status === 409) {
-                setCancelTarget(null);
-                setActionError(failure.message);
-                loadLoans();
-            } else {
-                setFormError(failure.message);
+            if (activeLoanDetail?.id === loanId) {
+                const refreshed = await getLoan(loanId);
+                setActiveLoanDetail(refreshed);
             }
-        } finally {
-            setFormSubmitting(false);
+        } catch {
+            alert('Failed to cancel loan.');
         }
     };
 
     const openLoanDetail = async (loan: PayrollLoan) => {
-        detailRequest.current?.abort();
-        const request = new AbortController();
-        detailRequest.current = request;
-        setActionError(null);
         try {
-            const fullLoan = await getLoan(loan.id, request.signal);
-            if (!request.signal.aborted) setActiveLoanDetail(fullLoan);
-        } catch (error: unknown) {
-            if (!request.signal.aborted) setActionError(toApiError(error).message);
+            const fullLoan = await getLoan(loan.id);
+            setActiveLoanDetail(fullLoan);
+        } catch {
+            setActiveLoanDetail(loan);
         }
     };
 
@@ -261,136 +211,149 @@ export function PayrollLoanManagementPage() {
     };
 
     return (
-        <div className="flex min-w-0 flex-col gap-6 p-4 sm:p-6">
-            {confirmDialog}
-            {actionError && <p role="alert" className="rounded-md bg-rose-50 p-3 text-sm text-rose-800">{actionError}</p>}
-            {listError && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-rose-50 p-3 text-sm text-rose-800">
-                <p>{listError}</p>
-                <Button variant="secondary" size="sm" onClick={loadLoans}>Refresh list</Button>
-            </div>}
+        <div className="flex flex-col gap-6 p-6">
             {/* Header */}
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 pb-4 dark:border-gray-800">
                 <div>
                     <h1 className="text-2xl font-bold tracking-tight text-gray-900 dark:text-white">
                         Employee Loans & Salary Advances
                     </h1>
+                    <p className="text-sm text-gray-500 dark:text-gray-400">
+                        Manage loan agreements, one-off salary advances, recovery schedules, and repayments.
+                    </p>
                 </div>
                 <div className="flex items-center gap-3">
-                    {canManage && <Button onClick={() => { setFormError(null); setIsApplyModalOpen(true); }}>New loan or advance</Button>}
+                    <button
+                        onClick={() => setIsApplyModalOpen(true)}
+                        className="inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    >
+                        Apply Loan / Advance
+                    </button>
                 </div>
             </div>
 
             {/* Filters */}
-            <div className="grid gap-4 sm:max-w-md sm:grid-cols-2">
-                <Select label="Status" value={statusFilter} placeholder={null} options={[
-                    { value: 'all', label: 'All statuses' }, { value: 'draft', label: 'Draft' }, { value: 'approved', label: 'Approved' },
-                    { value: 'active', label: 'Active' }, { value: 'completed', label: 'Completed' }, { value: 'cancelled', label: 'Cancelled' },
-                ]} onChange={(event) => { setStatusFilter(event.target.value); loadLoans(); }} />
-                <Select label="Type" value={typeFilter} placeholder={null} options={[
-                    { value: 'all', label: 'All types' }, { value: 'loan', label: 'Term loan' }, { value: 'advance', label: 'Salary advance' },
-                ]} onChange={(event) => { setTypeFilter(event.target.value); loadLoans(); }} />
+            <div className="flex flex-wrap items-center gap-4 rounded-lg bg-gray-50 p-4 dark:bg-gray-800/50">
+                <div className="flex items-center gap-2">
+                    <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Status:</label>
+                    <select
+                        className="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200"
+                        value={statusFilter}
+                        onChange={(e) => setStatusFilter(e.target.value)}
+                    >
+                        <option value="all">All Statuses</option>
+                        <option value="draft">Draft</option>
+                        <option value="approved">Approved</option>
+                        <option value="active">Active</option>
+                        <option value="completed">Completed</option>
+                        <option value="cancelled">Cancelled</option>
+                    </select>
+                </div>
+                <div className="flex items-center gap-2">
+                    <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Type:</label>
+                    <select
+                        className="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200"
+                        value={typeFilter}
+                        onChange={(e) => setTypeFilter(e.target.value)}
+                    >
+                        <option value="all">All Types</option>
+                        <option value="loan">Term Loan</option>
+                        <option value="advance">Salary Advance</option>
+                    </select>
+                </div>
             </div>
 
             {/* Table */}
-            <div className="rounded-lg border border-slate-200 bg-white shadow-sm xl:overflow-x-auto">
-                <table role="table" aria-label="Loans and advances" className="block w-full text-left text-sm xl:table">
-                    <thead role="rowgroup" className="sr-only border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 xl:not-sr-only xl:table-header-group">
-                        <tr role="row">
-                            <th role="columnheader" scope="col" className="p-3">Reference</th>
-                            <th role="columnheader" scope="col" className="p-3">Employee</th>
-                            <th role="columnheader" scope="col" className="p-3">Type</th>
-                            <th role="columnheader" scope="col" className="p-3">Principal</th>
-                            <th role="columnheader" scope="col" className="p-3">Rate and term</th>
-                            <th role="columnheader" scope="col" className="p-3">Installment</th>
-                            <th role="columnheader" scope="col" className="p-3">Balance</th>
-                            <th role="columnheader" scope="col" className="p-3">Status</th>
-                            <th role="columnheader" scope="col" className="p-3 text-right">Actions</th>
+            <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-800 dark:bg-gray-900">
+                <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-800">
+                    <thead className="bg-gray-50 dark:bg-gray-800/50">
+                        <tr>
+                            <th className="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500">Reference</th>
+                            <th className="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500">Employee</th>
+                            <th className="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500">Type</th>
+                            <th className="px-4 py-3 text-right text-xs font-medium uppercase tracking-wider text-gray-500">Principal</th>
+                            <th className="px-4 py-3 text-right text-xs font-medium uppercase tracking-wider text-gray-500">Rate / Term</th>
+                            <th className="px-4 py-3 text-right text-xs font-medium uppercase tracking-wider text-gray-500">Installment</th>
+                            <th className="px-4 py-3 text-right text-xs font-medium uppercase tracking-wider text-gray-500">Balance</th>
+                            <th className="px-4 py-3 text-center text-xs font-medium uppercase tracking-wider text-gray-500">Status</th>
+                            <th className="px-4 py-3 text-right text-xs font-medium uppercase tracking-wider text-gray-500">Actions</th>
                         </tr>
                     </thead>
-                    <tbody role="rowgroup" className="block divide-y divide-slate-200 xl:table-row-group">
+                    <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
                         {loading ? (
                             <tr>
-                                <td colSpan={9} className="block p-4 text-sm text-slate-600 xl:table-cell"><span role="status">Loading loans…</span></td>
+                                <td colSpan={9} className="py-8 text-center text-sm text-gray-500">Loading loan records...</td>
                             </tr>
                         ) : loans.length === 0 ? (
                             <tr>
-                                <td colSpan={9} className="block p-4 text-sm text-slate-600 xl:table-cell">{listError ? 'Loan records are unavailable.' : 'No loans or advances found.'}</td>
+                                <td colSpan={9} className="py-8 text-center text-sm text-gray-500">No loan or advance records found.</td>
                             </tr>
                         ) : (
                             loans.map((loan) => (
-                                <tr key={loan.id} role="row" className="grid grid-cols-2 gap-3 p-4 hover:bg-slate-50 xl:table-row xl:p-0">
-                                    <th role="rowheader" scope="row" className="col-span-2 break-words font-mono text-xs font-semibold text-blue-700 xl:p-3">
+                                <tr key={loan.id} className="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+                                    <td className="whitespace-nowrap px-4 py-3 text-sm font-semibold text-indigo-600 dark:text-indigo-400">
                                         {loan.loan_reference}
-                                    </th>
-                                    <td role="cell" className="col-span-2 break-words text-slate-900 xl:p-3">
-                                        <div className="font-medium">{loan.employee?.display_name ?? '—'}</div>
-                                        <div className="text-xs text-gray-500">{loan.employee?.employee_number}</div>
                                     </td>
-                                    <td role="cell" className="col-span-2 xl:p-3">
+                                    <td className="whitespace-nowrap px-4 py-3 text-sm text-gray-900 dark:text-gray-100">
+                                        <div className="font-medium">{loan.employee?.display_name ?? '—'}</div>
+                                        <div className="text-xs text-gray-500">{loan.employee?.employee_number} · {loan.employee?.department?.name ?? 'General'}</div>
+                                    </td>
+                                    <td className="whitespace-nowrap px-4 py-3 text-sm">
                                         <span className={`inline-flex rounded px-2 py-0.5 text-xs font-medium ${
                                             loan.loan_type === 'advance' ? 'bg-purple-100 text-purple-800 dark:bg-purple-900/40 dark:text-purple-300' : 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300'
                                         }`}>
                                             {loan.loan_type === 'advance' ? 'Salary Advance' : 'Term Loan'}
                                         </span>
                                     </td>
-                                    <td role="cell" className="break-words text-xs tabular-nums xl:p-3">
-                                        <span aria-hidden="true" className="block text-slate-600 xl:hidden">Principal</span>
-                                        {formatMoney(loan.principal_amount, '')}
+                                    <td className="whitespace-nowrap px-4 py-3 text-right text-sm font-mono text-gray-900 dark:text-gray-100">
+                                        {Number(loan.principal_amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                                     </td>
-                                    <td role="cell" className="text-xs text-slate-700 xl:p-3">
-                                        <span aria-hidden="true" className="block text-slate-600 xl:hidden">Rate and term</span>
-                                        {loan.loan_type === 'advance' ? 'One installment' : `${loan.annual_interest_rate}% / ${loan.term_months} months`}
+                                    <td className="whitespace-nowrap px-4 py-3 text-right text-sm text-gray-500">
+                                        {loan.loan_type === 'advance' ? 'Immediate' : `${loan.annual_interest_rate}% / ${loan.term_months} mos`}
                                     </td>
-                                    <td role="cell" className="break-words text-xs tabular-nums xl:p-3">
-                                        <span aria-hidden="true" className="block text-slate-600 xl:hidden">Installment</span>
-                                        {formatMoney(loan.monthly_installment, '')}
+                                    <td className="whitespace-nowrap px-4 py-3 text-right text-sm font-mono font-medium text-gray-900 dark:text-gray-100">
+                                        {Number(loan.monthly_installment).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                                     </td>
-                                    <td role="cell" className="break-words text-xs font-semibold tabular-nums xl:p-3">
-                                        <span aria-hidden="true" className="block font-normal text-slate-600 xl:hidden">Balance</span>
-                                        {formatMoney(loan.balance_remaining, '')}
+                                    <td className="whitespace-nowrap px-4 py-3 text-right text-sm font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                                        {Number(loan.balance_remaining).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                                     </td>
-                                    <td role="cell" className="col-span-2 xl:p-3">
+                                    <td className="whitespace-nowrap px-4 py-3 text-center text-sm">
                                         {getStatusBadge(loan.status)}
                                     </td>
-                                    <td role="cell" className="col-span-2 xl:p-3">
-                                        <div className="flex flex-wrap items-center gap-2 xl:justify-end">
-                                            <Button size="sm" variant="secondary" disabled={formSubmitting}
+                                    <td className="whitespace-nowrap px-4 py-3 text-right text-sm">
+                                        <div className="flex items-center justify-end gap-2">
+                                            <button
                                                 onClick={() => openLoanDetail(loan)}
+                                                className="text-xs font-medium text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white"
                                             >
                                                 Details
-                                            </Button>
-                                            {canManage && loan.status === 'draft' && (
-                                                <Button size="sm"
-                                                    onClick={() => handleApprove(loan)}
-                                                    disabled={formSubmitting}
+                                            </button>
+                                            {loan.status === 'draft' && (
+                                                <button
+                                                    onClick={() => handleApprove(loan.id)}
+                                                    className="rounded bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-100 dark:bg-indigo-900/30 dark:text-indigo-400"
                                                 >
                                                     Approve
-                                                </Button>
+                                                </button>
                                             )}
-                                            {canManage && loan.status === 'approved' && (
-                                                <Button size="sm"
+                                            {loan.status === 'approved' && (
+                                                <button
                                                     onClick={() => {
-                                                        setFormError(null);
-                                                        setDisbursePeriod(null);
-                                                        setDisburseDate(businessDateInputValue());
-                                                        setDisburseTarget(loan);
+                                                        setActiveLoanDetail(loan);
+                                                        setIsDisburseModalOpen(true);
                                                     }}
-                                                    disabled={formSubmitting}
+                                                    className="rounded bg-green-50 px-2 py-1 text-xs font-medium text-green-600 hover:bg-green-100 dark:bg-green-900/30 dark:text-green-400"
                                                 >
                                                     Disburse
-                                                </Button>
+                                                </button>
                                             )}
-                                            {canManage && (loan.status === 'draft' || loan.status === 'approved') && (
-                                                <Button size="sm" variant="secondary"
-                                                    onClick={() => {
-                                                        setCancelReason('');
-                                                        setFormError(null);
-                                                        setCancelTarget(loan);
-                                                    }}
-                                                    disabled={formSubmitting}
+                                            {(loan.status === 'draft' || loan.status === 'approved') && (
+                                                <button
+                                                    onClick={() => handleCancel(loan.id)}
+                                                    className="text-xs text-red-500 hover:text-red-700"
                                                 >
                                                     Cancel
-                                                </Button>
+                                                </button>
                                             )}
                                         </div>
                                     </td>
@@ -400,104 +363,236 @@ export function PayrollLoanManagementPage() {
                     </tbody>
                 </table>
             </div>
-            <Pagination meta={meta} disabled={loading || formSubmitting} onPageChange={(nextPage) => {
-                setLoading(true);
-                setPage(nextPage);
-            }} />
 
-            {cancelTarget && (
-                <Modal open title={'Cancel loan ' + cancelTarget.loan_reference} closeDisabled={formSubmitting} onClose={() => setCancelTarget(null)}>
-                    <form onSubmit={handleCancel} className="space-y-4">
-                        {formError && <p role="alert" className="text-sm text-rose-700">{formError}</p>}
-                        <Textarea label="Cancellation reason" value={cancelReason} onChange={(event) => setCancelReason(event.target.value)} required maxLength={500} />
-                        <div className="flex flex-wrap justify-end gap-2">
-                            <Button variant="secondary" disabled={formSubmitting} onClick={() => setCancelTarget(null)}>Keep loan</Button>
-                            <Button variant="danger" type="submit" loading={formSubmitting} disabled={!cancelReason.trim()}>Cancel loan</Button>
+            {/* Apply Loan Modal Dialog */}
+            {isApplyModalOpen && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+                    <div className="w-full max-w-lg rounded-xl bg-white p-6 shadow-xl dark:bg-gray-800">
+                        <div className="flex items-center justify-between border-b border-gray-200 pb-3 dark:border-gray-700">
+                            <h2 className="text-lg font-bold text-gray-900 dark:text-white">Apply for Loan or Advance</h2>
+                            <button onClick={() => setIsApplyModalOpen(false)} className="text-gray-400 hover:text-gray-600">&times;</button>
                         </div>
-                    </form>
-                </Modal>
-            )}
 
-            <Modal open={isApplyModalOpen} title="New loan or advance" closeDisabled={formSubmitting} onClose={() => setIsApplyModalOpen(false)}>
-                <form onSubmit={handleApplyLoan} className="space-y-4">
-                    {formError && <p role="alert" className="text-sm text-rose-700">{formError}</p>}
-                    <PayrollEmployeeSelect value={selectedEmployee} onChange={setSelectedEmployee} />
-                    <Select label="Type" value={loanType} placeholder={null} options={[
-                        { value: 'loan', label: 'Term loan' }, { value: 'advance', label: 'Salary advance' },
-                    ]} onChange={(event) => setLoanType(event.target.value as LoanType)} />
-                    <Input label="Principal amount" type="number" min="0.01" step="0.01" required
-                        value={principalAmount} onChange={(event) => setPrincipalAmount(event.target.value)} />
-                    {loanType === 'loan' && <div className="grid gap-4 sm:grid-cols-2">
-                        <Input label="Annual interest (%)" type="number" min={0} max={100} step="0.01" required
-                            value={interestRate} onChange={(event) => setInterestRate(event.target.value)} />
-                        <Input label="Term in months" type="number" min={1} max={120} required
-                            value={termMonths || ''} onChange={(event) => setTermMonths(Number(event.target.value))} />
-                    </div>}
-                    <PayPeriodSelect label="Deduction start period" value={startPeriod} onChange={setStartPeriod} />
-                    {Number(principalAmount) > 0 && (loanType === 'advance' || termMonths > 0) && (
-                        <p className="text-sm text-slate-600">Estimated installment <strong className="tabular-nums">{calculateEstimatedEMI()}</strong></p>
-                    )}
-                    <Textarea label="Notes" rows={2} maxLength={1000} value={notes} onChange={(event) => setNotes(event.target.value)} />
-                    <div className="flex flex-wrap justify-end gap-2">
-                        <Button variant="secondary" disabled={formSubmitting} onClick={() => setIsApplyModalOpen(false)}>Cancel</Button>
-                        <Button type="submit" loading={formSubmitting}>Save application</Button>
+                        <form onSubmit={handleApplyLoan} className="mt-4 flex flex-col gap-4">
+                            {formError && (
+                                <div className="rounded-md bg-red-50 p-3 text-sm text-red-600 dark:bg-red-900/30 dark:text-red-400">
+                                    {formError}
+                                </div>
+                            )}
+
+                            <div>
+                                <EmployeeLookupSelect
+                                    label="Employee"
+                                    value={selectedEmployee}
+                                    onChange={setSelectedEmployee}
+                                />
+                            </div>
+
+                            <div className="flex gap-4">
+                                <label className="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    <input
+                                        type="radio"
+                                        checked={loanType === 'loan'}
+                                        onChange={() => setLoanType('loan')}
+                                    />
+                                    Term Loan
+                                </label>
+                                <label className="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-300">
+                                    <input
+                                        type="radio"
+                                        checked={loanType === 'advance'}
+                                        onChange={() => setLoanType('advance')}
+                                    />
+                                    Salary Advance
+                                </label>
+                            </div>
+
+                            <div>
+                                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Principal Amount</label>
+                                <input
+                                    type="number"
+                                    min="1"
+                                    step="0.01"
+                                    className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                                    value={principalAmount}
+                                    onChange={(e) => setPrincipalAmount(e.target.value)}
+                                    required
+                                />
+                            </div>
+
+                            {loanType === 'loan' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Annual Interest (%)</label>
+                                        <input
+                                            type="number"
+                                            min="0"
+                                            max="100"
+                                            step="0.01"
+                                            className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                                            value={interestRate}
+                                            onChange={(e) => setInterestRate(e.target.value)}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Term (Months)</label>
+                                        <input
+                                            type="number"
+                                            min="1"
+                                            max="120"
+                                            className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                                            value={termMonths}
+                                            onChange={(e) => setTermMonths(parseInt(e.target.value) || 1)}
+                                        />
+                                    </div>
+                                </div>
+                            )}
+
+                            <div>
+                                <PayPeriodSelect
+                                    label="Deduction Start Period (Optional)"
+                                    value={startPeriod}
+                                    onChange={setStartPeriod}
+                                />
+                            </div>
+
+                            <div className="rounded-lg bg-indigo-50 p-3 text-sm text-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-300">
+                                <span className="font-semibold">Estimated Monthly Installment (EMI):</span>{' '}
+                                <span className="font-mono font-bold">{calculateEstimatedEMI()}</span>
+                            </div>
+
+                            <div>
+                                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Notes / Purpose</label>
+                                <textarea
+                                    rows={2}
+                                    className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                                    value={notes}
+                                    onChange={(e) => setNotes(e.target.value)}
+                                    placeholder="e.g. Medical emergency advance or vehicle repair loan"
+                                />
+                            </div>
+
+                            <div className="mt-4 flex justify-end gap-3 border-t border-gray-200 pt-3 dark:border-gray-700">
+                                <button
+                                    type="button"
+                                    onClick={() => setIsApplyModalOpen(false)}
+                                    className="rounded-md border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300"
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    type="submit"
+                                    disabled={formSubmitting}
+                                    className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
+                                >
+                                    {formSubmitting ? 'Submitting...' : 'Submit Application'}
+                                </button>
+                            </div>
+                        </form>
                     </div>
-                </form>
-            </Modal>
-
-            {disburseTarget && (
-                <Modal open title={'Disburse ' + disburseTarget.loan_reference} closeDisabled={formSubmitting} onClose={() => setDisburseTarget(null)}>
-                    <form onSubmit={handleDisburse} className="space-y-4">
-                        {formError && <p role="alert" className="text-sm text-rose-700">{formError}</p>}
-                        <p className="text-sm text-slate-600">{disburseTarget.employee?.display_name}</p>
-                        <Input label="Disbursement date" type="date" value={disburseDate} required
-                            onChange={(event) => setDisburseDate(event.target.value)} />
-                        <PayPeriodSelect label="Deduction start period" value={disbursePeriod} onChange={setDisbursePeriod} />
-                        <div className="flex flex-wrap justify-end gap-2">
-                            <Button variant="secondary" disabled={formSubmitting} onClick={() => setDisburseTarget(null)}>Cancel</Button>
-                            <Button type="submit" loading={formSubmitting} disabled={!disburseDate}>Confirm disbursement</Button>
-                        </div>
-                    </form>
-                </Modal>
+                </div>
             )}
 
-            {activeLoanDetail && (
-                <Modal open wide title={activeLoanDetail.loan_reference} onClose={() => setActiveLoanDetail(null)}>
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 text-sm text-slate-700">
-                        <p>{activeLoanDetail.employee?.display_name} ({activeLoanDetail.employee?.employee_number})</p>
-                        {getStatusBadge(activeLoanDetail.status)}
+            {/* Disburse Modal */}
+            {isDisburseModalOpen && activeLoanDetail && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+                    <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl dark:bg-gray-800">
+                        <h2 className="text-lg font-bold text-gray-900 dark:text-white">Disburse Loan</h2>
+                        <p className="mt-1 text-sm text-gray-500">
+                            Loan Reference: <span className="font-semibold">{activeLoanDetail.loan_reference}</span> ({activeLoanDetail.employee?.display_name})
+                        </p>
+
+                        <div className="mt-4 flex flex-col gap-4">
+                            <div>
+                                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Disbursement Date</label>
+                                <input
+                                    type="date"
+                                    className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+                                    value={disburseDate}
+                                    onChange={(e) => setDisburseDate(e.target.value)}
+                                />
+                            </div>
+
+                            <div>
+                                <PayPeriodSelect
+                                    label="Deduction Start Period"
+                                    value={disbursePeriod}
+                                    onChange={setDisbursePeriod}
+                                />
+                            </div>
+
+                            <div className="flex justify-end gap-3 pt-4">
+                                <button
+                                    onClick={() => setIsDisburseModalOpen(false)}
+                                    className="rounded-md border border-gray-300 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300"
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    onClick={handleDisburse}
+                                    className="rounded-md bg-green-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-green-700"
+                                >
+                                    Confirm Disbursement
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Loan Detail & Repayment History Drawer */}
+            {activeLoanDetail && !isDisburseModalOpen && (
+                <div className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm dark:border-gray-800 dark:bg-gray-900">
+                    <div className="flex items-center justify-between border-b border-gray-200 pb-4 dark:border-gray-800">
+                        <div>
+                            <h2 className="text-xl font-bold text-gray-900 dark:text-white">
+                                Loan Agreement: {activeLoanDetail.loan_reference}
+                            </h2>
+                            <p className="text-sm text-gray-500">
+                                Employee: {activeLoanDetail.employee?.display_name} ({activeLoanDetail.employee?.employee_number}) · Status: {activeLoanDetail.status}
+                            </p>
+                        </div>
+                        <button
+                            onClick={() => setActiveLoanDetail(null)}
+                            className="rounded-md border border-gray-300 px-3 py-1.5 text-xs text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300"
+                        >
+                            Close Details
+                        </button>
                     </div>
 
                     <div className="mt-4 grid grid-cols-2 gap-4 md:grid-cols-4">
                         <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-800/40">
                             <div className="text-xs text-gray-500">Principal</div>
                             <div className="text-base font-bold text-gray-900 dark:text-white">
-                                {formatMoney(activeLoanDetail.principal_amount, '')}
+                                {Number(activeLoanDetail.principal_amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                             </div>
                         </div>
                         <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-800/40">
                             <div className="text-xs text-gray-500">Monthly Installment</div>
                             <div className="text-base font-bold text-gray-900 dark:text-white">
-                                {formatMoney(activeLoanDetail.monthly_installment, '')}
+                                {Number(activeLoanDetail.monthly_installment).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                             </div>
                         </div>
                         <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-800/40">
                             <div className="text-xs text-gray-500">Total Paid</div>
                             <div className="text-base font-bold text-blue-600 dark:text-blue-400">
-                                {formatMoney(activeLoanDetail.total_paid, '')}
+                                {Number(activeLoanDetail.total_paid).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                             </div>
                         </div>
                         <div className="rounded-lg bg-gray-50 p-3 dark:bg-gray-800/40">
                             <div className="text-xs text-gray-500">Remaining Balance</div>
                             <div className="text-base font-bold text-emerald-600 dark:text-emerald-400">
-                                {formatMoney(activeLoanDetail.balance_remaining, '')}
+                                {Number(activeLoanDetail.balance_remaining).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                             </div>
                         </div>
                     </div>
 
+                    {/* Repayment Records */}
                     <div className="mt-6">
-                        <h3 className="text-sm font-semibold text-slate-800">Repayment history</h3>
-                        <div role="region" aria-label="Repayment history" tabIndex={0} className="mt-3 overflow-x-auto rounded-lg border border-slate-200 focus-visible:outline-blue-600">
+                        <h3 className="text-sm font-bold uppercase tracking-wider text-gray-700 dark:text-gray-300">
+                            Repayment History ({activeLoanDetail.repayments?.length ?? 0} deductions)
+                        </h3>
+                        <div className="mt-3 overflow-hidden rounded-lg border border-gray-200 dark:border-gray-800">
                             <table className="min-w-full divide-y divide-gray-200 text-sm dark:divide-gray-800">
                                 <thead className="bg-gray-50 dark:bg-gray-800/50">
                                     <tr>
@@ -506,22 +601,21 @@ export function PayrollLoanManagementPage() {
                                         <th className="px-3 py-2 text-right text-xs font-medium text-gray-500">Total Repaid</th>
                                         <th className="px-3 py-2 text-right text-xs font-medium text-gray-500">Balance After</th>
                                         <th className="px-3 py-2 text-center text-xs font-medium text-gray-500">Status</th>
-                                        <th className="px-3 py-2 text-left text-xs font-medium text-gray-500">Payslip</th>
                                         <th className="px-3 py-2 text-left text-xs font-medium text-gray-500">Notes</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
                                     {(activeLoanDetail.repayments?.length ?? 0) === 0 ? (
                                         <tr>
-                                            <td colSpan={7} className="py-4 text-center text-xs text-gray-500">No repayments recorded.</td>
+                                            <td colSpan={6} className="py-4 text-center text-xs text-gray-500">No repayment deductions recorded yet.</td>
                                         </tr>
                                     ) : (
                                         activeLoanDetail.repayments?.map((rep) => (
                                             <tr key={rep.id}>
-                                                <td className="px-3 py-2 text-xs text-gray-900 dark:text-gray-100">{formatBusinessDate(rep.repayment_date.slice(0, 10))}</td>
-                                                <td className="px-3 py-2 text-right text-xs tabular-nums">{formatMoney(rep.principal_amount, '')}</td>
-                                                <td className="px-3 py-2 text-right text-xs font-semibold tabular-nums">{formatMoney(rep.total_repaid, '')}</td>
-                                                <td className="px-3 py-2 text-right text-xs tabular-nums">{formatMoney(rep.balance_after, '')}</td>
+                                                <td className="px-3 py-2 text-xs text-gray-900 dark:text-gray-100">{rep.repayment_date}</td>
+                                                <td className="px-3 py-2 text-right font-mono text-xs">{Number(rep.principal_amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                                                <td className="px-3 py-2 text-right font-mono text-xs font-semibold">{Number(rep.total_repaid).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                                                <td className="px-3 py-2 text-right font-mono text-xs text-emerald-600">{Number(rep.balance_after).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
                                                 <td className="px-3 py-2 text-center text-xs">
                                                     <span className={`inline-flex rounded px-2 py-0.5 text-xs font-medium ${
                                                         rep.status === 'deducted' ? 'bg-green-100 text-green-800' : rep.status === 'reversed' ? 'bg-red-100 text-red-800' : 'bg-gray-100 text-gray-800'
@@ -529,8 +623,7 @@ export function PayrollLoanManagementPage() {
                                                         {rep.status}
                                                     </span>
                                                 </td>
-                                                <td className="px-3 py-2 text-xs font-mono text-slate-700">{rep.payslip?.payslip_number ?? '—'}</td>
-                                                <td className="px-3 py-2 text-xs text-slate-600">{rep.notes?.replace(/^Payroll deduction via PayRun #\d+ Payslip #\d+\s*/, '') || '—'}</td>
+                                                <td className="px-3 py-2 text-xs text-gray-500">{rep.notes ?? '—'}</td>
                                             </tr>
                                         ))
                                     )}
@@ -538,7 +631,7 @@ export function PayrollLoanManagementPage() {
                             </table>
                         </div>
                     </div>
-                </Modal>
+                </div>
             )}
         </div>
     );

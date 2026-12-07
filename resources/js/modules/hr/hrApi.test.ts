@@ -8,7 +8,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '@/shared/api/apiClient';
-import { applyLeave, documentApi, listHolidayCalendars, listShiftAssignments, listShifts, updateShift } from './hrApi';
+import { listHolidayCalendars, listShiftAssignments, listShifts, updateShift } from './hrApi';
 
 vi.mock('@/shared/api/apiClient', () => ({
     apiClient: {
@@ -83,28 +83,5 @@ describe('hrApi pagination normalization and OCC payloads', () => {
             name: 'Updated',
             expected_version: 3,
         });
-    });
-
-    it('sends employee document edits and leave evidence as multipart requests', async () => {
-        vi.mocked(apiClient.post).mockResolvedValue({ data: { data: { id: 9 } } });
-        const file = new File(['test'], 'evidence.pdf', { type: 'application/pdf' });
-        await documentApi.update(2, 9, { document_type: 'other', status: 'pending', file }, 4);
-        await applyLeave({
-            employee_id: 2, leave_type_id: 3, start_date: '2026-12-07', end_date: '2026-12-07',
-            reason: 'Documented leave', attachment_file: file,
-        });
-
-        const [[documentUrl, documentBody], [leaveUrl, leaveBody]] = vi.mocked(apiClient.post).mock.calls;
-        if (!(documentBody instanceof FormData) || !(leaveBody instanceof FormData)) {
-            throw new Error('Expected both evidence requests to use multipart form data.');
-        }
-        expect(documentUrl).toBe('/api/v1/hr/employees/2/documents/9');
-        expect(documentBody.get('file')).toBe(file);
-        expect(documentBody.get('_method')).toBe('PUT');
-        expect(documentBody.get('expected_version')).toBe('4');
-        expect(leaveUrl).toBe('/api/v1/hr/leave-requests');
-        expect(leaveBody.get('attachment_file')).toBe(file);
-        expect(leaveBody.get('employee_id')).toBe('2');
-        expect(leaveBody.has('attachment_document_id')).toBe(false);
     });
 });

@@ -67,9 +67,7 @@ final class AttendanceRegularizationService
             throw new InvalidArgumentException('Cannot submit regularization for a finalized attendance period.');
         }
 
-        [$clockIn, $clockOut] = $this->validateProposedTimes(
-            $employee, $date, $data->regularizationType, $data->proposedClockIn, $data->proposedClockOut,
-        );
+        [$clockIn, $clockOut] = $this->validateProposedTimes($employee, $date, $data->proposedClockIn, $data->proposedClockOut);
 
         return HrAttendanceRegularization::query()->create([
             'tenant_id' => $tenantId,
@@ -129,7 +127,6 @@ final class AttendanceRegularizationService
             [$clockIn, $clockOut] = $this->validateProposedTimes(
                 $employee,
                 $attendanceDate,
-                $regularization->regularization_type,
                 $regularization->proposed_clock_in?->toIso8601String(),
                 $regularization->proposed_clock_out?->toIso8601String(),
             );
@@ -139,7 +136,6 @@ final class AttendanceRegularizationService
                 throw new InvalidArgumentException('Clock-out must occur after clock-in.');
             }
 
-            $record?->manualOverride()->lockForUpdate()->first()?->delete();
             $replace = $regularization->regularization_type === RegularizationType::IncorrectTime;
             foreach ([PunchType::In->value => $clockIn, PunchType::Out->value => $clockOut] as $type => $time) {
                 if ($time === null) {
@@ -189,40 +185,22 @@ final class AttendanceRegularizationService
         return $regularization->refresh();
     }
 
-    public function directAdjust(
-        int $tenantId,
-        AttendanceAdjustmentData $data,
-        int $expectedVersion,
-        ?int $organizationUnitId = null,
-    ): ?HrAttendanceAdjustment {
-        return DB::transaction(function () use ($tenantId, $data, $expectedVersion, $organizationUnitId): ?HrAttendanceAdjustment {
-            $record = $this->lockEditableRecord($tenantId, $data->attendanceRecordId, $organizationUnitId);
-            if ($record->row_version !== $expectedVersion) {
-                return null;
-            }
-
-            return $this->applyDirectAdjustment($record, $data);
-        }, attempts: 3);
+    public function directAdjust(int $tenantId, AttendanceAdjustmentData $data): HrAttendanceAdjustment
+    {
+        return DB::transaction(fn (): HrAttendanceAdjustment => $this->applyDirectAdjustment($tenantId, $data), attempts: 3);
     }
 
-    private function lockEditableRecord(int $tenantId, int $recordId, ?int $organizationUnitId): HrAttendanceRecord
+    private function applyDirectAdjustment(int $tenantId, AttendanceAdjustmentData $data): HrAttendanceAdjustment
     {
-        $this->periods->lockForAttendanceWrite($tenantId);
-        $scope = HrAttendanceRecord::query()->forTenant($tenantId, $organizationUnitId)->whereKey($recordId);
-        $employee = (clone $scope)->firstOrFail(['employee_id'])->employee()->lockForUpdate()->firstOrFail();
-        $record = $scope->lockForUpdate()->firstOrFail();
+        $record = HrAttendanceRecord::query()
+            ->where('tenant_id', $tenantId)
+            ->where('id', $data->attendanceRecordId)
+            ->lockForUpdate()
+            ->firstOrFail();
 
-        if ($record->lock_status === AttendanceLockStatus::Finalized
-            || $this->periods->includesAny($employee, [$record->attendance_date->toDateString()])) {
+        if ($record->lock_status === AttendanceLockStatus::Finalized) {
             throw new InvalidArgumentException('Cannot adjust a finalized attendance record.');
         }
-
-        return $record;
-    }
-
-    private function applyDirectAdjustment(HrAttendanceRecord $record, AttendanceAdjustmentData $data): HrAttendanceAdjustment
-    {
-        $tenantId = (int) $record->tenant_id;
         if ($data->adjustedBy === null || $data->newWorkedMinutes < 0 || $data->newWorkedMinutes > 65535
             || $data->newOvertimeMinutes < 0 || $data->newOvertimeMinutes > $data->newWorkedMinutes) {
             throw new InvalidArgumentException('An actor and valid worked and overtime minutes are required.');
@@ -257,9 +235,10 @@ final class AttendanceRegularizationService
             'anomaly_type' => null,
         ]);
 
-        $adjustment = $record->adjustments()->create([
+        return HrAttendanceAdjustment::create([
             'tenant_id' => $tenantId,
             'organization_unit_id' => $record->organization_unit_id,
+            'attendance_record_id' => $record->getKey(),
             'regularization_id' => $data->regularizationId,
             'adjusted_by' => $data->adjustedBy,
             'previous_status' => $prevStatus,
@@ -270,52 +249,6 @@ final class AttendanceRegularizationService
             'new_overtime_minutes' => $data->newOvertimeMinutes,
             'adjustment_reason' => $data->adjustmentReason,
         ]);
-
-        $override = $record->manualOverride()->lockForUpdate()->first() ?? $record->manualOverride()->make();
-        $override->fill(['tenant_id' => $tenantId, 'attendance_adjustment_id' => $adjustment->getKey()])->save();
-
-        return $adjustment;
-    }
-
-    public function useRecordedPunches(
-        int $tenantId,
-        int $recordId,
-        int $expectedVersion,
-        ?int $organizationUnitId,
-        int $actorId,
-        string $reason,
-    ): ?HrAttendanceRecord {
-        return DB::transaction(function () use ($tenantId, $recordId, $expectedVersion, $organizationUnitId, $actorId, $reason): ?HrAttendanceRecord {
-            $record = $this->lockEditableRecord($tenantId, $recordId, $organizationUnitId);
-            if ($record->row_version !== $expectedVersion) {
-                return null;
-            }
-
-            $override = $record->manualOverride()->lockForUpdate()->first();
-            if ($override === null) {
-                throw new InvalidArgumentException('This attendance record has no active manual adjustment.');
-            }
-
-            $override->delete();
-            $recalculated = $this->calculationEngine->recalculateDailyRecord(
-                $tenantId, (int) $record->employee_id, $record->attendance_date->toDateString(),
-            );
-            $recalculated->update(['is_regularized' => false]);
-            $recalculated->adjustments()->create([
-                'tenant_id' => $tenantId,
-                'organization_unit_id' => $record->organization_unit_id,
-                'adjusted_by' => $actorId,
-                'previous_status' => $record->status,
-                'new_status' => $recalculated->status,
-                'previous_worked_minutes' => $record->total_worked_minutes,
-                'new_worked_minutes' => $recalculated->total_worked_minutes,
-                'previous_overtime_minutes' => $record->overtime_minutes,
-                'new_overtime_minutes' => $recalculated->overtime_minutes,
-                'adjustment_reason' => 'Recalculated from recorded punches: '.$reason,
-            ]);
-
-            return $recalculated->loadExists('manualOverride');
-        }, attempts: 3);
     }
 
     public function cancelRegularization(HrAttendanceRegularization $regularization, ?string $notes = null): HrAttendanceRegularization
@@ -340,31 +273,12 @@ final class AttendanceRegularizationService
     }
 
     /** @return array{?CarbonImmutable, ?CarbonImmutable} */
-    private function validateProposedTimes(
-        HrEmployee $employee,
-        string $date,
-        RegularizationType $type,
-        ?string $in,
-        ?string $out,
-    ): array {
-        if ($in === null && $out === null) {
-            throw new InvalidArgumentException('Enter at least one corrected punch time.');
-        }
-        if ($in === null && in_array($type, [RegularizationType::MissingIn, RegularizationType::BothMissing], true)) {
-            throw new InvalidArgumentException('Enter the missing clock-in time.');
-        }
-        if ($out === null && in_array($type, [RegularizationType::MissingOut, RegularizationType::BothMissing], true)) {
-            throw new InvalidArgumentException('Enter the missing clock-out time.');
-        }
-
+    private function validateProposedTimes(HrEmployee $employee, string $date, ?string $in, ?string $out): array
+    {
         $tenantId = (int) $employee->tenant_id;
         $timezone = $this->timezones->resolve($tenantId, $employee->organization_unit_id);
         $inTime = $in === null ? null : CarbonImmutable::parse($in, $timezone)->setTimezone($timezone);
         $outTime = $out === null ? null : CarbonImmutable::parse($out, $timezone)->setTimezone($timezone);
-        $now = CarbonImmutable::now($timezone);
-        if ($inTime?->greaterThan($now) || $outTime?->greaterThan($now)) {
-            throw new InvalidArgumentException('Corrected punch times must be in the past or present.');
-        }
 
         if ($inTime !== null && $inTime->toDateString() !== $date) {
             throw new InvalidArgumentException('Clock-in must match the attendance date.');

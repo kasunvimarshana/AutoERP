@@ -109,11 +109,6 @@ final class HrAttendanceRecord extends TenantOwnedModel
         return $this->hasMany(HrAttendanceAdjustment::class, 'attendance_record_id');
     }
 
-    public function manualOverride(): HasOne
-    {
-        return $this->hasOne(HrAttendanceManualOverride::class, 'attendance_record_id');
-    }
-
     public function holidayRate(): HasOne
     {
         return $this->hasOne(HrAttendanceHolidayRate::class, 'attendance_record_id');

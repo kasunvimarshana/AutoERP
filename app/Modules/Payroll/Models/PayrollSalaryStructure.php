@@ -41,16 +41,11 @@ final class PayrollSalaryStructure extends TenantOwnedModel
 
     public function items(): HasMany
     {
-        return $this->hasMany(PayrollSalaryStructureItem::class, 'salary_structure_id')->orderBy('sort_order')->orderBy('id');
+        return $this->hasMany(PayrollSalaryStructureItem::class, 'salary_structure_id')->orderBy('sort_order');
     }
 
     public function assignments(): HasMany
     {
         return $this->hasMany(PayrollEmployeeSalaryAssignment::class, 'salary_structure_id');
-    }
-
-    public function payRuns(): HasMany
-    {
-        return $this->hasMany(PayrollPayRun::class, 'salary_structure_id');
     }
 }

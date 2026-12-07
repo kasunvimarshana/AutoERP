@@ -191,7 +191,7 @@ final class HrEngineTest extends TestCase
             ->assertOk()->assertJsonFragment(['name' => 'API Department']);
 
         $employee = $this->tenantPostJson($tenantId, '/api/v1/hr/employees', ['tenant_id' => $tenantId, 'organization_unit_id' => $organizationId, 'employee_number' => 'EMP-CRUD', 'first_name' => 'Amal', 'display_name' => 'Amal', 'department_id' => $department['id'], 'status' => 'pending_approval'])
-            ->assertCreated()->assertJsonPath('data.allowed_status_transitions', ['active', 'inactive'])->json('data');
+            ->assertCreated()->json('data');
         $id = (int) $employee['id'];
         $contact = $this->tenantPostJson($tenantId, "/api/v1/hr/employees/{$id}/contacts", ['tenant_id' => $tenantId, 'organization_unit_id' => $organizationId, 'contact_name' => 'Primary', 'is_primary' => true])
             ->assertCreated()->json('data');
@@ -203,9 +203,7 @@ final class HrEngineTest extends TestCase
             'expected_version' => $contact['row_version'],
         ])->assertOk()->assertJsonPath('data.contact_name', 'Updated Primary')->assertJsonPath('data.row_version', 2);
         $employee = $this->tenantPatchJson($tenantId, "/api/v1/hr/employees/{$id}/status", ['tenant_id' => $tenantId, 'organization_unit_id' => $organizationId, 'row_version' => $employee['row_version'], 'status' => 'active', 'reason' => 'Approved'])
-            ->assertOk()->assertJsonPath('data.status', 'active')
-            ->assertJsonPath('data.allowed_status_transitions', ['inactive', 'on_leave', 'suspended', 'terminated'])
-            ->assertJsonPath('data.department.name', 'API Department')->json('data');
+            ->assertOk()->assertJsonPath('data.status', 'active')->json('data');
         $this->withTenantExecutionContext($tenantId, fn () => $this->putJson("/api/v1/hr/employees/{$id}", ['tenant_id' => $tenantId, 'organization_unit_id' => $organizationId, 'row_version' => $employee['row_version'], 'mobile' => '0771234567']))
             ->assertOk()->assertJsonPath('data.mobile', '0771234567')->assertJsonPath('data.row_version', $employee['row_version'] + 1);
         $this->tenantGetJson($tenantId, "/api/v1/hr/employees/{$id}/status-history?tenant_id={$tenantId}&organization_unit_id={$organizationId}")
@@ -615,7 +613,7 @@ final class HrEngineTest extends TestCase
                     newWorkedMinutes: 500,
                     newOvertimeMinutes: 20,
                     adjustmentReason: 'Late override attempt',
-                ), $record->row_version);
+                ));
                 $this->fail('Expected directAdjust on finalized record to throw InvalidArgumentException');
             } catch (InvalidArgumentException $e) {
                 $this->assertStringContainsString('Cannot adjust a finalized attendance record', $e->getMessage());

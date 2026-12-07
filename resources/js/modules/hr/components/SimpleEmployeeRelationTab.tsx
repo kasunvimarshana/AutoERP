@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import { hasPermission } from '@/modules/auth/accessControl';
 import { useAuth } from '@/modules/auth/AuthProvider';
 import { Input } from '@/shared/components/Input';
@@ -19,10 +19,8 @@ import { useEmployeeRelationCrud } from './useEmployeeRelationCrud';
 type Field = {
     key: string;
     label: string;
-    type?: 'text' | 'date' | 'checkbox' | 'select' | 'file';
+    type?: 'text' | 'date' | 'checkbox' | 'select';
     options?: string[];
-    accept?: string;
-    hint?: string;
 };
 
 export function SimpleEmployeeRelationTab<T extends { id: number; row_version: number }, P extends object>({
@@ -32,14 +30,12 @@ export function SimpleEmployeeRelationTab<T extends { id: number; row_version: n
     fields,
     defaults,
     tableFields,
-    rowAction,
 }: {
     employeeId: number;
     title: string;
     fields: Field[];
     defaults: P;
     tableFields: string[];
-    rowAction?: (row: T) => ReactNode;
     api: {
         list: (id: number, page: number, signal: AbortSignal) => Promise<ApiCollection<T>>;
         create: (id: number, payload: P) => Promise<T>;
@@ -82,7 +78,6 @@ export function SimpleEmployeeRelationTab<T extends { id: number; row_version: n
             onCreate={startCreate}
             onEdit={startEdit}
             onDelete={crud.destroy}
-            rowAction={rowAction}
             onClose={crud.close}
             onSubmit={() => void crud.submit(draft)}
         >
@@ -108,11 +103,7 @@ export function SimpleEmployeeRelationTab<T extends { id: number; row_version: n
                                 onChange={(event) => setDraft({ ...draft, [field.key]: event.target.value })}
                             />
                         )
-                        : field.type === 'file' ? (
-                            <Input key={field.key} label={field.label} type="file" accept={field.accept} hint={field.hint}
-                                onChange={(event) => setDraft({ ...draft, [field.key]: event.target.files?.[0] ?? null })}
-                            />
-                        ) : (
+                        : (
                             <Input
                                 key={field.key}
                                 label={field.label}

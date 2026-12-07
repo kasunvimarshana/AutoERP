@@ -19,19 +19,6 @@ enum AdjustmentType: string
     case RetroPay = 'retro_pay';
     case Reimbursement = 'reimbursement';
     case Correction = 'correction';
-    case Bonus = 'bonus';
-
-    public function label(): string
-    {
-        return match ($this) {
-            self::Addition => 'Addition',
-            self::Deduction => 'Deduction',
-            self::RetroPay => 'Retroactive pay',
-            self::Reimbursement => 'Reimbursement',
-            self::Correction => 'Deduction correction',
-            self::Bonus => 'Bonus',
-        };
-    }
 
     /** @return list<string> */
     public static function values(): array

@@ -17,7 +17,6 @@ use Illuminate\Validation\Rule;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\Hr\Enums\AnomalyType;
 use Modules\Hr\Models\HrAttendanceRecord;
-use Modules\Hr\Models\HrEmployee;
 use Modules\Hr\Services\AttendanceAnomalyService;
 
 final class HrAttendanceAnomalyController
@@ -29,7 +28,7 @@ final class HrAttendanceAnomalyController
     public function index(TenantScopedRequest $request): JsonResponse
     {
         $validated = $request->validate([
-            'date' => ['nullable', 'date_format:Y-m-d'],
+            'date' => ['nullable', 'date'],
             'employee_id' => ['nullable', 'integer'],
             'anomaly_type' => ['nullable', 'string', Rule::enum(AnomalyType::class)],
             'per_page' => ['nullable', 'integer', 'between:1,100'],
@@ -41,7 +40,7 @@ final class HrAttendanceAnomalyController
                 $q->where('requires_regularization', true)
                     ->orWhereNotNull('anomaly_type');
             })
-            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'shift', 'punches:id,attendance_record_id,employee_id,attendance_date,punch_time,punch_type,punch_source,capture_method,is_verified,is_ignored'])
+            ->with(['employee.department', 'shift', 'punches'])
             ->orderBy('attendance_date', 'desc')
             ->orderByDesc('id');
 
@@ -63,7 +62,7 @@ final class HrAttendanceAnomalyController
     public function scan(TenantScopedRequest $request): JsonResponse
     {
         $validated = $request->validate([
-            'date' => ['nullable', 'date_format:Y-m-d', 'before_or_equal:'.$request->workspaceToday()],
+            'date' => ['nullable', 'date'],
             'employee_id' => ['nullable', 'integer'],
         ]);
 

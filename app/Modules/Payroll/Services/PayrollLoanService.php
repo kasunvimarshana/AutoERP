@@ -12,13 +12,10 @@ declare(strict_types=1);
 
 namespace Modules\Payroll\Services;
 
-use Closure;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
-use Modules\Core\Services\DecimalMath;
-use Modules\Hr\Models\HrEmployee;
+use LogicException;
 use Modules\Payroll\Enums\LoanRepaymentStatus;
 use Modules\Payroll\Enums\LoanStatus;
 use Modules\Payroll\Enums\LoanType;
@@ -28,8 +25,6 @@ use Modules\Payroll\Models\PayrollPayPeriod;
 
 final class PayrollLoanService
 {
-    public function __construct(private readonly DecimalMath $math) {}
-
     /**
      * @param array{
      *     tenant_id: int,
@@ -46,14 +41,6 @@ final class PayrollLoanService
     public function applyLoan(array $data): PayrollEmployeeLoan
     {
         $tenantId = (int) $data['tenant_id'];
-        $workspaceId = $data['organization_unit_id'] ?? null;
-        if (! HrEmployee::query()->forTenant($tenantId, $workspaceId)->whereKey($data['employee_id'])->exists()) {
-            throw ValidationException::withMessages(['employee_id' => 'Choose an employee available in this workspace.']);
-        }
-        if (isset($data['deduction_start_period_id']) && ! PayrollPayPeriod::query()
-            ->forTenant($tenantId, $workspaceId)->whereKey($data['deduction_start_period_id'])->exists()) {
-            throw ValidationException::withMessages(['deduction_start_period_id' => 'Choose an available deduction start period.']);
-        }
         $type = $data['loan_type'] instanceof LoanType ? $data['loan_type'] : LoanType::from((string) $data['loan_type']);
         $principal = (string) $data['principal_amount'];
 
@@ -80,7 +67,7 @@ final class PayrollLoanService
 
         return PayrollEmployeeLoan::create([
             'tenant_id' => $tenantId,
-            'organization_unit_id' => $workspaceId,
+            'organization_unit_id' => $data['organization_unit_id'] ?? null,
             'employee_id' => (int) $data['employee_id'],
             'loan_reference' => $ref,
             'loan_type' => $type,
@@ -97,55 +84,55 @@ final class PayrollLoanService
         ]);
     }
 
-    public function approveLoan(PayrollEmployeeLoan $loan, int $userId, ?int $expectedVersion = null): PayrollEmployeeLoan
+    public function approveLoan(PayrollEmployeeLoan $loan, int $userId): PayrollEmployeeLoan
     {
-        return $this->transitionLoan($loan, $expectedVersion, static function (PayrollEmployeeLoan $locked) use ($userId): array {
-            abort_unless($locked->status === LoanStatus::Draft, 409, 'Only a draft loan can be approved.');
+        if ($loan->status !== LoanStatus::Draft) {
+            throw new LogicException(sprintf('Loan in status "%s" cannot be approved.', $loan->status->value));
+        }
 
-            return ['status' => LoanStatus::Approved, 'approved_by' => $userId, 'approved_at' => now()];
-        });
+        $loan->update([
+            'row_version' => $loan->row_version + 1,
+            'status' => LoanStatus::Approved,
+            'approved_by' => $userId,
+            'approved_at' => now(),
+        ]);
+
+        return $loan->refresh();
     }
 
-    public function disburseLoan(PayrollEmployeeLoan $loan, string $disbursedDate, ?int $startPeriodId = null, ?int $expectedVersion = null): PayrollEmployeeLoan
+    public function disburseLoan(PayrollEmployeeLoan $loan, string $disbursedDate, ?int $startPeriodId = null): PayrollEmployeeLoan
     {
-        return $this->transitionLoan($loan, $expectedVersion, static function (PayrollEmployeeLoan $locked) use ($disbursedDate, $startPeriodId): array {
-            abort_unless($locked->status === LoanStatus::Approved, 409, 'Approve the loan before disbursement.');
+        if ($loan->status !== LoanStatus::Approved) {
+            throw new LogicException(sprintf('Loan must be approved before disbursement. Current status: "%s".', $loan->status->value));
+        }
 
-            if ($startPeriodId !== null && ! PayrollPayPeriod::query()
-                ->forTenant((int) $locked->tenant_id, $locked->organization_unit_id)
-                ->whereKey($startPeriodId)
-                ->exists()) {
-                throw ValidationException::withMessages(['deduction_start_period_id' => 'Choose an available deduction start period.']);
-            }
+        $loan->update([
+            'row_version' => $loan->row_version + 1,
+            'status' => LoanStatus::Active,
+            'disbursed_date' => $disbursedDate,
+            'deduction_start_period_id' => $startPeriodId ?? $loan->deduction_start_period_id,
+        ]);
 
-            return [
-                'status' => LoanStatus::Active,
-                'disbursed_date' => $disbursedDate,
-                'deduction_start_period_id' => $startPeriodId ?? $locked->deduction_start_period_id,
-            ];
-        });
+        return $loan->refresh();
     }
 
-    public function cancelLoan(PayrollEmployeeLoan $loan, string $reason, ?int $expectedVersion = null): PayrollEmployeeLoan
+    public function cancelLoan(PayrollEmployeeLoan $loan, string $reason): PayrollEmployeeLoan
     {
-        return $this->transitionLoan($loan, $expectedVersion, function (PayrollEmployeeLoan $locked) use ($reason): array {
-            abort_if(in_array($locked->status, [LoanStatus::Completed, LoanStatus::Cancelled], true), 409, 'A completed or cancelled loan cannot be cancelled.');
-            abort_if($this->math->compare((string) $locked->total_paid, '0') > 0, 409, 'A loan with existing repayments cannot be cancelled.');
+        if ($loan->status === LoanStatus::Completed) {
+            throw new LogicException('Cannot cancel a completed loan.');
+        }
 
-            return ['status' => LoanStatus::Cancelled, 'notes' => trim($locked->notes."\nCancelled: ".$reason)];
-        });
-    }
+        if (bccomp((string) $loan->total_paid, '0.0000', 4) > 0) {
+            throw new LogicException('Cannot cancel a loan with existing repayments.');
+        }
 
-    /** @param Closure(PayrollEmployeeLoan): array<string, mixed> $nextState */
-    private function transitionLoan(PayrollEmployeeLoan $loan, ?int $expectedVersion, Closure $nextState): PayrollEmployeeLoan
-    {
-        return DB::transaction(static function () use ($loan, $expectedVersion, $nextState): PayrollEmployeeLoan {
-            $locked = PayrollEmployeeLoan::query()->lockForUpdate()->findOrFail($loan->id);
-            abort_unless($locked->row_version === ($expectedVersion ?? $loan->row_version), 409, 'This loan changed. Refresh the list before trying again.');
-            $locked->update($nextState($locked));
+        $loan->update([
+            'row_version' => $loan->row_version + 1,
+            'status' => LoanStatus::Cancelled,
+            'notes' => trim($loan->notes."\nCancelled: ".$reason),
+        ]);
 
-            return $loan->refresh();
-        });
+        return $loan->refresh();
     }
 
     /**
@@ -157,43 +144,21 @@ final class PayrollLoanService
             ->where('tenant_id', $tenantId)
             ->where('employee_id', $employeeId)
             ->where('status', LoanStatus::Active)
-            ->where('balance_remaining', '>', 0)
-            ->withCount(['repayments as deducted_installment_count' => fn ($repayments) => $repayments->where('status', LoanRepaymentStatus::Deducted)]);
+            ->where('balance_remaining', '>', 0);
 
         if ($payPeriodId !== null) {
             $period = PayrollPayPeriod::query()->where('tenant_id', $tenantId)->find($payPeriodId);
             if ($period !== null) {
-                $query->forTenant($tenantId, $period->organization_unit_id)
-                    ->whereDate('disbursed_date', '<=', $period->payout_date->toDateString())
-                    ->where(fn ($eligible) => $eligible->whereNull('deduction_start_period_id')
-                        ->orWhereHas('deductionStartPeriod', fn ($start) => $start->whereDate('period_start', '<=', $period->period_start->toDateString())))
-                    ->whereDoesntHave('repayments', fn ($repayments) => $repayments
-                        ->where('status', LoanRepaymentStatus::Deducted)
-                        ->whereRelation('payRun', 'pay_period_id', $payPeriodId));
+                $query->where(function ($q) use ($period): void {
+                    $q->whereNull('deduction_start_period_id')
+                        ->orWhereHas('deductionStartPeriod', function ($sub) use ($period): void {
+                            $sub->where('period_start', '<=', $period->period_start);
+                        });
+                });
             }
         }
 
         return $query->get();
-    }
-
-    public function calculatedInstallment(PayrollEmployeeLoan $loan): string
-    {
-        $balance = (string) $loan->balance_remaining;
-        $installment = (string) $loan->monthly_installment;
-
-        return (int) $loan->deducted_installment_count >= $loan->term_months - 1
-            || $this->math->compare($installment, $balance) > 0
-            ? $balance
-            : $installment;
-    }
-
-    public function assertCanRecordDeduction(PayrollEmployeeLoan $loan, string $amount, int $expectedVersion): void
-    {
-        abort_if($loan->row_version !== $expectedVersion
-            || $loan->status !== LoanStatus::Active
-            || $this->math->compare($amount, '0') <= 0
-            || $this->math->compare($amount, (string) $loan->balance_remaining) > 0, 409,
-            'A loan or salary advance on this pay run changed. Recalculate a draft run, or reverse an approved run and create a replacement.');
     }
 
     public function recordDeduction(
@@ -206,10 +171,13 @@ final class PayrollLoanService
         return DB::transaction(function () use ($loan, $amount, $payRunId, $payslipId, $civilDate): PayrollLoanRepayment {
             /** @var PayrollEmployeeLoan $lockedLoan */
             $lockedLoan = PayrollEmployeeLoan::query()->lockForUpdate()->findOrFail($loan->id);
-            $this->assertCanRecordDeduction($lockedLoan, $amount, $loan->row_version);
 
-            $newPaid = $this->math->add((string) $lockedLoan->total_paid, $amount);
-            $newBalance = $this->math->sub((string) $lockedLoan->balance_remaining, $amount);
+            $newPaid = bcadd((string) $lockedLoan->total_paid, $amount, 4);
+            $newBalance = bcsub((string) $lockedLoan->balance_remaining, $amount, 4);
+
+            if (bccomp($newBalance, '0.0000', 4) < 0) {
+                $newBalance = '0.0000';
+            }
 
             $repayment = PayrollLoanRepayment::create([
                 'tenant_id' => $lockedLoan->tenant_id,
@@ -223,9 +191,10 @@ final class PayrollLoanService
                 'total_repaid' => $amount,
                 'balance_after' => $newBalance,
                 'status' => LoanRepaymentStatus::Deducted,
+                'notes' => sprintf('Payroll deduction via PayRun #%d Payslip #%d', $payRunId, $payslipId),
             ]);
 
-            $isCompleted = $this->math->compare($newBalance, '0') === 0;
+            $isCompleted = bccomp($newBalance, '0.0001', 4) <= 0;
 
             $lockedLoan->update([
                 'row_version' => $lockedLoan->row_version + 1,
@@ -241,25 +210,26 @@ final class PayrollLoanService
     public function reverseRepayment(PayrollLoanRepayment $repayment, string $reason): void
     {
         DB::transaction(function () use ($repayment, $reason): void {
-            /** @var PayrollEmployeeLoan $lockedLoan */
-            $lockedLoan = PayrollEmployeeLoan::query()->lockForUpdate()->findOrFail($repayment->payroll_employee_loan_id);
-            /** @var PayrollLoanRepayment $repayment */
-            $repayment = $lockedLoan->repayments()->lockForUpdate()->findOrFail($repayment->id);
             if ($repayment->status === LoanRepaymentStatus::Reversed) {
                 return;
             }
 
+            /** @var PayrollEmployeeLoan $lockedLoan */
+            $lockedLoan = PayrollEmployeeLoan::query()->lockForUpdate()->findOrFail($repayment->payroll_employee_loan_id);
+
             $repaymentAmount = (string) $repayment->total_repaid;
-            $restoredBalance = $this->math->add((string) $lockedLoan->balance_remaining, $repaymentAmount);
-            $restoredPaid = $this->math->sub((string) $lockedLoan->total_paid, $repaymentAmount);
-            abort_if($this->math->compare($restoredPaid, '0') < 0, 409,
-                'The recorded repayment exceeds the amount paid on this loan. Review the repayment history before reversing.');
+            $restoredBalance = bcadd((string) $lockedLoan->balance_remaining, $repaymentAmount, 4);
+            $restoredPaid = bcsub((string) $lockedLoan->total_paid, $repaymentAmount, 4);
+
+            if (bccomp($restoredPaid, '0.0000', 4) < 0) {
+                $restoredPaid = '0.0000';
+            }
 
             $lockedLoan->update([
                 'row_version' => $lockedLoan->row_version + 1,
                 'total_paid' => $restoredPaid,
                 'balance_remaining' => $restoredBalance,
-                'status' => LoanStatus::Active,
+                'status' => LoanStatus::Active, // Reactivate if was completed
             ]);
 
             $repayment->update([

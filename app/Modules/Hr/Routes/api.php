@@ -80,11 +80,6 @@ Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(f
         ->middleware($requires(HrAuthorizationService::UPDATE_EMPLOYEES))
         ->name('employees.availability.update');
 
-    Route::get('employees/{employee}/documents/{document}/file', [EmployeeRelationController::class, 'downloadDocument'])
-        ->whereNumber(['employee', 'document'])
-        ->middleware($requires(HrAuthorizationService::VIEW_EMPLOYEES))
-        ->name('employees.documents.download');
-
     $relations = [
         'contacts' => ['storeContact', 'updateContact', 'destroyContact', 'contact'],
         'addresses' => ['storeAddress', 'updateAddress', 'destroyAddress', 'address'],
@@ -497,14 +492,6 @@ Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(f
         ->whereNumber('record')
         ->middleware($requires(HrAuthorizationService::MANAGE_ATTENDANCE))
         ->name('attendance.records.direct-adjust');
-    Route::post('attendance/records/{record}/use-recorded-punches', [HrAttendanceController::class, 'useRecordedPunches'])
-        ->whereNumber('record')
-        ->middleware($requires(HrAuthorizationService::MANAGE_ATTENDANCE))
-        ->name('attendance.records.use-recorded-punches');
-    Route::get('attendance/records/{record}/adjustments', [HrAttendanceController::class, 'adjustments'])
-        ->whereNumber('record')
-        ->middleware($requires(HrAuthorizationService::MANAGE_ATTENDANCE))
-        ->name('attendance.records.adjustments');
     Route::post('attendance/lock', [HrAttendanceController::class, 'lock'])
         ->middleware($requires(HrAuthorizationService::MANAGE_ATTENDANCE))
         ->name('attendance.lock');
@@ -560,10 +547,6 @@ Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(f
         ->whereNumber('leaveRequest')
         ->middleware($requires(HrAuthorizationService::VIEW_LEAVES))
         ->name('leave-requests.show');
-    Route::get('leave-requests/{leaveRequest}/attachment', [HrLeaveController::class, 'downloadAttachment'])
-        ->whereNumber('leaveRequest')
-        ->middleware($requires(HrAuthorizationService::VIEW_LEAVES))
-        ->name('leave-requests.attachment');
     Route::post('leave-requests', [HrLeaveController::class, 'apply'])
         ->middleware($requires(HrAuthorizationService::APPLY_LEAVES))
         ->name('leave-requests.apply');

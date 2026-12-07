@@ -12,31 +12,21 @@ declare(strict_types=1);
 
 namespace Modules\Payroll\Http\Controllers;
 
-use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
-use Illuminate\Validation\ValidationException;
-use Modules\Core\Contracts\PermissionCheckerInterface;
-use Modules\Hr\Models\HrEmployee;
 use Modules\Payroll\Enums\PayrollPaymentMethod;
 use Modules\Payroll\Http\Requests\PayrollRequest;
 use Modules\Payroll\Models\PayrollEmployeeSalaryAssignment;
-use Modules\Payroll\Models\PayrollSalaryStructure;
-use Modules\Payroll\Services\PayrollAuthorizationService;
 
 final class PayrollAssignmentController
 {
-    private const EMPLOYEE_IDENTITY = 'employee:'.HrEmployee::DISPLAY_COLUMNS;
-
-    public function __construct(private readonly PermissionCheckerInterface $permissions) {}
-
     public function index(PayrollRequest $request): JsonResponse
     {
-        $query = $this->assignments($request)->with([
-            'employee' => fn ($employee) => $employee->withTrashed()->select(explode(',', HrEmployee::DISPLAY_COLUMNS)),
-            'structure',
-        ]);
+        $tenantId = $request->tenantId();
+        $query = PayrollEmployeeSalaryAssignment::query()
+            ->with(['employee', 'structure'])
+            ->where('tenant_id', $tenantId);
 
         if ($request->has('employee_id')) {
             $query->where('employee_id', (int) $request->input('employee_id'));
@@ -52,10 +42,7 @@ final class PayrollAssignmentController
 
         $perPage = min(100, max(1, (int) $request->input('per_page', 20)));
 
-        $assignments = $query->latest('effective_from')->orderByDesc('id')->paginate($perPage);
-        $assignments->getCollection()->makeHidden(['bank_name', 'bank_account_number']);
-
-        return response()->json($assignments);
+        return response()->json($query->latest('effective_from')->paginate($perPage));
     }
 
     public function store(PayrollRequest $request): JsonResponse
@@ -73,44 +60,32 @@ final class PayrollAssignmentController
             'is_active' => ['boolean'],
         ]);
 
-        $assignment = DB::transaction(function () use ($request, $validated): PayrollEmployeeSalaryAssignment {
-            $employee = HrEmployee::query()->where('tenant_id', $request->tenantId())
-                ->when($request->organizationUnitId() !== null, fn ($query) => $query->where('organization_unit_id', $request->organizationUnitId()))
-                ->whereKey($validated['employee_id'])->lockForUpdate()->first();
-            if ($employee === null) {
-                throw ValidationException::withMessages(['employee_id' => 'Select an employee in your workspace.']);
-            }
-            $this->validateStructure($request, (int) $validated['salary_structure_id']);
+        $assignment = PayrollEmployeeSalaryAssignment::create([
+            'tenant_id' => $request->tenantId(),
+            'organization_unit_id' => $request->organizationUnitId(),
+            'employee_id' => $validated['employee_id'],
+            'salary_structure_id' => $validated['salary_structure_id'],
+            'base_salary' => $validated['base_salary'],
+            'hourly_rate' => $validated['hourly_rate'] ?? 0,
+            'payment_method' => isset($validated['payment_method'])
+                ? PayrollPaymentMethod::from($validated['payment_method'])
+                : PayrollPaymentMethod::BankTransfer,
+            'bank_name' => $validated['bank_name'] ?? null,
+            'bank_account_number' => $validated['bank_account_number'] ?? null,
+            'effective_from' => $validated['effective_from'],
+            'effective_to' => $validated['effective_to'] ?? null,
+            'is_active' => $validated['is_active'] ?? true,
+        ]);
 
-            $assignment = PayrollEmployeeSalaryAssignment::query()->make($validated + [
-                'tenant_id' => $request->tenantId(),
-                'organization_unit_id' => $request->organizationUnitId(),
-                'hourly_rate' => 0,
-                'payment_method' => PayrollPaymentMethod::BankTransfer,
-                'is_active' => true,
-            ]);
-            $assignment->hourly_rate ??= 0;
-            $assignment->payment_method ??= PayrollPaymentMethod::BankTransfer;
-            $this->validateDates($assignment);
-            $assignment->save();
-
-            return $assignment->refresh()->load([self::EMPLOYEE_IDENTITY, 'structure']);
-        }, attempts: 3);
-
-        return response()->json(['data' => $assignment], 201);
+        return response()->json(['data' => $assignment->fresh(['employee', 'structure'])], 201);
     }
 
     public function show(PayrollRequest $request, int $id): JsonResponse
     {
-        $assignment = $this->assignments($request)
-            ->with([
-                'employee' => fn ($employee) => $employee->withTrashed()->select(explode(',', HrEmployee::DISPLAY_COLUMNS)),
-                'structure.items.component',
-            ])
+        $assignment = PayrollEmployeeSalaryAssignment::query()
+            ->with(['employee', 'structure.items.component'])
+            ->where('tenant_id', $request->tenantId())
             ->findOrFail($id);
-        if (! $this->permissions->allows((int) $request->currentUserId(), $request->tenantId(), PayrollAuthorizationService::ASSIGN_SALARY)) {
-            $assignment->makeHidden(['bank_name', 'bank_account_number']);
-        }
 
         return response()->json(['data' => $assignment]);
     }
@@ -118,7 +93,7 @@ final class PayrollAssignmentController
     public function update(PayrollRequest $request, int $id): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['required', 'integer', 'min:1'],
+            'expected_version' => ['sometimes', 'integer', 'min:1'],
             'salary_structure_id' => ['sometimes', 'integer'],
             'base_salary' => ['sometimes', 'numeric', 'min:0'],
             'hourly_rate' => ['sometimes', 'numeric', 'min:0'],
@@ -134,77 +109,29 @@ final class PayrollAssignmentController
             $validated['payment_method'] = PayrollPaymentMethod::from($validated['payment_method']);
         }
 
-        $expectedVersion = (int) $validated['expected_version'];
+        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
         unset($validated['expected_version']);
 
         $updated = DB::transaction(function () use ($request, $id, $expectedVersion, $validated): ?PayrollEmployeeSalaryAssignment {
-            $scope = $this->assignments($request)->whereKey($id);
-            (clone $scope)->firstOrFail(['employee_id'])->employee()->withTrashed()->lockForUpdate()->firstOrFail();
-            $assignment = $scope->lockForUpdate()->firstOrFail();
+            $assignment = PayrollEmployeeSalaryAssignment::query()
+                ->where('tenant_id', $request->tenantId())
+                ->lockForUpdate()
+                ->findOrFail($id);
 
-            if ($assignment->row_version !== $expectedVersion) {
+            if ($expectedVersion !== null && (int) $assignment->row_version !== $expectedVersion) {
                 return null;
             }
 
-            if (isset($validated['salary_structure_id'])) {
-                $this->validateStructure($request, (int) $validated['salary_structure_id']);
-            }
             $validated['row_version'] = ((int) $assignment->row_version) + 1;
-            $assignment->fill($validated);
-            $this->validateDates($assignment);
-            $assignment->save();
+            $assignment->update($validated);
 
-            return $assignment->refresh()->load([
-                'employee' => fn ($employee) => $employee->withTrashed()->select(explode(',', HrEmployee::DISPLAY_COLUMNS)),
-                'structure',
-            ]);
-        }, attempts: 3);
+            return $assignment->fresh(['employee', 'structure']);
+        });
 
         if ($updated === null) {
             return response()->json(['message' => 'Salary assignment was changed by someone else. Reload before saving.'], 409);
         }
 
         return response()->json(['data' => $updated]);
-    }
-
-    /** @return Builder<PayrollEmployeeSalaryAssignment> */
-    private function assignments(PayrollRequest $request): Builder
-    {
-        $workspaceId = $request->organizationUnitId();
-
-        return PayrollEmployeeSalaryAssignment::query()->forTenant($request->tenantId(), $workspaceId)
-            ->whereHas('employee', fn ($employee) => $employee->withTrashed()
-                ->when($workspaceId !== null, fn ($query) => $query->where('organization_unit_id', $workspaceId)));
-    }
-
-    private function validateStructure(PayrollRequest $request, int $structureId): void
-    {
-        $structure = PayrollSalaryStructure::query()->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->whereKey($structureId)->where('is_active', true)->sharedLock()->first(['id']);
-        if ($structure === null) {
-            throw ValidationException::withMessages(['salary_structure_id' => 'Select an active salary structure in your workspace.']);
-        }
-    }
-
-    private function validateDates(PayrollEmployeeSalaryAssignment $assignment): void
-    {
-        $startsOn = $assignment->effective_from->toDateString();
-        $endsOn = $assignment->effective_to?->toDateString();
-        if ($endsOn !== null && $endsOn < $startsOn) {
-            throw ValidationException::withMessages(['effective_to' => 'The end date must be on or after the start date.']);
-        }
-        if (! $assignment->is_active) {
-            return;
-        }
-
-        $overlap = PayrollEmployeeSalaryAssignment::query()->where('employee_id', $assignment->employee_id)
-            ->where('is_active', true)
-            ->when($assignment->exists, fn ($query) => $query->whereKeyNot($assignment->getKey()))
-            ->when($endsOn !== null, fn ($query) => $query->where('effective_from', '<=', $endsOn))
-            ->where(fn ($query) => $query->whereNull('effective_to')->orWhere('effective_to', '>=', $startsOn))
-            ->sharedLock()->first(['id']);
-        if ($overlap !== null) {
-            throw ValidationException::withMessages(['effective_from' => 'These dates overlap an active salary assignment for this employee.']);
-        }
     }
 }

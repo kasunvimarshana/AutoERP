@@ -30,12 +30,7 @@ final class PayrollEmployeeLoan extends TenantOwnedModel
 
     protected $guarded = ['id'];
 
-    protected $attributes = ['row_version' => 1];
-
     protected $casts = [
-        'tenant_id' => 'integer',
-        'organization_unit_id' => 'integer',
-        'employee_id' => 'integer',
         'loan_type' => LoanType::class,
         'status' => LoanStatus::class,
         'principal_amount' => 'decimal:6',
@@ -95,7 +90,7 @@ final class PayrollEmployeeLoan extends TenantOwnedModel
 
     public function employee(): BelongsTo
     {
-        return $this->belongsTo(HrEmployee::class, 'employee_id')->withTrashed();
+        return $this->belongsTo(HrEmployee::class, 'employee_id');
     }
 
     public function deductionStartPeriod(): BelongsTo

@@ -12,10 +12,9 @@ import { useAuth } from '@/modules/auth/AuthProvider';
 import { hasPermission } from '@/modules/auth/accessControl';
 import { toApiError } from '@/shared/api/apiError';
 import { Button } from '@/shared/components/Button';
-import { Input } from '@/shared/components/Input';
 import { scanKioskQr } from '../hrApi';
 import { hrPermissions } from '../hrPermissions';
-import type { EmployeeIdentity } from '../hrTypes';
+import type { EmployeeSummary } from '../hrTypes';
 import { EmployeeLookupSelect } from './EmployeeLookupSelect';
 
 export function kioskTokenFromLocation(): string {
@@ -37,7 +36,7 @@ function readLocation(): Promise<GeolocationCoordinates> {
 }
 
 export function KioskPunchForm({ selfOnly, onPunch }: { selfOnly: boolean; onPunch?: () => void }) {
-    const [employee, setEmployee] = useState<EmployeeIdentity | null>(null);
+    const [employee, setEmployee] = useState<EmployeeSummary | null>(null);
     const [token, setToken] = useState(kioskTokenFromLocation);
     const [shareLocation, setShareLocation] = useState(false);
     const [submitting, setSubmitting] = useState(false);
@@ -55,7 +54,7 @@ export function KioskPunchForm({ selfOnly, onPunch }: { selfOnly: boolean; onPun
         setMessage(null);
         try {
             const coords = shareLocation ? await readLocation() : undefined;
-            const punch = await scanKioskQr({
+            await scanKioskQr({
                 employee_id: employee.id,
                 qr_token: token.trim(),
                 punch_type: punchType,
@@ -63,7 +62,7 @@ export function KioskPunchForm({ selfOnly, onPunch }: { selfOnly: boolean; onPun
                 longitude: coords?.longitude,
             });
             setToken('');
-            setMessage(punch.is_ignored ? 'Duplicate punch skipped.' : punchType === 'in' ? 'Clocked in.' : 'Clocked out.');
+            setMessage(punchType === 'in' ? 'Clocked in.' : 'Clocked out.');
             onPunch?.();
         } catch (error) {
             setMessage(toApiError(error).message);
@@ -75,12 +74,15 @@ export function KioskPunchForm({ selfOnly, onPunch }: { selfOnly: boolean; onPun
     return (
         <div className="mt-5 space-y-3">
             <EmployeeLookupSelect value={employee} onChange={setEmployee} selfOnly={selfOnly} />
-            <Input label="Kiosk token" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" spellCheck={false} />
+            <label className="block text-sm font-medium">
+                Kiosk token
+                <input className="mt-1 block w-full rounded-md border border-gray-300 bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900" value={token} onChange={(event) => setToken(event.target.value)} />
+            </label>
             <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" checked={shareLocation} onChange={(event) => setShareLocation(event.target.checked)} />
                 Share my location for kiosks with geofencing
             </label>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex gap-2">
                 <Button disabled={submitting || !employee || !token.trim()} onClick={() => void punch('in')}>Clock In</Button>
                 <Button disabled={submitting || !employee || !token.trim()} onClick={() => void punch('out')}>Clock Out</Button>
             </div>

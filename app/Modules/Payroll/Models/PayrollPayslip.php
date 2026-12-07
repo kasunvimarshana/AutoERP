@@ -35,9 +35,6 @@ final class PayrollPayslip extends TenantOwnedModel
 
         self::updating(function (self $payslip): void {
             $originalStatus = $payslip->getOriginal('status');
-            if ($originalStatus === PayslipStatus::Reversed) {
-                throw new LogicException('Reversed payslips cannot be changed.');
-            }
             $isFinalized = ($originalStatus instanceof PayslipStatus && in_array($originalStatus, [PayslipStatus::Approved, PayslipStatus::Paid], true))
                 || in_array($originalStatus, [PayslipStatus::Approved->value, PayslipStatus::Paid->value], true)
                 || in_array($payslip->getRawOriginal('status'), [PayslipStatus::Approved->value, PayslipStatus::Paid->value], true);
@@ -58,9 +55,6 @@ final class PayrollPayslip extends TenantOwnedModel
 
         self::deleting(function (self $payslip): void {
             $status = $payslip->status;
-            if ($status === PayslipStatus::Reversed) {
-                throw new LogicException('Reversed payslips cannot be deleted.');
-            }
             $isFinalized = ($status instanceof PayslipStatus && in_array($status, [PayslipStatus::Approved, PayslipStatus::Paid], true))
                 || in_array($status, [PayslipStatus::Approved->value, PayslipStatus::Paid->value], true);
 
@@ -109,7 +103,7 @@ final class PayrollPayslip extends TenantOwnedModel
 
     public function employee(): BelongsTo
     {
-        return $this->belongsTo(HrEmployee::class, 'employee_id')->withTrashed();
+        return $this->belongsTo(HrEmployee::class, 'employee_id');
     }
 
     public function structure(): BelongsTo
@@ -122,18 +116,8 @@ final class PayrollPayslip extends TenantOwnedModel
         return $this->hasMany(PayrollPayslipItem::class, 'payslip_id');
     }
 
-    public function retroactivePaySources(): HasMany
-    {
-        return $this->hasMany(PayrollRetroactivePaySource::class, 'historical_payslip_id');
-    }
-
     public function adjustments(): HasMany
     {
         return $this->hasMany(PayrollAdjustment::class, 'applied_payslip_id');
-    }
-
-    public function adjustmentSources(): HasMany
-    {
-        return $this->hasMany(PayrollPayslipAdjustmentSource::class, 'payslip_id');
     }
 }

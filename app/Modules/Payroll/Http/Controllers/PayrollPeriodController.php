@@ -22,16 +22,11 @@ final class PayrollPeriodController
 {
     public function index(PayrollRequest $request): JsonResponse
     {
-        $validated = $request->validate(['search' => ['nullable', 'string', 'max:100'], 'open_only' => ['nullable', 'boolean']]);
-        $search = trim($validated['search'] ?? '');
         $perPage = min(100, max(1, (int) $request->input('per_page', 20)));
 
         $periods = PayrollPayPeriod::query()
-            ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->when($search !== '', fn ($query) => $query->where('name', 'like', '%'.$search.'%'))
-            ->when($validated['open_only'] ?? false, fn ($query) => $query->where('is_closed', false))
+            ->where('tenant_id', $request->tenantId())
             ->orderByDesc('period_start')
-            ->orderByDesc('id')
             ->paginate($perPage);
 
         return response()->json($periods);
@@ -67,7 +62,7 @@ final class PayrollPeriodController
     {
         $period = PayrollPayPeriod::query()
             ->with(['payRuns'])
-            ->forTenant($request->tenantId(), $request->organizationUnitId())
+            ->where('tenant_id', $request->tenantId())
             ->findOrFail($id);
 
         return response()->json(['data' => $period]);

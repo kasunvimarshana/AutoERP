@@ -20,16 +20,4 @@ enum EmployeeStatus: string
     case Suspended = 'suspended';
     case Terminated = 'terminated';
     case PendingApproval = 'pending_approval';
-
-    /** @return list<self> */
-    public function allowedTransitions(): array
-    {
-        return match ($this) {
-            self::PendingApproval => [self::Active, self::Inactive],
-            self::Active => [self::Inactive, self::OnLeave, self::Suspended, self::Terminated],
-            self::Inactive => [self::Active, self::Terminated],
-            self::OnLeave, self::Suspended => [self::Active, self::Inactive, self::Terminated],
-            self::Terminated => [],
-        };
-    }
 }

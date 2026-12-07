@@ -81,9 +81,7 @@ final class EmployeeController
 
     public function changeStatus(ChangeEmployeeStatusRequest $request, int $employee): EmployeeResource
     {
-        $person = $this->statuses->change($this->queries->employee($employee, $request->tenantId(), $request->organizationUnitId()), $request->toData());
-
-        return new EmployeeResource($person->load(['department', 'designation', 'employmentType', 'reportingManager']));
+        return new EmployeeResource($this->statuses->change($this->queries->employee($employee, $request->tenantId(), $request->organizationUnitId()), $request->toData()));
     }
 
     public function changeAvailability(EmployeeRelationRequest $request, int $employee): EmployeeResource

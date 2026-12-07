@@ -52,7 +52,7 @@ export function Tabs<T extends string>({ tabs, active, onChange, id, variant = '
                         tabIndex={active === tab.id ? 0 : -1}
                         onClick={() => selectTab(tab.id)}
                         onKeyDown={(event) => {
-                            const index = tabs.findIndex((item) => item.id === tab.id);
+                            const index = tabs.findIndex((item) => item.id === active);
                             if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
                             event.preventDefault();
                             const next = event.key === 'Home'
@@ -88,6 +88,8 @@ export function TabPanel<T extends string>({ tabsId, tabId, active, children, ke
 }) {
     const isActive = active === tabId;
 
+    if (!isActive && !keepMounted) return null;
+
     return (
         <div
             id={`${tabsId}-${tabId}-panel`}
@@ -96,7 +98,7 @@ export function TabPanel<T extends string>({ tabsId, tabId, active, children, ke
             tabIndex={isActive ? 0 : -1}
             hidden={!isActive}
         >
-            {(isActive || keepMounted) && children}
+            {children}
         </div>
     );
 }
