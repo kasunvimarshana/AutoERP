@@ -19,6 +19,11 @@ import type { Employee, EmployeePayload } from './hrTypes';
 
 export default function EmployeeEditPage() {
     const id = Number(useParams().id);
+
+    return <EmployeeEdit key={id} id={id} />;
+}
+
+function EmployeeEdit({ id }: { id: number }) {
     const navigate = useNavigate();
     const [employee, setEmployee] = useState<Employee | null>(null);
     const [loading, setLoading] = useState(true);
@@ -42,7 +47,7 @@ export default function EmployeeEditPage() {
     }, [id]);
 
     if (loading) return <LoadingState label="Loading employee..." />;
-    if (!employee) return <ErrorAlert error={error} />;
+    if (!employee) return <ErrorAlert error={error} inline />;
 
     return (
         <div>

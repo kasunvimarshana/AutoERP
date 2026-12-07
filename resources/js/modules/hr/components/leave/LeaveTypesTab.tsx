@@ -9,9 +9,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/shared/components/Button';
 import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
+import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Modal } from '@/shared/components/Modal';
 import { Pagination } from '@/shared/components/Pagination';
+import { Select } from '@/shared/components/Select';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import type { PaginationMeta } from '@/shared/types/pagination';
 import { extractHrApiError } from '../roster/rosterError';
@@ -21,7 +23,7 @@ import {
     listLeaveTypes,
     updateLeaveType,
 } from '../../hrApi';
-import { DEFAULT_LEAVE_TYPE_COLOR, LEAVE_TYPE_STATUS_OPTIONS } from '../../hrConstants';
+import { DEFAULT_LEAVE_TYPE_COLOR, LEAVE_TYPE_STATUS_OPTIONS, MAX_LEAVE_DAY_COUNT } from '../../hrConstants';
 import type { HrLeaveType, HrLeaveTypePayload, LeaveTypeStatus } from '../../hrTypes';
 
 interface LeaveTypesTabProps {
@@ -108,6 +110,7 @@ export function LeaveTypesTab({ canManage }: LeaveTypesTabProps) {
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (saving) return;
         setSaving(true);
         setModalError(null);
         try {
@@ -152,24 +155,8 @@ export function LeaveTypesTab({ canManage }: LeaveTypesTabProps) {
             {confirmDialog}
 
             <div className="flex flex-wrap items-end justify-between gap-4 rounded-lg bg-white p-4 shadow-sm dark:bg-gray-800">
-                <div>
-                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Status</label>
-                    <select
-                        className="mt-1 rounded-md border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                        value={statusFilter}
-                        onChange={(e) => {
-                            setStatusFilter(e.target.value as '' | LeaveTypeStatus);
-                            setPage(1);
-                        }}
-                    >
-                        <option value="">All Statuses</option>
-                        {LEAVE_TYPE_STATUS_OPTIONS.map((opt) => (
-                            <option key={opt.value} value={opt.value}>
-                                {opt.label}
-                            </option>
-                        ))}
-                    </select>
-                </div>
+                <Select label="Status" placeholder="All statuses" value={statusFilter} options={[...LEAVE_TYPE_STATUS_OPTIONS]}
+                    onChange={(event) => { setStatusFilter(event.target.value as '' | LeaveTypeStatus); setPage(1); }} />
                 {canManage && (
                     <Button variant="primary" onClick={openCreate}>
                         + New Leave Type
@@ -269,61 +256,27 @@ export function LeaveTypesTab({ canManage }: LeaveTypesTabProps) {
                 open={showModal}
                 onClose={() => setShowModal(false)}
                 title={editingType ? `Edit Leave Type: ${editingType.name}` : 'New Leave Type'}
+                closeDisabled={saving}
             >
                 <form onSubmit={handleSubmit} className="space-y-4">
                     {modalError && (
-                        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+                        <div role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
                             {modalError}
                         </div>
                     )}
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Code</label>
-                            <input
-                                type="text"
-                                maxLength={32}
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={form.code}
-                                onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase() })}
-                                required
-                            />
-                        </div>
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Status</label>
-                            <select
-                                className="mt-1 w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={form.status ?? 'active'}
-                                onChange={(e) => setForm({ ...form, status: e.target.value as LeaveTypeStatus })}
-                            >
-                                {LEAVE_TYPE_STATUS_OPTIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>
-                                        {opt.label}
-                                    </option>
-                                ))}
-                            </select>
-                        </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Input label="Code" maxLength={32} value={form.code} required
+                            onChange={(event) => setForm({ ...form, code: event.target.value.toUpperCase() })} />
+                        <Select label="Status" placeholder={null} value={form.status ?? 'active'} options={[...LEAVE_TYPE_STATUS_OPTIONS]}
+                            onChange={(event) => setForm({ ...form, status: event.target.value as LeaveTypeStatus })} />
                     </div>
-                    <div className="grid grid-cols-3 gap-3">
-                        <div className="col-span-2">
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Name</label>
-                            <input
-                                type="text"
-                                maxLength={100}
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={form.name}
-                                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                                required
-                            />
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <div className="sm:col-span-2">
+                            <Input label="Name" maxLength={100} value={form.name} required
+                                onChange={(event) => setForm({ ...form, name: event.target.value })} />
                         </div>
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Color</label>
-                            <input
-                                type="color"
-                                className="mt-1 h-9 w-full rounded-md border border-gray-300 p-1 dark:border-gray-700 dark:bg-gray-900"
-                                value={form.color ?? DEFAULT_LEAVE_TYPE_COLOR}
-                                onChange={(e) => setForm({ ...form, color: e.target.value })}
-                            />
-                        </div>
+                        <Input label="Color" type="color" value={form.color ?? DEFAULT_LEAVE_TYPE_COLOR}
+                            onChange={(event) => setForm({ ...form, color: event.target.value })} />
                     </div>
                     <div className="grid grid-cols-2 gap-3 text-sm text-gray-700 dark:text-gray-300">
                         <label className="flex items-center gap-2">
@@ -376,21 +329,11 @@ export function LeaveTypesTab({ canManage }: LeaveTypesTabProps) {
                         </label>
                     </div>
                     {form.requires_attachment && (
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
-                                Attachment Mandatory After (Days)
-                            </label>
-                            <input
-                                type="number"
-                                min={1}
-                                className="mt-1 w-32 rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={form.attachment_mandatory_after_days ?? 2}
-                                onChange={(e) => setForm({ ...form, attachment_mandatory_after_days: Number(e.target.value) || 1 })}
-                            />
-                        </div>
+                        <Input label="Attachment required from (days)" type="number" min={1} max={MAX_LEAVE_DAY_COUNT} value={form.attachment_mandatory_after_days ?? 2}
+                            onChange={(event) => setForm({ ...form, attachment_mandatory_after_days: Number(event.target.value) || 1 })} />
                     )}
                     <div className="flex justify-end gap-2 pt-2">
-                        <Button variant="secondary" onClick={() => setShowModal(false)}>
+                        <Button variant="secondary" disabled={saving} onClick={() => setShowModal(false)}>
                             Cancel
                         </Button>
                         <Button variant="primary" type="submit" disabled={saving || !form.code.trim() || !form.name.trim()}>

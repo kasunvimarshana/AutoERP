@@ -39,10 +39,10 @@ export default function LeaveManagementPage() {
     if (!canView) return <AccessDeniedPage />;
 
     return (
-        <div className="space-y-6 p-6">
+        <div className="min-w-0 space-y-5">
             <ContentHeader
                 title="Leave & Time-Off Management"
-                description="Manage leave balances, applications, compensatory off claims, leave types, and leave policies."
+                description="Review leave balances, requests, and compensatory time."
             />
 
             <Tabs

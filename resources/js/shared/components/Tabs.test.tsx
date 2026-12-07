@@ -28,6 +28,11 @@ describe('Tabs', () => {
 
         await waitFor(() => expect(screen.getByRole('tab', { name: 'History' })).toHaveFocus());
         expect(screen.getByRole('tabpanel')).toHaveTextContent('History content');
+
+        summary.focus();
+        await user.keyboard('{ArrowRight}');
+        await waitFor(() => expect(screen.getByRole('tab', { name: 'History' })).toHaveFocus());
+        expect(screen.getByRole('tabpanel')).toHaveTextContent('History content');
     });
 
     it('keeps mounted tab content hidden instead of unmounting when requested', async () => {

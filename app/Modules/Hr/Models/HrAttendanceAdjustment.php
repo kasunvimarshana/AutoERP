@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Hr\Models;
 
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Enums\AttendanceStatus;
@@ -56,17 +57,17 @@ final class HrAttendanceAdjustment extends TenantOwnedModel
         ]);
     }
 
-    public function attendanceRecord()
+    public function attendanceRecord(): BelongsTo
     {
         return $this->belongsTo(HrAttendanceRecord::class, 'attendance_record_id');
     }
 
-    public function regularization()
+    public function regularization(): BelongsTo
     {
         return $this->belongsTo(HrAttendanceRegularization::class, 'regularization_id');
     }
 
-    public function adjuster()
+    public function adjuster(): BelongsTo
     {
         return $this->belongsTo(UserModel::class, 'adjusted_by');
     }

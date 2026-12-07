@@ -17,9 +17,9 @@ import type { ApiError } from '@/shared/api/apiError';
 import type { ApiCollection } from '@/shared/types/api';
 import { humanize, readableRelation } from '@/shared/utils/object';
 
-export function EmployeeRelationTab<T extends { id: number }>({ title, fields, result, open, editing, submitting, actionError, canManage, onCreate, onEdit, onDelete, onClose, onSubmit, children }: {
+export function EmployeeRelationTab<T extends { id: number }>({ title, fields, result, open, editing, submitting, actionError, canManage, onCreate, onEdit, onDelete, rowAction, onClose, onSubmit, children }: {
     title: string; fields: string[]; result: { data: ApiCollection<T> | null; loading: boolean; error: ApiError | null; page: number; setPage: (page: number) => void; confirmDialog?: ReactNode };
-    open: boolean; editing: T | null; submitting: boolean; actionError: ApiError | null; canManage: boolean; onCreate: () => void; onEdit?: (row: T) => void; onDelete?: (row: T) => void; onClose: () => void; onSubmit: () => void; children: ReactNode;
+    open: boolean; editing: T | null; submitting: boolean; actionError: ApiError | null; canManage: boolean; onCreate: () => void; onEdit?: (row: T) => void; onDelete?: (row: T) => void; rowAction?: (row: T) => ReactNode; onClose: () => void; onSubmit: () => void; children: ReactNode;
 }) {
     const columns: DataColumn<T>[] = fields.map((field) => ({
         key: field,
@@ -27,23 +27,26 @@ export function EmployeeRelationTab<T extends { id: number }>({ title, fields, r
         render: (row: T) => renderRelationValue((row as Record<string, unknown>)[field]),
     }));
 
-    if (canManage && (onEdit || onDelete)) {
+    if (rowAction || (canManage && (onEdit || onDelete))) {
         columns.push({
             key: 'actions',
             header: 'Actions',
             className: 'text-right',
-            render: (row: T) => <RelationActions edit={onEdit ? () => onEdit(row) : undefined} remove={onDelete ? () => onDelete(row) : undefined} />,
+            render: (row: T) => <div className="flex flex-wrap items-center justify-end gap-2">
+                {rowAction?.(row)}
+                {canManage && <RelationActions edit={onEdit ? () => onEdit(row) : undefined} remove={onDelete ? () => onDelete(row) : undefined} />}
+            </div>,
         });
     }
 
     return <div className="space-y-4">
         {canManage && <div className="flex justify-end"><Button onClick={onCreate}>Add {title}</Button></div>}
-        <ErrorAlert error={result.error ?? actionError} />
+        <ErrorAlert error={result.error ?? (!open ? actionError : null)} inline />
         {result.loading ? <LoadingState label={`Loading ${title.toLowerCase()}...`} /> : <>
             <DataTable rows={result.data?.data ?? []} columns={columns} rowKey={(row) => row.id} emptyMessage={`No ${title.toLowerCase()} records yet.`} />
             <Pagination meta={result.data?.meta} onPageChange={result.setPage} />
         </>}
-        {canManage && <FormDrawer open={open} title={`${editing ? 'Edit' : 'Add'} ${title}`} onClose={onClose}><div className="space-y-4"><ErrorAlert error={actionError} />{children}<div className="flex justify-end"><Button loading={submitting} onClick={onSubmit}>Save {title.toLowerCase()}</Button></div></div></FormDrawer>}
+        {canManage && <FormDrawer open={open} title={`${editing ? 'Edit' : 'Add'} ${title}`} onClose={onClose}><div className="space-y-4"><ErrorAlert error={actionError} inline />{children}<div className="flex justify-end"><Button loading={submitting} onClick={onSubmit}>Save {title.toLowerCase()}</Button></div></div></FormDrawer>}
         {result.confirmDialog}
     </div>;
 }

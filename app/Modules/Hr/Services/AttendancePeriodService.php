@@ -13,6 +13,8 @@ declare(strict_types=1);
 namespace Modules\Hr\Services;
 
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Hr\Enums\AttendanceLockStatus;
 use Modules\Hr\Models\HrAttendancePeriodClosure;
 use Modules\Hr\Models\HrAttendanceRecord;
@@ -21,6 +23,8 @@ use Modules\Tenant\Models\TenantModel;
 
 final class AttendancePeriodService
 {
+    public function __construct(private readonly TimezoneResolverInterface $timezones) {}
+
     public function lockForAttendanceWrite(int $tenantId): void
     {
         TenantModel::query()->whereKey($tenantId)->sharedLock()->firstOrFail(['id']);
@@ -54,6 +58,10 @@ final class AttendancePeriodService
 
     public function close(int $tenantId, string $start, string $end, ?int $organizationUnitId, ?int $closedBy): int
     {
+        if ($start > $end || $end > $this->timezones->todayDateString($tenantId, $organizationUnitId)) {
+            throw new InvalidArgumentException('Select an attendance period that ends today or earlier, with the end on or after the start.');
+        }
+
         return DB::transaction(function () use ($tenantId, $start, $end, $organizationUnitId, $closedBy): int {
             TenantModel::query()->whereKey($tenantId)->lockForUpdate()->firstOrFail(['id']);
             HrAttendancePeriodClosure::query()->firstOrCreate([

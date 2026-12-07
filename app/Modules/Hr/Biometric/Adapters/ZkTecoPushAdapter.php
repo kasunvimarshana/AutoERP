@@ -109,19 +109,15 @@ final class ZkTecoPushAdapter implements BiometricDeviceAdapterInterface
             // Detect delimiter: tab or comma
             $parts = str_contains($line, "\t")
                 ? explode("\t", $line)
-                : explode(',', $line);
+                : str_getcsv($line, escape: '');
 
             if (count($parts) < 2) {
                 continue;
             }
 
             $pin = trim($parts[0]);
-            $timeStr = trim($parts[1]);
-
-            // Validate date format
-            try {
-                $punchTime = CarbonImmutable::parse($timeStr)->toDateTimeString();
-            } catch (\Throwable) {
+            $punchTime = RawBiometricPunchData::parseTimestamp(trim($parts[1]));
+            if ($pin === '' || strlen($pin) > 64 || $punchTime === null) {
                 continue;
             }
 

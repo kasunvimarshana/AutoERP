@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Payroll\Services;
 
+use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Payroll\Models\PayrollTaxTable;
 
@@ -24,32 +25,33 @@ final class PayrollTaxService
     /**
      * Calculate progressive tax for taxable income.
      */
-    public function calculateTax(int $tenantId, string $taxableIncome, int $year): string
+    public function calculateTax(int $tenantId, string $taxableIncome, int $year, ?int $workspaceId = null): string
     {
         $zero = $this->math->normalize('0', DecimalMath::SCALE);
         if ($this->math->compare($taxableIncome, $zero, DecimalMath::SCALE) <= 0) {
             return $zero;
         }
 
-        $taxTable = PayrollTaxTable::query()
-            ->with(['brackets' => fn ($q) => $q->orderBy('bracket_order')])
+        $applicable = PayrollTaxTable::query()
             ->where('tenant_id', $tenantId)
-            ->where('effective_year', $year)
+            ->where('effective_year', '<=', $year)
             ->where('is_active', true)
-            ->first();
+            ->orderByDesc('effective_year')
+            ->orderByDesc('id');
+        $local = $workspaceId === null ? null : (clone $applicable)->where('organization_unit_id', $workspaceId)->first();
+        $shared = $applicable->whereNull('organization_unit_id')->first();
+        $taxTable = $local !== null && ($shared === null || $local->effective_year >= $shared->effective_year) ? $local : $shared;
 
-        // Fallback to latest active table if specific year table is not defined
         if ($taxTable === null) {
-            $taxTable = PayrollTaxTable::query()
-                ->with(['brackets' => fn ($q) => $q->orderBy('bracket_order')])
-                ->where('tenant_id', $tenantId)
-                ->where('is_active', true)
-                ->latest('effective_year')
-                ->first();
-        }
-
-        if ($taxTable === null || $taxTable->brackets->isEmpty()) {
             return $zero;
+        }
+        if (PayrollTaxTable::query()->where('organization_unit_id', $taxTable->organization_unit_id)
+            ->where('effective_year', $taxTable->effective_year)->where('is_active', true)->whereKeyNot($taxTable->id)->exists()) {
+            throw ValidationException::withMessages(['tax_table' => "More than one tax table is active for {$taxTable->effective_year} in the same workspace."]);
+        }
+        $taxTable->load('brackets');
+        if ($taxTable->brackets->isEmpty()) {
+            throw ValidationException::withMessages(['tax_table' => "Tax table {$taxTable->code} needs at least one tax bracket."]);
         }
 
         // Apply personal relief

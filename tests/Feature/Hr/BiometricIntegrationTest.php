@@ -26,10 +26,13 @@ use Illuminate\Support\Str;
 use LogicException;
 use Mockery;
 use Modules\Hr\Biometric\Adapters\HikvisionIsapiAdapter;
+use Modules\Hr\Biometric\Adapters\UsbImportAdapter;
+use Modules\Hr\Biometric\Adapters\ZkTecoPushAdapter;
 use Modules\Hr\Biometric\Services\BiometricDeviceService;
 use Modules\Hr\Biometric\Services\BiometricLogIngestionService;
 use Modules\Hr\DTOs\BiometricDeviceData;
 use Modules\Hr\DTOs\RawBiometricPunchData;
+use Modules\Hr\Enums\BiometricDeviceStatus;
 use Modules\Hr\Enums\BiometricProtocol;
 use Modules\Hr\Enums\BiometricPunchState;
 use Modules\Hr\Enums\BiometricVerifyMethod;
@@ -49,6 +52,20 @@ use Tests\TestCase;
 final class BiometricIntegrationTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_text_adapters_keep_timestamp_offsets_and_reject_invalid_calendar_values(): void
+    {
+        $data = "\"101\",\"2026-11-20T00:01:00+05:30\",0,1\n102,2026-02-30 08:00:00,1,1\n103,,1,1\n";
+        $request = \Illuminate\Http\Request::create('/', 'POST', content: $data);
+
+        foreach ([new UsbImportAdapter, app(ZkTecoPushAdapter::class)] as $adapter) {
+            $result = $adapter->parseIncomingPush(new HrBiometricDevice, $request);
+            self::assertTrue($result->isSuccess);
+            self::assertSame(1, $result->fetchedCount);
+            self::assertSame('101', $result->punches[0]->biometricUserId);
+            self::assertSame('2026-11-20T00:01:00+05:30', $result->punches[0]->punchTime);
+        }
+    }
 
     public function test_zkteco_socket_polling_downloads_a_punch_instead_of_reporting_an_empty_success(): void
     {
@@ -197,10 +214,15 @@ final class BiometricIntegrationTest extends TestCase
                 name: 'Main Gate Terminal Updated',
                 protocol: BiometricProtocol::ZkTecoPush,
                 serialNumber: 'ZK-SN-12345',
+                status: BiometricDeviceStatus::Inactive,
+                isEnabled: false,
             ), 1);
 
             self::assertSame('Main Gate Terminal Updated', $updated->name);
             self::assertSame(2, (int) $updated->row_version);
+            self::assertFalse($service->testConnection($updated)->isReachable);
+            self::assertSame(BiometricDeviceStatus::Inactive, $updated->refresh()->status);
+            self::assertNull($updated->last_ping_at);
 
             // Stale update throws LogicException
             $this->expectException(LogicException::class);
@@ -263,6 +285,15 @@ final class BiometricIntegrationTest extends TestCase
             // Assert no extra raw punches or attendance records created
             self::assertSame(1, HrBiometricRawPunch::query()->where('tenant_id', $tenantId)->count());
             self::assertSame(1, HrAttendancePunch::query()->where('tenant_id', $tenantId)->count());
+
+            $nearby = $ingestionService->ingest($device, [
+                new RawBiometricPunchData('101', '2026-11-25 08:30:30', BiometricPunchState::CheckIn),
+            ]);
+            self::assertSame(0, $nearby['processed']);
+            self::assertSame(1, $nearby['duplicates']);
+            $duplicate = $device->rawPunches()->where('sync_status', RawPunchSyncStatus::Duplicate)->firstOrFail();
+            self::assertTrue($duplicate->attendancePunch->is_ignored);
+            self::assertSame(1, (int) $device->refresh()->total_punches_synced);
         });
     }
 

@@ -113,7 +113,15 @@ final class HrAttendanceController
 
         $query = HrAttendanceRecord::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->with(['employee.department', 'shift', 'punches'])
+            ->withExists(['manualOverride', 'adjustments'])
+            ->with([
+                'employee:'.HrEmployee::DISPLAY_COLUMNS,
+                'shift',
+                'punches' => fn ($punches) => $punches->select([
+                    'id', 'attendance_record_id', 'employee_id', 'attendance_date', 'punch_time', 'punch_type',
+                    'punch_source', 'capture_method', 'is_verified', 'is_ignored',
+                ])->orderBy('punch_time')->orderBy('id'),
+            ])
             ->orderBy('attendance_date', 'desc')
             ->orderByDesc('id');
 
@@ -180,7 +188,7 @@ final class HrAttendanceController
 
         $query = HrAttendanceRegularization::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->with(['employee', 'attendanceRecord', 'actioner'])
+            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'attendanceRecord', 'actioner:id,first_name,last_name'])
             ->orderBy('attendance_date', 'desc')
             ->orderBy('id', 'desc');
 
@@ -305,38 +313,61 @@ final class HrAttendanceController
             'regularization_id' => ['nullable', 'integer'],
         ]);
 
-        $tenantId = $request->tenantId();
-        $expectedVersion = (int) $validated['expected_version'];
+        $data = new AttendanceAdjustmentData(
+            attendanceRecordId: $record,
+            newStatus: AttendanceStatus::from($validated['new_status']),
+            newWorkedMinutes: (int) $validated['new_worked_minutes'],
+            newOvertimeMinutes: (int) $validated['new_overtime_minutes'],
+            adjustmentReason: $validated['adjustment_reason'],
+            adjustedBy: $request->currentUserId(),
+            regularizationId: isset($validated['regularization_id']) ? (int) $validated['regularization_id'] : null,
+        );
 
-        $adjustment = DB::transaction(function () use ($tenantId, $record, $validated, $request, $expectedVersion) {
-            $recordModel = HrAttendanceRecord::query()
-                ->forTenant($tenantId, $request->organizationUnitId())
-                ->where('id', $record)
-                ->lockForUpdate()
-                ->firstOrFail();
-
-            if ((int) $recordModel->row_version !== $expectedVersion) {
-                return null;
-            }
-
-            $data = new AttendanceAdjustmentData(
-                attendanceRecordId: $record,
-                newStatus: AttendanceStatus::from($validated['new_status']),
-                newWorkedMinutes: (int) $validated['new_worked_minutes'],
-                newOvertimeMinutes: (int) $validated['new_overtime_minutes'],
-                adjustmentReason: $validated['adjustment_reason'],
-                adjustedBy: $request->currentUserId(),
-                regularizationId: isset($validated['regularization_id']) ? (int) $validated['regularization_id'] : null,
-            );
-
-            return $this->regularizationService->directAdjust($tenantId, $data);
-        });
+        $adjustment = $this->regularizationService->directAdjust(
+            $request->tenantId(), $data, (int) $validated['expected_version'], $request->organizationUnitId(),
+        );
 
         if ($adjustment === null) {
             return response()->json(['message' => 'Attendance record was changed by someone else. Reload before saving.'], 409);
         }
 
         return response()->json(['data' => $adjustment], 201);
+    }
+
+    public function useRecordedPunches(TenantScopedRequest $request, int $record): JsonResponse
+    {
+        $validated = $request->validate([
+            'expected_version' => ['required', 'integer', 'min:1'],
+            'reason' => ['required', 'string', 'max:1000'],
+        ]);
+        $actorId = $request->currentUserId();
+        abort_if($actorId === null, 403);
+
+        $updated = $this->regularizationService->useRecordedPunches(
+            $request->tenantId(), $record, (int) $validated['expected_version'],
+            $request->organizationUnitId(), $actorId, $validated['reason'],
+        );
+        if ($updated === null) {
+            return response()->json(['message' => 'Attendance record was changed by someone else. Reload and review the punches before retrying.'], 409);
+        }
+
+        return response()->json(['data' => $updated]);
+    }
+
+    public function adjustments(TenantScopedRequest $request, int $record): JsonResponse
+    {
+        $attendance = HrAttendanceRecord::query()
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
+            ->findOrFail($record);
+        $adjustments = $attendance->adjustments()
+            ->with('adjuster:id,first_name,last_name')
+            ->orderByDesc('created_at')->orderByDesc('id')
+            ->paginate(10, [
+                'id', 'adjusted_by', 'adjustment_reason', 'previous_status', 'new_status', 'previous_worked_minutes',
+                'new_worked_minutes', 'previous_overtime_minutes', 'new_overtime_minutes', 'created_at',
+            ]);
+
+        return response()->json($adjustments);
     }
 
     public function lock(TenantScopedRequest $request): JsonResponse

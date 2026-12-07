@@ -24,7 +24,7 @@ import {
     getShiftReallocationReasonLabel,
     SHIFT_REALLOCATION_REASON_OPTIONS,
 } from '../../hrConstants';
-import type { EmployeeSummary, HrShift, HrShiftReallocation, ShiftReallocationReason } from '../../hrTypes';
+import type { EmployeeIdentity, HrShift, HrShiftReallocation, ShiftReallocationReason } from '../../hrTypes';
 import { EmployeeLookupSelect } from '../EmployeeLookupSelect';
 import { HrShiftSelect } from '../HrShiftSelect';
 import { extractHrApiError } from './rosterError';
@@ -45,14 +45,14 @@ export function ShiftReallocationsTab({ canManage }: ShiftReallocationsTabProps)
 
     // Filters
     const [filterDate, setFilterDate] = useState('');
-    const [filterAbsent, setFilterAbsent] = useState<EmployeeSummary | null>(null);
-    const [filterCover, setFilterCover] = useState<EmployeeSummary | null>(null);
+    const [filterAbsent, setFilterAbsent] = useState<EmployeeIdentity | null>(null);
+    const [filterCover, setFilterCover] = useState<EmployeeIdentity | null>(null);
 
     // Create / Edit Modal
     const [showModal, setShowModal] = useState(false);
     const [editing, setEditing] = useState<HrShiftReallocation | null>(null);
-    const [absentEmployee, setAbsentEmployee] = useState<EmployeeSummary | null>(null);
-    const [coverEmployee, setCoverEmployee] = useState<EmployeeSummary | null>(null);
+    const [absentEmployee, setAbsentEmployee] = useState<EmployeeIdentity | null>(null);
+    const [coverEmployee, setCoverEmployee] = useState<EmployeeIdentity | null>(null);
     const [shift, setShift] = useState<HrShift | null>(null);
     const [reallocationDate, setReallocationDate] = useState(() => businessDateInputValue());
     const [reasonCode, setReasonCode] = useState<ShiftReallocationReason>('sick_cover');

@@ -12,6 +12,8 @@ declare(strict_types=1);
 
 namespace Modules\Hr\Http\Controllers;
 
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -28,15 +30,20 @@ use Modules\Hr\Enums\LeaveDurationType;
 use Modules\Hr\Enums\LeaveRequestStatus;
 use Modules\Hr\Models\HrCompOffClaim;
 use Modules\Hr\Models\HrEmployee;
+use Modules\Hr\Models\HrEmployeeDocument;
 use Modules\Hr\Models\HrLeaveBalance;
 use Modules\Hr\Models\HrLeavePolicy;
 use Modules\Hr\Models\HrLeaveRequest;
 use Modules\Hr\Models\HrLeaveType;
+use Modules\Hr\Services\EmployeeDocumentFiles;
 use Modules\Hr\Services\HrAuthorizationService;
 use Modules\Hr\Services\LeaveManagementService;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 final class HrLeaveController
 {
+    private const MAX_DAY_COUNT = 65_535;
+
     public function __construct(
         private readonly LeaveManagementService $leaveService,
         private readonly PermissionCheckerInterface $permissions,
@@ -45,13 +52,18 @@ final class HrLeaveController
     public function leaveTypes(TenantScopedRequest $request): JsonResponse
     {
         $validated = $request->validate([
+            'search' => ['nullable', 'string', 'max:100'],
             'status' => ['nullable', 'string', Rule::in(['active', 'inactive'])],
             'per_page' => ['nullable', 'integer', 'between:1,100'],
         ]);
+        $search = trim((string) ($validated['search'] ?? ''));
 
         $query = HrLeaveType::query()
             ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->orderBy('name');
+            ->when($search !== '', static fn ($types) => $types->where(static fn ($matches) => $matches
+                ->where('code', 'like', "%{$search}%")
+                ->orWhere('name', 'like', "%{$search}%")))
+            ->orderBy('name')->orderBy('id');
 
         if (! empty($validated['status'])) {
             $query->where('status', $validated['status']);
@@ -69,7 +81,7 @@ final class HrLeaveController
             'color' => ['nullable', 'string', 'max:16'],
             'is_paid' => ['nullable', 'boolean'],
             'requires_attachment' => ['nullable', 'boolean'],
-            'attachment_mandatory_after_days' => ['nullable', 'integer', 'min:1'],
+            'attachment_mandatory_after_days' => ['nullable', 'integer', 'min:1', 'max:'.self::MAX_DAY_COUNT],
             'allow_half_day' => ['nullable', 'boolean'],
             'allow_hourly' => ['nullable', 'boolean'],
             'is_compensatory' => ['nullable', 'boolean'],
@@ -117,7 +129,7 @@ final class HrLeaveController
             'color' => ['nullable', 'string', 'max:16'],
             'is_paid' => ['nullable', 'boolean'],
             'requires_attachment' => ['nullable', 'boolean'],
-            'attachment_mandatory_after_days' => ['nullable', 'integer', 'min:1'],
+            'attachment_mandatory_after_days' => ['nullable', 'integer', 'min:1', 'max:'.self::MAX_DAY_COUNT],
             'allow_half_day' => ['nullable', 'boolean'],
             'allow_hourly' => ['nullable', 'boolean'],
             'is_compensatory' => ['nullable', 'boolean'],
@@ -144,7 +156,7 @@ final class HrLeaveController
                 color: $request->has('color') ? (string) ($validated['color'] ?? '#10B981') : (string) $model->color,
                 isPaid: $request->has('is_paid') ? (bool) $validated['is_paid'] : (bool) $model->is_paid,
                 requiresAttachment: $request->has('requires_attachment') ? (bool) $validated['requires_attachment'] : (bool) $model->requires_attachment,
-                attachmentMandatoryAfterDays: $request->has('attachment_mandatory_after_days') ? (int) $validated['attachment_mandatory_after_days'] : (int) $model->attachment_mandatory_after_days,
+                attachmentMandatoryAfterDays: (int) ($validated['attachment_mandatory_after_days'] ?? $model->attachment_mandatory_after_days),
                 allowHalfDay: $request->has('allow_half_day') ? (bool) $validated['allow_half_day'] : (bool) $model->allow_half_day,
                 allowHourly: $request->has('allow_hourly') ? (bool) $validated['allow_hourly'] : (bool) $model->allow_hourly,
                 isCompensatory: $request->has('is_compensatory') ? (bool) $validated['is_compensatory'] : (bool) $model->is_compensatory,
@@ -225,7 +237,7 @@ final class HrLeaveController
             'accrual_frequency' => ['nullable', 'string', Rule::enum(LeaveAccrualFrequency::class)],
             'max_carry_forward_days' => ['nullable', 'decimal:0,2', 'between:0,999.99'],
             'carry_forward_expiry_months' => ['nullable', 'integer', 'between:0,12'],
-            'max_consecutive_days' => ['nullable', 'integer', 'min:1'],
+            'max_consecutive_days' => ['nullable', 'integer', 'min:1', 'max:'.self::MAX_DAY_COUNT],
             'probation_restricted' => ['nullable', 'boolean'],
             'department_id' => ['nullable', 'integer', Rule::exists('hr_departments', 'id')->where('tenant_id', $tenantId)->withoutTrashed()],
             'employment_type_id' => ['nullable', 'integer', Rule::exists('hr_employment_types', 'id')->where('tenant_id', $tenantId)->withoutTrashed()],
@@ -235,13 +247,13 @@ final class HrLeaveController
             leaveTypeId: (int) $validated['leave_type_id'],
             name: $validated['name'],
             annualAllocationDays: (string) $validated['annual_allocation_days'],
-            effectiveFrom: $validated['effective_from'],
+            effectiveFrom: CarbonImmutable::parse($validated['effective_from'])->toDateString(),
             accrualFrequency: isset($validated['accrual_frequency']) ? LeaveAccrualFrequency::from($validated['accrual_frequency']) : LeaveAccrualFrequency::AnnualUpfront,
             maxCarryForwardDays: (string) ($validated['max_carry_forward_days'] ?? '5.00'),
             carryForwardExpiryMonths: (int) ($validated['carry_forward_expiry_months'] ?? 3),
             maxConsecutiveDays: (int) ($validated['max_consecutive_days'] ?? 10),
             probationRestricted: (bool) ($validated['probation_restricted'] ?? false),
-            effectiveTo: $validated['effective_to'] ?? null,
+            effectiveTo: isset($validated['effective_to']) ? CarbonImmutable::parse($validated['effective_to'])->toDateString() : null,
             departmentId: isset($validated['department_id']) ? (int) $validated['department_id'] : null,
             employmentTypeId: isset($validated['employment_type_id']) ? (int) $validated['employment_type_id'] : null,
             organizationUnitId: $request->organizationUnitId(),
@@ -266,26 +278,17 @@ final class HrLeaveController
     public function updateLeavePolicy(TenantScopedRequest $request, int $leavePolicy): JsonResponse
     {
         $tenantId = $request->tenantId();
-        $existing = HrLeavePolicy::query()
-            ->forTenant($tenantId, $request->organizationUnitId())
-            ->where('id', $leavePolicy)
-            ->firstOrFail();
-
         $validated = $request->validate([
             'expected_version' => ['required', 'integer', 'min:1'],
             'leave_type_id' => ['sometimes', 'required', 'integer', Rule::exists('hr_leave_types', 'id')->where('tenant_id', $tenantId)->whereNull('deleted_at')],
             'name' => ['sometimes', 'required', 'string', 'max:100'],
             'annual_allocation_days' => ['sometimes', 'required', 'decimal:0,2', 'between:0,999.99'],
             'effective_from' => ['sometimes', 'required', 'date'],
-            'effective_to' => [
-                'nullable',
-                'date',
-                'after_or_equal:'.($request->input('effective_from') ?? $existing->effective_from->toDateString()),
-            ],
+            'effective_to' => ['nullable', 'date'],
             'accrual_frequency' => ['nullable', 'string', Rule::enum(LeaveAccrualFrequency::class)],
             'max_carry_forward_days' => ['nullable', 'decimal:0,2', 'between:0,999.99'],
             'carry_forward_expiry_months' => ['nullable', 'integer', 'between:0,12'],
-            'max_consecutive_days' => ['nullable', 'integer', 'min:1'],
+            'max_consecutive_days' => ['nullable', 'integer', 'min:1', 'max:'.self::MAX_DAY_COUNT],
             'probation_restricted' => ['nullable', 'boolean'],
             'department_id' => ['nullable', 'integer', Rule::exists('hr_departments', 'id')->where('tenant_id', $tenantId)->withoutTrashed()],
             'employment_type_id' => ['nullable', 'integer', Rule::exists('hr_employment_types', 'id')->where('tenant_id', $tenantId)->withoutTrashed()],
@@ -304,8 +307,13 @@ final class HrLeaveController
                 return null;
             }
 
-            $effectiveFrom = $validated['effective_from'] ?? $model->effective_from->toDateString();
-            $effectiveTo = $request->has('effective_to') ? ($validated['effective_to'] ?? null) : $model->effective_to?->toDateString();
+            $effectiveFrom = isset($validated['effective_from'])
+                ? CarbonImmutable::parse($validated['effective_from'])->toDateString()
+                : $model->effective_from->toDateString();
+            $effectiveTo = $model->effective_to?->toDateString();
+            if (array_key_exists('effective_to', $validated)) {
+                $effectiveTo = isset($validated['effective_to']) ? CarbonImmutable::parse($validated['effective_to'])->toDateString() : null;
+            }
             if ($effectiveTo !== null && $effectiveTo < $effectiveFrom) {
                 throw ValidationException::withMessages(['effective_to' => ['The end date must be on or after the start date.']]);
             }
@@ -320,7 +328,7 @@ final class HrLeaveController
                     : $model->accrual_frequency,
                 maxCarryForwardDays: $request->has('max_carry_forward_days') ? (string) ($validated['max_carry_forward_days'] ?? '0.00') : (string) $model->max_carry_forward_days,
                 carryForwardExpiryMonths: $request->has('carry_forward_expiry_months') ? (int) ($validated['carry_forward_expiry_months'] ?? 0) : (int) $model->carry_forward_expiry_months,
-                maxConsecutiveDays: $request->has('max_consecutive_days') ? (int) ($validated['max_consecutive_days'] ?? 1) : (int) $model->max_consecutive_days,
+                maxConsecutiveDays: (int) ($validated['max_consecutive_days'] ?? $model->max_consecutive_days),
                 probationRestricted: $request->has('probation_restricted') ? (bool) $validated['probation_restricted'] : (bool) $model->probation_restricted,
                 effectiveTo: $effectiveTo,
                 departmentId: $request->has('department_id') ? (isset($validated['department_id']) ? (int) $validated['department_id'] : null) : $model->department_id,
@@ -379,10 +387,9 @@ final class HrLeaveController
 
         $year = $validated['calendar_year'] ?? (int) substr($request->workspaceToday(), 0, 4);
 
-        $query = HrLeaveBalance::query()
-            ->forTenant($request->tenantId(), $request->organizationUnitId())
+        $query = $this->visibleEmployeeRecords(HrLeaveBalance::query(), $request)
             ->where('calendar_year', $year)
-            ->with(['employee', 'leaveType', 'carryover:id,target_balance_id,days,expired_days,expires_on'])
+            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'leaveType', 'carryover:id,target_balance_id,days,expired_days,expires_on'])
             ->withSum('carriedToNextYear as transferred_days', 'days')
             ->orderBy('employee_id')->orderBy('leave_type_id');
 
@@ -402,9 +409,9 @@ final class HrLeaveController
             'per_page' => ['nullable', 'integer', 'between:1,100'],
         ]);
 
-        $query = HrLeaveRequest::query()
-            ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->with(['employee', 'leaveType', 'approver'])
+        $query = $this->visibleEmployeeRecords(HrLeaveRequest::query(), $request)
+            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'leaveType', 'approver:id,first_name,last_name', 'cancellation.actor:id,first_name,last_name'])
+            ->withExists(['attachmentDocument as can_download_attachment' => $this->visibleAttachment()])
             ->orderByDesc('start_date')
             ->orderByDesc('id');
 
@@ -423,16 +430,24 @@ final class HrLeaveController
 
     public function showLeaveRequest(TenantScopedRequest $request, int $leaveRequest): JsonResponse
     {
-        $model = HrLeaveRequest::query()
-            ->forTenant($request->tenantId(), $request->organizationUnitId())
+        $model = $this->visibleEmployeeRecords(HrLeaveRequest::query(), $request)
             ->where('id', $leaveRequest)
-            ->with(['employee', 'leaveType', 'approver'])
+            ->with(['employee:'.HrEmployee::DISPLAY_COLUMNS, 'leaveType', 'approver:id,first_name,last_name', 'cancellation.actor:id,first_name,last_name'])
+            ->withExists(['attachmentDocument as can_download_attachment' => $this->visibleAttachment()])
             ->firstOrFail();
 
         return response()->json(['data' => $model]);
     }
 
-    public function apply(TenantScopedRequest $request): JsonResponse
+    public function downloadAttachment(TenantScopedRequest $request, int $leaveRequest, EmployeeDocumentFiles $files): StreamedResponse
+    {
+        $record = $this->visibleEmployeeRecords(HrLeaveRequest::query(), $request)->findOrFail($leaveRequest);
+        $document = $record->attachmentDocument()->where('employee_id', $record->employee_id)->firstOrFail();
+
+        return $files->download($document);
+    }
+
+    public function apply(TenantScopedRequest $request, EmployeeDocumentFiles $files): JsonResponse
     {
         $tenantId = $request->tenantId();
         $validated = $request->validate([
@@ -443,10 +458,11 @@ final class HrLeaveController
             'total_days' => ['required_if:duration_type,custom_hours', 'nullable', 'decimal:0,2', 'min:0.01', 'max:999.99'],
             'reason' => ['required', 'string'],
             'duration_type' => ['nullable', 'string', Rule::enum(LeaveDurationType::class)],
-            'attachment_document_id' => ['nullable', 'integer', Rule::exists('hr_employee_documents', 'id')->where('tenant_id', $tenantId)],
+            'attachment_document_id' => ['nullable', 'integer', 'prohibits:attachment_file', Rule::exists('hr_employee_documents', 'id')->where('tenant_id', $tenantId)],
+            'attachment_file' => EmployeeDocumentFiles::uploadRules(),
         ]);
 
-        $this->authorizeEmployeeRequest($request, (int) $validated['employee_id']);
+        $employee = $this->authorizeEmployeeRequest($request, (int) $validated['employee_id']);
 
         $data = new LeaveRequestData(
             employeeId: (int) $validated['employee_id'],
@@ -460,7 +476,10 @@ final class HrLeaveController
             organizationUnitId: $request->organizationUnitId(),
         );
 
-        $leaveRequest = $this->leaveService->applyLeave($tenantId, $data);
+        $leaveRequest = $files->withUpload($employee, $request->file('attachment_file'), 'attachment_file',
+            fn (?string $path): HrLeaveRequest => $this->leaveService->applyLeave($tenantId, $data, $path),
+            leaveEvidence: true,
+        );
 
         return response()->json(['data' => $leaveRequest], 201);
     }
@@ -472,6 +491,7 @@ final class HrLeaveController
         $search = trim((string) ($validated['search'] ?? ''));
 
         $options = $person->documents()->select(['id', 'document_number', 'document_type', 'issued_date'])
+            ->where('file_path', 'like', HrEmployeeDocument::FILE_PATH_PREFIX.HrEmployeeDocument::fileDirectory($employee).'/%')
             ->when($search !== '', static fn ($query) => $query->where(static fn ($documents) => $documents
                 ->where('document_number', 'like', "%{$search}%")->orWhere('document_type', 'like', "%{$search}%")))
             ->orderByDesc('id')->paginate($request->perPage())
@@ -565,9 +585,8 @@ final class HrLeaveController
             'per_page' => ['nullable', 'integer', 'between:1,100'],
         ]);
 
-        $query = HrCompOffClaim::query()
-            ->forTenant($request->tenantId(), $request->organizationUnitId())
-            ->with(['employee'])
+        $query = $this->visibleEmployeeRecords(HrCompOffClaim::query(), $request)
+            ->with('employee:'.HrEmployee::DISPLAY_COLUMNS)
             ->orderByDesc('worked_date')
             ->orderByDesc('id');
 
@@ -646,8 +665,33 @@ final class HrLeaveController
         $userId = (int) $request->userId();
 
         abort_unless($employee->user_id === $userId
-            || $this->permissions->allows($userId, $request->tenantId(), HrAuthorizationService::MANAGE_LEAVES), 403, 'You can only submit or cancel your own leave requests and comp-off claims.');
+            || $this->canManageLeaves($request), 403, 'You can only submit or cancel your own leave requests and comp-off claims.');
 
         return $employee;
+    }
+
+    private function canManageLeaves(TenantScopedRequest $request): bool
+    {
+        return $this->permissions->allows((int) $request->userId(), $request->tenantId(), HrAuthorizationService::MANAGE_LEAVES);
+    }
+
+    /**
+     * @template T of HrLeaveBalance|HrLeaveRequest|HrCompOffClaim
+     *
+     * @param  Builder<T>  $query
+     * @return Builder<T>
+     */
+    private function visibleEmployeeRecords(Builder $query, TenantScopedRequest $request): Builder
+    {
+        return $query->forTenant($request->tenantId(), $request->organizationUnitId())
+            ->when(! $this->canManageLeaves($request), static fn ($records) => $records
+                ->whereRelation('employee', 'user_id', (int) $request->userId()));
+    }
+
+    private function visibleAttachment(): \Closure
+    {
+        return static fn ($documents) => $documents
+            ->whereColumn('hr_employee_documents.employee_id', 'hr_leave_requests.employee_id')
+            ->where('file_path', 'like', HrEmployeeDocument::FILE_PATH_PREFIX.'%');
     }
 }

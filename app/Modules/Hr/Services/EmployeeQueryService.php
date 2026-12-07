@@ -115,6 +115,17 @@ final class EmployeeQueryService
         return $query->with(['department', 'designation'])->orderBy('display_name')->paginate(min($perPage, 50));
     }
 
+    public function lookupActiveIdentity(int $tenantId, ?int $organizationUnitId, string $search, int $perPage, bool $includeShared = true): LengthAwarePaginator
+    {
+        return $this->base($tenantId, $organizationUnitId)->active()
+            ->when(! $includeShared && $organizationUnitId !== null, fn (Builder $query) => $query->where('organization_unit_id', $organizationUnitId))
+            ->when($search !== '', fn (Builder $query) => $query->where(fn (Builder $identity) => $identity
+                ->where('employee_number', 'like', '%'.$search.'%')
+                ->orWhere('display_name', 'like', '%'.$search.'%')))
+            ->orderBy('display_name')->orderBy('id')
+            ->paginate(min($perPage, 50), explode(',', HrEmployee::DISPLAY_COLUMNS));
+    }
+
     private function base(int $tenantId, ?int $organizationUnitId): Builder
     {
         return HrEmployee::query()->forTenant($tenantId, $organizationUnitId);

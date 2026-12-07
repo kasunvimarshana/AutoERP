@@ -23,7 +23,7 @@ import {
     requestShiftSwap,
 } from '../../hrApi';
 import { SHIFT_SWAP_STATUS_OPTIONS } from '../../hrConstants';
-import type { EmployeeSummary, HrShiftSwap, ShiftSwapStatus } from '../../hrTypes';
+import type { EmployeeIdentity, HrShiftSwap, ShiftSwapStatus } from '../../hrTypes';
 import { EmployeeLookupSelect } from '../EmployeeLookupSelect';
 import { extractHrApiError } from './rosterError';
 
@@ -43,12 +43,12 @@ export function ShiftSwapsTab({ canManage }: ShiftSwapsTabProps) {
 
     // Filters
     const [filterStatus, setFilterStatus] = useState<ShiftSwapStatus | ''>('');
-    const [filterEmployee, setFilterEmployee] = useState<EmployeeSummary | null>(null);
+    const [filterEmployee, setFilterEmployee] = useState<EmployeeIdentity | null>(null);
 
     // Request Swap Modal
     const [showRequestModal, setShowRequestModal] = useState(false);
-    const [requester, setRequester] = useState<EmployeeSummary | null>(null);
-    const [target, setTarget] = useState<EmployeeSummary | null>(null);
+    const [requester, setRequester] = useState<EmployeeIdentity | null>(null);
+    const [target, setTarget] = useState<EmployeeIdentity | null>(null);
     const [swapDate, setSwapDate] = useState(() => businessDateInputValue());
     const [targetSwapDate, setTargetSwapDate] = useState(() => businessDateInputValue());
     const [reason, setReason] = useState('');

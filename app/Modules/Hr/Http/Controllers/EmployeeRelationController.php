@@ -34,12 +34,14 @@ use Modules\Hr\Services\EmployeeAddressService;
 use Modules\Hr\Services\EmployeeAvailabilityService;
 use Modules\Hr\Services\EmployeeCertificationService;
 use Modules\Hr\Services\EmployeeContactService;
+use Modules\Hr\Services\EmployeeDocumentFiles;
 use Modules\Hr\Services\EmployeeDocumentService;
 use Modules\Hr\Services\EmployeeLicenseService;
 use Modules\Hr\Services\EmployeeQueryService;
 use Modules\Hr\Services\EmployeeRateService;
 use Modules\Hr\Services\EmployeeRelationQueryService;
 use Modules\Hr\Services\EmployeeSkillService;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class EmployeeRelationController
@@ -115,21 +117,33 @@ final class EmployeeRelationController
         return EmployeeDocumentResource::collection($this->relations->paginate($this->employee($r, $employee), 'documents', $r->perPage()));
     }
 
-    public function storeDocument(EmployeeRelationRequest $r, int $employee): JsonResponse
+    public function downloadDocument(ListEmployeeRequest $r, int $employee, int $document, EmployeeDocumentFiles $files): StreamedResponse
     {
-        return $this->mutate($r, $employee, fn (HrEmployee $employee): JsonResponse => $this->created(
-            new EmployeeDocumentResource($this->documents->create($employee, $r->documentData($r->validated()))),
-        ));
+        $record = $this->employee($r, $employee)->documents()->findOrFail($document);
+        abort_if($record->isLeaveUpload(), 404);
+
+        return $files->download($record);
     }
 
-    public function updateDocument(EmployeeRelationRequest $r, int $employee, int $document): JsonResource
+    public function storeDocument(EmployeeRelationRequest $r, int $employee, EmployeeDocumentFiles $files): JsonResponse
     {
-        return $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $document): JsonResource {
-            $record = $this->lockedRelation($employee, 'documents', $document, (int) $r->validated('expected_version'));
-            $record->row_version = (int) $record->row_version + 1;
+        return $files->withUpload($this->employee($r, $employee), $r->file('file'), 'file',
+            fn (?string $path): JsonResponse => $this->mutate($r, $employee, fn (HrEmployee $record): JsonResponse => $this->created(
+                new EmployeeDocumentResource($this->documents->create($record, $r->documentData($r->validated()), $path)),
+            )),
+        );
+    }
 
-            return new EmployeeDocumentResource($this->documents->update($employee, $record, $r->documentData($r->validated())));
-        });
+    public function updateDocument(EmployeeRelationRequest $r, int $employee, int $document, EmployeeDocumentFiles $files): JsonResource
+    {
+        return $files->withUpload($this->employee($r, $employee), $r->file('file'), 'file',
+            fn (?string $path): JsonResource => $this->mutate($r, $employee, function (HrEmployee $record) use ($r, $document, $path): JsonResource {
+                $existing = $this->lockedRelation($record, 'documents', $document, (int) $r->validated('expected_version'));
+                $existing->row_version = (int) $existing->row_version + 1;
+
+                return new EmployeeDocumentResource($this->documents->update($record, $existing, $r->documentData($r->validated()), $path));
+            }),
+        );
     }
 
     public function destroyDocument(EmployeeRelationRequest $r, int $employee, int $document): JsonResponse

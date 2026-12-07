@@ -51,6 +51,48 @@ final class ShiftManagementPhase1ATest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_shift_break_window_can_cross_midnight(): void
+    {
+        $break = new HrShiftBreak(['start_time' => '23:45', 'end_time' => '00:30']);
+
+        $this->assertFalse($break->includesStartTime('23:44:59'));
+        $this->assertTrue($break->includesStartTime('23:45:00'));
+        $this->assertTrue($break->includesStartTime('00:15:00'));
+        $this->assertFalse($break->includesStartTime('00:30:00'));
+    }
+
+    public function test_shift_and_rotation_search_is_scoped_and_paginated(): void
+    {
+        $this->withoutMiddleware();
+        $this->trustTenantScopedRequestContextFromPayload();
+        $tenantId = $this->tenant();
+
+        $this->withTenantExecutionContext($tenantId, function () use ($tenantId): void {
+            $userId = TenantUserFixture::create(['tenant_id' => $tenantId, 'email' => 'roster-search@example.test']);
+            $this->actingAs(UserModel::query()->findOrFail($userId));
+            $orgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-SEARCH']);
+            $otherOrg = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'Branch', 'code' => 'BR-SEARCH']);
+            $scope = ['tenant_id' => $tenantId, 'organization_unit_id' => $orgId];
+
+            foreach ([
+                'shifts' => ['start_time' => '09:00', 'end_time' => '17:00'],
+                'shift-rotations' => ['cycle_days' => 5],
+            ] as $route => $definition) {
+                $url = "/api/v1/hr/{$route}";
+                $this->postJson($url, [...$scope, ...$definition, 'code' => 'EARLY', 'name' => 'Amber opening'])->assertCreated();
+                $this->postJson($url, [...$scope, ...$definition, 'code' => 'AMBER-LATE', 'name' => 'Evening'])->assertCreated();
+                $this->postJson($url, [...$scope, ...$definition, 'organization_unit_id' => $otherOrg, 'code' => 'BRANCH', 'name' => 'Amber branch'])->assertCreated();
+
+                $filters = [...$scope, 'search' => 'amber', 'per_page' => 1];
+                $this->getJson($url.'?'.http_build_query($filters))->assertOk()
+                    ->assertJsonPath('total', 2)
+                    ->assertJsonPath('data.0.code', 'EARLY');
+                $this->getJson($url.'?'.http_build_query([...$filters, 'page' => 2]))->assertOk()
+                    ->assertJsonPath('data.0.code', 'AMBER-LATE');
+            }
+        });
+    }
+
     public function test_shift_soft_delete_unique_code_validation_partial_patch_occ_and_swap_fk_guard(): void
     {
         $this->withoutMiddleware();
@@ -148,12 +190,27 @@ final class ShiftManagementPhase1ATest extends TestCase
                 ->assertJsonPath('data.grace_in_minutes', 10)
                 ->assertJsonPath('data.row_version', 2);
 
+            $breakData = [
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgId,
+                'name' => 'Lunch',
+                'duration_minutes' => 30,
+            ];
+            $breaksUrl = "/api/v1/hr/shifts/{$shiftId}/breaks";
+            $breakId = (int) $this->postJson($breaksUrl, $breakData)->assertCreated()->json('data.id');
+
             // Soft-delete shift and reuse code
             $this->deleteJson("/api/v1/hr/shifts/{$shiftId}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
                 'expected_version' => 2,
             ])->assertStatus(204);
+
+            $this->getJson("{$breaksUrl}/{$breakId}?tenant_id={$tenantId}&organization_unit_id={$orgId}")->assertNotFound();
+            $this->postJson($breaksUrl, $breakData)->assertNotFound();
+            $this->patchJson("{$breaksUrl}/{$breakId}", [...$breakData, 'expected_version' => 1])->assertNotFound();
+            $this->deleteJson("{$breaksUrl}/{$breakId}", [...$breakData, 'expected_version' => 1])->assertNotFound();
+            $this->assertSame('Lunch', HrShiftBreak::query()->findOrFail($breakId)->name);
 
             $reusedRes = $this->postJson('/api/v1/hr/shifts', [
                 'tenant_id' => $tenantId,
@@ -226,11 +283,11 @@ final class ShiftManagementPhase1ATest extends TestCase
             ]);
             $this->actingAs(UserModel::query()->findOrFail($userId));
             $orgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-BRK']);
+            $otherOrg = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'Branch', 'code' => 'BR-BRK']);
             $emp = $this->createEmployee($tenantId, $orgId, 'Break Tester', 'EMP-BRK-1');
 
             $shiftRes = $this->postJson('/api/v1/hr/shifts', [
                 'tenant_id' => $tenantId,
-                'organization_unit_id' => $orgId,
                 'code' => 'BRK-SHIFT',
                 'name' => 'Break Shift',
                 'start_time' => '09:00',
@@ -239,6 +296,14 @@ final class ShiftManagementPhase1ATest extends TestCase
                 'auto_deduct_threshold_minutes' => 300,
             ])->assertStatus(201);
             $shiftId = (int) $shiftRes->json('data.id');
+
+            $this->postJson("/api/v1/hr/shifts/{$shiftId}/breaks", [
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $otherOrg,
+                'name' => 'Branch Meal',
+                'break_type' => 'meal',
+                'duration_minutes' => 45,
+            ])->assertCreated();
 
             // Create paid meal break and mandatory unpaid rest break via API
             $mealRes = $this->postJson("/api/v1/hr/shifts/{$shiftId}/breaks", [
@@ -253,6 +318,15 @@ final class ShiftManagementPhase1ATest extends TestCase
                 'is_mandatory' => false,
             ])->assertStatus(201);
             $mealBreakId = (int) $mealRes->json('data.id');
+
+            $this->getJson("/api/v1/hr/shifts/{$shiftId}?tenant_id={$tenantId}&organization_unit_id={$orgId}")
+                ->assertOk()
+                ->assertJsonCount(1, 'data.breaks')
+                ->assertJsonPath('data.breaks.0.id', $mealBreakId);
+            $this->getJson("/api/v1/hr/shifts?tenant_id={$tenantId}&organization_unit_id={$orgId}")
+                ->assertOk()
+                ->assertJsonCount(1, 'data.0.breaks')
+                ->assertJsonPath('data.0.breaks.0.id', $mealBreakId);
 
             $this->getJson("/api/v1/hr/shifts/{$shiftId}/breaks?tenant_id={$tenantId}&organization_unit_id={$orgId}")
                 ->assertStatus(200)
@@ -279,7 +353,19 @@ final class ShiftManagementPhase1ATest extends TestCase
                 ->assertJsonPath('data.name', 'Paid Lunch Break')
                 ->assertJsonPath('data.row_version', 2);
 
-            // Assign shift and record punches with MealOut/MealIn (paid because HrShiftBreak.is_paid = true)
+            $this->postJson("/api/v1/hr/shifts/{$shiftId}/breaks", [
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgId,
+                'name' => 'Unpaid Afternoon Meal',
+                'break_type' => 'meal',
+                'start_time' => '15:30',
+                'end_time' => '16:00',
+                'duration_minutes' => 15,
+                'is_paid' => false,
+                'is_mandatory' => false,
+            ])->assertCreated();
+
+            // Verify two meal breaks on the same shift receive their scheduled paid and unpaid treatment.
             $this->postJson('/api/v1/hr/shift-assignments', [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
@@ -293,12 +379,14 @@ final class ShiftManagementPhase1ATest extends TestCase
             $engine->recordPunch($tenantId, new PunchData(employeeId: (int) $emp->id, punchType: PunchType::In, punchTime: '2026-12-03 09:00:00'));
             $engine->recordPunch($tenantId, new PunchData(employeeId: (int) $emp->id, punchType: PunchType::MealOut, punchTime: '2026-12-03 12:30:00'));
             $engine->recordPunch($tenantId, new PunchData(employeeId: (int) $emp->id, punchType: PunchType::MealIn, punchTime: '2026-12-03 13:00:00'));
+            $engine->recordPunch($tenantId, new PunchData(employeeId: (int) $emp->id, punchType: PunchType::MealOut, punchTime: '2026-12-03 15:30:00'));
+            $engine->recordPunch($tenantId, new PunchData(employeeId: (int) $emp->id, punchType: PunchType::MealIn, punchTime: '2026-12-03 15:45:00'));
             $engine->recordPunch($tenantId, new PunchData(employeeId: (int) $emp->id, punchType: PunchType::Out, punchTime: '2026-12-03 17:30:00'));
 
             $record = $emp->attendanceRecords()->whereDate('attendance_date', '2026-12-03')->firstOrFail();
-            $this->assertSame(30, (int) $record->total_break_minutes);
-            $this->assertSame(0, (int) $record->unpaid_break_minutes);
-            $this->assertSame(510, (int) $record->total_worked_minutes);
+            $this->assertSame(45, (int) $record->total_break_minutes);
+            $this->assertSame(15, (int) $record->unpaid_break_minutes);
+            $this->assertSame(495, (int) $record->total_worked_minutes);
 
             // Delete meal break and add mandatory unpaid 30-min break, test unpunched auto-deduction
             $this->deleteJson("/api/v1/hr/shifts/{$shiftId}/breaks/{$mealBreakId}", [

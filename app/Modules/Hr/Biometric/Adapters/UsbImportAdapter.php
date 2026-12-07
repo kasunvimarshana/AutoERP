@@ -72,17 +72,14 @@ final class UsbImportAdapter implements BiometricDeviceAdapterInterface
             }
 
             // Supports ZKTeco attlog.dat (tab separated: PIN \t Time \t State \t Verify) or CSV
-            $parts = str_contains($line, "\t") ? explode("\t", $line) : explode(',', $line);
+            $parts = str_contains($line, "\t") ? explode("\t", $line) : str_getcsv($line, escape: '');
             if (count($parts) < 2) {
                 continue;
             }
 
             $pin = trim($parts[0]);
-            $timeStr = trim($parts[1]);
-
-            try {
-                $punchTime = CarbonImmutable::parse($timeStr)->toDateTimeString();
-            } catch (\Throwable) {
+            $punchTime = RawBiometricPunchData::parseTimestamp(trim($parts[1]));
+            if ($pin === '' || strlen($pin) > 64 || $punchTime === null) {
                 continue;
             }
 

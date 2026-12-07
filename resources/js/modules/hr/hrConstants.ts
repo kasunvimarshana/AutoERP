@@ -76,6 +76,7 @@ export function getShiftReallocationReasonLabel(reason: ShiftReallocationReason 
 }
 
 export const DEFAULT_LEAVE_TYPE_COLOR = '#10B981';
+export const MAX_LEAVE_DAY_COUNT = 65_535;
 
 export const LEAVE_TYPE_STATUS_OPTIONS: ReadonlyArray<{ value: LeaveTypeStatus; label: string }> = [
     { value: 'active', label: 'Active' },

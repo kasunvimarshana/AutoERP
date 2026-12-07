@@ -12,12 +12,16 @@ declare(strict_types=1);
 
 namespace Modules\Payroll\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Models\HrEmployee;
 use Modules\Payroll\Enums\AdjustmentStatus;
 use Modules\Payroll\Enums\AdjustmentType;
+use Modules\Payroll\Enums\PayRunStatus;
+use Modules\Payroll\Enums\PayRunType;
 use Modules\Payroll\Models\Concerns\ScopesPayrollTenant;
 use Modules\User\Models\UserModel;
 
@@ -28,6 +32,8 @@ final class PayrollAdjustment extends TenantOwnedModel
     protected $table = 'payroll_adjustments';
 
     protected $guarded = ['id'];
+
+    protected $attributes = ['row_version' => 1];
 
     protected static function booted(): void
     {
@@ -84,7 +90,7 @@ final class PayrollAdjustment extends TenantOwnedModel
 
     public function employee(): BelongsTo
     {
-        return $this->belongsTo(HrEmployee::class, 'employee_id');
+        return $this->belongsTo(HrEmployee::class, 'employee_id')->withTrashed();
     }
 
     public function component(): BelongsTo
@@ -100,6 +106,23 @@ final class PayrollAdjustment extends TenantOwnedModel
     public function appliedPayslip(): BelongsTo
     {
         return $this->belongsTo(PayrollPayslip::class, 'applied_payslip_id');
+    }
+
+    public function retroactivePaySources(): HasMany
+    {
+        return $this->hasMany(PayrollRetroactivePaySource::class, 'adjustment_id');
+    }
+
+    public function payslipSources(): HasMany
+    {
+        return $this->hasMany(PayrollPayslipAdjustmentSource::class, 'adjustment_id');
+    }
+
+    public function scopeNotScheduledForOffCycle(Builder $query): Builder
+    {
+        return $query->whereDoesntHave('payslipSources.payslip.payRun', fn ($runs) => $runs
+            ->whereIn('pay_run_type', [PayRunType::Supplementary, PayRunType::Bonus])
+            ->whereIn('status', [PayRunStatus::Calculated, PayRunStatus::Verified, PayRunStatus::Approved]));
     }
 
     public function approvedByUser(): BelongsTo

@@ -22,6 +22,7 @@ use Modules\Hr\Enums\BiometricDeviceStatus;
 use Modules\Hr\Models\HrBiometricDevice;
 use Modules\Hr\Models\HrBiometricDeviceUser;
 use Modules\Hr\Models\HrEmployee;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class BiometricDeviceService
 {
@@ -113,13 +114,19 @@ final class BiometricDeviceService
 
     public function testConnection(HrBiometricDevice $device): DeviceHealthResult
     {
+        if (! $device->is_enabled) {
+            return DeviceHealthResult::failure('Device is disabled.');
+        }
+
         $adapter = $this->adapterManager->resolve($device);
         $result = $adapter->ping($device);
 
-        $device->update([
-            'last_ping_at' => CarbonImmutable::now(),
-            'status' => $result->isReachable ? BiometricDeviceStatus::Active : BiometricDeviceStatus::Offline,
-        ]);
+        HrBiometricDevice::query()->whereKey($device->getKey())
+            ->where('is_enabled', true)->where('row_version', $device->row_version)
+            ->update([
+                'last_ping_at' => CarbonImmutable::now(),
+                'status' => $result->isReachable ? BiometricDeviceStatus::Active : BiometricDeviceStatus::Offline,
+            ]);
 
         return $result;
     }
@@ -174,37 +181,56 @@ final class BiometricDeviceService
         string $biometricUserId,
         int $employeeId,
         ?string $cardNumber = null,
+        ?int $workspaceId = null,
+        ?int $expectedVersion = null,
     ): HrBiometricDeviceUser {
         $tenantId = (int) $device->tenant_id;
 
-        $employee = HrEmployee::query()
-            ->where('tenant_id', $tenantId)
-            ->where('id', $employeeId)
-            ->firstOrFail();
+        $mapping = DB::transaction(function () use ($device, $tenantId, $biometricUserId, $employeeId, $cardNumber, $workspaceId, $expectedVersion): HrBiometricDeviceUser {
+            $current = HrBiometricDevice::query()->forTenant($tenantId, $workspaceId)
+                ->whereKey($device->getKey())->lockForUpdate()->firstOrFail();
+            $employee = HrEmployee::query()->forTenant($tenantId, $current->organization_unit_id)
+                ->forTenant($tenantId, $workspaceId)->findOrFail($employeeId);
+            $mapping = $current->deviceUsers()->where('biometric_user_id', $biometricUserId)->lockForUpdate()->first();
 
-        $mapping = HrBiometricDeviceUser::updateOrCreate(
-            [
-                'tenant_id' => $tenantId,
-                'device_id' => $device->id,
-                'biometric_user_id' => $biometricUserId,
-            ],
-            [
+            $attributes = [
                 'employee_id' => $employee->id,
                 'card_number' => $cardNumber,
                 'is_active' => true,
                 'sync_status' => 'synced',
-            ]
-        );
+            ];
+            if ($mapping === null && $expectedVersion === null) {
+                return $current->deviceUsers()->create($attributes + [
+                    'tenant_id' => $tenantId,
+                    'biometric_user_id' => $biometricUserId,
+                    'row_version' => 1,
+                ]);
+            }
+            if ($mapping === null || $expectedVersion !== $mapping->row_version
+                || ! $mapping->employee()->withTrashed()->forTenant($tenantId, $workspaceId)->exists()) {
+                throw new ConflictHttpException('The device mapping is unavailable or has changed. Reload the mappings before saving.');
+            }
+            $mapping->update($attributes + ['row_version' => $mapping->row_version + 1]);
 
-        // Auto-reprocess unmapped punches for this user
+            return $mapping;
+        }, attempts: 3);
+
+        // Reprocess previously unmapped punches after the mapping is visible to the ingestion workflow.
         $this->ingestionService->reprocess($device, $biometricUserId);
 
         return $mapping;
     }
 
-    public function unmapUser(HrBiometricDeviceUser $mapping): void
+    public function unmapUser(HrBiometricDeviceUser $mapping, int $expectedVersion): void
     {
-        $mapping->delete();
+        DB::transaction(function () use ($mapping, $expectedVersion): void {
+            $device = $mapping->device()->lockForUpdate()->firstOrFail();
+            $current = $device->deviceUsers()->whereKey($mapping->getKey())->lockForUpdate()->first();
+            if ($current === null || $current->row_version !== $expectedVersion) {
+                throw new ConflictHttpException('The device mapping has changed. Reload the mappings before removing it.');
+            }
+            $current->delete();
+        }, attempts: 3);
     }
 
     /**

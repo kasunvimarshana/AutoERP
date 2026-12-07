@@ -15,6 +15,7 @@ namespace Modules\Hr\Models;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Enums\LeaveDurationType;
 use Modules\Hr\Enums\LeaveRequestStatus;
@@ -66,6 +67,11 @@ final class HrLeaveRequest extends TenantOwnedModel
     public function attachmentDocument(): BelongsTo
     {
         return $this->belongsTo(HrEmployeeDocument::class, 'attachment_document_id');
+    }
+
+    public function cancellation(): HasOne
+    {
+        return $this->hasOne(HrLeaveCancellation::class, 'leave_request_id');
     }
 
     public function days(): HasMany

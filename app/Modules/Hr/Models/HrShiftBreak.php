@@ -41,4 +41,18 @@ final class HrShiftBreak extends TenantOwnedModel
     {
         return $this->belongsTo(HrShift::class, 'shift_id');
     }
+
+    public function includesStartTime(string $localTime): bool
+    {
+        if ($this->start_time === null || $this->end_time === null) {
+            return false;
+        }
+
+        $start = str_pad($this->start_time, 8, ':00');
+        $end = str_pad($this->end_time, 8, ':00');
+
+        return $start > $end
+            ? $localTime >= $start || $localTime < $end
+            : $localTime >= $start && $localTime < $end;
+    }
 }

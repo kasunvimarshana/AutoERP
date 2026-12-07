@@ -13,7 +13,9 @@ declare(strict_types=1);
 namespace Modules\Payroll\Services;
 
 use Carbon\CarbonImmutable;
-use InvalidArgumentException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use Modules\Core\Services\DecimalMath;
 use Modules\Hr\Models\HrEmployee;
 use Modules\Payroll\Enums\AdjustmentStatus;
 use Modules\Payroll\Enums\AdjustmentType;
@@ -22,106 +24,118 @@ use Modules\Payroll\Models\PayrollAdjustment;
 use Modules\Payroll\Models\PayrollEmployeeSalaryAssignment;
 use Modules\Payroll\Models\PayrollPayPeriod;
 use Modules\Payroll\Models\PayrollPayslip;
+use Modules\Payroll\Models\PayrollRetroactivePaySource;
 
 final class PayrollRetroactivePayService
 {
-    /**
-     * Calculate and generate retroactive salary increment adjustment (arrears)
-     * across historical closed/paid pay periods without mutating historical records.
-     */
+    public function __construct(private readonly DecimalMath $math) {}
+
     public function calculateSalaryArrears(
         int $tenantId,
         int $employeeId,
         string $effectiveFromDate,
         int $targetPayPeriodId,
         int $userId,
+        ?int $workspaceId = null,
     ): ?PayrollAdjustment {
-        $employee = HrEmployee::query()->where('tenant_id', $tenantId)->findOrFail($employeeId);
-        $targetPeriod = PayrollPayPeriod::query()->where('tenant_id', $tenantId)->findOrFail($targetPayPeriodId);
-
-        $effectiveDate = CarbonImmutable::parse($effectiveFromDate);
-        if ($effectiveDate->isAfter($targetPeriod->period_start)) {
-            throw new InvalidArgumentException('Effective date must be prior to the start of the target pay period to calculate arrears.');
-        }
-
-        // Active current salary assignment
-        $currentAssignment = PayrollEmployeeSalaryAssignment::query()
-            ->where('tenant_id', $tenantId)
-            ->where('employee_id', $employeeId)
-            ->where('is_active', true)
-            ->first();
-
-        if ($currentAssignment === null) {
-            throw new InvalidArgumentException('Employee has no active salary assignment.');
-        }
-
-        $newBaseSalary = (string) $currentAssignment->base_salary;
-
-        // Query historical paid payslips within the backdated date range
-        $historicalPayslips = PayrollPayslip::query()
-            ->where('tenant_id', $tenantId)
-            ->where('employee_id', $employeeId)
-            ->where('status', PayslipStatus::Paid)
-            ->whereDate('period_end', '>=', $effectiveFromDate)
-            ->whereDate('period_end', '<', $targetPeriod->period_start)
-            ->orderBy('period_start')
-            ->get();
-
-        if ($historicalPayslips->isEmpty()) {
-            return null;
-        }
-
-        $totalArrears = '0.0000';
-        $periodSummaries = [];
-
-        foreach ($historicalPayslips as $payslip) {
-            $oldBaseSalary = (string) $payslip->base_salary;
-
-            // Only compute arrears if new salary exceeds historical base salary
-            if (bccomp($newBaseSalary, $oldBaseSalary, 4) <= 0) {
-                continue;
+        return DB::transaction(function () use ($tenantId, $employeeId, $effectiveFromDate, $targetPayPeriodId, $userId, $workspaceId): ?PayrollAdjustment {
+            $target = PayrollPayPeriod::query()->forTenant($tenantId, $workspaceId)->lockForUpdate()->findOrFail($targetPayPeriodId);
+            $effectiveDate = CarbonImmutable::parse($effectiveFromDate)->startOfDay();
+            if ($target->is_closed) {
+                throw ValidationException::withMessages(['target_pay_period_id' => 'Choose an open pay period for this adjustment.']);
+            }
+            if ($effectiveDate->isAfter($target->period_start)) {
+                throw ValidationException::withMessages(['effective_from_date' => 'The effective date must be on or before the start of the target pay period.']);
             }
 
-            $salaryDelta = bcsub($newBaseSalary, $oldBaseSalary, 4);
+            $employee = HrEmployee::query()->forTenant($tenantId, $workspaceId)
+                ->when($target->organization_unit_id !== null, fn ($employees) => $employees->where('organization_unit_id', $target->organization_unit_id))
+                ->lockForUpdate()
+                ->findOrFail($employeeId);
 
-            $periodStart = CarbonImmutable::parse($payslip->period_start);
-            $periodEnd = CarbonImmutable::parse($payslip->period_end);
-
-            // Calculate ratio if effective date falls within this pay period
-            $periodTotalDays = $periodStart->diffInDays($periodEnd) + 1;
-            $activeStart = $effectiveDate->isAfter($periodStart) ? $effectiveDate : $periodStart;
-            $activeDays = $activeStart->diffInDays($periodEnd) + 1;
-
-            $fraction = $periodTotalDays > 0 ? bcdiv((string) $activeDays, (string) $periodTotalDays, 6) : '1.000000';
-            $periodArrears = bcmul($salaryDelta, $fraction, 4);
-
-            if (bccomp($periodArrears, '0.0000', 4) > 0) {
-                $totalArrears = bcadd($totalArrears, $periodArrears, 4);
-                $periodSummaries[] = sprintf('%s to %s (+%s)', $periodStart->format('Y-m-d'), $periodEnd->format('Y-m-d'), $periodArrears);
+            $assignments = PayrollEmployeeSalaryAssignment::query()
+                ->forTenant($tenantId, $employee->organization_unit_id)
+                ->whereBelongsTo($employee, 'employee')
+                ->where('is_active', true)
+                ->whereDate('effective_from', '<=', $target->period_end->toDateString())
+                ->where(fn ($dates) => $dates->whereNull('effective_to')->orWhereDate('effective_to', '>=', $target->period_start->toDateString()))
+                ->limit(2)->get(['id', 'base_salary']);
+            if ($assignments->count() !== 1) {
+                throw ValidationException::withMessages(['employee_id' => 'The employee needs exactly one effective salary assignment in the target pay period.']);
             }
+            $newBaseSalary = (string) $assignments->first()->base_salary;
+
+            $paidPayslips = PayrollPayslip::query()->where('tenant_id', $tenantId)
+                ->whereBelongsTo($employee, 'employee')
+                ->where('status', PayslipStatus::Paid)
+                ->where('prorated_basic_salary', '>', 0)
+                ->whereDate('period_end', '>=', $effectiveDate->toDateString())
+                ->whereDate('period_end', '<', $target->period_start->toDateString())
+                ->with(['retroactivePaySources' => fn ($sources) => $sources->whereHas('adjustment', fn ($adjustments) => $adjustments
+                    ->whereIn('status', [AdjustmentStatus::Pending, AdjustmentStatus::Applied]))])
+                ->orderBy('period_start')->orderBy('id')
+                ->get(['id', 'base_salary', 'period_start', 'period_end']);
+
+            $total = '0.0000';
+            $sources = [];
+            $periodSummaries = [];
+            foreach ($paidPayslips as $payslip) {
+                $newAmount = $this->uncoveredAmount($payslip, $newBaseSalary, $effectiveDate);
+                if ($this->math->compare($newAmount, '0') <= 0) {
+                    continue;
+                }
+
+                $coveredFrom = $effectiveDate->isAfter($payslip->period_start) ? $effectiveDate : $payslip->period_start;
+                $sources[] = [
+                    'tenant_id' => $tenantId,
+                    'historical_payslip_id' => $payslip->id,
+                    'covered_from' => $coveredFrom->toDateString(),
+                    'amount' => $newAmount,
+                ];
+                $total = $this->math->add($total, $newAmount, 4);
+                $periodSummaries[] = sprintf('%s to %s (+%s)', $coveredFrom->toDateString(), $payslip->period_end->toDateString(), $newAmount);
+            }
+
+            if ($sources === []) {
+                return null;
+            }
+
+            $adjustment = PayrollAdjustment::query()->create([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $employee->organization_unit_id,
+                'employee_id' => $employeeId,
+                'adjustment_type' => AdjustmentType::RetroPay,
+                'amount' => $total,
+                'effective_pay_period_id' => $targetPayPeriodId,
+                'status' => AdjustmentStatus::Pending,
+                'reason' => sprintf('Retroactive salary adjustment effective %s. %s', $effectiveDate->toDateString(), implode(', ', $periodSummaries)),
+                'approved_by' => $userId,
+                'approved_at' => now(),
+            ]);
+            $adjustment->retroactivePaySources()->createMany($sources);
+
+            return $adjustment;
+        });
+    }
+
+    private function uncoveredAmount(PayrollPayslip $payslip, string $newBaseSalary, CarbonImmutable $effectiveDate): string
+    {
+        $delta = $this->math->sub($newBaseSalary, (string) $payslip->base_salary);
+        if ($this->math->compare($delta, '0') <= 0) {
+            return '0.0000';
         }
 
-        if (bccomp($totalArrears, '0.0000', 4) <= 0) {
-            return null;
-        }
-
-        $reason = sprintf(
-            'Retroactive salary adjustment effective %s: %s',
-            $effectiveFromDate,
-            implode('; ', $periodSummaries),
+        $start = $payslip->period_start;
+        $end = $payslip->period_end;
+        $coveredStart = $effectiveDate->isAfter($start) ? $effectiveDate : $start;
+        $periodDays = (int) $start->diffInDays($end) + 1;
+        $adjustmentDays = (int) $coveredStart->diffInDays($end) + 1;
+        $entitlement = $this->math->div($this->math->mul($delta, (string) $adjustmentDays), (string) $periodDays, 4);
+        $covered = $payslip->retroactivePaySources->reduce(
+            fn (string $sum, PayrollRetroactivePaySource $source): string => $this->math->add($sum, (string) $source->amount, 4),
+            '0.0000',
         );
 
-        return PayrollAdjustment::create([
-            'tenant_id' => $tenantId,
-            'organization_unit_id' => $employee->organization_unit_id,
-            'employee_id' => $employeeId,
-            'adjustment_type' => AdjustmentType::RetroPay,
-            'amount' => $totalArrears,
-            'effective_pay_period_id' => $targetPayPeriodId,
-            'status' => AdjustmentStatus::Pending,
-            'reason' => $reason,
-            'approved_by' => $userId,
-            'approved_at' => now(),
-        ]);
+        return $this->math->sub($entitlement, $covered, 4);
     }
 }

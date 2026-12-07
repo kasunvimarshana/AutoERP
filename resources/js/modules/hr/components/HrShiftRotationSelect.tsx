@@ -6,9 +6,16 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState } from 'react';
+import { LookupSelect } from '@/shared/components/LookupSelect';
+import type { LookupLoadParams } from '@/shared/types/lookup';
 import { listShiftRotations } from '../hrApi';
 import type { HrShiftRotation } from '../hrTypes';
+
+const searchRotations = ({ search, page, perPage, signal }: LookupLoadParams) =>
+    listShiftRotations({ search, page, per_page: perPage }, signal);
+
+const formatRotation = (rotation: HrShiftRotation) =>
+    `${rotation.code} - ${rotation.name} (${rotation.cycle_days} day cycle)`;
 
 export function HrShiftRotationSelect({
     value,
@@ -23,48 +30,9 @@ export function HrShiftRotationSelect({
     label?: string;
     disabled?: boolean;
 }) {
-    const [rotations, setRotations] = useState<HrShiftRotation[]>([]);
-    const [loading, setLoading] = useState(true);
-
-    useEffect(() => {
-        let isMounted = true;
-        listShiftRotations({ per_page: 100 })
-            .then((res) => {
-                if (isMounted) setRotations(res.data || []);
-            })
-            .catch(() => {
-                if (isMounted) setRotations([]);
-            })
-            .finally(() => {
-                if (isMounted) setLoading(false);
-            });
-
-        return () => {
-            isMounted = false;
-        };
-    }, []);
-
     return (
-        <div className="flex flex-col gap-1">
-            {label && <label className="text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>}
-            <select
-                className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:bg-gray-100 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200"
-                value={value?.id ?? ''}
-                onChange={(e) => {
-                    const id = Number(e.target.value);
-                    const selected = rotations.find((r) => r.id === id) ?? null;
-                    onChange(selected);
-                }}
-                disabled={disabled || loading}
-            >
-                <option value="">{loading ? 'Loading rotations...' : '-- Select Rotation Pattern --'}</option>
-                {rotations.map((r) => (
-                    <option key={r.id} value={r.id}>
-                        {r.name} ({r.code}) - {r.cycle_days} Day Cycle
-                    </option>
-                ))}
-            </select>
-            {error && <p className="text-xs text-red-500">{error}</p>}
-        </div>
+        <LookupSelect label={label} value={value} onChange={onChange} search={searchRotations}
+            formatLabel={formatRotation} placeholder="Search rotations by code or name"
+            minSearchLength={0} loadOnOpen disabled={disabled} error={error} />
     );
 }

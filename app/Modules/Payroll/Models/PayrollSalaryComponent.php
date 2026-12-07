@@ -46,4 +46,9 @@ final class PayrollSalaryComponent extends TenantOwnedModel
     {
         return $this->hasMany(PayrollSalaryStructureItem::class, 'salary_component_id');
     }
+
+    public function percentageBasisItems(): HasMany
+    {
+        return $this->hasMany(PayrollSalaryStructureItem::class, 'percentage_basis_component_id');
+    }
 }

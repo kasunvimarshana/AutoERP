@@ -21,6 +21,7 @@ use Modules\Hr\Enums\EmployeeDocumentType;
 use Modules\Hr\Enums\EmployeeRateType;
 use Modules\Hr\Enums\SkillProficiencyLevel;
 use Modules\Hr\Http\Requests\Concerns\MapsEmployeeData;
+use Modules\Hr\Services\EmployeeDocumentFiles;
 
 final class EmployeeRelationRequest extends TenantScopedRequest
 {
@@ -37,7 +38,16 @@ final class EmployeeRelationRequest extends TenantScopedRequest
         return $base + match ($action) {
             'api.v1.hr.employees.contacts.store', 'api.v1.hr.employees.contacts.update' => ['contact_name' => ['required', 'string', 'max:255'], 'relationship' => ['nullable', 'string', 'max:100'], 'email' => ['nullable', 'email'], 'phone' => ['nullable', 'string', 'max:50'], 'mobile' => ['nullable', 'string', 'max:50'], 'is_emergency_contact' => ['nullable', 'boolean'], 'is_primary' => ['nullable', 'boolean'], 'is_active' => ['nullable', 'boolean'], 'notes' => ['nullable', 'string']],
             'api.v1.hr.employees.addresses.store', 'api.v1.hr.employees.addresses.update' => ['address_type' => ['required', Rule::enum(EmployeeAddressType::class)], 'address_line_1' => ['required', 'string', 'max:255'], 'address_line_2' => ['nullable', 'string', 'max:255'], 'city' => ['nullable', 'string'], 'state' => ['nullable', 'string'], 'postal_code' => ['nullable', 'string'], 'country' => ['nullable', 'string'], 'is_primary' => ['nullable', 'boolean'], 'is_active' => ['nullable', 'boolean']],
-            'api.v1.hr.employees.documents.store', 'api.v1.hr.employees.documents.update' => ['document_type' => ['required', Rule::enum(EmployeeDocumentType::class)], 'document_number' => ['nullable', 'string'], 'issued_date' => ['nullable', 'date'], 'expiry_date' => ['nullable', 'date'], 'file_path' => ['nullable', 'string'], 'status' => ['nullable', Rule::enum(EmployeeDocumentStatus::class)], 'notes' => ['nullable', 'string']],
+            'api.v1.hr.employees.documents.store', 'api.v1.hr.employees.documents.update' => [
+                'document_type' => ['required', Rule::enum(EmployeeDocumentType::class)],
+                'document_number' => ['nullable', 'string', 'max:150'],
+                'issued_date' => ['nullable', 'date_format:Y-m-d'],
+                'expiry_date' => ['nullable', 'date_format:Y-m-d'],
+                'file_path' => ['nullable', 'string', 'max:500', 'prohibits:file'],
+                'file' => EmployeeDocumentFiles::uploadRules(),
+                'status' => ['nullable', Rule::enum(EmployeeDocumentStatus::class)],
+                'notes' => ['nullable', 'string'],
+            ],
             'api.v1.hr.employees.skills.store', 'api.v1.hr.employees.skills.update' => ['skill_id' => ['required', 'integer', 'min:1'], 'proficiency_level' => ['nullable', Rule::enum(SkillProficiencyLevel::class)], 'years_of_experience' => ['nullable', 'decimal:0,6', 'gte:0'], 'is_primary' => ['nullable', 'boolean']],
             'api.v1.hr.employees.certifications.store', 'api.v1.hr.employees.certifications.update' => ['certification_id' => ['required', 'integer', 'min:1'], 'certificate_number' => ['nullable', 'string'], 'issued_date' => ['nullable', 'date'], 'expiry_date' => ['nullable', 'date'], 'status' => ['nullable', Rule::enum(EmployeeDocumentStatus::class)]],
             'api.v1.hr.employees.licenses.store', 'api.v1.hr.employees.licenses.update' => ['license_id' => ['required', 'integer', 'min:1'], 'license_number' => ['nullable', 'string'], 'issued_date' => ['nullable', 'date'], 'expiry_date' => ['nullable', 'date'], 'status' => ['nullable', Rule::enum(EmployeeDocumentStatus::class)]],

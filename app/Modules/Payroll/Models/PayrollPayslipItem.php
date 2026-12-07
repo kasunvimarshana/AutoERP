@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\Payroll\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Payroll\Enums\PayslipItemType;
@@ -22,6 +23,12 @@ use Modules\Payroll\Models\Concerns\ScopesPayrollTenant;
 final class PayrollPayslipItem extends TenantOwnedModel
 {
     use ScopesPayrollTenant;
+
+    public const LOAN_REPAYMENT = 'LOAN_REPAYMENT';
+
+    public const SALARY_ADVANCE_RECOVERY = 'SALARY_ADVANCE_RECOVERY';
+
+    public const OFF_CYCLE_TAX = 'OFF_CYCLE_TAX';
 
     protected $table = 'payroll_payslip_items';
 
@@ -35,9 +42,8 @@ final class PayrollPayslipItem extends TenantOwnedModel
             $payslip = $item->payslip;
             if ($payslip !== null) {
                 $status = $payslip->status;
-                if (($status instanceof PayslipStatus && in_array($status, [PayslipStatus::Approved, PayslipStatus::Paid], true))
-                    || in_array($status, [PayslipStatus::Approved->value, PayslipStatus::Paid->value], true)) {
-                    throw new LogicException('Line items cannot be modified on approved or paid payslips.');
+                if (in_array($status, [PayslipStatus::Approved, PayslipStatus::Paid, PayslipStatus::Reversed], true)) {
+                    throw new LogicException('Line items cannot be modified on approved, paid, or reversed payslips.');
                 }
             }
         });
@@ -46,9 +52,8 @@ final class PayrollPayslipItem extends TenantOwnedModel
             $payslip = $item->payslip;
             if ($payslip !== null) {
                 $status = $payslip->status;
-                if (($status instanceof PayslipStatus && in_array($status, [PayslipStatus::Approved, PayslipStatus::Paid], true))
-                    || in_array($status, [PayslipStatus::Approved->value, PayslipStatus::Paid->value], true)) {
-                    throw new LogicException('Line items cannot be deleted from approved or paid payslips.');
+                if (in_array($status, [PayslipStatus::Approved, PayslipStatus::Paid, PayslipStatus::Reversed], true)) {
+                    throw new LogicException('Line items cannot be deleted from approved, paid, or reversed payslips.');
                 }
             }
         });
@@ -79,5 +84,17 @@ final class PayrollPayslipItem extends TenantOwnedModel
     public function component(): BelongsTo
     {
         return $this->belongsTo(PayrollSalaryComponent::class, 'salary_component_id');
+    }
+
+    public function loanSource(): HasOne
+    {
+        return $this->hasOne(PayrollPayslipLoanSource::class, 'payslip_item_id');
+    }
+
+    public function isLoanDeduction(): bool
+    {
+        return $this->item_type === PayslipItemType::Deduction
+            && $this->salary_component_id === null
+            && in_array($this->item_code, [self::LOAN_REPAYMENT, self::SALARY_ADVANCE_RECOVERY], true);
     }
 }

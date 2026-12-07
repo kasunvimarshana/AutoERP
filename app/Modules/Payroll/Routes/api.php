@@ -11,9 +11,11 @@ declare(strict_types=1);
  */
 
 use Illuminate\Support\Facades\Route;
+use Modules\Core\Tenancy\TenantFeature;
 use Modules\Payroll\Http\Controllers\PayrollAdjustmentController;
 use Modules\Payroll\Http\Controllers\PayrollAssignmentController;
 use Modules\Payroll\Http\Controllers\PayrollComponentController;
+use Modules\Payroll\Http\Controllers\PayrollEmployeeLookupController;
 use Modules\Payroll\Http\Controllers\PayrollLoanController;
 use Modules\Payroll\Http\Controllers\PayrollPayRunController;
 use Modules\Payroll\Http\Controllers\PayrollPayslipController;
@@ -28,14 +30,19 @@ $middleware = [
     'auth:'.(string) config('module-auth.protected_route_guard', 'auth-api'),
     (string) config('core.current_user.middleware_alias', 'current.user'),
     (string) config('core.current_tenant.middleware_alias', 'current.tenant'),
+    (string) config('core.current_organization_unit.middleware_alias', 'current.organization-unit').':required',
+    (string) config('tenant.entitlements.middleware_alias', 'tenant.feature').':'.TenantFeature::HR,
 ];
 $permissionMiddleware = (string) config('user.tenant.permission_middleware_alias', 'tenant.permission');
 $requires = static fn (string $permission): string => $permissionMiddleware.':'.$permission;
 
 Route::prefix('api/v1/payroll')->middleware($middleware)->name('api.v1.payroll.')->group(function () use ($requires): void {
+    Route::get('employees/lookup', PayrollEmployeeLookupController::class)
+        ->middleware($requires(implode(',', [PayrollAuthorizationService::MANAGE_LOANS, PayrollAuthorizationService::MANAGE_ADJUSTMENTS, PayrollAuthorizationService::CALCULATE_PAY_RUN, PayrollAuthorizationService::ASSIGN_SALARY])));
+
     // Salary Components
     Route::get('components', [PayrollComponentController::class, 'index'])
-        ->middleware($requires(PayrollAuthorizationService::VIEW_PAYROLL.','.PayrollAuthorizationService::MANAGE_COMPONENTS));
+        ->middleware($requires(PayrollAuthorizationService::VIEW_PAYROLL.','.PayrollAuthorizationService::MANAGE_COMPONENTS.','.PayrollAuthorizationService::MANAGE_STRUCTURES));
     Route::post('components', [PayrollComponentController::class, 'store'])
         ->middleware($requires(PayrollAuthorizationService::MANAGE_COMPONENTS));
     Route::get('components/{id}', [PayrollComponentController::class, 'show'])
@@ -47,7 +54,7 @@ Route::prefix('api/v1/payroll')->middleware($middleware)->name('api.v1.payroll.'
 
     // Salary Structures
     Route::get('structures', [PayrollStructureController::class, 'index'])
-        ->middleware($requires(PayrollAuthorizationService::VIEW_PAYROLL.','.PayrollAuthorizationService::MANAGE_STRUCTURES));
+        ->middleware($requires(PayrollAuthorizationService::VIEW_PAYROLL.','.PayrollAuthorizationService::MANAGE_STRUCTURES.','.PayrollAuthorizationService::ASSIGN_SALARY));
     Route::post('structures', [PayrollStructureController::class, 'store'])
         ->middleware($requires(PayrollAuthorizationService::MANAGE_STRUCTURES));
     Route::get('structures/{id}', [PayrollStructureController::class, 'show'])
@@ -87,7 +94,7 @@ Route::prefix('api/v1/payroll')->middleware($middleware)->name('api.v1.payroll.'
 
     // Pay Periods
     Route::get('periods', [PayrollPeriodController::class, 'index'])
-        ->middleware($requires(PayrollAuthorizationService::VIEW_PAYROLL.','.PayrollAuthorizationService::MANAGE_PERIODS));
+        ->middleware($requires(implode(',', [...PayrollAuthorizationService::PAY_RUN_ACCESS, PayrollAuthorizationService::MANAGE_PERIODS, PayrollAuthorizationService::MANAGE_LOANS, PayrollAuthorizationService::MANAGE_ADJUSTMENTS])));
     Route::post('periods', [PayrollPeriodController::class, 'store'])
         ->middleware($requires(PayrollAuthorizationService::MANAGE_PERIODS));
     Route::get('periods/{id}', [PayrollPeriodController::class, 'show'])
@@ -95,8 +102,12 @@ Route::prefix('api/v1/payroll')->middleware($middleware)->name('api.v1.payroll.'
 
     // Pay Runs
     Route::get('pay-runs', [PayrollPayRunController::class, 'index'])
-        ->middleware($requires(PayrollAuthorizationService::VIEW_PAYROLL));
+        ->middleware($requires(implode(',', PayrollAuthorizationService::PAY_RUN_ACCESS)));
     Route::post('pay-runs', [PayrollPayRunController::class, 'store'])
+        ->middleware($requires(PayrollAuthorizationService::CALCULATE_PAY_RUN));
+    Route::post('pay-runs/off-cycle', [PayrollPayRunController::class, 'storeOffCycle'])
+        ->middleware($requires(PayrollAuthorizationService::CALCULATE_PAY_RUN));
+    Route::delete('pay-runs/{id}/off-cycle', [PayrollPayRunController::class, 'discardOffCycle'])
         ->middleware($requires(PayrollAuthorizationService::CALCULATE_PAY_RUN));
     Route::get('pay-runs/{id}', [PayrollPayRunController::class, 'show'])
         ->middleware($requires(PayrollAuthorizationService::VIEW_PAYROLL));
@@ -108,6 +119,8 @@ Route::prefix('api/v1/payroll')->middleware($middleware)->name('api.v1.payroll.'
         ->middleware($requires(PayrollAuthorizationService::PAY_PAY_RUN));
     Route::post('pay-runs/{id}/reverse', [PayrollPayRunController::class, 'reverse'])
         ->middleware($requires(PayrollAuthorizationService::REVERSE_PAY_RUN));
+    Route::post('pay-runs/{id}/replacement', [PayrollPayRunController::class, 'replace'])
+        ->middleware($requires(PayrollAuthorizationService::CALCULATE_PAY_RUN));
 
     // Payslips
     Route::get('payslips', [PayrollPayslipController::class, 'index'])
@@ -117,7 +130,7 @@ Route::prefix('api/v1/payroll')->middleware($middleware)->name('api.v1.payroll.'
 
     // Adjustments
     Route::get('adjustments', [PayrollAdjustmentController::class, 'index'])
-        ->middleware($requires(PayrollAuthorizationService::VIEW_PAYROLL.','.PayrollAuthorizationService::MANAGE_ADJUSTMENTS));
+        ->middleware($requires(implode(',', [PayrollAuthorizationService::VIEW_PAYROLL, PayrollAuthorizationService::MANAGE_ADJUSTMENTS, PayrollAuthorizationService::CALCULATE_PAY_RUN])));
     Route::post('adjustments', [PayrollAdjustmentController::class, 'store'])
         ->middleware($requires(PayrollAuthorizationService::MANAGE_ADJUSTMENTS));
     Route::post('adjustments/calculate-retro-arrears', [PayrollAdjustmentController::class, 'calculateRetroArrears'])

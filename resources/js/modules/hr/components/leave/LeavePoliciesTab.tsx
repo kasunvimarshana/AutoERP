@@ -9,9 +9,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/shared/components/Button';
 import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
+import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Modal } from '@/shared/components/Modal';
 import { Pagination } from '@/shared/components/Pagination';
+import { Select } from '@/shared/components/Select';
 import type { PaginationMeta } from '@/shared/types/pagination';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
 import { HrDepartmentSelect } from '../HrDepartmentSelect';
@@ -24,7 +26,7 @@ import {
     listLeavePolicies,
     updateLeavePolicy,
 } from '../../hrApi';
-import { getLeaveAccrualFrequencyLabel, LEAVE_ACCRUAL_FREQUENCY_OPTIONS } from '../../hrConstants';
+import { getLeaveAccrualFrequencyLabel, LEAVE_ACCRUAL_FREQUENCY_OPTIONS, MAX_LEAVE_DAY_COUNT } from '../../hrConstants';
 import type {
     HrDepartment,
     HrEmploymentType,
@@ -125,7 +127,7 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!selectedLeaveType) return;
+        if (!selectedLeaveType || saving) return;
         setSaving(true);
         setModalError(null);
 
@@ -186,8 +188,8 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
             {confirmDialog}
 
             <div className="flex flex-wrap items-end justify-between gap-4 rounded-lg bg-white p-4 shadow-sm dark:bg-gray-800">
-                <div className="flex flex-wrap items-end gap-4">
-                    <div className="w-72">
+                <div className="flex min-w-0 flex-1 flex-wrap items-end gap-4">
+                    <div className="w-full sm:w-64">
                         <HrLeaveTypeSelect
                             label="Filter by Leave Type"
                             value={filterLeaveType}
@@ -309,32 +311,23 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
                 open={showModal}
                 onClose={() => setShowModal(false)}
                 title={editingPolicy ? `Edit Policy: ${editingPolicy.name}` : 'New Leave Policy'}
+                closeDisabled={saving}
             >
                 <form onSubmit={handleSubmit} className="space-y-4">
                     {modalError && (
-                        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+                        <div role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
                             {modalError}
                         </div>
                     )}
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Policy Name</label>
-                            <input
-                                type="text"
-                                maxLength={100}
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={name}
-                                onChange={(e) => setName(e.target.value)}
-                                required
-                            />
-                        </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Input label="Policy name" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} required />
                         <HrLeaveTypeSelect
                             label="Leave Type"
                             value={selectedLeaveType}
                             onChange={setSelectedLeaveType}
                         />
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <HrDepartmentSelect
                             label="Department (Optional)"
                             value={selectedDepartment}
@@ -345,95 +338,26 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
                             onChange={setSelectedEmploymentType}
                         />
                     </div>
-                    <div className="grid grid-cols-3 gap-3">
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Annual Allocation (Days)</label>
-                            <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                max="999.99"
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={annualAllocationDays}
-                                onChange={(e) => setAnnualAllocationDays(e.target.value)}
-                                required
-                            />
-                        </div>
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Accrual Frequency</label>
-                            <select
-                                className="mt-1 w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={accrualFrequency}
-                                onChange={(e) => setAccrualFrequency(e.target.value as LeaveAccrualFrequency)}
-                            >
-                                {LEAVE_ACCRUAL_FREQUENCY_OPTIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>
-                                        {opt.label}
-                                    </option>
-                                ))}
-                            </select>
-                            {(accrualFrequency === 'monthly_prorated' || accrualFrequency === 'quarterly') && (
-                                <p className="mt-1 text-xs text-gray-500">Days become available after the period closes. Partial periods accrue for eligible calendar days.</p>
-                            )}
-                        </div>
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Max Consecutive Days</label>
-                            <input
-                                type="number"
-                                min={1}
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={maxConsecutiveDays}
-                                onChange={(e) => setMaxConsecutiveDays(Number(e.target.value) || 1)}
-                                required
-                            />
-                        </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <Input label="Annual allocation (days)" type="number" step="0.01" min="0" max="999.99"
+                            value={annualAllocationDays} onChange={(event) => setAnnualAllocationDays(event.target.value)} required />
+                        <Select label="Accrual frequency" value={accrualFrequency} options={[...LEAVE_ACCRUAL_FREQUENCY_OPTIONS]} placeholder={null}
+                            onChange={(event) => setAccrualFrequency(event.target.value as LeaveAccrualFrequency)}
+                            hint={accrualFrequency === 'annual_upfront' ? undefined : 'Days become available after the period closes. Partial periods accrue for eligible days.'} />
+                        <Input label="Maximum consecutive days" type="number" min={1} max={MAX_LEAVE_DAY_COUNT} value={maxConsecutiveDays}
+                            onChange={(event) => setMaxConsecutiveDays(Number(event.target.value) || 1)} required />
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Max Carry Forward (Days)</label>
-                            <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                max="999.99"
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={maxCarryForwardDays}
-                                onChange={(e) => setMaxCarryForwardDays(e.target.value)}
-                            />
-                        </div>
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Carry Forward Expiry (Months)</label>
-                            <input
-                                type="number"
-                                min={0}
-                                max={12}
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={carryForwardExpiryMonths}
-                                onChange={(e) => setCarryForwardExpiryMonths(Number(e.target.value) || 0)}
-                            />
-                            <p className="mt-1 text-xs text-gray-500">Enter 0 to keep carried days through the end of the year.</p>
-                        </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Input label="Maximum carry forward (days)" type="number" step="0.01" min="0" max="999.99"
+                            value={maxCarryForwardDays} onChange={(event) => setMaxCarryForwardDays(event.target.value)} />
+                        <Input label="Carry-forward expiry (months)" type="number" min={0} max={12} value={carryForwardExpiryMonths}
+                            onChange={(event) => setCarryForwardExpiryMonths(Number(event.target.value) || 0)}
+                            hint="Enter 0 to keep carried days through the end of the year." />
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Effective From</label>
-                            <input
-                                type="date"
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={effectiveFrom}
-                                onChange={(e) => setEffectiveFrom(e.target.value)}
-                                required
-                            />
-                        </div>
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Effective To (Optional)</label>
-                            <input
-                                type="date"
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={effectiveTo}
-                                onChange={(e) => setEffectiveTo(e.target.value)}
-                            />
-                        </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Input label="Effective from" type="date" value={effectiveFrom} onChange={(event) => setEffectiveFrom(event.target.value)} required />
+                        <Input label="Effective to (optional)" type="date" min={effectiveFrom} value={effectiveTo}
+                            onChange={(event) => setEffectiveTo(event.target.value)} />
                     </div>
                     <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
                         <input
@@ -444,7 +368,7 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
                         Restrict leave during employee probation
                     </label>
                     <div className="flex justify-end gap-2 pt-2">
-                        <Button variant="secondary" onClick={() => setShowModal(false)}>
+                        <Button variant="secondary" disabled={saving} onClick={() => setShowModal(false)}>
                             Cancel
                         </Button>
                         <Button variant="primary" type="submit" disabled={saving || !name.trim() || !selectedLeaveType}>

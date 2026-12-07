@@ -19,6 +19,11 @@ enum PayRunType: string
     case Correction = 'correction';
     case Bonus = 'bonus';
 
+    public function isOffCycle(): bool
+    {
+        return in_array($this, [self::Supplementary, self::Bonus], true);
+    }
+
     /** @return list<string> */
     public static function values(): array
     {

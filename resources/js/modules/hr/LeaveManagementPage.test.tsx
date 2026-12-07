@@ -126,12 +126,34 @@ describe('LeaveManagementPage', () => {
         expect(screen.getByRole('tab', { name: 'Leave Types' })).toBeInTheDocument();
         expect(screen.getByRole('tab', { name: 'Leave Policies' })).toBeInTheDocument();
         expect(screen.queryByRole('button', { name: '+ Apply for Leave' })).not.toBeInTheDocument();
+        expect(screen.queryByText('Filter by Employee')).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('tab', { name: 'Comp-Off Claims' }));
+        expect(await screen.findByRole('combobox', { name: 'Claim status' })).toBeInTheDocument();
+        expect(screen.queryByText('Filter by Employee')).not.toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('tab', { name: 'Leave Types' }));
         await waitFor(() => {
             expect(hrApiMocks.listLeaveTypes).toHaveBeenCalled();
         });
         expect(screen.queryByRole('button', { name: '+ New Leave Type' })).not.toBeInTheDocument();
+    });
+
+    it('keeps the approval note available alongside cancellation details', async () => {
+        hrApiMocks.listLeaveRequests.mockResolvedValue({ ...emptyCollection, data: [{
+            id: 1, row_version: 3, employee_id: 1, leave_type_id: 1, status: 'cancelled', duration_type: 'full_day',
+            start_date: '2026-12-18T00:00:00.000000Z', end_date: '2026-12-18T00:00:00.000000Z',
+            total_days: '1.00', reason: 'Original request', action_notes: 'Approved on review',
+            cancellation: {
+                reason: 'Plans changed', cancelled_at: '2026-12-07T05:00:00.000000Z', previous_status: 'approved',
+                actor: { first_name: 'Leslie', last_name: 'Fixture' },
+            },
+        }] });
+        render(<LeaveManagementPage />);
+        fireEvent.click(await screen.findByText('Cancellation details'));
+        expect(screen.getByText('Plans changed')).toBeVisible();
+        expect(screen.getByText('Approved on review')).toBeVisible();
+        expect(screen.getByText(/Leslie Fixture/)).toBeVisible();
     });
 
     it('supports Leave Types update with expected_version OCC and renders modal error', async () => {

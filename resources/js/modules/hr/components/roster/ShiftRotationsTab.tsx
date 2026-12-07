@@ -9,10 +9,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/shared/components/Button';
 import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
+import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Modal } from '@/shared/components/Modal';
 import { Pagination } from '@/shared/components/Pagination';
+import { Select } from '@/shared/components/Select';
 import { StatusBadge } from '@/shared/components/StatusBadge';
+import { Textarea } from '@/shared/components/Textarea';
 import type { PaginationMeta } from '@/shared/types/pagination';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
 import {
@@ -31,7 +34,7 @@ import {
 } from '../../hrApi';
 import { SHIFT_STATUS_OPTIONS } from '../../hrConstants';
 import type {
-    EmployeeSummary,
+    EmployeeIdentity,
     HrShift,
     HrShiftRotation,
     HrShiftRotationAssignment,
@@ -82,13 +85,13 @@ export function ShiftRotationsTab({ canManage }: ShiftRotationsTabProps) {
     const [assignMeta, setAssignMeta] = useState<PaginationMeta | undefined>();
     const [assignPage, setAssignPage] = useState(1);
     const [assignLoading, setAssignLoading] = useState(false);
-    const [filterEmployee, setFilterEmployee] = useState<EmployeeSummary | null>(null);
+    const [filterEmployee, setFilterEmployee] = useState<EmployeeIdentity | null>(null);
     const [filterRotation, setFilterRotation] = useState<HrShiftRotation | null>(null);
 
     // Assignment Modal
     const [showAssignModal, setShowAssignModal] = useState(false);
     const [editingAssign, setEditingAssign] = useState<HrShiftRotationAssignment | null>(null);
-    const [assignEmployee, setAssignEmployee] = useState<EmployeeSummary | null>(null);
+    const [assignEmployee, setAssignEmployee] = useState<EmployeeIdentity | null>(null);
     const [assignRotationObj, setAssignRotationObj] = useState<HrShiftRotation | null>(null);
     const [anchorDate, setAnchorDate] = useState(() => businessDateInputValue());
     const [assignEndDate, setAssignEndDate] = useState('');
@@ -517,33 +520,18 @@ export function ShiftRotationsTab({ canManage }: ShiftRotationsTabProps) {
                 <form onSubmit={handleSaveRot} className="space-y-4">
                     {modalError && <div className="rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" role="alert">{modalError}</div>}
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Code</label>
-                            <input type="text" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={rotCode} onChange={(e) => setRotCode(e.target.value)} maxLength={64} required />
-                        </div>
+                        <Input label="Code" value={rotCode} onChange={(event) => setRotCode(event.target.value)} maxLength={64} required />
                         <div className="sm:col-span-2">
-                            <label className="text-sm font-medium text-slate-700">Name</label>
-                            <input type="text" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={rotName} onChange={(e) => setRotName(e.target.value)} maxLength={100} required />
+                            <Input label="Name" value={rotName} onChange={(event) => setRotName(event.target.value)} maxLength={100} required />
                         </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Cycle Days (1-365)</label>
-                            <input type="number" min={1} max={365} className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={rotCycleDays} onChange={(e) => setRotCycleDays(Number(e.target.value))} required />
-                        </div>
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Status</label>
-                            <select className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm" value={rotStatus} onChange={(e) => setRotStatus(e.target.value as ShiftStatus)}>
-                                {SHIFT_STATUS_OPTIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                            </select>
-                        </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Input label="Cycle length (days)" type="number" min={1} max={365} value={rotCycleDays}
+                            onChange={(event) => setRotCycleDays(Number(event.target.value))} required />
+                        <Select label="Status" value={rotStatus} options={[...SHIFT_STATUS_OPTIONS]} placeholder={null}
+                            onChange={(event) => setRotStatus(event.target.value as ShiftStatus)} />
                     </div>
-                    <div>
-                        <label className="text-sm font-medium text-slate-700">Description</label>
-                        <textarea className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" rows={2} value={rotDesc} onChange={(e) => setRotDesc(e.target.value)} />
-                    </div>
+                    <Textarea label="Description" rows={2} value={rotDesc} onChange={(event) => setRotDesc(event.target.value)} />
                     <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
                         <Button type="button" variant="secondary" onClick={() => setShowRotModal(false)}>Cancel</Button>
                         <Button type="submit" variant="primary" loading={savingRot}>
@@ -612,32 +600,14 @@ export function ShiftRotationsTab({ canManage }: ShiftRotationsTabProps) {
                                 {editingStep ? `Edit Day ${editingStep.day_sequence}` : 'Add Rotation Step'}
                             </h4>
                             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                                <div>
-                                    <label className="text-xs font-medium text-slate-700">Day Sequence (1-{stepsRotation.cycle_days})</label>
-                                    <input
-                                        type="number"
-                                        min={1}
-                                        max={stepsRotation.cycle_days}
-                                        className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                                        value={stepDay}
-                                        onChange={(e) => setStepDay(Number(e.target.value))}
-                                        required
-                                    />
-                                </div>
+                                <Input label={`Cycle day (1–${stepsRotation.cycle_days})`} type="number" min={1} max={stepsRotation.cycle_days}
+                                    value={stepDay} onChange={(event) => setStepDay(Number(event.target.value))} required />
                                 <div className="sm:col-span-2">
                                     <HrShiftSelect label="Shift (leave empty for Rest Day)" value={stepShift} onChange={setStepShift} />
                                 </div>
                             </div>
-                            <div>
-                                <label className="text-xs font-medium text-slate-700">Notes (optional)</label>
-                                <input
-                                    type="text"
-                                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                                    value={stepNotes}
-                                    onChange={(e) => setStepNotes(e.target.value)}
-                                    maxLength={255}
-                                />
-                            </div>
+                            <Input label="Notes (optional)" value={stepNotes} maxLength={255}
+                                onChange={(event) => setStepNotes(event.target.value)} />
                             <div className="flex justify-end gap-2">
                                 {editingStep && (
                                     <Button type="button" variant="secondary" size="sm" onClick={resetStepForm}>Cancel Edit</Button>
@@ -657,7 +627,7 @@ export function ShiftRotationsTab({ canManage }: ShiftRotationsTabProps) {
                     {modalError && <div className="rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" role="alert">{modalError}</div>}
                     {editingAssign ? (
                         <div>
-                            <label className="text-sm font-medium text-slate-700">Employee</label>
+                            <p className="text-sm font-medium text-slate-700">Employee</p>
                             <div className="mt-1 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700">
                                 {assignEmployee?.display_name ?? '-'} {assignEmployee?.employee_number ? `(${assignEmployee.employee_number})` : ''}
                             </div>
@@ -666,15 +636,11 @@ export function ShiftRotationsTab({ canManage }: ShiftRotationsTabProps) {
                         <EmployeeLookupSelect label="Employee" value={assignEmployee} onChange={setAssignEmployee} />
                     )}
                     <HrShiftRotationSelect label="Shift Rotation" value={assignRotationObj} onChange={setAssignRotationObj} />
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Anchor Date (Day 1)</label>
-                            <input type="date" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={anchorDate} onChange={(e) => setAnchorDate(e.target.value)} required />
-                        </div>
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">End Date (optional)</label>
-                            <input type="date" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={assignEndDate} onChange={(e) => setAssignEndDate(e.target.value)} />
-                        </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Input label="Anchor date (day 1)" type="date" value={anchorDate}
+                            onChange={(event) => setAnchorDate(event.target.value)} required />
+                        <Input label="End date (optional)" type="date" value={assignEndDate}
+                            onChange={(event) => setAssignEndDate(event.target.value)} />
                     </div>
                     {editingAssign && (
                         <label className="flex items-center gap-2 text-sm text-slate-700">

@@ -51,10 +51,10 @@ export default function RosterSchedulerPage() {
     if (!canView) return <AccessDeniedPage />;
 
     return (
-        <div className="space-y-6 p-6">
+        <div className="min-w-0 space-y-5">
             <ContentHeader
                 title="Shift Roster & Scheduling"
-                description="Manage shift definitions, breaks, assignments, peer swaps, cover reallocations, rotations, and holiday calendars."
+                description="Plan employee schedules and review shifts, cover, swaps, and holidays."
             />
 
             <Tabs

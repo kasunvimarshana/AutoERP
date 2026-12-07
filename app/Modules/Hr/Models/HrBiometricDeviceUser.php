@@ -30,6 +30,7 @@ final class HrBiometricDeviceUser extends TenantOwnedModel
             'tenant_id' => 'integer',
             'device_id' => 'integer',
             'employee_id' => 'integer',
+            'row_version' => 'integer',
             'is_active' => 'boolean',
         ]);
     }

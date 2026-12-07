@@ -6,12 +6,21 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useState } from 'react';
 import { useAuth } from '@/modules/auth/AuthProvider';
 import { hasPermission } from '@/modules/auth/accessControl';
 import { AccessDeniedPage } from '@/app/errors/AccessDeniedPage';
+import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Button } from '@/shared/components/Button';
+import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
+import { ErrorAlert } from '@/shared/components/ErrorAlert';
+import { Input } from '@/shared/components/Input';
+import { Pagination } from '@/shared/components/Pagination';
+import { Select } from '@/shared/components/Select';
+import { useApi } from '@/shared/hooks/useApi';
+import { useDebounce } from '@/shared/hooks/useDebounce';
+import { formatBusinessDateTime, formatBusinessDateTimeWithSeconds } from '@/shared/utils/businessDate';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { Modal } from '@/shared/components/Modal';
@@ -34,11 +43,10 @@ import { hrPermissions } from './hrPermissions';
 import type {
     BiometricProtocol,
     DeviceHealthResult,
-    EmployeeSummary,
+    EmployeeIdentity,
     HrBiometricDevice,
     HrBiometricDevicePayload,
     HrBiometricDeviceUser,
-    HrBiometricRawPunch,
 } from './hrTypes';
 
 export default function BiometricDeviceManagementPage() {
@@ -46,16 +54,17 @@ export default function BiometricDeviceManagementPage() {
     const canView = hasPermission(auth, hrPermissions.biometricView);
     const canManage = hasPermission(auth, hrPermissions.biometricManage);
     const canSync = hasPermission(auth, hrPermissions.biometricSync);
+    const { confirm, confirmDialog } = useConfirmDialog();
 
-    const [devices, setDevices] = useState<HrBiometricDevice[]>([]);
-    const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
     // Filters
     const [protocolFilter, setProtocolFilter] = useState<string>('');
     const [statusFilter, setStatusFilter] = useState<string>('');
-    const [searchFilter, setSearchFilter] = useState<string>('');
+    const [searchFilter, setSearchFilter] = useState('');
+    const [devicePage, setDevicePage] = useState(1);
+    const search = useDebounce(searchFilter);
 
     // Add / Edit Modal state
     const [showDeviceModal, setShowDeviceModal] = useState(false);
@@ -73,6 +82,7 @@ export default function BiometricDeviceManagementPage() {
     const [isEnabled, setIsEnabled] = useState(true);
     const [autoMapUsers, setAutoMapUsers] = useState(true);
     const [deviceSubmitting, setDeviceSubmitting] = useState(false);
+    const [deviceError, setDeviceError] = useState<ApiError | null>(null);
 
     // Diagnostics Modal
     const [showPingModal, setShowPingModal] = useState(false);
@@ -87,14 +97,16 @@ export default function BiometricDeviceManagementPage() {
     const [usersLoading, setUsersLoading] = useState(false);
     const [mappingPin, setMappingPin] = useState('');
     const [mappingCard, setMappingCard] = useState('');
-    const [mappingEmployee, setMappingEmployee] = useState<EmployeeSummary | null>(null);
+    const [mappingEmployee, setMappingEmployee] = useState<EmployeeIdentity | null>(null);
     const [mappingSubmitting, setMappingSubmitting] = useState(false);
+    const [editingMapping, setEditingMapping] = useState<HrBiometricDeviceUser | null>(null);
+    const [mappingError, setMappingError] = useState<ApiError | null>(null);
 
     // Raw Logs Modal
     const [showLogsModal, setShowLogsModal] = useState(false);
     const [activeDeviceForLogs, setActiveDeviceForLogs] = useState<HrBiometricDevice | null>(null);
-    const [rawLogs, setRawLogs] = useState<HrBiometricRawPunch[]>([]);
-    const [logsLoading, setLogsLoading] = useState(false);
+    const [logPage, setLogPage] = useState(1);
+    const [logFilters, setLogFilters] = useState({ sync_status: '', date: '' });
     const [logStatusFilter, setLogStatusFilter] = useState<string>('');
     const [logDateFilter, setLogDateFilter] = useState<string>('');
 
@@ -104,44 +116,38 @@ export default function BiometricDeviceManagementPage() {
     const [uploadFile, setUploadFile] = useState<File | null>(null);
     const [uploading, setUploading] = useState(false);
 
-    const loadDevices = useCallback(async () => {
-        setLoading(true);
-        setError(null);
-        try {
-            const res = await listBiometricDevices({
-                protocol: protocolFilter || undefined,
-                status: statusFilter || undefined,
-                search: searchFilter || undefined,
-                per_page: 50,
-            });
-            setDevices(res.data || []);
-        } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Failed to load biometric devices');
-        } finally {
-            setLoading(false);
-        }
-    }, [protocolFilter, statusFilter, searchFilter]);
+    const deviceList = useApi((signal) => listBiometricDevices({
+        protocol: protocolFilter || undefined,
+        status: statusFilter || undefined,
+        search: search || undefined,
+        page: devicePage,
+        per_page: 25,
+    }, signal), [protocolFilter, statusFilter, search, devicePage], canView);
+    const { reload: loadDevices, loading } = deviceList;
+    const devices = deviceList.data?.data ?? [];
 
-    useEffect(() => {
-        if (!canView) return;
-        queueMicrotask(() => {
-            void loadDevices();
-        });
-    }, [canView, loadDevices]);
+    const deviceLogs = useApi((signal) => listBiometricRawLogs(activeDeviceForLogs!.id, {
+        sync_status: logFilters.sync_status || undefined,
+        date: logFilters.date || undefined,
+        page: logPage,
+        per_page: 25,
+    }, signal), [activeDeviceForLogs?.id, logFilters, logPage], canView && showLogsModal && Boolean(activeDeviceForLogs));
+    const rawLogs = deviceLogs.data?.data ?? [];
 
     if (!canView) {
         return <AccessDeniedPage message="You do not have permission to view biometric attendance devices." />;
     }
 
     const openAddDevice = () => {
+        setDeviceError(null);
         setEditingDevice(null);
-        setDeviceCode(`BIO-${String(devices.length + 1).padStart(3, '0')}`);
+        setDeviceCode('');
         setDeviceName('');
         setProtocol('zkteco_push');
         setIpAddress('');
-        setPort('80');
+        setPort('');
         setSerialNumber('');
-        setCommKey('0');
+        setCommKey('');
         setAuthToken('');
         setClearCommKey(false);
         setClearAuthToken(false);
@@ -151,6 +157,7 @@ export default function BiometricDeviceManagementPage() {
     };
 
     const openEditDevice = (dev: HrBiometricDevice) => {
+        setDeviceError(null);
         setEditingDevice(dev);
         setDeviceCode(dev.device_code);
         setDeviceName(dev.name);
@@ -169,8 +176,9 @@ export default function BiometricDeviceManagementPage() {
 
     const handleSaveDevice = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (deviceSubmitting) return;
         setDeviceSubmitting(true);
-        setError(null);
+        setDeviceError(null);
 
         const payload: HrBiometricDevicePayload = {
             device_code: deviceCode,
@@ -185,7 +193,6 @@ export default function BiometricDeviceManagementPage() {
             is_enabled: isEnabled,
             auto_map_users: autoMapUsers,
             row_version: editingDevice ? editingDevice.row_version : 1,
-            organization_unit_id: editingDevice?.organization_unit_id ?? null,
         };
 
         try {
@@ -202,16 +209,20 @@ export default function BiometricDeviceManagementPage() {
             setShowDeviceModal(false);
             loadDevices();
         } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Failed to save biometric device');
+            setDeviceError(toApiError(err));
         } finally {
             setDeviceSubmitting(false);
         }
     };
 
     const handleDeleteDevice = async (dev: HrBiometricDevice) => {
-        if (!window.confirm(`Are you sure you want to delete or disable device [${dev.name}]?`)) {
-            return;
-        }
+        const confirmed = await confirm({
+            title: 'Remove attendance device',
+            message: `Remove ${dev.name} from service? Devices with punch history are disabled and kept for audit.`,
+            confirmLabel: 'Remove device',
+            danger: true,
+        });
+        if (!confirmed) return;
         try {
             await deleteBiometricDevice(dev.id, dev.row_version);
             setSuccessMessage(`Device [${dev.name}] deleted/disabled.`);
@@ -255,19 +266,25 @@ export default function BiometricDeviceManagementPage() {
         }
     };
 
+    const resetMappingForm = () => {
+        setEditingMapping(null);
+        setMappingError(null);
+        setMappingPin('');
+        setMappingCard('');
+        setMappingEmployee(null);
+    };
+
     const openUsersModal = async (dev: HrBiometricDevice) => {
         setActiveDeviceForUsers(dev);
         setShowUsersModal(true);
         setUsersLoading(true);
-        setMappingPin('');
-        setMappingCard('');
-        setMappingEmployee(null);
-
+        setDeviceUsers([]);
+        resetMappingForm();
         try {
             const res = await listBiometricDeviceUsers(dev.id);
             setDeviceUsers(res || []);
         } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Failed to load mapped users');
+            setMappingError(toApiError(err));
         } finally {
             setUsersLoading(false);
         }
@@ -275,40 +292,52 @@ export default function BiometricDeviceManagementPage() {
 
     const handleAddUserMapping = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!activeDeviceForUsers || !mappingEmployee || !mappingPin) return;
+        if (!activeDeviceForUsers || !mappingEmployee || !mappingPin.trim() || mappingSubmitting) return;
 
         setMappingSubmitting(true);
+        setMappingError(null);
         try {
             await mapBiometricDeviceUser(activeDeviceForUsers.id, {
-                biometric_user_id: mappingPin,
+                biometric_user_id: mappingPin.trim(),
                 employee_id: mappingEmployee.id,
-                card_number: mappingCard || undefined,
+                card_number: mappingCard.trim() || undefined,
+                expected_version: editingMapping?.row_version,
             });
             setSuccessMessage(`Mapped PIN [${mappingPin}] to [${mappingEmployee.display_name}].`);
-            setMappingPin('');
-            setMappingCard('');
-            setMappingEmployee(null);
+            resetMappingForm();
 
             const res = await listBiometricDeviceUsers(activeDeviceForUsers.id);
             setDeviceUsers(res || []);
             loadDevices();
         } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Failed to map user');
+            setMappingError(toApiError(err));
         } finally {
             setMappingSubmitting(false);
         }
     };
 
-    const handleRemoveUserMapping = async (mappingId: number) => {
-        if (!activeDeviceForUsers) return;
+    const handleRemoveUserMapping = async (mapping: HrBiometricDeviceUser) => {
+        if (!activeDeviceForUsers || mappingSubmitting) return;
+        const confirmed = await confirm({
+            title: 'Remove employee mapping',
+            message: `Remove the link for device PIN ${mapping.biometric_user_id}?`,
+            confirmLabel: 'Remove mapping',
+            danger: true,
+        });
+        if (!confirmed) return;
+        setMappingSubmitting(true);
+        setMappingError(null);
         try {
-            await unmapBiometricDeviceUser(activeDeviceForUsers.id, mappingId);
+            await unmapBiometricDeviceUser(activeDeviceForUsers.id, mapping.id, mapping.row_version);
+            if (editingMapping?.id === mapping.id) resetMappingForm();
             setSuccessMessage('User mapping removed.');
             const res = await listBiometricDeviceUsers(activeDeviceForUsers.id);
             setDeviceUsers(res || []);
             loadDevices();
         } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Failed to unmap user');
+            setMappingError(toApiError(err));
+        } finally {
+            setMappingSubmitting(false);
         }
     };
 
@@ -323,38 +352,13 @@ export default function BiometricDeviceManagementPage() {
         }
     };
 
-    const openRawLogsModal = async (dev: HrBiometricDevice) => {
-        setActiveDeviceForLogs(dev);
+    const openRawLogsModal = (device: HrBiometricDevice) => {
+        setActiveDeviceForLogs(device);
+        setLogPage(1);
+        setLogFilters({ sync_status: '', date: '' });
+        setLogStatusFilter('');
+        setLogDateFilter('');
         setShowLogsModal(true);
-        setLogsLoading(true);
-
-        try {
-            const res = await listBiometricRawLogs(dev.id, {
-                sync_status: logStatusFilter || undefined,
-                date: logDateFilter || undefined,
-            });
-            setRawLogs(res.data || []);
-        } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Failed to load raw logs');
-        } finally {
-            setLogsLoading(false);
-        }
-    };
-
-    const handleFilterLogs = async () => {
-        if (!activeDeviceForLogs) return;
-        setLogsLoading(true);
-        try {
-            const res = await listBiometricRawLogs(activeDeviceForLogs.id, {
-                sync_status: logStatusFilter || undefined,
-                date: logDateFilter || undefined,
-            });
-            setRawLogs(res.data || []);
-        } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Failed to filter logs');
-        } finally {
-            setLogsLoading(false);
-        }
     };
 
     const openUploadModal = (dev: HrBiometricDevice) => {
@@ -380,100 +384,51 @@ export default function BiometricDeviceManagementPage() {
         }
     };
 
-    // Calculate Summary Counts
-    const totalDevices = devices.length;
-    const onlineDevices = devices.filter((d) => d.status === 'active').length;
-    const offlineDevices = devices.filter((d) => d.status === 'offline' || d.status === 'error').length;
-    const totalPunches = devices.reduce((sum, d) => sum + (d.total_punches_synced || 0), 0);
-
     return (
-        <div className="space-y-6 p-6">
+        <div className="min-w-0 space-y-5">
             <ContentHeader
                 title="Biometric Device Management"
-                description="Connect and monitor ZKTeco, Hikvision, Dahua, and Cloud attendance hardware with automated deduplication."
+                description="Manage attendance devices, employee mappings, and punch logs."
                 actions={
                     canManage ? (
                         <Button variant="primary" onClick={openAddDevice}>
-                            + Add Biometric Device
+                            Add device
                         </Button>
                     ) : undefined
                 }
             />
 
             {error && (
-                <div className="rounded-lg bg-red-50 p-4 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-400">
+                <div role="alert" className="rounded-lg bg-red-50 p-4 text-sm text-red-700 dark:bg-red-950/40 dark:text-red-400">
                     {error}
                 </div>
             )}
 
             {successMessage && (
-                <div className="rounded-lg bg-emerald-50 p-4 text-sm text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400">
+                <div role="status" className="rounded-lg bg-emerald-50 p-4 text-sm text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400">
                     {successMessage}
                 </div>
             )}
 
-            {/* Metrics Grid */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                    <p className="text-xs font-medium uppercase tracking-wider text-slate-500">Configured Devices</p>
-                    <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-slate-100">{totalDevices}</p>
-                </div>
-                <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                    <p className="text-xs font-medium uppercase tracking-wider text-emerald-600">Active / Online</p>
-                    <p className="mt-2 text-2xl font-bold text-emerald-600">{onlineDevices}</p>
-                </div>
-                <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                    <p className="text-xs font-medium uppercase tracking-wider text-rose-600">Offline / Errors</p>
-                    <p className="mt-2 text-2xl font-bold text-rose-600">{offlineDevices}</p>
-                </div>
-                <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                    <p className="text-xs font-medium uppercase tracking-wider text-indigo-600">Total Punches Synced</p>
-                    <p className="mt-2 text-2xl font-bold text-indigo-600">{totalPunches.toLocaleString()}</p>
-                </div>
-            </div>
+            <ErrorAlert error={deviceList.error} inline />
 
-            {/* Filters Bar */}
-            <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                <div className="flex-1 min-w-[200px]">
-                    <input
-                        type="text"
-                        placeholder="Search device name, code, IP, serial..."
-                        className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                        value={searchFilter}
-                        onChange={(e) => setSearchFilter(e.target.value)}
-                    />
+            <div className="flex flex-wrap items-end gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <div className="w-full sm:flex-1">
+                    <Input label="Search devices" placeholder="Name, code, IP, or serial number" value={searchFilter}
+                        onChange={(event) => { setSearchFilter(event.target.value); setDevicePage(1); }} />
                 </div>
-                <div className="w-48">
-                    <select
-                        className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                        value={protocolFilter}
-                        onChange={(e) => setProtocolFilter(e.target.value)}
-                    >
-                        <option value="">All Protocols</option>
-                        <option value="zkteco_push">ZKTeco ADMS / Push</option>
-                        <option value="zkteco_socket">ZKTeco TCP Socket</option>
-                        <option value="hikvision_isapi">Hikvision ISAPI</option>
-                        <option value="dahua_cgi">Dahua CGI</option>
-                        <option value="generic_webhook">Generic Webhook</option>
-                        <option value="usb_import">USB File Import</option>
-                    </select>
-                </div>
-                <div className="w-40">
-                    <select
-                        className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                        value={statusFilter}
-                        onChange={(e) => setStatusFilter(e.target.value)}
-                    >
-                        <option value="">All Statuses</option>
-                        <option value="active">Active</option>
-                        <option value="offline">Offline</option>
-                        <option value="inactive">Inactive</option>
-                        <option value="error">Error</option>
-                    </select>
-                </div>
-                <Button variant="secondary" onClick={loadDevices}>
-                    Filter
-                </Button>
+                <Select label="Protocol" value={protocolFilter} placeholder="All protocols" onChange={(event) => { setProtocolFilter(event.target.value); setDevicePage(1); }}
+                    options={[
+                        { value: 'zkteco_push', label: 'ZKTeco push' }, { value: 'zkteco_socket', label: 'ZKTeco socket' },
+                        { value: 'hikvision_isapi', label: 'Hikvision ISAPI' }, { value: 'dahua_cgi', label: 'Dahua CGI' },
+                        { value: 'generic_webhook', label: 'Generic webhook' }, { value: 'usb_import', label: 'USB file import' },
+                    ]} />
+                <Select label="Status" value={statusFilter} placeholder="All statuses" onChange={(event) => { setStatusFilter(event.target.value); setDevicePage(1); }}
+                    options={[
+                        { value: 'active', label: 'Active' }, { value: 'inactive', label: 'Inactive' },
+                        { value: 'offline', label: 'Offline' }, { value: 'error', label: 'Error' },
+                    ]} />
+                <Button variant="secondary" onClick={loadDevices}>Refresh</Button>
             </div>
 
             {/* Devices Table */}
@@ -482,7 +437,7 @@ export default function BiometricDeviceManagementPage() {
                     <LoadingState label="Loading biometric devices..." />
                 ) : devices.length === 0 ? (
                     <div className="p-12 text-center text-slate-500">
-                        No biometric devices configured yet. Click "+ Add Biometric Device" to register one.
+                        No biometric devices configured yet. Click "Add device" to register one.
                     </div>
                 ) : (
                     <div className="overflow-x-auto">
@@ -517,24 +472,22 @@ export default function BiometricDeviceManagementPage() {
                                             <StatusBadge status={dev.status} />
                                         </td>
                                         <td className="px-4 py-3 text-xs">
-                                            <div>Sync: {dev.last_sync_at ? new Date(dev.last_sync_at).toLocaleString() : 'Never'}</div>
-                                            <div className="text-slate-400">Ping: {dev.last_ping_at ? new Date(dev.last_ping_at).toLocaleTimeString() : 'Never'}</div>
+                                            <div>Sync: {dev.last_sync_at ? formatBusinessDateTime(dev.last_sync_at) : 'Never'}</div>
+                                            <div className="text-slate-400">Ping: {dev.last_ping_at ? formatBusinessDateTime(dev.last_ping_at) : 'Never'}</div>
                                         </td>
                                         <td className="px-4 py-3 text-right font-medium text-slate-900 dark:text-slate-100">
                                             {dev.total_punches_synced.toLocaleString()}
                                         </td>
                                         <td className="px-4 py-3 text-right">
                                             <div className="flex items-center justify-end gap-1.5">
-                                                <Button size="sm" variant="ghost" onClick={() => handlePing(dev)} title="Diagnostics & Ping">
-                                                    Ping
-                                                </Button>
+                                                {dev.is_enabled && <Button size="sm" variant="ghost" onClick={() => handlePing(dev)} title="Test device connection">Ping</Button>}
                                                 {canSync && dev.is_enabled && ['zkteco_socket', 'hikvision_isapi', 'dahua_cgi'].includes(dev.protocol) && (
                                                     <Button size="sm" variant="ghost" onClick={() => handleSync(dev)} title="Trigger Log Sync">
                                                         Sync
                                                     </Button>
                                                 )}
                                                 <Button size="sm" variant="ghost" onClick={() => openUsersModal(dev)} title="Mapped Users">
-                                                    Users ({dev.device_users_count ?? 0})
+                                                    Users
                                                 </Button>
                                                 <Button size="sm" variant="ghost" onClick={() => openRawLogsModal(dev)} title="Raw Punch Logs">
                                                     Logs
@@ -564,55 +517,34 @@ export default function BiometricDeviceManagementPage() {
                 )}
             </div>
 
+            <Pagination meta={deviceList.data?.meta} onPageChange={setDevicePage} disabled={loading} />
+
             {/* Add / Edit Device Modal */}
             <Modal
                 open={showDeviceModal}
                 title={editingDevice ? `Edit Device [${editingDevice.name}]` : 'Add New Biometric Device'}
-                onClose={() => setShowDeviceModal(false)}
+                onClose={() => { if (!deviceSubmitting) setShowDeviceModal(false); }}
             >
                 <form onSubmit={handleSaveDevice} className="space-y-4">
-                    <div className="grid grid-cols-2 gap-4">
-                        <div>
-                            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Device Code *</label>
-                            <input
-                                required
-                                type="text"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                                value={deviceCode}
-                                onChange={(e) => setDeviceCode(e.target.value)}
-                            />
-                        </div>
-                        <div>
-                            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Device Name *</label>
-                            <input
-                                required
-                                type="text"
-                                placeholder="Main Entrance Kiosk"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                                value={deviceName}
-                                onChange={(e) => setDeviceName(e.target.value)}
-                            />
-                        </div>
+                    <ErrorAlert error={deviceError} inline />
+                    <div className="grid gap-4 sm:grid-cols-2">
+                        <Input label="Device code" value={deviceCode} onChange={(event) => setDeviceCode(event.target.value)} required maxLength={32} />
+                        <Input label="Device name" value={deviceName} onChange={(event) => setDeviceName(event.target.value)} required maxLength={100} />
                     </div>
 
-                    <div>
-                        <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Integration Protocol *</label>
-                        <select
-                            className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                            value={protocol}
-                            onChange={(e) => setProtocol(e.target.value as BiometricProtocol)}
-                        >
-                            <option value="zkteco_push">ZKTeco ADMS / iClock Push (Cloud HTTP/HTTPS)</option>
-                            <option value="zkteco_socket">ZKTeco Standalone (TCP Socket Port 4370)</option>
-                            <option value="hikvision_isapi">Hikvision ISAPI (HTTP/REST)</option>
-                            <option value="dahua_cgi">Dahua CGI RPC (HTTP)</option>
-                            <option value="generic_webhook">Generic IoT Cloud Webhook (JSON)</option>
-                            <option value="usb_import">USB Flash / Offline Log Import</option>
-                        </select>
-                    </div>
+                    <Select label="Integration protocol" value={protocol} required placeholder={null}
+                        onChange={(event) => setProtocol(event.target.value as BiometricProtocol)}
+                        options={[
+                            { value: 'zkteco_push', label: 'ZKTeco ADMS / iClock push' },
+                            { value: 'zkteco_socket', label: 'ZKTeco standalone socket' },
+                            { value: 'hikvision_isapi', label: 'Hikvision ISAPI' },
+                            { value: 'dahua_cgi', label: 'Dahua CGI' },
+                            { value: 'generic_webhook', label: 'Generic webhook' },
+                            { value: 'usb_import', label: 'USB file import' },
+                        ]}
+                    />
 
-                    {/* Protocol-Specific Configuration Guidance */}
-                    <div className="rounded-lg bg-indigo-50 p-3 text-xs text-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300">
+                    {protocol !== 'dahua_cgi' && <div className="rounded-lg break-words bg-indigo-50 p-3 text-xs text-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300">
                         {protocol === 'zkteco_push' && (
                             <p>
                                 <strong>ZKTeco ADMS Setup:</strong> In machine menu under Comm. &gt; Cloud Server / ADMS, set Server Address to this server's domain/IP, Server Port to 80/443, and ensure the Serial Number below matches the device sticker.
@@ -638,54 +570,19 @@ export default function BiometricDeviceManagementPage() {
                                 <strong>USB Import:</strong> Use the "Upload" action to ingest <code>1_attlog.dat</code> or CSV punch dumps directly.
                             </p>
                         )}
-                    </div>
+                    </div>}
 
-                    <div className="grid grid-cols-2 gap-4">
+                    <div className="grid gap-4 sm:grid-cols-2">
+                        <Input label="IP address" value={ipAddress} onChange={(event) => setIpAddress(event.target.value)} maxLength={45} />
+                        <Input label="Port" type="number" min={1} max={65535} value={port} onChange={(event) => setPort(event.target.value)} />
+                        <Input label="Serial number" value={serialNumber} onChange={(event) => setSerialNumber(event.target.value)} maxLength={64} />
                         <div>
-                            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">IP Address (for LAN/VPN)</label>
-                            <input
-                                type="text"
-                                placeholder="192.168.1.201"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                                value={ipAddress}
-                                onChange={(e) => setIpAddress(e.target.value)}
-                            />
-                        </div>
-                        <div>
-                            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Port Number</label>
-                            <input
-                                type="number"
-                                placeholder="4370"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                                value={port}
-                                onChange={(e) => setPort(e.target.value)}
-                            />
-                        </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-4">
-                        <div>
-                            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Serial Number (SN)</label>
-                            <input
-                                type="text"
-                                placeholder="ZKMB2023004812"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                                value={serialNumber}
-                                onChange={(e) => setSerialNumber(e.target.value)}
-                            />
-                        </div>
-                        <div>
-                            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Comm Key / Device Password</label>
-                            <input
-                                type="password"
-                                placeholder={editingDevice ? 'Leave blank to keep current key' : 'Device password'}
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                                value={commKey}
-                                disabled={clearCommKey}
-                                onChange={(e) => setCommKey(e.target.value)}
+                            <Input label="Device password" type="password" value={commKey}
+                                onChange={(event) => setCommKey(event.target.value)} disabled={clearCommKey} maxLength={64}
+                                autoComplete="new-password" hint={editingDevice ? 'Leave blank to keep the current password.' : undefined}
                             />
                             {editingDevice && (
-                                <label className="mt-2 flex items-center gap-2 text-xs">
+                                <label className="mt-2 flex items-center gap-2 text-sm">
                                     <input type="checkbox" checked={clearCommKey} onChange={(event) => setClearCommKey(event.target.checked)} />
                                     Clear device password
                                 </label>
@@ -693,25 +590,18 @@ export default function BiometricDeviceManagementPage() {
                         </div>
                     </div>
 
-                    <div>
-                        <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Auth Token / Webhook HMAC Secret</label>
-                        <input
-                            type="password"
-                            placeholder={editingDevice ? 'Leave blank to keep current token' : 'Device token or webhook secret'}
-                            className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                            value={authToken}
-                            disabled={clearAuthToken}
-                            onChange={(e) => setAuthToken(e.target.value)}
-                        />
-                        {editingDevice && (
-                            <label className="mt-2 flex items-center gap-2 text-xs">
-                                <input type="checkbox" checked={clearAuthToken} onChange={(event) => setClearAuthToken(event.target.checked)} />
-                                Clear device token
-                            </label>
-                        )}
-                    </div>
+                    <Input label="Device or webhook token" type="password" value={authToken}
+                        onChange={(event) => setAuthToken(event.target.value)} disabled={clearAuthToken} maxLength={128}
+                        autoComplete="new-password" hint={editingDevice ? 'Leave blank to keep the current token.' : undefined}
+                    />
+                    {editingDevice && (
+                        <label className="flex items-center gap-2 text-sm">
+                            <input type="checkbox" checked={clearAuthToken} onChange={(event) => setClearAuthToken(event.target.checked)} />
+                            Clear device token
+                        </label>
+                    )}
 
-                    <div className="flex items-center gap-6 pt-2">
+                    <div className="flex flex-wrap items-center gap-4 pt-2">
                         <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200">
                             <input
                                 type="checkbox"
@@ -799,52 +689,36 @@ export default function BiometricDeviceManagementPage() {
             <Modal
                 open={showUsersModal}
                 title={`Biometric User Mappings: ${activeDeviceForUsers?.name || ''}`}
-                onClose={() => setShowUsersModal(false)}
+                onClose={() => { if (!mappingSubmitting) setShowUsersModal(false); }}
             >
                 <div className="space-y-4">
+                    <ErrorAlert error={mappingError} inline />
                     {canManage && (
                         <form onSubmit={handleAddUserMapping} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-3 dark:border-slate-800 dark:bg-slate-800/40">
-                            <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">Map Device PIN / Card to Employee</div>
+                            <div className="text-sm font-semibold text-slate-700 dark:text-slate-200">{editingMapping ? 'Edit employee mapping' : 'Link a device PIN to an employee'}</div>
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                <Input label="Device PIN" value={mappingPin} onChange={(event) => setMappingPin(event.target.value)}
+                                    readOnly={Boolean(editingMapping)} disabled={mappingSubmitting} required maxLength={64} />
+                                <Input label="Card number" value={mappingCard} onChange={(event) => setMappingCard(event.target.value)}
+                                    disabled={mappingSubmitting} maxLength={64} />
                                 <div>
-                                    <input
-                                        required
-                                        type="text"
-                                        placeholder="Device PIN (e.g. 101)"
-                                        className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                                        value={mappingPin}
-                                        onChange={(e) => setMappingPin(e.target.value)}
-                                    />
-                                </div>
-                                <div>
-                                    <input
-                                        type="text"
-                                        placeholder="RFID Card No (Optional)"
-                                        className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                                        value={mappingCard}
-                                        onChange={(e) => setMappingCard(e.target.value)}
-                                    />
-                                </div>
-                                <div>
-                                    <EmployeeLookupSelect
-                                        label=""
-                                        value={mappingEmployee}
-                                        onChange={setMappingEmployee}
-                                    />
+                                    <EmployeeLookupSelect value={mappingEmployee} onChange={setMappingEmployee} />
                                 </div>
                             </div>
-                            <div className="flex justify-between items-center pt-1">
-                                <Button size="sm" variant="secondary" onClick={handleReprocessLogs} type="button">
-                                    Reprocess Unmapped Punches
-                                </Button>
-                                <Button size="sm" variant="primary" type="submit" disabled={mappingSubmitting || !mappingEmployee || !mappingPin}>
-                                    {mappingSubmitting ? 'Mapping...' : '+ Link Employee'}
+                            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                                {editingMapping ? (
+                                    <Button size="sm" variant="secondary" disabled={mappingSubmitting} onClick={resetMappingForm}>Cancel edit</Button>
+                                ) : (
+                                    <Button size="sm" variant="secondary" disabled={mappingSubmitting} onClick={handleReprocessLogs}>Reprocess unmapped punches</Button>
+                                )}
+                                <Button size="sm" variant="primary" type="submit" loading={mappingSubmitting} disabled={!mappingEmployee || !mappingPin.trim()}>
+                                    {editingMapping ? 'Save mapping' : 'Link employee'}
                                 </Button>
                             </div>
                         </form>
                     )}
 
-                    <div className="max-h-64 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                    <div className="max-h-64 overflow-auto rounded-lg border border-slate-200 dark:border-slate-800">
                         {usersLoading ? (
                             <LoadingState label="Loading user mappings..." />
                         ) : deviceUsers.length === 0 ? (
@@ -875,9 +749,16 @@ export default function BiometricDeviceManagementPage() {
                                             </td>
                                             <td className="px-3 py-2 text-right">
                                                 {canManage && (
-                                                    <Button size="sm" variant="danger" onClick={() => handleRemoveUserMapping(u.id)}>
-                                                        Remove
-                                                    </Button>
+                                                    <div className="flex flex-wrap justify-end gap-1">
+                                                        <Button size="sm" variant="secondary" disabled={mappingSubmitting} onClick={() => {
+                                                            setEditingMapping(u);
+                                                            setMappingError(null);
+                                                            setMappingPin(u.biometric_user_id);
+                                                            setMappingCard(u.card_number ?? '');
+                                                            setMappingEmployee(u.employee ?? null);
+                                                        }}>Edit</Button>
+                                                        <Button size="sm" variant="danger" disabled={mappingSubmitting} onClick={() => handleRemoveUserMapping(u)}>Remove</Button>
+                                                    </div>
                                                 )}
                                             </td>
                                         </tr>
@@ -888,7 +769,7 @@ export default function BiometricDeviceManagementPage() {
                     </div>
 
                     <div className="flex justify-end pt-2">
-                        <Button variant="secondary" onClick={() => setShowUsersModal(false)}>
+                        <Button variant="secondary" disabled={mappingSubmitting} onClick={() => setShowUsersModal(false)}>
                             Close
                         </Button>
                     </div>
@@ -902,31 +783,24 @@ export default function BiometricDeviceManagementPage() {
                 onClose={() => setShowLogsModal(false)}
             >
                 <div className="space-y-4">
-                    <div className="flex gap-3">
-                        <select
-                            className="rounded-md border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                            value={logStatusFilter}
-                            onChange={(e) => setLogStatusFilter(e.target.value)}
-                        >
-                            <option value="">All Sync Statuses</option>
-                            <option value="processed">Processed</option>
-                            <option value="unmapped_user">Unmapped User</option>
-                            <option value="duplicate">Duplicate (Ignored)</option>
-                            <option value="failed">Failed</option>
-                        </select>
-                        <input
-                            type="date"
-                            className="rounded-md border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                            value={logDateFilter}
-                            onChange={(e) => setLogDateFilter(e.target.value)}
-                        />
-                        <Button size="sm" variant="secondary" onClick={handleFilterLogs}>
-                            Filter
-                        </Button>
-                    </div>
+                    <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => {
+                        event.preventDefault();
+                        setLogPage(1);
+                        setLogFilters({ sync_status: logStatusFilter, date: logDateFilter });
+                    }}>
+                        <Select label="Sync status" value={logStatusFilter} placeholder="All statuses" onChange={(event) => setLogStatusFilter(event.target.value)}
+                            options={[
+                                { value: 'pending', label: 'Pending' }, { value: 'processed', label: 'Processed' },
+                                { value: 'unmapped_user', label: 'Unmapped user' }, { value: 'duplicate', label: 'Duplicate' },
+                                { value: 'failed', label: 'Failed' },
+                            ]} />
+                        <Input label="Punch date" type="date" value={logDateFilter} onChange={(event) => setLogDateFilter(event.target.value)} />
+                        <Button size="sm" variant="secondary" type="submit">Apply filters</Button>
+                    </form>
+                    <ErrorAlert error={deviceLogs.error} inline />
 
                     <div className="max-h-80 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800">
-                        {logsLoading ? (
+                        {deviceLogs.loading ? (
                             <LoadingState label="Loading raw logs..." />
                         ) : rawLogs.length === 0 ? (
                             <div className="p-8 text-center text-xs text-slate-500">
@@ -948,7 +822,7 @@ export default function BiometricDeviceManagementPage() {
                                     {rawLogs.map((log) => (
                                         <tr key={log.id}>
                                             <td className="px-3 py-2 font-mono text-[11px]">
-                                                {new Date(log.punch_time).toLocaleString()}
+                                                {formatBusinessDateTimeWithSeconds(log.punch_time)}
                                             </td>
                                             <td className="px-3 py-2 font-mono">{log.biometric_user_id}</td>
                                             <td className="px-3 py-2">
@@ -970,6 +844,7 @@ export default function BiometricDeviceManagementPage() {
                         )}
                     </div>
 
+                    <Pagination meta={deviceLogs.data?.meta} onPageChange={setLogPage} disabled={deviceLogs.loading} />
                     <div className="flex justify-end pt-2">
                         <Button variant="secondary" onClick={() => setShowLogsModal(false)}>
                             Close
@@ -1005,6 +880,7 @@ export default function BiometricDeviceManagementPage() {
                     </div>
                 </form>
             </Modal>
+            {confirmDialog}
         </div>
     );
 }

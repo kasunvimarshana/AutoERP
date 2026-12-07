@@ -9,10 +9,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/shared/components/Button';
 import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
+import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Modal } from '@/shared/components/Modal';
 import { Pagination } from '@/shared/components/Pagination';
+import { Select } from '@/shared/components/Select';
 import { StatusBadge } from '@/shared/components/StatusBadge';
+import { Textarea } from '@/shared/components/Textarea';
+import { useApi } from '@/shared/hooks/useApi';
 import type { PaginationMeta } from '@/shared/types/pagination';
 import {
     createShift,
@@ -74,8 +78,13 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
 
     // Breaks modal / panel
     const [selectedShiftForBreaks, setSelectedShiftForBreaks] = useState<HrShift | null>(null);
-    const [breaks, setBreaks] = useState<HrShiftBreak[]>([]);
-    const [loadingBreaks, setLoadingBreaks] = useState(false);
+    const selectedShiftId = selectedShiftForBreaks?.id;
+    const breakRequest = useApi(
+        (signal) => selectedShiftId === undefined ? Promise.resolve([]) : listShiftBreaks(selectedShiftId, signal),
+        [selectedShiftId],
+        selectedShiftId !== undefined,
+    );
+    const breaks = breakRequest.data ?? [];
     const [editingBreak, setEditingBreak] = useState<HrShiftBreak | null>(null);
     const [breakName, setBreakName] = useState('');
     const [breakType, setBreakType] = useState('meal');
@@ -138,6 +147,7 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
 
     const handleSaveShift = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (savingShift) return;
         setSavingShift(true);
         setModalError(null);
         try {
@@ -178,19 +188,11 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
         }
     };
 
-    const loadBreaksForShift = useCallback((shift: HrShift) => {
-        setLoadingBreaks(true);
-        listShiftBreaks(shift.id)
-            .then((data) => setBreaks(data))
-            .catch((err) => setModalError(extractHrApiError(err, 'Failed to load shift breaks')))
-            .finally(() => setLoadingBreaks(false));
-    }, []);
-
     const openBreaksModal = (shift: HrShift) => {
+        breakRequest.setData(() => null);
         setSelectedShiftForBreaks(shift);
         setModalError(null);
         resetBreakForm();
-        loadBreaksForShift(shift);
     };
 
     const resetBreakForm = () => {
@@ -217,7 +219,7 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
 
     const handleSaveBreak = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!selectedShiftForBreaks) return;
+        if (!selectedShiftForBreaks || savingBreak || breakRequest.data === null) return;
         setSavingBreak(true);
         setModalError(null);
         try {
@@ -239,7 +241,7 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
                 await createShiftBreak(selectedShiftForBreaks.id, payload);
             }
             resetBreakForm();
-            loadBreaksForShift(selectedShiftForBreaks);
+            breakRequest.reload();
             fetchShifts(page);
         } catch (err) {
             setModalError(extractHrApiError(err, 'Failed to save shift break'));
@@ -249,21 +251,24 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
     };
 
     const handleDeleteBreak = async (brk: HrShiftBreak) => {
-        if (!selectedShiftForBreaks) return;
+        if (!selectedShiftForBreaks || savingBreak) return;
         const ok = await confirm({
             title: 'Delete Shift Break',
             message: `Delete break "${brk.name}" (${brk.duration_minutes} mins)?`,
             confirmLabel: 'Delete',
         });
         if (!ok) return;
+        setSavingBreak(true);
         setModalError(null);
         try {
             await deleteShiftBreak(selectedShiftForBreaks.id, brk.id, brk.row_version);
             if (editingBreak?.id === brk.id) resetBreakForm();
-            loadBreaksForShift(selectedShiftForBreaks);
+            breakRequest.reload();
             fetchShifts(page);
         } catch (err) {
             setModalError(extractHrApiError(err, 'Failed to delete shift break'));
+        } finally {
+            setSavingBreak(false);
         }
     };
 
@@ -372,119 +377,39 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
             <Pagination meta={meta} onPageChange={setPage} disabled={loading} />
 
             {/* Create / Edit Shift Modal */}
-            <Modal open={showShiftModal} title={editingShift ? `Edit Shift: ${editingShift.code}` : 'Create Shift'} onClose={() => setShowShiftModal(false)}>
+            <Modal open={showShiftModal} title={editingShift ? `Edit Shift: ${editingShift.code}` : 'Create Shift'}
+                onClose={() => setShowShiftModal(false)} closeDisabled={savingShift}>
                 <form onSubmit={handleSaveShift} className="space-y-4">
                     {modalError && <div className="rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" role="alert">{modalError}</div>}
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Code</label>
-                            <input
-                                type="text"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                                value={shiftForm.code}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, code: e.target.value }))}
-                                maxLength={32}
-                                required
-                            />
-                        </div>
+                        <Input label="Code" value={shiftForm.code} maxLength={32} required
+                            onChange={(event) => setShiftForm((form) => ({ ...form, code: event.target.value }))} />
                         <div className="sm:col-span-2">
-                            <label className="text-sm font-medium text-slate-700">Name</label>
-                            <input
-                                type="text"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                                value={shiftForm.name}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, name: e.target.value }))}
-                                maxLength={100}
-                                required
-                            />
+                            <Input label="Name" value={shiftForm.name} maxLength={100} required
+                                onChange={(event) => setShiftForm((form) => ({ ...form, name: event.target.value }))} />
                         </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Start Time</label>
-                            <input
-                                type="time"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                                value={shiftForm.start_time}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, start_time: e.target.value }))}
-                                required
-                            />
-                        </div>
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">End Time</label>
-                            <input
-                                type="time"
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                                value={shiftForm.end_time}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, end_time: e.target.value }))}
-                                required
-                            />
-                        </div>
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Color</label>
-                            <input
-                                type="color"
-                                className="mt-1 h-9 w-full rounded-md border border-slate-300 p-1"
-                                value={shiftForm.color}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, color: e.target.value }))}
-                            />
-                        </div>
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Status</label>
-                            <select
-                                className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
-                                value={shiftForm.status}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, status: e.target.value as ShiftStatus }))}
-                            >
-                                {SHIFT_STATUS_OPTIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                            </select>
-                        </div>
+                        <Input label="Start time" type="time" value={shiftForm.start_time} required
+                            onChange={(event) => setShiftForm((form) => ({ ...form, start_time: event.target.value }))} />
+                        <Input label="End time" type="time" value={shiftForm.end_time} required
+                            onChange={(event) => setShiftForm((form) => ({ ...form, end_time: event.target.value }))} />
+                        <Input label="Color" type="color" value={shiftForm.color}
+                            onChange={(event) => setShiftForm((form) => ({ ...form, color: event.target.value }))} />
+                        <Select label="Status" value={shiftForm.status} options={[...SHIFT_STATUS_OPTIONS]} placeholder={null}
+                            onChange={(event) => setShiftForm((form) => ({ ...form, status: event.target.value as ShiftStatus }))} />
                     </div>
 
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                        <div>
-                            <label className="text-xs font-medium text-slate-700">Grace In (min)</label>
-                            <input
-                                type="number"
-                                min={0}
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
-                                value={shiftForm.grace_in_minutes}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, grace_in_minutes: Number(e.target.value) }))}
-                            />
-                        </div>
-                        <div>
-                            <label className="text-xs font-medium text-slate-700">Grace Out (min)</label>
-                            <input
-                                type="number"
-                                min={0}
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
-                                value={shiftForm.grace_out_minutes}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, grace_out_minutes: Number(e.target.value) }))}
-                            />
-                        </div>
-                        <div>
-                            <label className="text-xs font-medium text-slate-700">Half Day (min)</label>
-                            <input
-                                type="number"
-                                min={0}
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
-                                value={shiftForm.half_day_threshold_minutes}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, half_day_threshold_minutes: Number(e.target.value) }))}
-                            />
-                        </div>
-                        <div>
-                            <label className="text-xs font-medium text-slate-700">Full Day (min)</label>
-                            <input
-                                type="number"
-                                min={0}
-                                className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
-                                value={shiftForm.full_day_threshold_minutes}
-                                onChange={(e) => setShiftForm((f) => ({ ...f, full_day_threshold_minutes: Number(e.target.value) }))}
-                            />
-                        </div>
+                        <Input label="Clock-in grace (min)" type="number" min={0} value={shiftForm.grace_in_minutes}
+                            onChange={(event) => setShiftForm((form) => ({ ...form, grace_in_minutes: Number(event.target.value) }))} />
+                        <Input label="Clock-out grace (min)" type="number" min={0} value={shiftForm.grace_out_minutes}
+                            onChange={(event) => setShiftForm((form) => ({ ...form, grace_out_minutes: Number(event.target.value) }))} />
+                        <Input label="Half-day threshold (min)" type="number" min={0} value={shiftForm.half_day_threshold_minutes}
+                            onChange={(event) => setShiftForm((form) => ({ ...form, half_day_threshold_minutes: Number(event.target.value) }))} />
+                        <Input label="Full-day threshold (min)" type="number" min={0} value={shiftForm.full_day_threshold_minutes}
+                            onChange={(event) => setShiftForm((form) => ({ ...form, full_day_threshold_minutes: Number(event.target.value) }))} />
                     </div>
 
                     <div className="flex flex-wrap gap-4 text-sm text-slate-700">
@@ -524,42 +449,18 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
 
                     {shiftForm.auto_deduct_break && (
                         <div className="grid grid-cols-2 gap-3 rounded-md bg-slate-50 p-3">
-                            <div>
-                                <label className="text-xs font-medium text-slate-700">Auto-Deduct Minutes</label>
-                                <input
-                                    type="number"
-                                    min={1}
-                                    className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
-                                    value={shiftForm.auto_deduct_break_minutes}
-                                    onChange={(e) => setShiftForm((f) => ({ ...f, auto_deduct_break_minutes: Number(e.target.value) }))}
-                                    required
-                                />
-                            </div>
-                            <div>
-                                <label className="text-xs font-medium text-slate-700">After Worked Threshold (min)</label>
-                                <input
-                                    type="number"
-                                    min={0}
-                                    className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
-                                    value={shiftForm.auto_deduct_threshold_minutes}
-                                    onChange={(e) => setShiftForm((f) => ({ ...f, auto_deduct_threshold_minutes: Number(e.target.value) }))}
-                                />
-                            </div>
+                            <Input label="Break deduction (min)" type="number" min={1} value={shiftForm.auto_deduct_break_minutes} required
+                                onChange={(event) => setShiftForm((form) => ({ ...form, auto_deduct_break_minutes: Number(event.target.value) }))} />
+                            <Input label="Deduct after (min worked)" type="number" min={0} value={shiftForm.auto_deduct_threshold_minutes}
+                                onChange={(event) => setShiftForm((form) => ({ ...form, auto_deduct_threshold_minutes: Number(event.target.value) }))} />
                         </div>
                     )}
 
-                    <div>
-                        <label className="text-sm font-medium text-slate-700">Notes</label>
-                        <textarea
-                            className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-                            rows={2}
-                            value={shiftForm.notes ?? ''}
-                            onChange={(e) => setShiftForm((f) => ({ ...f, notes: e.target.value }))}
-                        />
-                    </div>
+                    <Textarea label="Notes" rows={2} value={shiftForm.notes ?? ''}
+                        onChange={(event) => setShiftForm((form) => ({ ...form, notes: event.target.value }))} />
 
                     <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
-                        <Button type="button" variant="secondary" onClick={() => setShowShiftModal(false)}>Cancel</Button>
+                        <Button type="button" variant="secondary" disabled={savingShift} onClick={() => setShowShiftModal(false)}>Cancel</Button>
                         <Button type="submit" variant="primary" loading={savingShift}>
                             {editingShift ? 'Update Shift' : 'Create Shift'}
                         </Button>
@@ -570,125 +471,69 @@ export function ShiftsAndBreaksTab({ canManage }: ShiftsAndBreaksTabProps) {
             {/* Shift Breaks Modal */}
             <Modal
                 open={selectedShiftForBreaks !== null}
-                title={selectedShiftForBreaks ? `Breaks for ${selectedShiftForBreaks.code} - ${selectedShiftForBreaks.name}` : 'Shift Breaks'}
+                title={selectedShiftForBreaks ? `Breaks for ${selectedShiftForBreaks.name}` : 'Shift breaks'}
                 onClose={() => setSelectedShiftForBreaks(null)}
+                closeDisabled={savingBreak}
             >
                 <div className="space-y-4">
+                    {selectedShiftForBreaks && <p className="text-sm text-slate-600">Shift code {selectedShiftForBreaks.code}</p>}
                     {modalError && <div className="rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" role="alert">{modalError}</div>}
-                    {loadingBreaks ? (
-                        <LoadingState label="Loading shift breaks..." />
-                    ) : (
-                        <div className="overflow-x-auto rounded-lg border border-slate-200">
-                            <table className="min-w-full divide-y divide-slate-200 text-sm">
-                                <thead className="bg-slate-50">
-                                    <tr>
-                                        <th className="px-3 py-2 text-left text-xs font-semibold uppercase text-slate-700">Name</th>
-                                        <th className="px-3 py-2 text-left text-xs font-semibold uppercase text-slate-700">Type</th>
-                                        <th className="px-3 py-2 text-left text-xs font-semibold uppercase text-slate-700">Window</th>
-                                        <th className="px-3 py-2 text-left text-xs font-semibold uppercase text-slate-700">Duration</th>
-                                        <th className="px-3 py-2 text-left text-xs font-semibold uppercase text-slate-700">Flags</th>
-                                        {canManage && <th className="px-3 py-2 text-right text-xs font-semibold uppercase text-slate-700">Actions</th>}
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-200">
-                                    {breaks.length === 0 ? (
-                                        <tr>
-                                            <td colSpan={canManage ? 6 : 5} className="py-4 text-center text-slate-500">No breaks configured for this shift.</td>
-                                        </tr>
-                                    ) : (
-                                        breaks.map((brk) => (
-                                            <tr key={brk.id}>
-                                                <td className="px-3 py-2 font-medium text-slate-900">{brk.name}</td>
-                                                <td className="px-3 py-2 capitalize text-slate-600">{brk.break_type}</td>
-                                                <td className="px-3 py-2 text-slate-600">
-                                                    {brk.start_time && brk.end_time ? `${brk.start_time.slice(0, 5)} - ${brk.end_time.slice(0, 5)}` : 'Anytime'}
-                                                </td>
-                                                <td className="px-3 py-2 text-slate-700">{brk.duration_minutes} min</td>
-                                                <td className="px-3 py-2 text-xs text-slate-600">
-                                                    {brk.is_paid ? 'Paid' : 'Unpaid'} • {brk.is_mandatory ? 'Mandatory' : 'Optional'}
-                                                </td>
-                                                {canManage && (
-                                                    <td className="px-3 py-2 text-right">
-                                                        <div className="flex justify-end gap-1.5">
-                                                            <Button variant="secondary" size="sm" onClick={() => startEditBreak(brk)}>Edit</Button>
-                                                            <Button variant="danger" size="sm" onClick={() => handleDeleteBreak(brk)}>Delete</Button>
-                                                        </div>
-                                                    </td>
-                                                )}
-                                            </tr>
-                                        ))
-                                    )}
-                                </tbody>
-                            </table>
+                    {breakRequest.error ? (
+                        <div className="space-y-2">
+                            <p className="text-sm text-rose-700" role="alert">{extractHrApiError(breakRequest.error, 'Failed to load shift breaks')}</p>
+                            <Button variant="secondary" size="sm" onClick={breakRequest.reload}>Retry</Button>
                         </div>
+                    ) : breakRequest.loading || breakRequest.data === null ? (
+                        <LoadingState label="Loading shift breaks..." />
+                    ) : breaks.length === 0 ? (
+                        <p className="rounded-lg border border-slate-200 px-3 py-4 text-center text-sm text-slate-600">No breaks configured for this shift.</p>
+                    ) : (
+                        <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200" aria-label="Scheduled breaks">
+                            {breaks.map((brk) => (
+                                <li key={brk.id} className="flex flex-wrap items-start justify-between gap-3 px-3 py-3 text-sm">
+                                    <div className="min-w-0 space-y-1">
+                                        <p className="font-medium text-slate-900 break-words">{brk.name}</p>
+                                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-slate-600">
+                                            <span className="capitalize">{brk.break_type}</span>
+                                            <span>{brk.duration_minutes} min</span>
+                                            <span>{brk.start_time && brk.end_time ? `${brk.start_time.slice(0, 5)} to ${brk.end_time.slice(0, 5)}` : 'Anytime'}</span>
+                                        </div>
+                                        <p className="text-slate-600">{brk.is_paid ? 'Paid' : 'Unpaid'} · {brk.is_mandatory ? 'Mandatory' : 'Optional'}</p>
+                                    </div>
+                                    {canManage && (
+                                        <div className="flex gap-2">
+                                            <Button variant="secondary" size="sm" disabled={savingBreak} onClick={() => startEditBreak(brk)} aria-label={`Edit ${brk.name}`}>Edit</Button>
+                                            <Button variant="danger" size="sm" disabled={savingBreak} onClick={() => handleDeleteBreak(brk)} aria-label={`Delete ${brk.name}`}>Delete</Button>
+                                        </div>
+                                    )}
+                                </li>
+                            ))}
+                        </ul>
                     )}
 
-                    {canManage && (
+                    {canManage && breakRequest.data !== null && (
                         <form onSubmit={handleSaveBreak} className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
                             <h4 className="text-sm font-semibold text-slate-800">
                                 {editingBreak ? `Edit Break: ${editingBreak.name}` : 'Add New Break'}
                             </h4>
                             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                                <div>
-                                    <label className="text-xs font-medium text-slate-700">Break Name</label>
-                                    <input
-                                        type="text"
-                                        className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                                        value={breakName}
-                                        onChange={(e) => setBreakName(e.target.value)}
-                                        maxLength={50}
-                                        required
-                                    />
-                                </div>
-                                <div>
-                                    <label className="text-xs font-medium text-slate-700">Break Type</label>
-                                    <select
-                                        className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                                        value={breakType}
-                                        onChange={(e) => setBreakType(e.target.value)}
-                                    >
-                                        {SHIFT_BREAK_TYPE_OPTIONS.map((opt) => (
-                                            <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                        ))}
-                                    </select>
-                                </div>
-                                <div>
-                                    <label className="text-xs font-medium text-slate-700">Duration (minutes)</label>
-                                    <input
-                                        type="number"
-                                        min={1}
-                                        max={480}
-                                        className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                                        value={breakDuration}
-                                        onChange={(e) => setBreakDuration(Number(e.target.value))}
-                                        required
-                                    />
-                                </div>
+                                <Input label="Break name" value={breakName} maxLength={50} required
+                                    onChange={(event) => setBreakName(event.target.value)} />
+                                <Select label="Break type" value={breakType} options={[...SHIFT_BREAK_TYPE_OPTIONS]} placeholder={null}
+                                    onChange={(event) => setBreakType(event.target.value)} />
+                                <Input label="Duration (minutes)" type="number" min={1} max={480} value={breakDuration} required
+                                    onChange={(event) => setBreakDuration(Number(event.target.value))} />
                             </div>
-                            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                                <div>
-                                    <label className="text-xs font-medium text-slate-700">Start Time (opt)</label>
-                                    <input
-                                        type="time"
-                                        className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                                        value={breakStartTime}
-                                        onChange={(e) => setBreakStartTime(e.target.value)}
-                                    />
-                                </div>
-                                <div>
-                                    <label className="text-xs font-medium text-slate-700">End Time (opt)</label>
-                                    <input
-                                        type="time"
-                                        className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                                        value={breakEndTime}
-                                        onChange={(e) => setBreakEndTime(e.target.value)}
-                                    />
-                                </div>
-                                <label className="flex items-center gap-2 pt-5 text-sm text-slate-700">
+                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                <Input label="Start time (optional)" type="time" value={breakStartTime}
+                                    onChange={(event) => setBreakStartTime(event.target.value)} />
+                                <Input label="End time (optional)" type="time" value={breakEndTime}
+                                    onChange={(event) => setBreakEndTime(event.target.value)} />
+                                <label className="flex items-center gap-2 py-1 text-sm text-slate-700">
                                     <input type="checkbox" checked={breakIsPaid} onChange={(e) => setBreakIsPaid(e.target.checked)} />
-                                    Paid Break
+                                    Paid break
                                 </label>
-                                <label className="flex items-center gap-2 pt-5 text-sm text-slate-700">
+                                <label className="flex items-center gap-2 py-1 text-sm text-slate-700">
                                     <input type="checkbox" checked={breakIsMandatory} onChange={(e) => setBreakIsMandatory(e.target.checked)} />
                                     Mandatory
                                 </label>

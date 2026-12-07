@@ -42,13 +42,15 @@ final class PayrollAuthorizationService
 
     public const MANAGE_LOANS = 'payroll.loans.manage';
 
+    public const PAY_RUN_ACCESS = [self::VIEW_PAYROLL, self::CALCULATE_PAY_RUN, self::APPROVE_PAY_RUN, self::PAY_PAY_RUN, self::REVERSE_PAY_RUN];
+
     /** @return array<string,string> */
     public static function descriptions(): array
     {
         return [
             self::VIEW_PAYROLL => 'View payroll records, pay runs, and summary reports',
             self::MANAGE_COMPONENTS => 'Create and modify salary components',
-            self::MANAGE_STRUCTURES => 'Create and modify salary structures and formulas',
+            self::MANAGE_STRUCTURES => 'Create and modify salary structures and component calculations',
             self::ASSIGN_SALARY => 'Assign salary structures and compensation to employees',
             self::MANAGE_TAX_TABLES => 'Manage progressive tax tables and tax brackets',
             self::MANAGE_STATUTORY_RULES => 'Manage statutory contribution rules and rates',

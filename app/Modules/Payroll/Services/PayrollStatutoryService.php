@@ -12,12 +12,16 @@ declare(strict_types=1);
 
 namespace Modules\Payroll\Services;
 
+use Modules\Core\Services\DecimalMath;
 use Modules\Payroll\DTOs\CalculatedLineItemDTO;
 use Modules\Payroll\Enums\PayslipItemType;
+use Modules\Payroll\Enums\StatutoryContributionBasis;
 use Modules\Payroll\Models\PayrollStatutoryRule;
 
 final class PayrollStatutoryService
 {
+    public function __construct(private readonly DecimalMath $math) {}
+
     /**
      * @return array{
      *     total_employee_deduction: string,
@@ -25,10 +29,11 @@ final class PayrollStatutoryService
      *     items: list<CalculatedLineItemDTO>
      * }
      */
-    public function calculateStatutory(int $tenantId, string $statutoryBase): array
+    public function calculateStatutory(int $tenantId, string $statutoryBase, string $basicSalary, ?int $workspaceId = null): array
     {
         $rules = PayrollStatutoryRule::query()
-            ->where('tenant_id', $tenantId)
+            ->forTenant($tenantId, $workspaceId)
+            ->when($workspaceId === null, fn ($query) => $query->whereNull('organization_unit_id'))
             ->where('is_active', true)
             ->get();
 
@@ -37,14 +42,12 @@ final class PayrollStatutoryService
         $items = [];
 
         foreach ($rules as $rule) {
-            $eeRate = bcdiv((string) $rule->employee_rate_percentage, '100', 4);
-            $erRate = bcdiv((string) $rule->employer_rate_percentage, '100', 4);
+            $basis = $rule->applies_to_component_types === StatutoryContributionBasis::BasicSalary->value ? $basicSalary : $statutoryBase;
+            $eeAmount = $this->math->div($this->math->mul($basis, (string) $rule->employee_rate_percentage), '100', 4);
+            $erAmount = $this->math->div($this->math->mul($basis, (string) $rule->employer_rate_percentage), '100', 4);
 
-            $eeAmount = bcmul($statutoryBase, $eeRate, 4);
-            $erAmount = bcmul($statutoryBase, $erRate, 4);
-
-            if (bccomp($eeAmount, '0.0000', 4) > 0) {
-                $totalEmployee = bcadd($totalEmployee, $eeAmount, 4);
+            if ($this->math->compare($eeAmount, '0', 4) > 0) {
+                $totalEmployee = $this->math->add($totalEmployee, $eeAmount, 4);
                 $items[] = new CalculatedLineItemDTO(
                     itemType: PayslipItemType::EmployeeStatutory,
                     itemCode: $rule->code.'_EE',
@@ -54,12 +57,12 @@ final class PayrollStatutoryService
                     amount: $eeAmount,
                     isTaxable: false,
                     isStatutory: true,
-                    calculationBasis: sprintf('%.2f%% of %s', (float) $rule->employee_rate_percentage, $statutoryBase),
+                    calculationBasis: sprintf('%s%% of %s', $rule->employee_rate_percentage, $basis),
                 );
             }
 
-            if (bccomp($erAmount, '0.0000', 4) > 0) {
-                $totalEmployer = bcadd($totalEmployer, $erAmount, 4);
+            if ($this->math->compare($erAmount, '0', 4) > 0) {
+                $totalEmployer = $this->math->add($totalEmployer, $erAmount, 4);
                 $items[] = new CalculatedLineItemDTO(
                     itemType: PayslipItemType::EmployerStatutory,
                     itemCode: $rule->code.'_ER',
@@ -69,7 +72,7 @@ final class PayrollStatutoryService
                     amount: $erAmount,
                     isTaxable: false,
                     isStatutory: true,
-                    calculationBasis: sprintf('%.2f%% of %s', (float) $rule->employer_rate_percentage, $statutoryBase),
+                    calculationBasis: sprintf('%s%% of %s', $rule->employer_rate_percentage, $basis),
                 );
             }
         }

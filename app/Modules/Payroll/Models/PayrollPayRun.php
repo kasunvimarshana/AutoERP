@@ -14,6 +14,7 @@ namespace Modules\Payroll\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Finance\Models\FinanceJournalEntry;
@@ -36,6 +37,9 @@ final class PayrollPayRun extends TenantOwnedModel
 
         self::updating(function (self $payRun): void {
             $originalStatus = $payRun->getOriginal('status');
+            if ($originalStatus === PayRunStatus::Reversed) {
+                throw new LogicException('Reversed pay runs cannot be changed.');
+            }
             $isFinalized = ($originalStatus instanceof PayRunStatus && in_array($originalStatus, [PayRunStatus::Approved, PayRunStatus::Paid], true))
                 || in_array($originalStatus, [PayRunStatus::Approved->value, PayRunStatus::Paid->value], true)
                 || in_array($payRun->getRawOriginal('status'), [PayRunStatus::Approved->value, PayRunStatus::Paid->value], true);
@@ -66,6 +70,9 @@ final class PayrollPayRun extends TenantOwnedModel
 
         self::deleting(function (self $payRun): void {
             $status = $payRun->status;
+            if ($status === PayRunStatus::Reversed) {
+                throw new LogicException('Reversed pay runs cannot be deleted.');
+            }
             $isFinalized = ($status instanceof PayRunStatus && in_array($status, [PayRunStatus::Approved, PayRunStatus::Paid], true))
                 || in_array($status, [PayRunStatus::Approved->value, PayRunStatus::Paid->value], true);
 
@@ -117,6 +124,16 @@ final class PayrollPayRun extends TenantOwnedModel
     public function payslips(): HasMany
     {
         return $this->hasMany(PayrollPayslip::class, 'pay_run_id');
+    }
+
+    public function replacementSource(): HasOne
+    {
+        return $this->hasOne(PayrollPayRunReplacement::class, 'replacement_pay_run_id');
+    }
+
+    public function replacements(): HasMany
+    {
+        return $this->hasMany(PayrollPayRunReplacement::class, 'original_pay_run_id');
     }
 
     public function calculatedByUser(): BelongsTo

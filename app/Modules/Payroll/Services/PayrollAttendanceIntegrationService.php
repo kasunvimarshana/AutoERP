@@ -27,6 +27,7 @@ final class PayrollAttendanceIntegrationService
      *     worked_days: string,
      *     absent_days: string,
      *     unpaid_leave_days: string,
+     *     overtime_minutes: int,
      *     overtime_hours: string,
      *     double_time_hours: string,
      *     holiday_overtime_minutes_by_multiplier: array<string, int>
@@ -108,6 +109,7 @@ final class PayrollAttendanceIntegrationService
             'worked_days' => $workedDays,
             'absent_days' => $absentDays,
             'unpaid_leave_days' => $unpaidDays,
+            'overtime_minutes' => $overtimeMinutes,
             'overtime_hours' => $overtimeHours,
             'double_time_hours' => $doubleTimeHours,
             'holiday_overtime_minutes_by_multiplier' => $holidayOvertimeMinutes,

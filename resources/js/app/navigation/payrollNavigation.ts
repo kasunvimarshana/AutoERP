@@ -7,6 +7,7 @@
  */
 
 import { TENANT_MODULE_CODE } from '@/app/access/tenantModules';
+import { payrollSetupPermissions } from '@/app/access/hrRouteEntitlements';
 import type { NavigationAccessRule, NavigationModuleItem } from './navigationTypes';
 
 const PAYROLL_MODULES = [TENANT_MODULE_CODE.HR] as const;
@@ -37,10 +38,10 @@ export const payrollNavigationItem = {
         {
             id: 'payroll-structures',
             type: 'link',
-            label: 'Salary Structures',
+            label: 'Payroll Setup',
             to: '/payroll/structures',
             match: ['/payroll/structures'],
-            access: payrollAccess(),
+            access: { ...payrollAccess(), permissions: payrollSetupPermissions },
         },
         {
             id: 'payroll-loans',
@@ -49,6 +50,14 @@ export const payrollNavigationItem = {
             to: '/payroll/loans',
             match: ['/payroll/loans'],
             access: payrollAccess(),
+        },
+        {
+            id: 'payroll-adjustments',
+            type: 'link',
+            label: 'Adjustments',
+            to: '/payroll/adjustments',
+            match: ['/payroll/adjustments'],
+            access: { ...payrollAccess(), permissions: ['payroll.view', 'payroll.adjustments.manage'] },
         },
         {
             id: 'payroll-payslips',

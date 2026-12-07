@@ -25,7 +25,7 @@ import {
     getDayOfWeekLabel,
     SHIFT_ASSIGNMENT_TYPE_OPTIONS,
 } from '../../hrConstants';
-import type { EmployeeSummary, HrShift, HrShiftAssignment, ShiftAssignmentType } from '../../hrTypes';
+import type { EmployeeIdentity, HrShift, HrShiftAssignment, ShiftAssignmentType } from '../../hrTypes';
 import { EmployeeLookupSelect } from '../EmployeeLookupSelect';
 import { HrShiftSelect } from '../HrShiftSelect';
 import { extractHrApiError } from './rosterError';
@@ -43,14 +43,14 @@ export function ShiftAssignmentsTab({ canManage }: ShiftAssignmentsTabProps) {
     const [modalError, setModalError] = useState<string | null>(null);
 
     // Filters
-    const [filterEmployee, setFilterEmployee] = useState<EmployeeSummary | null>(null);
+    const [filterEmployee, setFilterEmployee] = useState<EmployeeIdentity | null>(null);
     const [filterShift, setFilterShift] = useState<HrShift | null>(null);
     const [filterCancelled, setFilterCancelled] = useState<'all' | 'active' | 'cancelled'>('active');
 
     // Create / Edit Modal
     const [showModal, setShowModal] = useState(false);
     const [editing, setEditing] = useState<HrShiftAssignment | null>(null);
-    const [employee, setEmployee] = useState<EmployeeSummary | null>(null);
+    const [employee, setEmployee] = useState<EmployeeIdentity | null>(null);
     const [shift, setShift] = useState<HrShift | null>(null);
     const [assignmentType, setAssignmentType] = useState<ShiftAssignmentType>('specific_date');
     const [dayOfWeek, setDayOfWeek] = useState(1);

@@ -15,8 +15,10 @@ namespace Modules\Payroll\Tests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 use LogicException;
+use Modules\Core\Contracts\PermissionCheckerInterface;
 use Modules\Finance\Contracts\FinancePostingInterface;
 use Modules\Finance\Contracts\FinanceSourceReversalInterface;
 use Modules\Finance\Database\Seeders\FinanceSeeder;
@@ -38,6 +40,7 @@ use Modules\Hr\Models\HrLeaveRequest;
 use Modules\Hr\Models\HrLeaveType;
 use Modules\Hr\Services\EmployeeCreationService;
 use Modules\Hr\Services\HrDepartmentService;
+use Modules\Payroll\DTOs\CreateOffCyclePayRunData;
 use Modules\Payroll\Enums\AdjustmentStatus;
 use Modules\Payroll\Enums\AdjustmentType;
 use Modules\Payroll\Enums\CalculationType;
@@ -46,6 +49,7 @@ use Modules\Payroll\Enums\LoanType;
 use Modules\Payroll\Enums\PayrollCycleType;
 use Modules\Payroll\Enums\PayrollPaymentMethod;
 use Modules\Payroll\Enums\PayRunStatus;
+use Modules\Payroll\Enums\PayRunType;
 use Modules\Payroll\Enums\PayslipItemType;
 use Modules\Payroll\Enums\PayslipStatus;
 use Modules\Payroll\Enums\SalaryComponentType;
@@ -61,12 +65,15 @@ use Modules\Payroll\Models\PayrollSalaryStructureItem;
 use Modules\Payroll\Models\PayrollStatutoryRule;
 use Modules\Payroll\Models\PayrollTaxBracket;
 use Modules\Payroll\Models\PayrollTaxTable;
+use Modules\Payroll\Services\PayrollAuthorizationService;
 use Modules\Payroll\Services\PayrollLoanService;
 use Modules\Payroll\Services\PayrollProrationService;
 use Modules\Payroll\Services\PayrollRetroactivePayService;
 use Modules\Payroll\Services\PayrollTaxService;
 use Modules\Payroll\Services\PayRunExecutionService;
 use Modules\Tenant\Models\TenantModel;
+use Modules\User\Models\UserModel;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\Support\CurrencyFixture;
 use Tests\Support\OrganizationUnitFixture;
 use Tests\Support\TenantUserFixture;
@@ -180,16 +187,17 @@ final class PayrollEngineTest extends TestCase
             $taxService = app(PayrollTaxService::class);
 
             // Test 1: Under personal relief (90k income) -> 0 tax
-            $this->assertSame('0.000000', $taxService->calculateTax($tenantId, '90000.0000', 2026));
+            $this->assertSame('0.000000', $taxService->calculateTax($tenantId, '90000.0000', 2026, $orgUnitId));
 
             // Test 2: 130k income -> net taxable = 30k. Falls entirely in 6% bracket -> 30k * 6% = 1800
-            $this->assertSame('1800.000000', $taxService->calculateTax($tenantId, '130000.0000', 2026));
+            $this->assertSame('1800.000000', $taxService->calculateTax($tenantId, '130000.0000', 2026, $orgUnitId));
 
             // Test 3: 180k income -> net taxable = 80k. Bracket 1: 50k * 6% = 3000. Bracket 2: 30k * 12% = 3600. Total = 6600
-            $this->assertSame('6600.000000', $taxService->calculateTax($tenantId, '180000.0000', 2026));
+            $this->assertSame('6600.000000', $taxService->calculateTax($tenantId, '180000.0000', 2026, $orgUnitId));
 
             // Test 4: 250k income -> net taxable = 150k. Bracket 1: 3000. Bracket 2: 6000. Bracket 3: 50k * 18% = 9000. Total = 18000
-            $this->assertSame('18000.000000', $taxService->calculateTax($tenantId, '250000.0000', 2026));
+            $this->assertSame('18000.000000', $taxService->calculateTax($tenantId, '250000.0000', 2026, $orgUnitId));
+            $this->assertSame('0.000000', $taxService->calculateTax($tenantId, '250000.0000', 2025, $orgUnitId));
         });
     }
 
@@ -253,7 +261,6 @@ final class PayrollEngineTest extends TestCase
 
             $structure = PayrollSalaryStructure::create([
                 'tenant_id' => $tenantId,
-                'organization_unit_id' => $orgUnitId,
                 'code' => 'STD_STAFF',
                 'name' => 'Standard Staff Structure',
                 'cycle_type' => PayrollCycleType::Monthly,
@@ -285,6 +292,21 @@ final class PayrollEngineTest extends TestCase
                 'is_active' => true,
             ]);
 
+            $branchId = (int) OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'Branch', 'code' => 'PAY-BRANCH']);
+            $branchDept = app(HrDepartmentService::class)->create(new HrDepartmentData($tenantId, 'PAY-DEPT-BR', 'Branch operations', $branchId));
+            foreach (['EMP-PAY-BRANCH' => $branchId, 'EMP-PAY-SHARED' => null] as $number => $assignmentWorkspace) {
+                $branchEmployee = $this->createEmployee($tenantId, $branchId, $number, $branchDept->id, '2025-01-01', null);
+                PayrollEmployeeSalaryAssignment::query()->create([
+                    'tenant_id' => $tenantId,
+                    'organization_unit_id' => $assignmentWorkspace,
+                    'employee_id' => $branchEmployee->id,
+                    'salary_structure_id' => $structure->id,
+                    'base_salary' => '1000.00',
+                    'effective_from' => '2026-01-01',
+                    'is_active' => true,
+                ]);
+            }
+
             // 5. Add Attendance Overtime & Absence Records in June
             // 1 day absent (2026-06-05) -> Daily rate = 200,000 / 20 = 10,000 deduction
             HrAttendanceRecord::create([
@@ -296,7 +318,7 @@ final class PayrollEngineTest extends TestCase
                 'lock_status' => AttendanceLockStatus::Finalized,
             ]);
 
-            // 4 hours normal OT (240 mins) on 2026-06-08 -> 4 * (1250 * 1.5 = 1875) = 7,500
+            // 241 normal overtime minutes at 1,875/hour earn 7,531.25.
             HrAttendanceRecord::create([
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgUnitId,
@@ -304,8 +326,8 @@ final class PayrollEngineTest extends TestCase
                 'attendance_date' => '2026-06-08',
                 'status' => AttendanceStatus::Present,
                 'scheduled_minutes' => 480,
-                'total_worked_minutes' => 720,
-                'overtime_minutes' => 240,
+                'total_worked_minutes' => 721,
+                'overtime_minutes' => 241,
                 'double_time_minutes' => 0,
                 'lock_status' => AttendanceLockStatus::Finalized,
             ]);
@@ -332,6 +354,34 @@ final class PayrollEngineTest extends TestCase
                 'status' => LeaveRequestStatus::Approved,
             ]);
 
+            HrAttendanceRecord::query()->create([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgUnitId,
+                'employee_id' => $employee->id,
+                'attendance_date' => '2026-06-01',
+                'status' => AttendanceStatus::HalfDay,
+                'total_worked_minutes' => 240,
+                'lock_status' => AttendanceLockStatus::Finalized,
+            ]);
+            $firstDayLeave = HrLeaveRequest::query()->create([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgUnitId,
+                'employee_id' => $employee->id,
+                'leave_type_id' => $unpaidLeaveType->id,
+                'start_date' => '2026-06-01',
+                'end_date' => '2026-06-01',
+                'duration_type' => LeaveDurationType::HalfDayAfternoon,
+                'total_days' => '0.50',
+                'reason' => 'Personal leave on the first day of the period',
+                'status' => LeaveRequestStatus::Approved,
+            ]);
+            $firstDayLeave->days()->create([
+                'tenant_id' => $tenantId,
+                'leave_date' => '2026-06-01',
+                'days' => '0.50',
+                'is_paid' => false,
+            ]);
+
             // 7. Add a Pending Bonus Adjustment of $5,000
             PayrollAdjustment::create([
                 'tenant_id' => $tenantId,
@@ -356,27 +406,94 @@ final class PayrollEngineTest extends TestCase
 
             $payslip = $calculatedRun->payslips->first();
             $this->assertNotNull($payslip);
+            $this->assertSame($employee->id, $payslip->employee_id);
+            $this->assertSame('1.50', (string) $payslip->worked_days);
+            $this->assertSame('1.50', (string) $payslip->unpaid_leave_days);
+            $this->assertSame('1.00', (string) $payslip->absent_days);
+            $overtime = $payslip->items->firstWhere('item_code', 'OT_NORMAL');
+            $this->assertSame('7531.250000', $overtime?->amount);
 
             // Calculations verification:
             // Prorated Basic = 200,000
             // Allowances = 10,000 (Transport)
-            // Overtime = 7,500 (4 hrs @ 1,875)
+            // Overtime = 7,531.25 (241 minutes at 1,875/hour)
             // Adjustment Bonus = 5,000
-            // Gross Pay = 200,000 + 10,000 + 7,500 + 5,000 = 222,500.000000
-            $this->assertSame('222500.000000', (string) $payslip->gross_pay);
+            $this->assertSame('222531.250000', (string) $payslip->gross_pay);
 
             // Deductions:
-            // Unpaid Leave (1 day @ 10,000) = 10,000
+            // Unpaid leave (1.5 days at 10,000) = 15,000
             // Absent (1 day @ 10,000) = 10,000
-            // Total Deductions = 20,000.000000
-            $this->assertSame('20000.000000', (string) $payslip->total_deductions);
+            $this->assertSame('25000.000000', (string) $payslip->total_deductions);
 
             // Statutory: Basic = 200,000 -> 8% EPF Employee = 16,000.000000. Employer 12% = 24,000.000000
             $this->assertSame('16000.000000', (string) $payslip->employee_statutory_deductions);
             $this->assertSame('24000.000000', (string) $payslip->employer_statutory_contributions);
 
-            // Net Pay = Gross (222,500) - Deductions (20,000) - EE Statutory (16,000) - Tax (0) = 186,500.000000
-            $this->assertSame('186500.000000', (string) $payslip->net_pay);
+            $this->assertSame('181531.250000', (string) $payslip->net_pay);
+
+            $duplicate = PayrollEmployeeSalaryAssignment::query()->where('employee_id', $employee->id)->sole()->replicate();
+            $duplicate->effective_from = '2026-06-15';
+            $duplicate->save();
+            try {
+                $executionService->calculatePayRun((int) $payRun->id, $userId);
+                self::fail('An ambiguous salary assignment must stop recalculation.');
+            } catch (ValidationException $exception) {
+                $this->assertStringContainsString('EMP-PAY-1', $exception->errors()['salary_assignments'][0]);
+            }
+            $this->assertSame($payslip->id, $payRun->payslips()->sole()->id);
+            $duplicate->update(['is_active' => false]);
+
+            $transportComp->update(['is_taxable' => false]);
+            $taxTable = PayrollTaxTable::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgUnitId, 'code' => 'WORKSPACE_2026',
+                'name' => 'Workspace withholding', 'effective_year' => 2026,
+            ]);
+            $taxTable->brackets()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgUnitId, 'bracket_order' => 1,
+                'threshold_from' => '0', 'rate_percentage' => '10',
+            ]);
+            PayrollStatutoryRule::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $branchId, 'code' => 'BRANCH_SOCIAL',
+                'name' => 'Branch contribution', 'employee_rate_percentage' => '50', 'employer_rate_percentage' => '0',
+            ]);
+            $recalculated = $executionService->calculatePayRun($payRun->id, $userId);
+            $payslip = $recalculated->payslips->sole();
+            $this->assertSame('17153.125000', $payslip->tax_deduction);
+            $this->assertSame('16000.000000', $payslip->employee_statutory_deductions);
+            $this->assertSame('164378.125000', $payslip->net_pay);
+
+            $transportComp->update(['is_statutory_base' => true]);
+            $dependentComponent = PayrollSalaryComponent::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgUnitId, 'code' => 'TRANSPORT_SUPPLEMENT',
+                'name' => 'Transport supplement', 'type' => SalaryComponentType::Earning, 'calculation_type' => CalculationType::Percentage,
+                'is_taxable' => false, 'is_statutory_base' => false,
+            ]);
+            $structure->items()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgUnitId, 'salary_component_id' => $dependentComponent->id,
+                'calculation_type' => CalculationType::Percentage, 'amount_or_rate' => '12.50',
+                'percentage_basis_component_id' => $transportComp->id, 'sort_order' => 2,
+            ]);
+            PayrollStatutoryRule::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgUnitId, 'code' => 'BASIC_ONLY', 'name' => 'Basic contribution',
+                'employee_rate_percentage' => '1', 'employer_rate_percentage' => '0', 'applies_to_component_types' => 'base_salary',
+            ]);
+            $payslip = $executionService->calculatePayRun($payRun->id, $userId)->payslips->sole();
+            $this->assertSame('1250.000000', $payslip->items->firstWhere('item_code', 'TRANSPORT_SUPPLEMENT')?->amount);
+            $this->assertSame('2000.000000', $payslip->items->firstWhere('item_code', 'BASIC_ONLY_EE')?->amount);
+            $this->assertSame('18800.000000', $payslip->employee_statutory_deductions);
+
+            $excess = PayrollAdjustment::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgUnitId, 'employee_id' => $employee->id,
+                'adjustment_type' => AdjustmentType::Deduction, 'amount' => '999999.00', 'reason' => 'Synthetic excessive deduction',
+            ]);
+            try {
+                $executionService->calculatePayRun($payRun->id, $userId);
+                $this->fail('A negative net payment must be rejected before approval.');
+            } catch (ValidationException $exception) {
+                $this->assertStringContainsString('EMP-PAY-1', $exception->errors()['net_pay'][0]);
+            }
+            $this->assertSame($payslip->id, $payRun->payslips()->sole()->id);
+            $excess->update(['status' => AdjustmentStatus::Cancelled]);
 
             // 10. Approve Pay Run
             $approvedRun = $executionService->approvePayRun((int) $payRun->id, $userId);
@@ -391,6 +508,7 @@ final class PayrollEngineTest extends TestCase
 
     public function test_pay_run_payment_gl_journal_posting_and_reversal(): void
     {
+        $this->withoutMiddleware();
         [$tenantId, $orgUnitId] = $this->scope();
 
         $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $orgUnitId): void {
@@ -502,15 +620,32 @@ final class PayrollEngineTest extends TestCase
                 'is_active' => true,
             ]);
 
+            $adjustmentScope = [
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgUnitId,
+                'employee_id' => $employee->id,
+                'effective_pay_period_id' => $period->id,
+                'adjustment_type' => AdjustmentType::Addition,
+                'status' => AdjustmentStatus::Pending,
+            ];
+            $included = PayrollAdjustment::query()->create($adjustmentScope + ['amount' => '120.00', 'reason' => 'Original pay adjustment']);
             $executionService = app(PayRunExecutionService::class);
             $payRun = $executionService->createPayRun($tenantId, (int) $period->id, (int) $structure->id, 'standard', 'GL test', $userId);
-            $executionService->calculatePayRun((int) $payRun->id, $userId);
+            $firstDraft = $executionService->calculatePayRun((int) $payRun->id, $userId)->payslips->sole();
+            $this->assertSame($included->id, $firstDraft->adjustmentSources()->sole()->adjustment_id);
+            $recalculated = $executionService->calculatePayRun((int) $payRun->id, $userId)->payslips->sole();
+            $this->assertNotSame($firstDraft->id, $recalculated->id);
+            $this->assertFalse($firstDraft->adjustmentSources()->exists());
             $executionService->approvePayRun((int) $payRun->id, $userId);
+            $late = PayrollAdjustment::query()->create($adjustmentScope + ['amount' => '50.00', 'reason' => 'Added after approval']);
 
             // Payout & GL Post
             $paidRun = $executionService->payPayRun((int) $payRun->id, $userId);
             $this->assertSame(PayRunStatus::Paid, $paidRun->status);
             $this->assertSame($journal->id, $paidRun->finance_journal_id);
+            $this->assertSame(AdjustmentStatus::Applied, $included->refresh()->status);
+            $this->assertSame(AdjustmentStatus::Pending, $late->refresh()->status);
+            $this->assertNull($late->applied_payslip_id);
 
             // Verify Finance Posting Lines Balance & Semantic Profile Contract
             $this->assertNotNull($fakeFinance->lastContext);
@@ -530,6 +665,33 @@ final class PayrollEngineTest extends TestCase
             $this->assertSame(PayRunStatus::Reversed, $reversedRun->status);
             $this->assertTrue($fakeFinance->reversed);
             $this->assertSame(PayslipStatus::Reversed, $paidRun->payslips()->first()->status);
+            $this->assertSame(AdjustmentStatus::Pending, $included->refresh()->status);
+            $this->assertNull($included->applied_payslip_id);
+            $this->assertSame(AdjustmentStatus::Pending, $late->refresh()->status);
+            $this->assertSame($included->id, $recalculated->adjustmentSources()->sole()->adjustment_id);
+
+            $this->actingAs(UserModel::query()->findOrFail($userId));
+            $this->mock(PermissionCheckerInterface::class)->shouldReceive('allows')->withAnyArgs()
+                ->andReturnUsing(static fn (int $actorId, int $scopeTenant, string $permission): bool => $actorId === $userId
+                    && $scopeTenant === $tenantId && $permission === PayrollAuthorizationService::VIEW_PAYROLL);
+            $scope = ['tenant_id' => $tenantId, 'organization_unit_id' => $orgUnitId];
+            $replacement = $executionService->createPayRun($tenantId, (int) $period->id, (int) $structure->id, 'standard', 'Replacement run', $userId);
+            $calculated = $executionService->calculatePayRun((int) $replacement->id, $userId);
+            $calculated->payslips->sole()->adjustmentSources()->get()->each->delete();
+            $this->postJson("/api/v1/payroll/pay-runs/{$replacement->id}/approve", $scope + ['expected_version' => $calculated->row_version])->assertConflict();
+            $executionService->calculatePayRun((int) $replacement->id, $userId);
+            $approvedReplacement = $executionService->approvePayRun((int) $replacement->id, $userId);
+
+            $cancelUrl = "/api/v1/payroll/adjustments/{$late->id}/cancel";
+            $this->patchJson($cancelUrl, $scope)->assertUnprocessable();
+            $this->patchJson($cancelUrl, $scope + ['expected_version' => 99])->assertConflict();
+            $this->patchJson($cancelUrl, $scope + ['expected_version' => $late->row_version])->assertOk()
+                ->assertJsonPath('data.status', 'cancelled');
+            $posting = $fakeFinance->lastContext;
+            $this->postJson("/api/v1/payroll/pay-runs/{$replacement->id}/pay", $scope + ['expected_version' => $approvedReplacement->row_version])->assertConflict();
+            $this->assertSame(PayRunStatus::Approved, $replacement->refresh()->status);
+            $this->assertSame($posting, $fakeFinance->lastContext);
+            $this->assertSame(AdjustmentStatus::Pending, $included->refresh()->status);
         });
     }
 
@@ -673,7 +835,7 @@ final class PayrollEngineTest extends TestCase
         ]);
 
         $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $orgUnitId, $userId): void {
-            $this->bindFakeFinance($tenantId, $orgUnitId);
+            $finance = $this->bindFakeFinance($tenantId, $orgUnitId);
             $loanService = app(PayrollLoanService::class);
             $executionService = app(PayRunExecutionService::class);
 
@@ -766,8 +928,23 @@ final class PayrollEngineTest extends TestCase
             $this->assertNotNull($advanceItem);
             $this->assertEquals('5000.000000', $loanItem->amount);
             $this->assertEquals('15000.000000', $advanceItem->amount);
+            $loanSource = $loanItem->loanSource()->firstOrFail();
+            $this->assertSame($loan->id, $loanSource->loan_id);
+            $this->assertSame($loan->row_version, $loanSource->loan_version);
+            $loanSource->delete();
+            try {
+                $executionService->approvePayRun($payRun->id, $userId);
+                $this->fail('An unlinked legacy deduction cannot be approved.');
+            } catch (HttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+                $this->assertStringContainsString('without a matching source record', $exception->getMessage());
+            }
+            $executionService->calculatePayRun($payRun->id, $userId);
 
             // 5. Approve & Pay Run
+            $overlapping = $executionService->createPayRun($tenantId, $period->id, $structure->id, 'standard', 'Overlapping run', $userId);
+            $executionService->calculatePayRun($overlapping->id, $userId);
+            $executionService->approvePayRun($overlapping->id, $userId);
             $executionService->approvePayRun($payRun->id, $userId);
             $paidRun = $executionService->payPayRun($payRun->id, $userId);
             $this->assertSame(PayRunStatus::Paid, $paidRun->status);
@@ -783,6 +960,55 @@ final class PayrollEngineTest extends TestCase
             $this->assertSame(LoanStatus::Completed, $advance->status);
             $this->assertEquals('0.000000', $advance->balance_remaining);
             $this->assertEquals('15000.000000', $advance->total_paid);
+
+            $firstPayment = $finance->lastContext;
+            try {
+                $executionService->payPayRun($overlapping->id, $userId);
+                $this->fail('An older approved calculation cannot deduct the same advance again.');
+            } catch (HttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+                $this->assertStringContainsString('loan or salary advance', $exception->getMessage());
+            }
+            $this->assertSame($firstPayment, $finance->lastContext);
+            $this->assertSame(PayRunStatus::Approved, $overlapping->refresh()->status);
+            $this->assertSame('15000.000000', $advance->refresh()->total_paid);
+            $this->assertSame(1, $advance->repayments()->count());
+            $executionService->reversePayRun($overlapping->id, $userId, 'Replace outdated calculation');
+            $replacement = $executionService->createPayRun($tenantId, $period->id, $structure->id, 'standard', 'Replacement run', $userId);
+            $replacement = $executionService->calculatePayRun($replacement->id, $userId);
+            $this->assertSame('0.000000', $replacement->total_deductions);
+            $executionService->approvePayRun($replacement->id, $userId);
+            try {
+                $executionService->payPayRun($replacement->id, $userId);
+                $this->fail('An overlapping run cannot pay the same employee a second basic salary for the period.');
+            } catch (HttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+                $this->assertStringContainsString('basic salary has already been paid', $exception->getMessage());
+            }
+            $this->assertSame($firstPayment, $finance->lastContext);
+            $executionService->reversePayRun($replacement->id, $userId, 'Replace duplicate salary calculation');
+
+            $overlappingPeriod = PayrollPayPeriod::query()->create([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgUnitId,
+                'name' => 'Overlapping payroll dates',
+                'period_start' => '2026-07-25',
+                'period_end' => '2026-08-10',
+                'payout_date' => '2026-08-10',
+                'total_working_days' => 12,
+                'cycle_type' => PayrollCycleType::Monthly,
+            ]);
+            $alternateRun = $executionService->createPayRun($tenantId, $overlappingPeriod->id, $structure->id, userId: $userId);
+            $executionService->calculatePayRun($alternateRun->id, $userId);
+            $executionService->approvePayRun($alternateRun->id, $userId);
+            try {
+                $executionService->payPayRun($alternateRun->id, $userId);
+                $this->fail('An overlapping pay period cannot pay the same employee a second basic salary.');
+            } catch (HttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+                $this->assertStringContainsString('basic salary has already been paid', $exception->getMessage());
+            }
+            $this->assertSame($firstPayment, $finance->lastContext);
 
             // 6. Test Lifecycle Guardrails
             try {
@@ -823,6 +1049,7 @@ final class PayrollEngineTest extends TestCase
             // 7. Reverse Pay Run
             $reversedRun = $executionService->reversePayRun($payRun->id, $userId, 'Testing reversal');
             $this->assertSame(PayRunStatus::Reversed, $reversedRun->status);
+            $loanService->reverseRepayment($deductedRepayment, 'Retried reversal');
 
             $loan->refresh();
             $this->assertEquals('60000.000000', $loan->balance_remaining);
@@ -832,6 +1059,43 @@ final class PayrollEngineTest extends TestCase
             $this->assertSame(LoanStatus::Active, $advance->status);
             $this->assertEquals('15000.000000', $advance->balance_remaining);
             $this->assertEquals('0.000000', $advance->total_paid);
+
+            $roundedLoan = $loanService->applyLoan([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgUnitId,
+                'employee_id' => $employee->id,
+                'loan_type' => LoanType::Loan,
+                'principal_amount' => '100.00',
+                'term_months' => 3,
+            ]);
+            $loanService->approveLoan($roundedLoan, $userId);
+            $loanService->disburseLoan($roundedLoan, '2026-08-01');
+            $historicalDraft = $executionService->createPayRun($tenantId, $period->id, $structure->id, userId: $userId);
+            $historical = $executionService->calculatePayRun($historicalDraft->id, $userId);
+            $historicalLoanReferences = $historical->payslips->flatMap->items->pluck('item_name')->implode(' ');
+            $this->assertStringNotContainsString($roundedLoan->loan_reference, $historicalLoanReferences);
+            foreach (['2026-08' => 31, '2026-09' => 30, '2026-10' => 31] as $month => $lastDay) {
+                $nextPeriod = PayrollPayPeriod::query()->create([
+                    'tenant_id' => $tenantId,
+                    'organization_unit_id' => $orgUnitId,
+                    'name' => $month,
+                    'period_start' => $month.'-01',
+                    'period_end' => $month.'-'.$lastDay,
+                    'payout_date' => $month.'-'.$lastDay,
+                    'total_working_days' => 22,
+                    'cycle_type' => PayrollCycleType::Monthly,
+                ]);
+                $nextRun = $executionService->createPayRun($tenantId, $nextPeriod->id, $structure->id, userId: $userId);
+                $executionService->calculatePayRun($nextRun->id, $userId);
+                $executionService->approvePayRun($nextRun->id, $userId);
+                $executionService->payPayRun($nextRun->id, $userId);
+            }
+
+            $roundedLoan->refresh();
+            $this->assertSame(LoanStatus::Completed, $roundedLoan->status);
+            $this->assertSame('100.000000', $roundedLoan->total_paid);
+            $this->assertSame('0.000000', $roundedLoan->balance_remaining);
+            $this->assertSame('33.333400', (string) $roundedLoan->repayments()->latest('id')->firstOrFail()->total_repaid);
         });
     }
 
@@ -927,6 +1191,10 @@ final class PayrollEngineTest extends TestCase
             // Difference is $130,000 - $100,000 = $30,000 for May
             $this->assertEquals('30000.000000', $adjustment->amount);
             $this->assertSame(AdjustmentStatus::Pending, $adjustment->status);
+            $source = $adjustment->retroactivePaySources()->firstOrFail();
+            $this->assertEquals($mayPayslip->id, $source->historical_payslip_id);
+            $this->assertSame('30000.000000', $source->amount);
+            $this->assertNull($retroService->calculateSalaryArrears($tenantId, $employee->id, '2026-05-01', $junePeriod->id, $userId));
 
             // Historical May payslip remains strictly immutable!
             $mayPayslip->refresh();
@@ -942,6 +1210,37 @@ final class PayrollEngineTest extends TestCase
             $retroItem = $junePayslip->items->firstWhere('item_code', 'ADJ_retro_pay');
             $this->assertNotNull($retroItem);
             $this->assertEquals('30000.000000', $retroItem->amount);
+
+            $assignment->update(['base_salary' => '135000.0000']);
+            $difference = $retroService->calculateSalaryArrears($tenantId, $employee->id, '2026-05-01', $junePeriod->id, $userId);
+            $this->assertNotNull($difference);
+            $this->assertSame('5000.000000', $difference->amount);
+            $adjustment->update(['status' => AdjustmentStatus::Cancelled]);
+            $released = $retroService->calculateSalaryArrears($tenantId, $employee->id, '2026-05-01', $junePeriod->id, $userId);
+            $this->assertNotNull($released);
+            $this->assertSame('30000.000000', $released->amount);
+
+            $executionService->calculatePayRun($juneRun->id, $userId);
+            $executionService->approvePayRun($juneRun->id, $userId);
+            $executionService->payPayRun($juneRun->id, $userId);
+            try {
+                $executionService->reversePayRun($mayRun->id, $userId, 'Reverse the historical pay run');
+                $this->fail('The source run cannot be reversed while its retroactive payment is posted.');
+            } catch (HttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+            }
+            $executionService->reversePayRun($juneRun->id, $userId, 'Reverse the dependent retroactive payment');
+            $executionService->reversePayRun($mayRun->id, $userId, 'Reverse the historical pay run');
+
+            $juneReplacement = $executionService->createPayRun($tenantId, $junePeriod->id, $structure->id, userId: $userId);
+            $executionService->calculatePayRun($juneReplacement->id, $userId);
+            try {
+                $executionService->approvePayRun($juneReplacement->id, $userId);
+                $this->fail('A historical payslip must remain paid before a dependent adjustment can be approved.');
+            } catch (HttpException $exception) {
+                $this->assertSame(409, $exception->getStatusCode());
+                $this->assertStringContainsString('historical payslip included in retroactive pay', $exception->getMessage());
+            }
         });
     }
 
@@ -1010,6 +1309,53 @@ final class PayrollEngineTest extends TestCase
             $this->assertSame(PayRunStatus::Reversed, $reversedRun->status);
             $journal->refresh();
             $this->assertSame(JournalStatus::Reversed, $journal->status);
+
+            $additionalEmployee = $this->createEmployee($tenantId, $orgUnitId, 'EMP-REAL-GL-2', $dept->id, '2025-01-01', null);
+            PayrollEmployeeSalaryAssignment::query()->create([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgUnitId,
+                'employee_id' => $additionalEmployee->id,
+                'salary_structure_id' => $structure->id,
+                'base_salary' => '95000.000000',
+                'hourly_rate' => '500.000000',
+                'effective_from' => '2026-01-01',
+                'is_active' => true,
+            ]);
+            $replacement = $executionService->createReplacement($tenantId, $reversedRun->id, $userId, $reversedRun->row_version);
+            $this->assertSame($reversedRun->id, $replacement->replacementSource()->firstOrFail()->original_pay_run_id);
+            $calculated = $executionService->calculatePayRun($replacement->id, $userId);
+            $this->assertSame([$employee->id], $calculated->payslips->pluck('employee_id')->all());
+            $executionService->approvePayRun($replacement->id, $userId);
+            $repaid = $executionService->payPayRun($replacement->id, $userId);
+            $this->assertSame(PayRunStatus::Paid, $repaid->status);
+            $this->assertNotSame($paidRun->finance_journal_id, $repaid->finance_journal_id);
+            $this->assertSame('120000.000000', (string) $repaid->total_net_pay);
+
+            $additionalPay = PayrollAdjustment::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgUnitId, 'employee_id' => $employee->id,
+                'adjustment_type' => AdjustmentType::Addition, 'amount' => '6000.00', 'effective_pay_period_id' => $period->id,
+                'reason' => 'Approved additional payment',
+            ]);
+            $supplementary = $executionService->createOffCycleRun($tenantId, $orgUnitId, $userId, new CreateOffCyclePayRunData(
+                payPeriodId: (int) $period->id, type: PayRunType::Supplementary,
+                adjustmentVersions: [$additionalPay->id => $additionalPay->row_version], employeeContribution: '25.00',
+                employerContribution: '50.00', withholdingTax: '100.00', assessmentReference: 'Reviewed payment assessment',
+            ));
+            $this->assertSame('6000.000000', $supplementary->total_gross_pay);
+            $this->assertSame('5875.000000', $supplementary->total_net_pay);
+            $regularDraft = $executionService->createPayRun($tenantId, $period->id, $structure->id, userId: $userId);
+            $regularDraft = $executionService->calculatePayRun($regularDraft->id, $userId);
+            $this->assertFalse($regularDraft->payslips->firstWhere('employee_id', $employee->id)->items->contains('item_code', 'ADJ_addition'));
+            $executionService->approvePayRun($supplementary->id, $userId);
+            $supplementary = $executionService->payPayRun($supplementary->id, $userId);
+            $supplementaryJournal = FinanceJournalEntry::query()->findOrFail($supplementary->finance_journal_id);
+            $this->assertSame('6050.000000', $supplementaryJournal->total_debit);
+            $this->assertSame($supplementaryJournal->total_debit, $supplementaryJournal->total_credit);
+            $this->assertSame(AdjustmentStatus::Applied, $additionalPay->refresh()->status);
+
+            $this->expectException(LogicException::class);
+            $this->expectExceptionMessage('Reversed pay runs cannot be changed.');
+            $reversedRun->update(['total_net_pay' => '1.000000']);
         });
     }
 

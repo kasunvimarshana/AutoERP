@@ -8,9 +8,12 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/shared/components/Button';
+import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Modal } from '@/shared/components/Modal';
 import { Pagination } from '@/shared/components/Pagination';
+import { Select } from '@/shared/components/Select';
+import { Textarea } from '@/shared/components/Textarea';
 import type { PaginationMeta } from '@/shared/types/pagination';
 import { businessDateInputValue, shiftBusinessDate } from '@/shared/utils/businessDate';
 import {
@@ -19,16 +22,16 @@ import {
     SHIFT_REALLOCATION_REASON_OPTIONS,
 } from '../../hrConstants';
 import { assignShift, getRoster, reallocateShiftCover, requestShiftSwap } from '../../hrApi';
-import type { EmployeeSummary, HrRosterRow, HrShift, ShiftAssignmentType, ShiftReallocationReason } from '../../hrTypes';
+import type { EmployeeIdentity, HrRosterRow, HrShift, ShiftAssignmentType, ShiftReallocationReason } from '../../hrTypes';
 import { EmployeeLookupSelect } from '../EmployeeLookupSelect';
 import { HrShiftSelect } from '../HrShiftSelect';
 import { extractHrApiError } from './rosterError';
 
-function currentBusinessWeekDate(offsetFromSunday: number): string {
+function currentBusinessWeekDate(offsetFromMonday: number): string {
     const today = businessDateInputValue();
     const [year, month, day] = today.split('-').map(Number);
     const dayOfWeek = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
-    return shiftBusinessDate(today, offsetFromSunday - dayOfWeek);
+    return shiftBusinessDate(today, offsetFromMonday - (dayOfWeek + 6) % 7);
 }
 
 interface RosterGridTabProps {
@@ -36,8 +39,9 @@ interface RosterGridTabProps {
 }
 
 export function RosterGridTab({ canManage }: RosterGridTabProps) {
-    const [startDate, setStartDate] = useState(() => currentBusinessWeekDate(1));
-    const [endDate, setEndDate] = useState(() => currentBusinessWeekDate(7));
+    const [startDate, setStartDate] = useState(() => currentBusinessWeekDate(0));
+    const [endDate, setEndDate] = useState(() => currentBusinessWeekDate(6));
+    const [range, setRange] = useState(() => ({ start_date: startDate, end_date: endDate }));
     const [rosterData, setRosterData] = useState<HrRosterRow[]>([]);
     const [page, setPage] = useState(1);
     const [pagination, setPagination] = useState<PaginationMeta>();
@@ -51,20 +55,20 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
     const [modalError, setModalError] = useState<string | null>(null);
     const [submitting, setSubmitting] = useState(false);
 
-    const [selectedEmployee, setSelectedEmployee] = useState<EmployeeSummary | null>(null);
+    const [selectedEmployee, setSelectedEmployee] = useState<EmployeeIdentity | null>(null);
     const [selectedShift, setSelectedShift] = useState<HrShift | null>(null);
     const [assignmentType, setAssignmentType] = useState<ShiftAssignmentType>('specific_date');
     const [assignDate, setAssignDate] = useState(startDate);
     const [assignEndDate, setAssignEndDate] = useState(endDate);
     const [dayOfWeek, setDayOfWeek] = useState(1);
 
-    const [targetEmployee, setTargetEmployee] = useState<EmployeeSummary | null>(null);
+    const [targetEmployee, setTargetEmployee] = useState<EmployeeIdentity | null>(null);
     const [swapDate, setSwapDate] = useState(startDate);
     const [targetSwapDate, setTargetSwapDate] = useState(startDate);
     const [swapReason, setSwapReason] = useState('');
 
-    const [absentEmployee, setAbsentEmployee] = useState<EmployeeSummary | null>(null);
-    const [coverEmployee, setCoverEmployee] = useState<EmployeeSummary | null>(null);
+    const [absentEmployee, setAbsentEmployee] = useState<EmployeeIdentity | null>(null);
+    const [coverEmployee, setCoverEmployee] = useState<EmployeeIdentity | null>(null);
     const [coverDate, setCoverDate] = useState(startDate);
     const [coverReason, setCoverReason] = useState<ShiftReallocationReason>('sick_cover');
 
@@ -74,7 +78,7 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
         request.current = controller;
         setLoading(true);
         setError(null);
-        getRoster({ start_date: startDate, end_date: endDate, page }, controller.signal)
+        getRoster({ ...range, page }, controller.signal)
             .then(({ data, meta }) => {
                 if (!controller.signal.aborted) {
                     setRosterData(data);
@@ -91,7 +95,7 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
             .finally(() => {
                 if (!controller.signal.aborted) setLoading(false);
             });
-    }, [startDate, endDate, page]);
+    }, [range, page]);
 
     useEffect(() => {
         let active = true;
@@ -182,29 +186,15 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
             {error && <div className="rounded-md border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700" role="alert">{error}</div>}
 
             <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-slate-200 bg-white p-4 shadow-2xs">
-                <div className="flex flex-wrap items-center gap-4">
-                    <div className="flex items-center gap-2">
-                        <label className="text-sm font-medium text-slate-700">From:</label>
-                        <input
-                            type="date"
-                            className="rounded-md border border-slate-300 px-3 py-1.5 text-sm"
-                            value={startDate}
-                            onChange={(e) => { setStartDate(e.target.value); setPage(1); }}
-                        />
-                    </div>
-                    <div className="flex items-center gap-2">
-                        <label className="text-sm font-medium text-slate-700">To:</label>
-                        <input
-                            type="date"
-                            className="rounded-md border border-slate-300 px-3 py-1.5 text-sm"
-                            value={endDate}
-                            onChange={(e) => { setEndDate(e.target.value); setPage(1); }}
-                        />
-                    </div>
-                    <Button variant="secondary" size="sm" onClick={fetchRoster}>
-                        Refresh
-                    </Button>
-                </div>
+                <form className="flex flex-wrap items-end gap-4" onSubmit={(event) => {
+                    event.preventDefault();
+                    setPage(1);
+                    setRange({ start_date: startDate, end_date: endDate });
+                }}>
+                    <Input label="From" type="date" value={startDate} max={endDate || undefined} required onChange={(event) => setStartDate(event.target.value)} />
+                    <Input label="To" type="date" value={endDate} min={startDate || undefined} max={startDate ? shiftBusinessDate(startDate, 91) : undefined} required onChange={(event) => setEndDate(event.target.value)} />
+                    <Button variant="secondary" type="submit">Apply dates</Button>
+                </form>
                 <div className="flex flex-wrap gap-2">
                     <Button variant="secondary" size="sm" onClick={() => { setModalError(null); setShowSwapModal(true); }}>
                         Request Swap
@@ -227,6 +217,7 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
             ) : (
                 <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white shadow-2xs">
                     <table className="min-w-full divide-y divide-slate-200">
+                        <caption className="sr-only">Employee shifts by date</caption>
                         <thead className="bg-slate-50">
                             <tr>
                                 <th className="sticky left-0 z-10 bg-slate-50 px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-700">
@@ -255,10 +246,10 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
                             ) : (
                                 rosterData.map((row) => (
                                     <tr key={row.employee.id} className="hover:bg-slate-50">
-                                        <td className="sticky left-0 z-10 whitespace-nowrap bg-white px-4 py-3 font-medium text-slate-900">
+                                        <th scope="row" className="sticky left-0 z-10 whitespace-nowrap bg-white px-4 py-3 text-left font-medium text-slate-900">
                                             <div>{row.employee.display_name}</div>
                                             <div className="text-xs text-slate-400">{row.employee.employee_number}</div>
-                                        </td>
+                                        </th>
                                         {days.map((day) => {
                                             const cell = row.days[day];
                                             if (!cell) {
@@ -313,45 +304,20 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
                     {modalError && <div className="rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" role="alert">{modalError}</div>}
                     <EmployeeLookupSelect label="Employee" value={selectedEmployee} onChange={setSelectedEmployee} />
                     <HrShiftSelect label="Shift" value={selectedShift} onChange={setSelectedShift} />
-                    <div>
-                        <label className="text-sm font-medium text-slate-700">Assignment Type</label>
-                        <select
-                            className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
-                            value={assignmentType}
-                            onChange={(e) => setAssignmentType(e.target.value as ShiftAssignmentType)}
-                        >
-                            {SHIFT_ASSIGNMENT_TYPE_OPTIONS.map((opt) => (
-                                <option key={opt.value} value={opt.value}>{opt.label}</option>
-                            ))}
-                        </select>
-                    </div>
+                    <Select label="Assignment type" value={assignmentType} options={[...SHIFT_ASSIGNMENT_TYPE_OPTIONS]} placeholder={null}
+                        onChange={(event) => setAssignmentType(event.target.value as ShiftAssignmentType)} />
                     {assignmentType === 'specific_date' && (
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Date</label>
-                            <input type="date" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={assignDate} onChange={(e) => setAssignDate(e.target.value)} required />
-                        </div>
+                        <Input label="Date" type="date" value={assignDate} onChange={(event) => setAssignDate(event.target.value)} required />
                     )}
                     {assignmentType === 'date_range' && (
-                        <div className="grid grid-cols-2 gap-3">
-                            <div>
-                                <label className="text-sm font-medium text-slate-700">Start Date</label>
-                                <input type="date" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={assignDate} onChange={(e) => setAssignDate(e.target.value)} required />
-                            </div>
-                            <div>
-                                <label className="text-sm font-medium text-slate-700">End Date</label>
-                                <input type="date" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={assignEndDate} onChange={(e) => setAssignEndDate(e.target.value)} required />
-                            </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <Input label="Start date" type="date" value={assignDate} onChange={(event) => setAssignDate(event.target.value)} required />
+                            <Input label="End date" type="date" value={assignEndDate} onChange={(event) => setAssignEndDate(event.target.value)} required />
                         </div>
                     )}
                     {assignmentType === 'recurring' && (
-                        <div>
-                            <label className="text-sm font-medium text-slate-700">Day of Week</label>
-                            <select className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm" value={dayOfWeek} onChange={(e) => setDayOfWeek(Number(e.target.value))}>
-                                {DAY_OF_WEEK_OPTIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                            </select>
-                        </div>
+                        <Select label="Day of week" value={dayOfWeek} options={[...DAY_OF_WEEK_OPTIONS]} placeholder={null}
+                            onChange={(event) => setDayOfWeek(Number(event.target.value))} />
                     )}
                     <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
                         <Button type="button" variant="secondary" onClick={() => setShowAssignModal(false)}>Cancel</Button>
@@ -364,19 +330,10 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
                 <form onSubmit={handleSwap} className="space-y-4">
                     {modalError && <div className="rounded-md border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" role="alert">{modalError}</div>}
                     <EmployeeLookupSelect label="Requester Employee" value={selectedEmployee} onChange={setSelectedEmployee} />
-                    <div>
-                        <label className="text-sm font-medium text-slate-700">Requester Date</label>
-                        <input type="date" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={swapDate} onChange={(e) => setSwapDate(e.target.value)} required />
-                    </div>
+                    <Input label="Requester date" type="date" value={swapDate} onChange={(event) => setSwapDate(event.target.value)} required />
                     <EmployeeLookupSelect label="Target Peer Employee" value={targetEmployee} onChange={setTargetEmployee} />
-                    <div>
-                        <label className="text-sm font-medium text-slate-700">Target Peer Date</label>
-                        <input type="date" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={targetSwapDate} onChange={(e) => setTargetSwapDate(e.target.value)} required />
-                    </div>
-                    <div>
-                        <label className="text-sm font-medium text-slate-700">Reason</label>
-                        <textarea className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" rows={2} value={swapReason} onChange={(e) => setSwapReason(e.target.value)} required />
-                    </div>
+                    <Input label="Target peer date" type="date" value={targetSwapDate} onChange={(event) => setTargetSwapDate(event.target.value)} required />
+                    <Textarea label="Reason" rows={2} value={swapReason} onChange={(event) => setSwapReason(event.target.value)} required />
                     <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
                         <Button type="button" variant="secondary" onClick={() => setShowSwapModal(false)}>Cancel</Button>
                         <Button type="submit" variant="primary" loading={submitting} disabled={!selectedEmployee || !targetEmployee || !swapReason}>Submit Swap</Button>
@@ -390,18 +347,9 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
                     <EmployeeLookupSelect label="Absent Employee" value={absentEmployee} onChange={setAbsentEmployee} />
                     <EmployeeLookupSelect label="Covering Employee" value={coverEmployee} onChange={setCoverEmployee} />
                     <HrShiftSelect label="Cover Shift" value={selectedShift} onChange={setSelectedShift} />
-                    <div>
-                        <label className="text-sm font-medium text-slate-700">Date</label>
-                        <input type="date" className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm" value={coverDate} onChange={(e) => setCoverDate(e.target.value)} required />
-                    </div>
-                    <div>
-                        <label className="text-sm font-medium text-slate-700">Reason Code</label>
-                        <select className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm" value={coverReason} onChange={(e) => setCoverReason(e.target.value as ShiftReallocationReason)}>
-                            {SHIFT_REALLOCATION_REASON_OPTIONS.map((opt) => (
-                                <option key={opt.value} value={opt.value}>{opt.label}</option>
-                            ))}
-                        </select>
-                    </div>
+                    <Input label="Date" type="date" value={coverDate} onChange={(event) => setCoverDate(event.target.value)} required />
+                    <Select label="Reason" value={coverReason} options={[...SHIFT_REALLOCATION_REASON_OPTIONS]} placeholder={null}
+                        onChange={(event) => setCoverReason(event.target.value as ShiftReallocationReason)} />
                     <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
                         <Button type="button" variant="secondary" onClick={() => setShowCoverModal(false)}>Cancel</Button>
                         <Button type="submit" variant="primary" loading={submitting} disabled={!absentEmployee || !coverEmployee || !selectedShift}>Save Reallocation</Button>

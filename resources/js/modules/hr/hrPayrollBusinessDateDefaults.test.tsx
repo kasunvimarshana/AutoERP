@@ -48,7 +48,7 @@ const payrollApiMocks = vi.hoisted(() => ({
     createLoan: vi.fn(),
     disburseLoan: vi.fn(),
     getLoan: vi.fn(),
-    listLoans: vi.fn(),
+    getLoanPage: vi.fn(),
 }));
 
 vi.mock('@/modules/auth/AuthProvider', () => ({
@@ -103,10 +103,11 @@ describe('HR & Payroll business date defaults near UTC midnight', () => {
         hrApiMocks.listLeaveBalances.mockResolvedValue({ data: [] });
         hrApiMocks.getRoster.mockResolvedValue({ data: [] });
         hrApiMocks.listCompOffClaims.mockResolvedValue({ data: [] });
-        payrollApiMocks.listLoans.mockResolvedValue([
+        payrollApiMocks.getLoanPage.mockResolvedValue({ data: [
             {
                 id: 42,
-                loan_number: 'LN-042',
+                row_version: 3,
+                loan_reference: 'LN-042',
                 employee: { id: 7, employee_number: 'EMP-007', display_name: 'Kasun' },
                 loan_type: 'loan',
                 principal_amount: '50000.00',
@@ -118,7 +119,7 @@ describe('HR & Payroll business date defaults near UTC midnight', () => {
                 disbursed_date: null,
                 notes: null,
             },
-        ]);
+        ], meta: { current_page: 1, last_page: 1 } });
     });
 
     afterEach(() => {
@@ -136,6 +137,7 @@ describe('HR & Payroll business date defaults near UTC midnight', () => {
                     start_date: '2026-11-23',
                     end_date: '2026-11-30',
                 }),
+                expect.any(AbortSignal),
             );
         });
 
@@ -183,7 +185,8 @@ describe('HR & Payroll business date defaults near UTC midnight', () => {
         expect(compOffDateInputs).toContain('2026-11-30');
     });
 
-    it('uses Asia/Colombo civil Monday-Sunday week for RosterSchedulerPage', async () => {
+    it.each(['2026-11-29T20:00:00Z', '2026-12-05T20:00:00Z'])('uses the current Asia/Colombo roster week at %s', async (instant) => {
+        vi.setSystemTime(new Date(instant));
         render(<RosterSchedulerPage />);
 
         await waitFor(() => {
@@ -209,5 +212,11 @@ describe('HR & Payroll business date defaults near UTC midnight', () => {
         const dateInputs = Array.from(document.querySelectorAll('input[type="date"]'))
             .map((el) => (el as HTMLInputElement).value);
         expect(dateInputs).toContain('2026-11-30');
+        expect(screen.getByRole('dialog', { name: 'Disburse LN-042' })).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: 'Confirm disbursement' }));
+        await waitFor(() => expect(payrollApiMocks.disburseLoan).toHaveBeenCalledWith(42, expect.objectContaining({
+            disbursed_date: '2026-11-30',
+            expected_version: 3,
+        })));
     });
 });

@@ -84,6 +84,7 @@ export const endpoints = {
     payrollPayRuns: '/api/v1/payroll/pay-runs',
     payrollPayslips: '/api/v1/payroll/payslips',
     payrollAdjustments: '/api/v1/payroll/adjustments',
+    payrollEmployeesLookup: '/api/v1/payroll/employees/lookup',
     payrollLoans: '/api/v1/payroll/loans',
     hrBiometricDevices: '/api/v1/hr/biometric/devices',
     hrAttendanceCaptureWeb: '/api/v1/hr/attendance/capture/web',

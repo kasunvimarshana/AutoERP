@@ -34,6 +34,7 @@ export function useEmployeeRelationCrud<T extends { id: number; row_version: num
         startEdit: (row: T) => { setEditing(row); setActionError(null); setOpen(true); },
         close: () => { if (!submitting) setOpen(false); },
         submit: async (payload: P) => {
+            if (submitting) return;
             setSubmitting(true);
             setActionError(null);
             try {
@@ -52,8 +53,9 @@ export function useEmployeeRelationCrud<T extends { id: number; row_version: num
             }
         },
         destroy: api.remove ? async (row: T) => {
-            const confirmed = await confirm({ title: 'Delete employee record', message: 'This employee record will be permanently deleted.', confirmLabel: 'Delete' });
+            const confirmed = await confirm({ title: 'Delete employee record', message: 'Remove this record from the employee profile?', confirmLabel: 'Delete' });
             if (!confirmed) return;
+            setActionError(null);
             try {
                 await api.remove?.(employeeId, row.id, row.row_version);
                 result.reload();

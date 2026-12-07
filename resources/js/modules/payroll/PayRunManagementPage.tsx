@@ -7,28 +7,53 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { EmployeeLookupSelect } from '@/modules/hr/components/EmployeeLookupSelect';
-import type { EmployeeSummary } from '@/modules/hr/hrTypes';
+import { hasPermission } from '@/modules/auth/accessControl';
+import { useAuth } from '@/modules/auth/AuthProvider';
+import type { EmployeeIdentity } from '@/modules/hr/hrTypes';
+import { fieldError, toApiError, type ApiError } from '@/shared/api/apiError';
+import { Button } from '@/shared/components/Button';
+import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
+import { Input } from '@/shared/components/Input';
+import { Modal } from '@/shared/components/Modal';
+import { Pagination } from '@/shared/components/Pagination';
+import { Textarea } from '@/shared/components/Textarea';
+import type { PaginationMeta } from '@/shared/types/pagination';
+import { formatMoney } from '@/shared/utils/formatMoney';
+import { OffCyclePayRunForm } from './components/OffCyclePayRunForm';
+import { PayPeriodSelect } from './components/PayPeriodSelect';
+import { PayrollEmployeeSelect } from './components/PayrollEmployeeSelect';
 import {
     approvePayRun,
     calculatePayRun,
     calculateRetroArrears,
     createPayPeriod,
     createPayRun,
-    listPayPeriods,
-    listPayRuns,
+    discardOffCyclePayRun,
+    getPayRunPage,
     payPayRun,
+    replacePayRun,
     reversePayRun,
 } from './payrollApi';
 import type { PayPeriod, PayRun } from './payrollTypes';
 
 export default function PayRunManagementPage() {
+    const auth = useAuth();
+    const canCalculate = hasPermission(auth, 'payroll.pay-runs.calculate');
+    const canApprove = hasPermission(auth, 'payroll.pay-runs.approve');
+    const canPay = hasPermission(auth, 'payroll.pay-runs.pay');
+    const canReverse = hasPermission(auth, 'payroll.pay-runs.reverse');
+    const canManagePeriods = hasPermission(auth, 'payroll.periods.manage');
+    const canManageAdjustments = hasPermission(auth, 'payroll.adjustments.manage');
+    const { confirm, confirmDialog } = useConfirmDialog();
     const [payRuns, setPayRuns] = useState<PayRun[]>([]);
-    const [periods, setPeriods] = useState<PayPeriod[]>([]);
-    const [selectedPeriodId, setSelectedPeriodId] = useState<number | ''>('');
+    const [meta, setMeta] = useState<PaginationMeta>();
+    const [selectedPeriod, setSelectedPeriod] = useState<PayPeriod | null>(null);
+    const [page, setPage] = useState(1);
+    const [refreshKey, setRefreshKey] = useState(0);
     const [loading, setLoading] = useState(true);
     const [actionLoading, setActionLoading] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const [formError, setFormError] = useState<ApiError | null>(null);
 
     // Create Pay Period Modal
     const [showPeriodModal, setShowPeriodModal] = useState(false);
@@ -40,6 +65,9 @@ export default function PayRunManagementPage() {
 
     // Create Pay Run Modal
     const [showRunModal, setShowRunModal] = useState(false);
+    const [showOffCycle, setShowOffCycle] = useState(false);
+    const [assessment, setAssessment] = useState<PayRun | null>(null);
+    const [targetPeriod, setTargetPeriod] = useState<PayPeriod | null>(null);
     const [runNotes, setRunNotes] = useState('');
 
     // Reversal Modal
@@ -48,32 +76,53 @@ export default function PayRunManagementPage() {
 
     // Retro Arrears Modal
     const [showRetroModal, setShowRetroModal] = useState(false);
-    const [retroEmployee, setRetroEmployee] = useState<EmployeeSummary | null>(null);
+    const [retroEmployee, setRetroEmployee] = useState<EmployeeIdentity | null>(null);
     const [retroEffectiveDate, setRetroEffectiveDate] = useState('');
-    const [retroTargetPeriodId, setRetroTargetPeriodId] = useState<number | ''>('');
-    const [retroSuccessMsg, setRetroSuccessMsg] = useState<string | null>(null);
+    const [retroTargetPeriod, setRetroTargetPeriod] = useState<PayPeriod | null>(null);
+    const [notice, setNotice] = useState<string | null>(null);
 
-    const loadData = useCallback(() => {
-        Promise.all([listPayPeriods(), listPayRuns()])
-            .then(([pData, rData]) => {
-                setPeriods(pData);
-                setPayRuns(rData);
-                setSelectedPeriodId((prev) => (prev === '' && pData.length > 0 ? pData[0].id : prev));
-            })
-            .catch((err) => setErrorMsg(err.message || 'Failed to load pay runs.'))
-            .finally(() => setLoading(false));
+    const refreshList = useCallback(() => {
+        setErrorMsg(null);
+        setLoading(true);
+        setRefreshKey((key) => key + 1);
     }, []);
 
+    const periodId = selectedPeriod?.id;
     useEffect(() => {
-        loadData();
-    }, [loadData]);
+        const request = new AbortController();
+        getPayRunPage({ page, pay_period_id: periodId }, request.signal)
+            .then(({ data, meta }) => {
+                if (request.signal.aborted) return;
+                setPayRuns(data);
+                setMeta(meta);
+            })
+            .catch((error: unknown) => {
+                if (request.signal.aborted) return;
+                setPayRuns([]);
+                setMeta(undefined);
+                setErrorMsg(toApiError(error).message);
+            })
+            .finally(() => {
+                if (!request.signal.aborted) setLoading(false);
+            });
+        return () => request.abort();
+    }, [page, periodId, refreshKey]);
+
+    function changePeriod(period: PayPeriod | null) {
+        if (period?.id !== periodId) {
+            setErrorMsg(null);
+            setLoading(true);
+            setPage(1);
+        }
+        setSelectedPeriod(period);
+    }
 
     const handleCreatePeriod = async (e: React.FormEvent) => {
         e.preventDefault();
         setActionLoading(true);
-        setErrorMsg(null);
+        setFormError(null);
         try {
-            await createPayPeriod({
+            const period = await createPayPeriod({
                 name: periodName,
                 cycle_type: 'monthly',
                 period_start: periodStart,
@@ -86,10 +135,10 @@ export default function PayRunManagementPage() {
             setPeriodStart('');
             setPeriodEnd('');
             setPayoutDate('');
-            loadData();
+            setWorkingDays(22);
+            changePeriod(period);
         } catch (err: unknown) {
-            const error = err as { response?: { data?: { message?: string } }; message?: string };
-            setErrorMsg(error.response?.data?.message || error.message || 'Failed to create pay period.');
+            setFormError(toApiError(err));
         } finally {
             setActionLoading(false);
         }
@@ -97,64 +146,62 @@ export default function PayRunManagementPage() {
 
     const handleCreateRun = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!selectedPeriodId) return;
+        if (!targetPeriod) return;
         setActionLoading(true);
-        setErrorMsg(null);
+        setFormError(null);
         try {
             await createPayRun({
-                pay_period_id: Number(selectedPeriodId),
+                pay_period_id: targetPeriod.id,
                 notes: runNotes,
             });
             setShowRunModal(false);
             setRunNotes('');
-            loadData();
+            changePeriod(targetPeriod);
+            setPage(1);
+            refreshList();
         } catch (err: unknown) {
-            const error = err as { response?: { data?: { message?: string } }; message?: string };
-            setErrorMsg(error.response?.data?.message || error.message || 'Failed to create pay run.');
+            setFormError(toApiError(err));
         } finally {
             setActionLoading(false);
         }
     };
 
-    const handleCalculate = async (id: number) => {
+    const handleCalculate = async (run: PayRun) => {
         setActionLoading(true);
         setErrorMsg(null);
         try {
-            await calculatePayRun(id);
-            loadData();
+            await calculatePayRun(run.id, run.row_version);
+            refreshList();
         } catch (err: unknown) {
-            const error = err as { response?: { data?: { message?: string } }; message?: string };
-            setErrorMsg(error.response?.data?.message || error.message || 'Calculation failed.');
+            setErrorMsg(toApiError(err).message);
         } finally {
             setActionLoading(false);
         }
     };
 
-    const handleApprove = async (id: number) => {
-        if (!confirm('Are you sure you want to approve this pay run? Figures will become immutable.')) return;
+    const handleApprove = async (run: PayRun) => {
+        if (!await confirm({ title: 'Approve pay run', message: `Approve ${run.pay_run_number}? The calculated figures will be locked.`, confirmLabel: 'Approve' })) return;
         setActionLoading(true);
         setErrorMsg(null);
         try {
-            await approvePayRun(id);
-            loadData();
+            await approvePayRun(run.id, run.row_version);
+            refreshList();
         } catch (err: unknown) {
-            const error = err as { response?: { data?: { message?: string } }; message?: string };
-            setErrorMsg(error.response?.data?.message || error.message || 'Approval failed.');
+            setErrorMsg(toApiError(err).message);
         } finally {
             setActionLoading(false);
         }
     };
 
-    const handlePay = async (id: number) => {
-        if (!confirm('Proceed to payout and post journal entries to Finance General Ledger?')) return;
+    const handlePay = async (run: PayRun) => {
+        if (!await confirm({ title: 'Post payroll payment', message: `Pay ${run.pay_run_number} and post its journal to the general ledger?`, confirmLabel: 'Pay and post' })) return;
         setActionLoading(true);
         setErrorMsg(null);
         try {
-            await payPayRun(id);
-            loadData();
+            await payPayRun(run.id, run.row_version);
+            refreshList();
         } catch (err: unknown) {
-            const error = err as { response?: { data?: { message?: string } }; message?: string };
-            setErrorMsg(error.response?.data?.message || error.message || 'Payment posting failed.');
+            setErrorMsg(toApiError(err).message);
         } finally {
             setActionLoading(false);
         }
@@ -162,17 +209,55 @@ export default function PayRunManagementPage() {
 
     const handleReverse = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!reversalTarget || !reversalReason) return;
+        if (!reversalTarget || !reversalReason.trim()) return;
+        setActionLoading(true);
+        setFormError(null);
+        try {
+            await reversePayRun(reversalTarget.id, reversalReason.trim(), reversalTarget.row_version);
+            setReversalTarget(null);
+            setReversalReason('');
+            refreshList();
+        } catch (err: unknown) {
+            const error = toApiError(err);
+            if (error.status === 409) {
+                setReversalTarget(null);
+                setReversalReason('');
+                setErrorMsg(error.message);
+            } else {
+                setFormError(error);
+            }
+        } finally {
+            setActionLoading(false);
+        }
+    };
+
+    const handleReplace = async (run: PayRun) => {
+        setActionLoading(true);
+        setErrorMsg(null);
+        setNotice(null);
+        try {
+            const replacement = await replacePayRun(run.id, run.row_version);
+            setNotice(`Replacement ${replacement.pay_run_number} is available for ${run.pay_run_number}.`);
+            setPage(1);
+            refreshList();
+        } catch (failure: unknown) {
+            setErrorMsg(toApiError(failure).message);
+        } finally {
+            setActionLoading(false);
+        }
+    };
+
+    const handleDiscardOffCycle = async (run: PayRun) => {
+        if (!await confirm({ title: 'Discard off-cycle draft', message: `Discard ${run.pay_run_number} and release its pending adjustments?`, confirmLabel: 'Discard draft' })) return;
         setActionLoading(true);
         setErrorMsg(null);
         try {
-            await reversePayRun(reversalTarget.id, reversalReason);
-            setReversalTarget(null);
-            setReversalReason('');
-            loadData();
-        } catch (err: unknown) {
-            const error = err as { response?: { data?: { message?: string } }; message?: string };
-            setErrorMsg(error.response?.data?.message || error.message || 'Reversal failed.');
+            await discardOffCyclePayRun(run.id, run.row_version);
+            setNotice(`Draft ${run.pay_run_number} was discarded. Its adjustments are available again.`);
+            setPage(1);
+            refreshList();
+        } catch (failure: unknown) {
+            setErrorMsg(toApiError(failure).message);
         } finally {
             setActionLoading(false);
         }
@@ -180,40 +265,27 @@ export default function PayRunManagementPage() {
 
     const handleCalculateRetro = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!retroEmployee || !retroEffectiveDate || !retroTargetPeriodId) return;
+        if (!retroEmployee || !retroEffectiveDate || !retroTargetPeriod) return;
         setActionLoading(true);
-        setErrorMsg(null);
-        setRetroSuccessMsg(null);
+        setFormError(null);
+        setNotice(null);
         try {
-            await calculateRetroArrears({
+            const adjustment = await calculateRetroArrears({
                 employee_id: retroEmployee.id,
                 effective_from_date: retroEffectiveDate,
-                target_pay_period_id: Number(retroTargetPeriodId),
+                target_pay_period_id: retroTargetPeriod.id,
             });
-            setRetroSuccessMsg('Retroactive arrears calculated and queued as adjustment successfully.');
-            setTimeout(() => {
-                setShowRetroModal(false);
-                setRetroSuccessMsg(null);
-                setRetroEmployee(null);
-                setRetroEffectiveDate('');
-            }, 1800);
+            setShowRetroModal(false);
+            setNotice(adjustment ? 'Retroactive arrears were queued as a payroll adjustment.' : 'No additional salary arrears are due for this date.');
+            setRetroEmployee(null);
+            setRetroEffectiveDate('');
+            setRetroTargetPeriod(null);
         } catch (err: unknown) {
-            const error = err as { response?: { data?: { message?: string } }; message?: string };
-            setErrorMsg(error.response?.data?.message || error.message || 'Retro calculation failed.');
+            setFormError(toApiError(err));
         } finally {
             setActionLoading(false);
         }
     };
-
-    const filteredRuns = selectedPeriodId
-        ? payRuns.filter((r) => r.pay_period_id === Number(selectedPeriodId))
-        : payRuns;
-
-    // Aggregate summary for selected period
-    const totalGross = filteredRuns.reduce((sum, r) => sum + Number(r.total_gross_pay || 0), 0);
-    const totalNet = filteredRuns.reduce((sum, r) => sum + Number(r.total_net_pay || 0), 0);
-    const totalStatutory = filteredRuns.reduce((sum, r) => sum + Number(r.total_employee_statutory || 0) + Number(r.total_employer_statutory || 0), 0);
-    const totalTax = filteredRuns.reduce((sum, r) => sum + Number(r.total_tax || 0), 0);
 
     const getStatusBadge = (status: string) => {
         switch (status) {
@@ -231,439 +303,262 @@ export default function PayRunManagementPage() {
     };
 
     return (
-        <div className="space-y-6 p-6">
+        <div className="min-w-0 space-y-6 p-4 sm:p-6">
+            {confirmDialog}
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
                 <div>
                     <h1 className="text-2xl font-bold tracking-tight text-gray-900 dark:text-gray-100">
-                        Payroll Runs & Execution
+                        Pay runs
                     </h1>
-                    <p className="text-sm text-gray-500 dark:text-gray-400">
-                        Process payroll batches, evaluate attendance deductions, approve pay runs, and post to General Ledger.
-                    </p>
                 </div>
-                <div className="flex gap-2">
-                    <button
-                        type="button"
-                        onClick={() => setShowRetroModal(true)}
-                        className="rounded-md border border-purple-300 bg-purple-50 px-3.5 py-2 text-sm font-semibold text-purple-700 shadow-sm hover:bg-purple-100 dark:border-purple-800 dark:bg-purple-950/40 dark:text-purple-300"
-                    >
-                        + Retro Arrears
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => setShowPeriodModal(true)}
-                        className="rounded-md border border-gray-300 bg-white px-3.5 py-2 text-sm font-semibold text-gray-700 shadow-sm hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
-                    >
-                        + New Pay Period
-                    </button>
-                    <button
-                        type="button"
-                        onClick={() => setShowRunModal(true)}
-                        disabled={periods.length === 0}
-                        className="rounded-md bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 disabled:opacity-50"
-                    >
-                        + Start Pay Run
-                    </button>
+                <div className="flex flex-wrap gap-2">
+                    {canManageAdjustments && <Button variant="secondary" disabled={actionLoading} onClick={() => {
+                        setFormError(null);
+                        setNotice(null);
+                        setShowRetroModal(true);
+                    }}>Retroactive arrears</Button>}
+                    {canManagePeriods && <Button variant="secondary" disabled={actionLoading} onClick={() => {
+                        setFormError(null);
+                        setShowPeriodModal(true);
+                    }}>New pay period</Button>}
+                    {canCalculate && <Button disabled={actionLoading} onClick={() => {
+                        setFormError(null);
+                        setTargetPeriod(selectedPeriod);
+                        setShowRunModal(true);
+                    }}>Start pay run</Button>}
+                    {canCalculate && <Button variant="secondary" disabled={actionLoading} onClick={() => setShowOffCycle(true)}>Start off-cycle run</Button>}
                 </div>
             </div>
 
             {errorMsg && (
-                <div className="rounded-md bg-red-50 p-4 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
-                    {errorMsg}
+                <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-red-50 p-4 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
+                    <p>{errorMsg}</p>
+                    <Button variant="secondary" size="sm" onClick={refreshList}>Refresh list</Button>
                 </div>
             )}
 
-            {/* KPI Cards */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="rounded-lg border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-800">
-                    <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Total Gross Pay</span>
-                    <p className="mt-1 text-2xl font-bold text-gray-900 dark:text-gray-100">${totalGross.toLocaleString(undefined, { minimumFractionDigits: 2 })}</p>
-                </div>
-                <div className="rounded-lg border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-800">
-                    <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Net Take-Home Pay</span>
-                    <p className="mt-1 text-2xl font-bold text-indigo-600 dark:text-indigo-400">${totalNet.toLocaleString(undefined, { minimumFractionDigits: 2 })}</p>
-                </div>
-                <div className="rounded-lg border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-800">
-                    <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Total Statutory (EE + ER)</span>
-                    <p className="mt-1 text-2xl font-bold text-gray-900 dark:text-gray-100">${totalStatutory.toLocaleString(undefined, { minimumFractionDigits: 2 })}</p>
-                </div>
-                <div className="rounded-lg border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-800">
-                    <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Total PAYE Tax</span>
-                    <p className="mt-1 text-2xl font-bold text-gray-900 dark:text-gray-100">${totalTax.toLocaleString(undefined, { minimumFractionDigits: 2 })}</p>
-                </div>
-            </div>
+            {notice && <p role="status" className="rounded-md bg-slate-100 p-4 text-sm text-slate-800">{notice}</p>}
 
             {/* Period Filter & Pay Runs Table */}
             <div className="rounded-lg border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800">
                 <div className="flex items-center justify-between border-b border-gray-200 p-4 dark:border-gray-700">
-                    <div className="flex items-center gap-3">
-                        <label className="text-xs font-medium text-gray-600 dark:text-gray-400">Filter Period:</label>
-                        <select
-                            value={selectedPeriodId}
-                            onChange={(e) => setSelectedPeriodId(e.target.value === '' ? '' : Number(e.target.value))}
-                            className="rounded border border-gray-300 px-3 py-1.5 text-xs dark:border-gray-600 dark:bg-gray-700"
-                        >
-                            <option value="">All Periods</option>
-                            {periods.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                    {p.name} ({p.period_start} to {p.period_end})
-                                </option>
-                            ))}
-                        </select>
+                    <div className="w-full min-w-0 max-w-md">
+                        <PayPeriodSelect label="Pay period" value={selectedPeriod} onChange={changePeriod} hint="Leave blank to show all periods." />
                     </div>
                 </div>
 
                 {loading ? (
-                    <div className="py-12 text-center text-sm text-gray-500">Loading pay runs...</div>
-                ) : filteredRuns.length === 0 ? (
-                    <div className="py-12 text-center text-sm text-gray-500">No pay runs found. Click "+ Start Pay Run" to begin.</div>
+                    <div role="status" className="py-12 text-center text-sm text-gray-500">Loading pay runs...</div>
+                ) : payRuns.length === 0 ? (
+                    !errorMsg && <div className="px-4 py-12 text-center text-sm text-gray-500">No pay runs found.</div>
                 ) : (
-                    <div className="overflow-x-auto">
-                        <table className="w-full text-left text-sm">
-                            <thead className="border-b border-gray-200 bg-gray-50 text-xs font-semibold uppercase text-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-400">
-                                <tr>
-                                    <th className="px-4 py-3">Pay Run #</th>
-                                    <th className="px-4 py-3">Period</th>
-                                    <th className="px-4 py-3">Status</th>
-                                    <th className="px-4 py-3">Employees</th>
-                                    <th className="px-4 py-3">Gross Pay</th>
-                                    <th className="px-4 py-3">Net Pay</th>
-                                    <th className="px-4 py-3 text-right">Actions</th>
+                    <div className="sm:overflow-x-auto">
+                        <table role="table" aria-label="Pay run results" className="block w-full text-left text-sm sm:table">
+                            <thead role="rowgroup" className="sr-only border-b border-gray-200 bg-gray-50 text-xs font-semibold uppercase text-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-400 sm:not-sr-only sm:table-header-group">
+                                <tr role="row">
+                                    <th scope="col" role="columnheader" className="px-4 py-3">Pay run</th>
+                                    <th scope="col" role="columnheader" className="px-4 py-3">Period</th>
+                                    <th scope="col" role="columnheader" className="px-4 py-3">Status</th>
+                                    <th scope="col" role="columnheader" className="px-4 py-3">Employees</th>
+                                    <th scope="col" role="columnheader" className="px-4 py-3">Gross pay</th>
+                                    <th scope="col" role="columnheader" className="px-4 py-3">Net pay</th>
+                                    <th scope="col" role="columnheader" className="px-4 py-3 text-right">Actions</th>
                                 </tr>
                             </thead>
-                            <tbody className="divide-y divide-gray-200 dark:divide-gray-700">
-                                {filteredRuns.map((run) => (
-                                    <tr key={run.id} className="hover:bg-gray-50 dark:hover:bg-gray-700/50">
-                                        <td className="px-4 py-3 font-mono text-xs font-medium text-indigo-600 dark:text-indigo-400">
+                            <tbody role="rowgroup" className="block divide-y divide-gray-200 dark:divide-gray-700 sm:table-row-group">
+                                {payRuns.map((run) => {
+                                    const offCycle = run.pay_run_type === 'supplementary' || run.pay_run_type === 'bonus';
+                                    return (
+                                    <tr key={run.id} role="row" className="grid grid-cols-2 gap-3 p-4 hover:bg-gray-50 dark:hover:bg-gray-700/50 sm:table-row sm:p-0">
+                                        <th role="rowheader" scope="row" className="col-span-2 break-words text-left font-mono text-xs font-medium text-indigo-600 dark:text-indigo-400 sm:px-4 sm:py-3">
                                             {run.pay_run_number}
+                                            {run.replacement_source?.original && <span className="block font-sans font-normal text-slate-600">
+                                                Replaces {run.replacement_source.original.pay_run_number}
+                                            </span>}
+                                            {offCycle && <span className="block font-sans font-normal capitalize text-slate-600">{run.pay_run_type}</span>}
+                                        </th>
+                                        <td role="cell" className="col-span-2 break-words text-xs text-gray-700 dark:text-gray-300 sm:px-4 sm:py-3">
+                                            {run.period?.name || '—'}
                                         </td>
-                                        <td className="px-4 py-3 text-xs text-gray-700 dark:text-gray-300">
-                                            {run.period?.name || 'N/A'}
-                                        </td>
-                                        <td className="px-4 py-3">
+                                        <td role="cell" className="sm:px-4 sm:py-3">
                                             <span className={`rounded px-2 py-0.5 text-xs font-medium uppercase ${getStatusBadge(run.status)}`}>
                                                 {run.status}
                                             </span>
                                         </td>
-                                        <td className="px-4 py-3 text-xs text-gray-700 dark:text-gray-300">
+                                        <td role="cell" className="text-xs text-gray-700 dark:text-gray-300 sm:px-4 sm:py-3">
+                                            <span aria-hidden="true" className="block font-medium text-slate-600 sm:hidden">Employees</span>
                                             {run.total_employees}
                                         </td>
-                                        <td className="px-4 py-3 text-xs font-medium text-gray-900 dark:text-gray-100">
-                                            ${Number(run.total_gross_pay).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                                        <td role="cell" className="break-words text-xs font-medium tabular-nums text-gray-900 dark:text-gray-100 sm:px-4 sm:py-3">
+                                            <span aria-hidden="true" className="block text-slate-600 sm:hidden">Gross pay</span>
+                                            {formatMoney(run.total_gross_pay, '')}
                                         </td>
-                                        <td className="px-4 py-3 text-xs font-bold text-gray-900 dark:text-gray-100">
-                                            ${Number(run.total_net_pay).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                                        <td role="cell" className="break-words text-xs font-bold tabular-nums text-gray-900 dark:text-gray-100 sm:px-4 sm:py-3">
+                                            <span aria-hidden="true" className="block font-medium text-slate-600 sm:hidden">Net pay</span>
+                                            {formatMoney(run.total_net_pay, '')}
                                         </td>
-                                        <td className="px-4 py-3 text-right">
-                                            <div className="flex items-center justify-end gap-2">
-                                                {run.status === 'draft' && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleCalculate(run.id)}
+                                        <td role="cell" className="col-span-2 text-right sm:px-4 sm:py-3">
+                                            <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                                                {canCalculate && !offCycle && run.status === 'draft' && (
+                                                    <Button size="sm"
+                                                        onClick={() => handleCalculate(run)}
                                                         disabled={actionLoading}
-                                                        className="rounded bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-100 dark:bg-indigo-950 dark:text-indigo-300"
                                                     >
                                                         Calculate
-                                                    </button>
+                                                    </Button>
                                                 )}
-                                                {run.status === 'calculated' && (
+                                                {(run.status === 'calculated' || run.status === 'verified') && (
                                                     <>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleCalculate(run.id)}
+                                                        {canCalculate && !offCycle && <Button size="sm" variant="secondary"
+                                                            onClick={() => handleCalculate(run)}
                                                             disabled={actionLoading}
-                                                            className="rounded bg-gray-100 px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300"
                                                         >
                                                             Recalculate
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleApprove(run.id)}
+                                                        </Button>}
+                                                        {canApprove && <Button size="sm"
+                                                            onClick={() => handleApprove(run)}
                                                             disabled={actionLoading}
-                                                            className="rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-500"
                                                         >
                                                             Approve
-                                                        </button>
+                                                        </Button>}
                                                     </>
                                                 )}
-                                                {run.status === 'approved' && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handlePay(run.id)}
+                                                {canPay && run.status === 'approved' && (
+                                                    <Button size="sm"
+                                                        onClick={() => handlePay(run)}
                                                         disabled={actionLoading}
-                                                        className="rounded bg-green-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-green-500"
                                                     >
                                                         Pay & GL Post
-                                                    </button>
+                                                    </Button>
                                                 )}
-                                                {(run.status === 'approved' || run.status === 'paid') && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setReversalTarget(run)}
-                                                        className="rounded bg-red-50 px-2 py-1 text-xs font-medium text-red-600 hover:bg-red-100 dark:bg-red-950 dark:text-red-300"
+                                                {canReverse && (run.status === 'approved' || run.status === 'paid') && (
+                                                    <Button size="sm" variant="secondary" disabled={actionLoading}
+                                                        onClick={() => {
+                                                            setFormError(null);
+                                                            setReversalReason('');
+                                                            setReversalTarget(run);
+                                                        }}
                                                     >
                                                         Reverse
-                                                    </button>
+                                                    </Button>
+                                                )}
+                                                {canCalculate && run.status === 'reversed' && (run.pay_run_type === 'standard' || run.pay_run_type === 'correction') && (
+                                                    <Button size="sm" variant="secondary" disabled={actionLoading} onClick={() => handleReplace(run)}>
+                                                        Start replacement
+                                                    </Button>
+                                                )}
+                                                {offCycle && (
+                                                    <Button size="sm" variant="secondary" onClick={() => setAssessment(run)}>Review assessment</Button>
+                                                )}
+                                                {canCalculate && offCycle && ['draft', 'calculated', 'verified'].includes(run.status) && (
+                                                    <Button size="sm" variant="secondary" disabled={actionLoading} onClick={() => handleDiscardOffCycle(run)}>Discard draft</Button>
                                                 )}
                                             </div>
                                         </td>
                                     </tr>
-                                ))}
+                                    );
+                                })}
                             </tbody>
                         </table>
                     </div>
                 )}
+                {meta && meta.last_page > 1 && (
+                    <div className="px-4 pb-4">
+                        <Pagination meta={meta} disabled={loading || actionLoading} onPageChange={(nextPage) => {
+                            setErrorMsg(null);
+                            setLoading(true);
+                            setPage(nextPage);
+                        }} />
+                    </div>
+                )}
             </div>
 
-            {/* Create Pay Period Modal */}
-            {showPeriodModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-                    <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl dark:bg-gray-800">
-                        <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100">Create Pay Period</h2>
-                        <form onSubmit={handleCreatePeriod} className="mt-4 space-y-3">
-                            <div>
-                                <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Period Name</label>
-                                <input
-                                    type="text"
-                                    required
-                                    value={periodName}
-                                    onChange={(e) => setPeriodName(e.target.value)}
-                                    placeholder="e.g. July 2026 Monthly"
-                                    className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-700"
-                                />
-                            </div>
-                            <div className="grid grid-cols-2 gap-3">
-                                <div>
-                                    <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Start Date</label>
-                                    <input
-                                        type="date"
-                                        required
-                                        value={periodStart}
-                                        onChange={(e) => setPeriodStart(e.target.value)}
-                                        className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-700"
-                                    />
-                                </div>
-                                <div>
-                                    <label className="text-xs font-medium text-gray-700 dark:text-gray-300">End Date</label>
-                                    <input
-                                        type="date"
-                                        required
-                                        value={periodEnd}
-                                        onChange={(e) => setPeriodEnd(e.target.value)}
-                                        className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-700"
-                                    />
-                                </div>
-                            </div>
-                            <div className="grid grid-cols-2 gap-3">
-                                <div>
-                                    <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Payout Date</label>
-                                    <input
-                                        type="date"
-                                        required
-                                        value={payoutDate}
-                                        onChange={(e) => setPayoutDate(e.target.value)}
-                                        className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-700"
-                                    />
-                                </div>
-                                <div>
-                                    <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Working Days</label>
-                                    <input
-                                        type="number"
-                                        required
-                                        min="1"
-                                        max="31"
-                                        value={workingDays}
-                                        onChange={(e) => setWorkingDays(Number(e.target.value))}
-                                        className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-700"
-                                    />
-                                </div>
-                            </div>
-                            <div className="flex justify-end gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
-                                <button
-                                    type="button"
-                                    onClick={() => setShowPeriodModal(false)}
-                                    className="rounded border border-gray-300 px-3 py-1.5 text-xs font-semibold text-gray-700 dark:border-gray-600 dark:text-gray-300"
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="submit"
-                                    disabled={actionLoading}
-                                    className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-                                >
-                                    Save Period
-                                </button>
-                            </div>
-                        </form>
-                    </div>
-                </div>
-            )}
+            {showOffCycle && <OffCyclePayRunForm initialPeriod={selectedPeriod} onClose={() => setShowOffCycle(false)} onSaved={(run) => {
+                setShowOffCycle(false);
+                setNotice(`${run.pay_run_number} is ready for approval.`);
+                changePeriod(run.period ?? null);
+                setPage(1);
+                refreshList();
+            }} />}
+            {assessment && <Modal open title={'Assessment for ' + assessment.pay_run_number} onClose={() => setAssessment(null)}>
+                <dl className="space-y-3 text-sm text-slate-800">
+                    <div><dt className="font-semibold">Assessment reference</dt><dd className="break-words">{assessment.notes || 'No reference recorded'}</dd></div>
+                    <div className="flex justify-between gap-2"><dt>Withholding tax</dt><dd>{formatMoney(assessment.total_tax, '')}</dd></div>
+                    <div className="flex justify-between gap-2"><dt>Employee contributions</dt><dd>{formatMoney(assessment.total_employee_statutory, '')}</dd></div>
+                    <div className="flex justify-between gap-2"><dt>Employer contributions</dt><dd>{formatMoney(assessment.total_employer_statutory, '')}</dd></div>
+                    <div className="flex justify-between gap-2"><dt>Net pay</dt><dd>{formatMoney(assessment.total_net_pay, '')}</dd></div>
+                </dl>
+            </Modal>}
 
-            {/* Create Pay Run Modal */}
-            {showRunModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-                    <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl dark:bg-gray-800">
-                        <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100">Start New Pay Run</h2>
-                        <form onSubmit={handleCreateRun} className="mt-4 space-y-3">
-                            <div>
-                                <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Target Period</label>
-                                <select
-                                    value={selectedPeriodId}
-                                    onChange={(e) => setSelectedPeriodId(Number(e.target.value))}
-                                    className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-700"
-                                >
-                                    {periods.map((p) => (
-                                        <option key={p.id} value={p.id}>
-                                            {p.name} ({p.period_start} to {p.period_end})
-                                        </option>
-                                    ))}
-                                </select>
-                            </div>
-                            <div>
-                                <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Notes / Scope</label>
-                                <textarea
-                                    value={runNotes}
-                                    onChange={(e) => setRunNotes(e.target.value)}
-                                    placeholder="e.g. Regular monthly pay run with overtime adjustments"
-                                    className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-700"
-                                    rows={2}
-                                />
-                            </div>
-                            <div className="flex justify-end gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
-                                <button
-                                    type="button"
-                                    onClick={() => setShowRunModal(false)}
-                                    className="rounded border border-gray-300 px-3 py-1.5 text-xs font-semibold text-gray-700 dark:border-gray-600 dark:text-gray-300"
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="submit"
-                                    disabled={actionLoading}
-                                    className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-                                >
-                                    Create Draft Run
-                                </button>
-                            </div>
-                        </form>
+            <Modal open={showPeriodModal} title="New pay period" onClose={() => setShowPeriodModal(false)} closeDisabled={actionLoading}>
+                <form onSubmit={handleCreatePeriod} className="space-y-4">
+                    {formError && <p role="alert" className="text-sm text-rose-700">{formError.message}</p>}
+                    <Input label="Period name" required maxLength={100}
+                        value={periodName} onChange={(event) => setPeriodName(event.target.value)} error={fieldError(formError, 'name')} />
+                    <div className="grid gap-4 sm:grid-cols-2">
+                        <Input label="Start date" type="date" required
+                            value={periodStart} onChange={(event) => setPeriodStart(event.target.value)} error={fieldError(formError, 'period_start')} />
+                        <Input label="End date" type="date" required min={periodStart || undefined}
+                            value={periodEnd} onChange={(event) => setPeriodEnd(event.target.value)} error={fieldError(formError, 'period_end')} />
+                        <Input label="Payout date" type="date" required min={periodStart || undefined}
+                            value={payoutDate} onChange={(event) => setPayoutDate(event.target.value)} error={fieldError(formError, 'payout_date')} />
+                        <Input label="Working days" type="number" required min={1} max={31}
+                            value={workingDays || ''} onChange={(event) => setWorkingDays(Number(event.target.value))} error={fieldError(formError, 'total_working_days')} />
                     </div>
-                </div>
-            )}
+                    <div className="flex flex-wrap justify-end gap-2">
+                        <Button variant="secondary" disabled={actionLoading} onClick={() => setShowPeriodModal(false)}>Cancel</Button>
+                        <Button type="submit" loading={actionLoading}>Save period</Button>
+                    </div>
+                </form>
+            </Modal>
 
-            {/* Reversal Confirmation Modal */}
+            <Modal open={showRunModal} title="Start pay run" onClose={() => setShowRunModal(false)} closeDisabled={actionLoading}>
+                <form onSubmit={handleCreateRun} className="space-y-4">
+                    {formError && <p role="alert" className="text-sm text-rose-700">{formError.message}</p>}
+                    <PayPeriodSelect label="Target pay period" value={targetPeriod} onChange={setTargetPeriod} required
+                        disabled={actionLoading} error={fieldError(formError, 'pay_period_id')} />
+                    <Textarea label="Notes" value={runNotes} onChange={(event) => setRunNotes(event.target.value)}
+                        rows={2} error={fieldError(formError, 'notes')} />
+                    <div className="flex flex-wrap justify-end gap-2">
+                        <Button variant="secondary" disabled={actionLoading} onClick={() => setShowRunModal(false)}>Cancel</Button>
+                        <Button type="submit" loading={actionLoading} disabled={!targetPeriod}>Create draft run</Button>
+                    </div>
+                </form>
+            </Modal>
+
             {reversalTarget && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-                    <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl dark:bg-gray-800">
-                        <h2 className="text-lg font-bold text-red-600 dark:text-red-400">Reverse Pay Run: {reversalTarget.pay_run_number}</h2>
-                        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            Reversing will void all payslips, reverse the General Ledger journal entry, and reset applied adjustments.
+                <Modal open title={'Reverse pay run ' + reversalTarget.pay_run_number}
+                    onClose={() => setReversalTarget(null)} closeDisabled={actionLoading}>
+                    <form onSubmit={handleReverse} className="space-y-4">
+                        <p className="text-sm text-slate-600">
+                            Reversal voids the payslips, reverses any posted journal and releases applied adjustments.
                         </p>
-                        <form onSubmit={handleReverse} className="mt-4 space-y-3">
-                            <div>
-                                <label className="text-xs font-medium text-gray-700 dark:text-gray-300">Audit Reversal Reason</label>
-                                <textarea
-                                    required
-                                    value={reversalReason}
-                                    onChange={(e) => setReversalReason(e.target.value)}
-                                    placeholder="State why this pay run is being reversed..."
-                                    className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-600 dark:bg-gray-700"
-                                    rows={3}
-                                />
-                            </div>
-                            <div className="flex justify-end gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
-                                <button
-                                    type="button"
-                                    onClick={() => setReversalTarget(null)}
-                                    className="rounded border border-gray-300 px-3 py-1.5 text-xs font-semibold text-gray-700 dark:border-gray-600 dark:text-gray-300"
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="submit"
-                                    disabled={actionLoading}
-                                    className="rounded bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-50"
-                                >
-                                    Confirm Reversal
-                                </button>
-                            </div>
-                        </form>
-                    </div>
-                </div>
-            )}
-
-            {/* Retroactive Arrears Calculation Modal */}
-            {showRetroModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-                    <div className="w-full max-w-lg rounded-xl bg-white p-6 shadow-xl dark:bg-gray-800">
-                        <div className="flex items-center justify-between border-b border-gray-200 pb-3 dark:border-gray-700">
-                            <h2 className="text-lg font-bold text-gray-900 dark:text-white">Calculate Retroactive Arrears</h2>
-                            <button onClick={() => setShowRetroModal(false)} className="text-gray-400 hover:text-gray-600">&times;</button>
+                        {formError && <p role="alert" className="text-sm text-rose-700">{formError.message}</p>}
+                        <Textarea label="Reversal reason" required maxLength={500} rows={3}
+                            value={reversalReason} onChange={(event) => setReversalReason(event.target.value)} error={fieldError(formError, 'reason')} />
+                        <div className="flex flex-wrap justify-end gap-2">
+                            <Button variant="secondary" disabled={actionLoading} onClick={() => setReversalTarget(null)}>Cancel</Button>
+                            <Button variant="danger" type="submit" loading={actionLoading} disabled={!reversalReason.trim()}>Reverse pay run</Button>
                         </div>
-
-                        {retroSuccessMsg && (
-                            <div className="mt-3 rounded-md bg-green-50 p-3 text-sm text-green-700 dark:bg-green-950/40 dark:text-green-300">
-                                {retroSuccessMsg}
-                            </div>
-                        )}
-
-                        <form onSubmit={handleCalculateRetro} className="mt-4 space-y-4">
-                            <div>
-                                <EmployeeLookupSelect
-                                    label="Employee"
-                                    value={retroEmployee}
-                                    onChange={setRetroEmployee}
-                                />
-                            </div>
-
-                            <div>
-                                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Backdated Effective Date</label>
-                                <input
-                                    type="date"
-                                    required
-                                    className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
-                                    value={retroEffectiveDate}
-                                    onChange={(e) => setRetroEffectiveDate(e.target.value)}
-                                />
-                                <p className="mt-1 text-xs text-gray-500">Historical date from which the new salary level is effective.</p>
-                            </div>
-
-                            <div>
-                                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Target Pay Period (For Payout)</label>
-                                <select
-                                    required
-                                    className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
-                                    value={retroTargetPeriodId}
-                                    onChange={(e) => setRetroTargetPeriodId(e.target.value ? Number(e.target.value) : '')}
-                                >
-                                    <option value="">-- Select Target Period --</option>
-                                    {periods.map((p) => (
-                                        <option key={p.id} value={p.id}>
-                                            {p.name} ({p.period_start} to {p.period_end})
-                                        </option>
-                                    ))}
-                                </select>
-                            </div>
-
-                            <div className="flex justify-end gap-3 border-t border-gray-200 pt-3 dark:border-gray-700">
-                                <button
-                                    type="button"
-                                    onClick={() => setShowRetroModal(false)}
-                                    className="rounded-md border border-gray-300 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300"
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="submit"
-                                    disabled={actionLoading || !retroEmployee || !retroEffectiveDate || !retroTargetPeriodId}
-                                    className="rounded-md bg-purple-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-purple-700 disabled:opacity-50"
-                                >
-                                    {actionLoading ? 'Calculating...' : 'Compute Arrears'}
-                                </button>
-                            </div>
-                        </form>
-                    </div>
-                </div>
+                    </form>
+                </Modal>
             )}
+
+            <Modal open={showRetroModal} title="Calculate retroactive arrears" onClose={() => setShowRetroModal(false)} closeDisabled={actionLoading}>
+                <form onSubmit={handleCalculateRetro} className="space-y-4">
+                    {formError && <p role="alert" className="text-sm text-rose-700">{formError.message}</p>}
+                    <PayrollEmployeeSelect value={retroEmployee} onChange={setRetroEmployee} error={fieldError(formError, 'employee_id')} />
+                    <Input label="Backdated effective date" type="date" required
+                        value={retroEffectiveDate} onChange={(event) => setRetroEffectiveDate(event.target.value)}
+                        error={fieldError(formError, 'effective_from_date')} />
+                    <PayPeriodSelect label="Target pay period" value={retroTargetPeriod} onChange={setRetroTargetPeriod}
+                        required openOnly disabled={actionLoading} error={fieldError(formError, 'target_pay_period_id')} />
+                    <div className="flex flex-wrap justify-end gap-2">
+                        <Button variant="secondary" disabled={actionLoading} onClick={() => setShowRetroModal(false)}>Cancel</Button>
+                        <Button type="submit" loading={actionLoading} disabled={!retroEmployee || !retroEffectiveDate || !retroTargetPeriod}>Calculate arrears</Button>
+                    </div>
+                </form>
+            </Modal>
         </div>
     );
 }

@@ -6,17 +6,22 @@
  * Phone: +94713525253
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { Button } from '@/shared/components/Button';
+import { ErrorAlert } from '@/shared/components/ErrorAlert';
+import { Input } from '@/shared/components/Input';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { LookupSelect } from '@/shared/components/LookupSelect';
 import { Modal } from '@/shared/components/Modal';
 import { Pagination } from '@/shared/components/Pagination';
+import { Select } from '@/shared/components/Select';
 import { StatusBadge } from '@/shared/components/StatusBadge';
-import type { PaginationMeta } from '@/shared/types/pagination';
+import { Textarea } from '@/shared/components/Textarea';
+import { useApi } from '@/shared/hooks/useApi';
 import type { NamedResource } from '@/shared/types/common';
 import type { LookupLoadParams } from '@/shared/types/lookup';
-import { businessDateInputValue, formatBusinessDate } from '@/shared/utils/businessDate';
+import { businessDateInputValue, formatBusinessDate, formatBusinessDateTime } from '@/shared/utils/businessDate';
+import { exportDocument } from '@/shared/utils/reportExport';
 import { EmployeeLookupSelect } from '../EmployeeLookupSelect';
 import { HrLeaveTypeSelect } from '../HrLeaveTypeSelect';
 import { extractHrApiError } from '../roster/rosterError';
@@ -24,6 +29,7 @@ import {
     actionLeaveRequest,
     applyLeave,
     cancelLeaveRequest,
+    leaveAttachmentDownloadUrl,
     listLeaveBalances,
     listLeaveRequests,
     searchLeaveAttachments,
@@ -34,8 +40,7 @@ import {
     LEAVE_REQUEST_STATUS_OPTIONS,
 } from '../../hrConstants';
 import type {
-    EmployeeSummary,
-    HrLeaveBalance,
+    EmployeeIdentity,
     HrLeaveRequest,
     HrLeaveType,
     LeaveDurationType,
@@ -47,21 +52,17 @@ interface LeaveRequestsTabProps {
 }
 
 export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps) {
-    const [selectedEmployee, setSelectedEmployee] = useState<EmployeeSummary | null>(null);
+    const [selectedEmployee, setSelectedEmployee] = useState<EmployeeIdentity | null>(null);
     const [statusFilter, setStatusFilter] = useState('');
-    const [calendarYear, setCalendarYear] = useState(() => Number(businessDateInputValue().slice(0, 4)));
-    const [balances, setBalances] = useState<HrLeaveBalance[]>([]);
+    const [yearInput, setYearInput] = useState(() => businessDateInputValue().slice(0, 4));
+    const [calendarYear, setCalendarYear] = useState(() => Number(yearInput));
     const [balancePage, setBalancePage] = useState(1);
-    const [balanceMeta, setBalanceMeta] = useState<PaginationMeta>();
-    const [requests, setRequests] = useState<HrLeaveRequest[]>([]);
-    const [meta, setMeta] = useState<PaginationMeta | undefined>();
     const [page, setPage] = useState(1);
-    const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
     // Apply Leave Modal
     const [showApplyModal, setShowApplyModal] = useState(false);
-    const [applyEmployee, setApplyEmployee] = useState<EmployeeSummary | null>(null);
+    const [applyEmployee, setApplyEmployee] = useState<EmployeeIdentity | null>(null);
     const [selectedLeaveType, setSelectedLeaveType] = useState<HrLeaveType | null>(null);
     const [startDate, setStartDate] = useState(() => businessDateInputValue());
     const [endDate, setEndDate] = useState(() => businessDateInputValue());
@@ -69,6 +70,8 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
     const [totalDays, setTotalDays] = useState('1.00');
     const [reason, setReason] = useState('');
     const [attachment, setAttachment] = useState<NamedResource | null>(null);
+    const [attachmentFile, setAttachmentFile] = useState<File>();
+    const [attachmentSource, setAttachmentSource] = useState<'upload' | 'existing'>('upload');
     const [applyModalError, setApplyModalError] = useState<string | null>(null);
     const [submittingApply, setSubmittingApply] = useState(false);
 
@@ -81,42 +84,27 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
     const searchAttachments = useCallback((params: LookupLoadParams) =>
         applyEmployee ? searchLeaveAttachments(applyEmployee.id, params) : Promise.resolve({ data: [] }), [applyEmployee]);
 
-    const fetchData = useCallback((targetPage = page) => {
-        setLoading(true);
-        setError(null);
+    const balanceList = useApi((signal) => listLeaveBalances({
+        employee_id: selectedEmployee?.id,
+        calendar_year: calendarYear,
+        page: balancePage,
+        per_page: 24,
+    }, signal), [selectedEmployee?.id, calendarYear, balancePage]);
 
-        Promise.all([
-            listLeaveBalances({
-                employee_id: selectedEmployee?.id,
-                calendar_year: calendarYear,
-                page: balancePage,
-                per_page: 24,
-            }),
-            listLeaveRequests({
-                employee_id: selectedEmployee?.id,
-                status: statusFilter || undefined,
-                page: targetPage,
-                per_page: 25,
-            }),
-        ])
-            .then(([balRes, reqRes]) => {
-                setBalances(balRes.data);
-                setBalanceMeta(balRes.meta);
-                setRequests(reqRes.data);
-                setMeta(reqRes.meta);
-            })
-            .catch((err) => setError(extractHrApiError(err, 'Failed to load leave data')))
-            .finally(() => setLoading(false));
-    }, [balancePage, calendarYear, page, selectedEmployee?.id, statusFilter]);
+    const requestList = useApi((signal) => listLeaveRequests({
+        employee_id: selectedEmployee?.id,
+        status: statusFilter || undefined,
+        page,
+        per_page: 25,
+    }, signal), [selectedEmployee?.id, statusFilter, page]);
 
-    useEffect(() => {
-        queueMicrotask(() => {
-            fetchData(page);
-        });
-    }, [fetchData, page]);
+    const refreshLists = () => {
+        balanceList.reload();
+        requestList.reload();
+    };
 
     const openApplyModal = () => {
-        setApplyEmployee(selectedEmployee);
+        setApplyEmployee(canManage ? selectedEmployee : null);
         setSelectedLeaveType(null);
         setStartDate(businessDateInputValue());
         setEndDate(businessDateInputValue());
@@ -124,13 +112,15 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
         setTotalDays('1.00');
         setReason('');
         setAttachment(null);
+        setAttachmentFile(undefined);
+        setAttachmentSource('upload');
         setApplyModalError(null);
         setShowApplyModal(true);
     };
 
     const handleApplySubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!applyEmployee || !selectedLeaveType) return;
+        if (!applyEmployee || !selectedLeaveType || submittingApply) return;
         setSubmittingApply(true);
         setApplyModalError(null);
         try {
@@ -142,10 +132,11 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                 total_days: durationType === 'custom_hours' ? totalDays : undefined,
                 duration_type: durationType,
                 attachment_document_id: attachment?.id,
+                attachment_file: attachmentFile,
                 reason,
             });
             setShowApplyModal(false);
-            fetchData(1);
+            refreshLists();
             setPage(1);
         } catch (err) {
             setApplyModalError(extractHrApiError(err, 'Leave application failed'));
@@ -158,7 +149,7 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
         setError(null);
         try {
             await actionLeaveRequest(req.id, approve, undefined, req.row_version);
-            fetchData(page);
+            refreshLists();
         } catch (err) {
             setError(extractHrApiError(err, 'Failed to action leave request'));
         }
@@ -172,13 +163,13 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
 
     const handleCancelSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!cancellingRequest) return;
+        if (!cancellingRequest || submittingCancel) return;
         setSubmittingCancel(true);
         setCancelModalError(null);
         try {
             await cancelLeaveRequest(cancellingRequest.id, cancelReason, cancellingRequest.row_version);
             setCancellingRequest(null);
-            fetchData(page);
+            refreshLists();
         } catch (err) {
             setCancelModalError(extractHrApiError(err, 'Cancellation failed'));
         } finally {
@@ -189,55 +180,45 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
     return (
         <div className="space-y-6">
             {/* Filter & Action Bar */}
-            <div className="flex flex-wrap items-end justify-between gap-4 rounded-lg bg-white p-4 shadow-sm dark:bg-gray-800">
+            <div className="flex flex-wrap items-end justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
                 <div className="flex flex-wrap items-end gap-4">
-                    <div className="w-72">
-                        <EmployeeLookupSelect
-                            label="Filter by Employee"
-                            value={selectedEmployee}
-                            onChange={(emp) => {
-                                setSelectedEmployee(emp);
+                    {canManage && (
+                        <div className="w-full sm:w-64">
+                            <EmployeeLookupSelect
+                                label="Filter by Employee"
+                                value={selectedEmployee}
+                                onChange={(emp) => {
+                                    setSelectedEmployee(emp);
+                                    setBalancePage(1);
+                                    setPage(1);
+                                }}
+                            />
+                        </div>
+                    )}
+                    <Input label="Balance year" type="number" min={2000} max={2100} value={yearInput}
+                        onChange={(event) => {
+                            setYearInput(event.target.value);
+                            const year = Number(event.target.value);
+                            if (Number.isInteger(year) && year >= 2000 && year <= 2100) {
+                                setCalendarYear(year);
                                 setBalancePage(1);
-                                setPage(1);
-                            }}
-                        />
-                    </div>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Calendar Year</label>
-                        <input
-                            type="number"
-                            min={2000}
-                            max={2100}
-                            className="mt-1 w-28 rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                            value={calendarYear}
-                            onChange={(e) => { setCalendarYear(Number(e.target.value) || Number(businessDateInputValue().slice(0, 4))); setBalancePage(1); }}
-                        />
-                    </div>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Status</label>
-                        <select
-                            className="mt-1 rounded-md border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                            value={statusFilter}
-                            onChange={(e) => {
-                                setStatusFilter(e.target.value);
-                                setPage(1);
-                            }}
-                        >
-                            <option value="">All Statuses</option>
-                            {LEAVE_REQUEST_STATUS_OPTIONS.map((opt) => (
-                                <option key={opt.value} value={opt.value}>
-                                    {opt.label}
-                                </option>
-                            ))}
-                        </select>
-                    </div>
-                    {(selectedEmployee || statusFilter) && (
+                            }
+                        }}
+                        onBlur={() => setYearInput(String(calendarYear))}
+                    />
+                    <Select label="Request status" value={statusFilter} placeholder="All statuses" options={[...LEAVE_REQUEST_STATUS_OPTIONS]}
+                        onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}
+                    />
+                    {(selectedEmployee || statusFilter || yearInput !== businessDateInputValue().slice(0, 4)) && (
                         <Button
                             variant="secondary"
                             onClick={() => {
                                 setSelectedEmployee(null);
                                 setBalancePage(1);
                                 setStatusFilter('');
+                                const currentYear = businessDateInputValue().slice(0, 4);
+                                setYearInput(currentYear);
+                                setCalendarYear(Number(currentYear));
                                 setPage(1);
                             }}
                         >
@@ -253,19 +234,22 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
             </div>
 
             {error && (
-                <div className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+                <div role="alert" className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
                     {error}
                 </div>
             )}
 
-            {/* Balance Cards Grid */}
+            <h2 className="text-base font-semibold text-slate-900">Leave balances</h2>
+            <ErrorAlert error={balanceList.error} inline />
+            {balanceList.loading && <LoadingState label="Loading leave balances..." />}
+            {!balanceList.loading && !balanceList.error && (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                {balances.length === 0 ? (
+                {(balanceList.data?.data.length ?? 0) === 0 ? (
                     <div className="col-span-full rounded-lg border border-gray-200 bg-white p-6 text-center text-sm text-gray-500 shadow-sm dark:border-gray-700 dark:bg-gray-800">
-                        No leave balances initialized for {calendarYear}.
+                        No leave balances for {calendarYear}.
                     </div>
                 ) : (
-                    balances.map((b) => (
+                    balanceList.data?.data.map((b) => (
                         <div
                             key={b.id}
                             className="rounded-lg border border-gray-200 bg-white p-5 shadow-sm transition hover:shadow-md dark:border-gray-700 dark:bg-gray-800"
@@ -305,16 +289,18 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                     ))
                 )}
             </div>
-            <Pagination meta={balanceMeta} onPageChange={setBalancePage} disabled={loading} />
+            )}
+            <Pagination meta={balanceList.data?.meta} onPageChange={setBalancePage} disabled={balanceList.loading} />
 
             {/* Requests Table */}
             <div className="rounded-lg border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800">
                 <div className="border-b border-gray-200 p-4 dark:border-gray-700">
-                    <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">Leave Applications Queue</h3>
+                    <h3 className="text-base font-semibold text-gray-900 dark:text-gray-100">Leave requests</h3>
                 </div>
-                {loading ? (
+                <ErrorAlert error={requestList.error} inline />
+                {requestList.loading ? (
                     <LoadingState label="Loading requests..." />
-                ) : (
+                ) : !requestList.error && (
                     <div className="overflow-x-auto">
                         <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
                             <thead className="bg-gray-50 dark:bg-gray-900">
@@ -329,14 +315,14 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-gray-200 dark:divide-gray-700">
-                                {requests.length === 0 ? (
+                                {(requestList.data?.data.length ?? 0) === 0 ? (
                                     <tr>
                                         <td colSpan={7} className="py-8 text-center text-sm text-gray-500">
                                             No leave requests submitted.
                                         </td>
                                     </tr>
                                 ) : (
-                                    requests.map((req) => (
+                                    requestList.data?.data.map((req) => (
                                         <tr key={req.id} className="hover:bg-gray-50 dark:hover:bg-gray-750">
                                             <td className="whitespace-nowrap px-4 py-3 text-sm font-medium text-gray-900 dark:text-gray-100">
                                                 {req.employee?.display_name}
@@ -350,7 +336,8 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                                                 </span>
                                             </td>
                                             <td className="whitespace-nowrap px-4 py-3 text-sm text-gray-700 dark:text-gray-300">
-                                                {req.start_date === req.end_date ? req.start_date : `${req.start_date} to ${req.end_date}`}
+                                                {formatBusinessDate(req.start_date.slice(0, 10))}
+                                                {req.start_date !== req.end_date && ` to ${formatBusinessDate(req.end_date.slice(0, 10))}`}
                                                 {req.duration_type !== 'full_day' && (
                                                     <div className="text-xs text-gray-400">{getLeaveDurationTypeLabel(req.duration_type)}</div>
                                                 )}
@@ -360,6 +347,29 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                                             </td>
                                             <td className="px-4 py-3 text-sm text-gray-700 dark:text-gray-300">
                                                 {req.reason}
+                                                {req.status === 'cancelled' && (req.cancellation || req.action_notes) && (
+                                                    <details className="mt-2 min-w-36 space-y-1 text-xs text-slate-600">
+                                                        <summary className="cursor-pointer font-medium text-blue-700">Cancellation details</summary>
+                                                        <p>{req.cancellation?.reason ?? req.action_notes}</p>
+                                                        {req.cancellation && (
+                                                            <p>
+                                                                {req.cancellation.actor && `${req.cancellation.actor.first_name} ${req.cancellation.actor.last_name ?? ''} · `}
+                                                                {formatBusinessDateTime(req.cancellation.cancelled_at)}
+                                                            </p>
+                                                        )}
+                                                        {req.cancellation?.previous_status === 'approved' && req.action_notes && (
+                                                            <div>
+                                                                <p className="font-medium">Approval note</p>
+                                                                <p>{req.action_notes}</p>
+                                                            </div>
+                                                        )}
+                                                    </details>
+                                                )}
+                                                {req.can_download_attachment && (
+                                                    <div><Button variant="ghost" size="sm" onClick={() => exportDocument(leaveAttachmentDownloadUrl(req.id), 'bin')}>
+                                                        Download supporting document
+                                                    </Button></div>
+                                                )}
                                             </td>
                                             <td className="whitespace-nowrap px-4 py-3 text-center">
                                                 <StatusBadge status={req.status} />
@@ -376,7 +386,7 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                                                             </Button>
                                                         </>
                                                     )}
-                                                    {canApply && (req.status === 'pending' || req.status === 'approved') && (
+                                                    {(canApply || canManage) && (req.status === 'pending' || req.status === 'approved') && (
                                                         <Button size="sm" variant="secondary" onClick={() => openCancelModal(req)}>
                                                             Cancel
                                                         </Button>
@@ -390,21 +400,25 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                         </table>
                     </div>
                 )}
-                {meta && <Pagination meta={meta} onPageChange={setPage} />}
+                <Pagination meta={requestList.data?.meta} onPageChange={setPage} disabled={requestList.loading} />
             </div>
 
             {/* Modal: Apply for Leave */}
-            <Modal open={showApplyModal} onClose={() => setShowApplyModal(false)} title="Apply for Leave">
+            <Modal open={showApplyModal} onClose={() => { if (!submittingApply) setShowApplyModal(false); }} title="Apply for Leave">
                 <form onSubmit={handleApplySubmit} className="space-y-4">
                     {applyModalError && (
-                        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+                        <div role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
                             {applyModalError}
                         </div>
                     )}
                     <EmployeeLookupSelect
                         label="Employee"
                         value={applyEmployee}
-                        onChange={(employee) => { setApplyEmployee(employee); setAttachment(null); }}
+                        onChange={(employee) => {
+                            setApplyEmployee(employee);
+                            setAttachment(null);
+                            setAttachmentFile(undefined);
+                        }}
                         selfOnly={!canManage}
                     />
                     <HrLeaveTypeSelect
@@ -413,92 +427,51 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                         onChange={(type) => { setSelectedLeaveType(type); setDurationType('full_day'); }}
                         activeOnly
                     />
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Start Date</label>
-                            <input
-                                type="date"
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={startDate}
-                                onChange={(e) => setStartDate(e.target.value)}
-                                required
-                            />
-                        </div>
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">End Date</label>
-                            <input
-                                type="date"
-                                className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={durationType === 'full_day' ? endDate : startDate}
-                                onChange={(e) => setEndDate(e.target.value)}
-                                min={startDate}
-                                disabled={durationType !== 'full_day'}
-                                required
-                            />
-                        </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Duration Type</label>
-                            <select
-                                className="mt-1 w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={durationType}
-                                onChange={(e) => {
-                                    const val = e.target.value as LeaveDurationType;
-                                    setDurationType(val);
-                                    if (val.startsWith('half_day')) {
-                                        setTotalDays('0.50');
-                                    } else if (val === 'full_day') {
-                                        setTotalDays('1.00');
-                                    }
-                                }}
-                            >
-                                {LEAVE_DURATION_TYPE_OPTIONS.filter((option) => option.value === 'full_day'
-                                    || (option.value === 'custom_hours' ? selectedLeaveType?.allow_hourly : selectedLeaveType?.allow_half_day)).map((opt) => (
-                                    <option key={opt.value} value={opt.value}>
-                                        {opt.label}
-                                    </option>
-                                ))}
-                            </select>
-                        </div>
-                        {durationType === 'custom_hours' ? (
-                            <div>
-                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Day Fraction</label>
-                                <input
-                                    type="number"
-                                    step="0.01"
-                                    min="0.01"
-                                    max="1.00"
-                                    className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                    value={totalDays}
-                                    onChange={(e) => setTotalDays(e.target.value)}
-                                    required
-                                />
-                            </div>
-                        ) : (
-                            <div className="flex items-end pb-2 text-xs text-gray-500 dark:text-gray-400">
-                                Working days are calculated automatically by the server.
-                            </div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                        <Input type="date" label="Start date" value={startDate} onChange={(event) => {
+                            setStartDate(event.target.value);
+                            if (event.target.value > endDate) setEndDate(event.target.value);
+                        }} required />
+                        <Input type="date" label="End date" value={durationType === 'full_day' ? endDate : startDate}
+                            onChange={(event) => setEndDate(event.target.value)} min={startDate}
+                            disabled={durationType !== 'full_day'} required />
+                        <Select label="Duration" value={durationType} placeholder={null}
+                            onChange={(event) => setDurationType(event.target.value as LeaveDurationType)}
+                            options={LEAVE_DURATION_TYPE_OPTIONS.filter((option) => option.value === 'full_day'
+                                || (option.value === 'custom_hours' ? selectedLeaveType?.allow_hourly : selectedLeaveType?.allow_half_day))}
+                        />
+                        {durationType === 'custom_hours' && (
+                            <Input label="Day fraction" type="number" step="0.01" min="0.01" max="1.00" value={totalDays}
+                                onChange={(event) => setTotalDays(event.target.value)} required />
                         )}
                     </div>
-                    {selectedLeaveType?.requires_attachment && (
-                        <LookupSelect label="Supporting document" value={attachment} onChange={setAttachment}
-                            search={searchAttachments} disabled={!applyEmployee} loadOnOpen minSearchLength={0}
-                            hint={`Required for ${selectedLeaveType.attachment_mandatory_after_days} or more leave days.`} />
+                    {selectedLeaveType && (
+                        <fieldset className="min-w-0 space-y-3 rounded-xl border border-slate-200 p-4">
+                            <legend className="px-1 text-sm font-semibold text-slate-900">Supporting document</legend>
+                            {selectedLeaveType.requires_attachment && (
+                                <p className="text-sm text-slate-600">Required for {selectedLeaveType.attachment_mandatory_after_days} or more leave days.</p>
+                            )}
+                            <Select label="Document source" value={attachmentSource} placeholder={null} options={[
+                                { value: 'upload', label: 'Upload a file' },
+                                { value: 'existing', label: 'Choose an employee document' },
+                            ]} onChange={(event) => {
+                                setAttachmentSource(event.target.value as 'upload' | 'existing');
+                                setAttachment(null);
+                                setAttachmentFile(undefined);
+                            }} />
+                            {attachmentSource === 'upload' ? (
+                                <Input key={applyEmployee?.id} label="Supporting file" type="file" accept=".pdf,.jpg,.jpeg,.png"
+                                    onChange={(event) => setAttachmentFile(event.target.files?.[0])}
+                                    hint="PDF, JPEG, or PNG, up to 10 MB." />
+                            ) : (
+                                <LookupSelect label="Employee document" value={attachment} onChange={setAttachment}
+                                    search={searchAttachments} disabled={!applyEmployee} loadOnOpen minSearchLength={0} />
+                            )}
+                        </fieldset>
                     )}
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Reason</label>
-                        <textarea
-                            className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                            rows={2}
-                            value={reason}
-                            onChange={(e) => setReason(e.target.value)}
-                            placeholder="Reason for taking leave..."
-                            required
-                        />
-                    </div>
+                    <Textarea label="Reason" rows={2} value={reason} onChange={(event) => setReason(event.target.value)} required />
                     <div className="flex justify-end gap-2 pt-2">
-                        <Button variant="secondary" onClick={() => setShowApplyModal(false)}>
+                        <Button variant="secondary" disabled={submittingApply} onClick={() => setShowApplyModal(false)}>
                             Cancel
                         </Button>
                         <Button
@@ -517,29 +490,24 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                 open={cancellingRequest !== null}
                 onClose={() => setCancellingRequest(null)}
                 title="Cancel Leave Request"
+                closeDisabled={submittingCancel}
             >
                 <form onSubmit={handleCancelSubmit} className="space-y-4">
                     {cancelModalError && (
-                        <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
+                        <div role="alert" className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300">
                             {cancelModalError}
                         </div>
                     )}
-                    <p className="text-sm text-gray-600 dark:text-gray-300">
-                        Cancel leave for <strong>{cancellingRequest?.employee?.display_name}</strong> ({cancellingRequest?.start_date} to {cancellingRequest?.end_date})?
-                    </p>
-                    <div>
-                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Cancellation Reason</label>
-                        <textarea
-                            className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                            rows={2}
-                            value={cancelReason}
-                            onChange={(e) => setCancelReason(e.target.value)}
-                            placeholder="Enter reason for cancelling..."
-                            required
-                        />
-                    </div>
+                    {cancellingRequest && (
+                        <p className="text-sm text-gray-600 dark:text-gray-300">
+                            Cancel leave for <strong>{cancellingRequest.employee?.display_name}</strong> ({formatBusinessDate(cancellingRequest.start_date.slice(0, 10))}
+                            {cancellingRequest.start_date !== cancellingRequest.end_date && ` to ${formatBusinessDate(cancellingRequest.end_date.slice(0, 10))}`})?
+                        </p>
+                    )}
+                    <Textarea label="Cancellation reason" rows={2} value={cancelReason}
+                        onChange={(event) => setCancelReason(event.target.value)} required />
                     <div className="flex justify-end gap-2 pt-2">
-                        <Button variant="secondary" onClick={() => setCancellingRequest(null)}>
+                        <Button variant="secondary" disabled={submittingCancel} onClick={() => setCancellingRequest(null)}>
                             Close
                         </Button>
                         <Button variant="danger" type="submit" disabled={submittingCancel || !cancelReason.trim()}>

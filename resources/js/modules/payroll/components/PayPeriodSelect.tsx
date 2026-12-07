@@ -6,9 +6,18 @@
  * Phone: +94713525253
  */
 
-import React, { useEffect, useState } from 'react';
-import { listPayPeriods } from '../payrollApi';
+import { useCallback } from 'react';
+import { GenericLookupSelect } from '@/shared/components/GenericLookupSelect';
+import type { LookupLoadParams } from '@/shared/types/lookup';
+import { formatBusinessDate } from '@/shared/utils/businessDate';
+import { searchPayPeriods } from '../payrollApi';
 import type { PayPeriod } from '../payrollTypes';
+
+function formatPayPeriodDates(period: PayPeriod) {
+    const start = formatBusinessDate(period.period_start.slice(0, 10));
+    const end = formatBusinessDate(period.period_end.slice(0, 10));
+    return `${start} to ${end}`;
+}
 
 export function PayPeriodSelect({
     value,
@@ -16,44 +25,29 @@ export function PayPeriodSelect({
     error,
     label = 'Pay Period',
     disabled = false,
+    required = false,
+    openOnly = false,
+    hint,
 }: {
     value: PayPeriod | null;
     onChange: (value: PayPeriod | null) => void;
     error?: string;
     label?: string;
     disabled?: boolean;
+    required?: boolean;
+    openOnly?: boolean;
+    hint?: string;
 }) {
-    const [periods, setPeriods] = useState<PayPeriod[]>([]);
-    const [loading, setLoading] = useState(true);
-
-    useEffect(() => {
-        listPayPeriods()
-            .then((data) => setPeriods(data))
-            .catch(() => setPeriods([]))
-            .finally(() => setLoading(false));
-    }, []);
+    const search = useCallback((params: LookupLoadParams) => searchPayPeriods(params, openOnly), [openOnly]);
 
     return (
-        <div className="flex flex-col gap-1">
-            {label && <label className="text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>}
-            <select
-                className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:bg-gray-100 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200"
-                value={value?.id ?? ''}
-                onChange={(e) => {
-                    const id = Number(e.target.value);
-                    const selected = periods.find((p) => p.id === id) ?? null;
-                    onChange(selected);
-                }}
-                disabled={disabled || loading}
-            >
-                <option value="">{loading ? 'Loading periods...' : '-- Select Pay Period --'}</option>
-                {periods.map((p) => (
-                    <option key={p.id} value={p.id}>
-                        {p.name} ({p.period_start} to {p.period_end}) - {p.total_working_days} Days
-                    </option>
-                ))}
-            </select>
-            {error && <p className="text-xs text-red-500">{error}</p>}
-        </div>
+        <GenericLookupSelect label={label} value={value} onChange={onChange} search={search}
+            formatLabel={(period) => period.name} disabled={disabled} required={required} error={error}
+            hint={value ? formatPayPeriodDates(value) : hint}
+            renderOption={(period) => <span className="block min-w-0 wrap-break-word">
+                <span className="block">{period.name}</span>
+                <span className="block text-xs text-slate-600">{formatPayPeriodDates(period)}</span>
+            </span>}
+            placeholder="Search by period name" loadOnOpen minSearchLength={0} />
     );
 }

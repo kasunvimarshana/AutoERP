@@ -101,6 +101,11 @@ final class HrPermissionBoundaryTest extends TestCase
             'api.v1.hr.employees.availability.store' => HrAuthorizationService::UPDATE_EMPLOYEES,
             'api.v1.hr.employees.status-history.index' => HrAuthorizationService::VIEW_EMPLOYEES,
             'api.v1.hr.employees.destroy' => HrAuthorizationService::DELETE_EMPLOYEES,
+            'api.v1.hr.employees.documents.download' => HrAuthorizationService::VIEW_EMPLOYEES,
+            'api.v1.hr.leave-requests.attachment' => HrAuthorizationService::VIEW_LEAVES,
+            'api.v1.hr.attendance.records.direct-adjust' => HrAuthorizationService::MANAGE_ATTENDANCE,
+            'api.v1.hr.attendance.records.use-recorded-punches' => HrAuthorizationService::MANAGE_ATTENDANCE,
+            'api.v1.hr.attendance.records.adjustments' => HrAuthorizationService::MANAGE_ATTENDANCE,
             ...$this->employeeRelationRoutePermissions(),
             ...$this->masterDataRoutePermissions(),
         ];
