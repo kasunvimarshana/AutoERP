@@ -126,7 +126,7 @@ No database tables. PrivateObject owns the private-storage capability and canoni
 
 | Table | Business purpose | Key relationships | Important constraints |
 | --- | --- | --- | --- |
-| `sequences` | Generates tenant- and scope-specific business document numbers without hardcoded IDs. | No declared foreign keys. | tenant scoped; organization-unit aware; soft deletes; optimistic concurrency |
+| `sequences` | Stores the next number and format for a document type and period within a tenant or organization unit. | `tenant_id` → `tenants.id`; same-tenant references to `organization_units` and the creator and updater users. | Unique scoped keys, versioned writes, and retained legacy soft-delete reservations. |
 
 ## UOM
 

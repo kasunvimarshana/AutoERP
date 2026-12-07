@@ -7,7 +7,7 @@
  */
 
 import { exportDocument } from '@/shared/utils/reportExport';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { Modal } from '@/shared/components/Modal';
@@ -47,12 +47,18 @@ import { BillingCycleWizardModal } from './BillingCycleWizardModal';
 import { OwnerSettlementModal } from './OwnerSettlementModal';
 import { ReassignmentHistoryPanel } from './ReassignmentHistoryPanel';
 import { AgreementPaymentModal } from './AgreementPaymentModal';
+import { RentalBillingDocumentDetailModal } from './RentalBillingDocumentDetailModal';
+import { RentalDocumentStatusBadge } from './RentalDocumentStatusBadge';
 import { allocateDeposit } from './depositApi';
 
 interface Props {
     kind: AgreementKind;
     agreement: Agreement;
     canManageAdjustments: boolean;
+}
+
+function smallerAmount(first: string, second: string): string {
+    return compareDecimalStrings(first, second) <= 0 ? first : second;
 }
 
 export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjustments }: Props) {
@@ -63,6 +69,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const [showAdjustmentDialog, setShowAdjustmentDialog] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [feedback, setFeedback] = useState<string | null>(null);
+    const [selectedDocumentId, setSelectedDocumentId] = useState<number | null>(null);
 
     // Adjustment Form state
     const [adjustmentType, setAdjustmentType] = useState<'credit_note' | 'debit_note'>('credit_note');
@@ -72,6 +79,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const [dueDate, setDueDate] = useState('');
     const [exchangeRate, setExchangeRate] = useState('1.000000');
     const [targetInvoiceId, setTargetInvoiceId] = useState<number | null>(null);
+    const adjustmentRequestKeys = useRef(new Map<string, string>());
 
     // Deposit Allocation Dialog state
     const [showDepositAllocateDialog, setShowDepositAllocateDialog] = useState(false);
@@ -93,6 +101,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const [reversalTarget, setReversalTarget] = useState<AgreementPayment | null>(null);
     const [reversalReason, setReversalReason] = useState('');
     const [reversalSubmitting, setReversalSubmitting] = useState(false);
+    const [reversalError, setReversalError] = useState<ApiError | null>(null);
 
     // Refund Modal state
     const [refundTarget, setRefundTarget] = useState<AgreementPayment | null>(null);
@@ -105,6 +114,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const [refundMetadata, setRefundMetadata] = useState<Record<string, string>>({});
     const [refundReason, setRefundReason] = useState('');
     const [refundSubmitting, setRefundSubmitting] = useState(false);
+    const [refundError, setRefundError] = useState<ApiError | null>(null);
+    const today = businessDateInputValue();
 
     const refundDirection = kind === AgreementKind.Customer ? 'outbound' : 'inbound';
     const methodsApi = useApi(
@@ -115,6 +126,11 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const paymentMethods = useMemo(() => methodsApi.data?.data ?? [], [methodsApi.data?.data]);
     const refundMethod = paymentMethods.find(method => String(method.id) === refundMethodId);
     const refundLine = { key: 1, paymentMethodId: refundMethodId, amount: refundAmount, reference: refundReference, metadata: refundMetadata };
+    const validRefundDate = !!refundTarget && refundDate >= refundTarget.payment_date && refundDate <= today;
+    const canRefund = !!refundTarget && validRefundDate && !refundSubmitting
+        && isPositiveDecimal(refundAmount) && compareDecimalStrings(refundAmount, refundTarget.unapplied_amount) <= 0
+        && isPositiveDecimal(refundRate) && refundReason.trim() !== ''
+        && lineIsValid(refundLine, refundMethod, '', refundDirection);
 
     useEffect(() => {
         if (showRefundModal && !refundMethodId && paymentMethods.length > 0) {
@@ -133,6 +149,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
             })
             .catch(failure => {
                 if (!controller.signal.aborted) {
+                    setSummary(null);
                     setError(toApiError(failure));
                 }
             })
@@ -160,14 +177,14 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
 
     async function handleIssueAdjustment(e: React.FormEvent) {
         e.preventDefault();
-        if (!amount || !reason.trim()) return;
+        if (!isPositiveDecimal(amount) || !reason.trim() || (targetInvoiceId !== null && !adjustmentTarget)) return;
 
         setSubmitting(true);
         setError(null);
         setFeedback(null);
 
         try {
-            const result = await createAgreementFinancialAdjustment(kind, agreement.id, {
+            const payload = {
                 expected_version: agreement.row_version,
                 adjustment_type: adjustmentType,
                 amount,
@@ -175,11 +192,19 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                 invoice_date: invoiceDate,
                 due_date: dueDate || null,
                 exchange_rate: exchangeRate || '1.000000',
-                target_invoice_id: targetInvoiceId,
-            });
+                target_invoice_id: adjustmentType === 'credit_note' && summary?.can_apply_credit ? targetInvoiceId : null,
+            };
+            const signature = JSON.stringify([kind, agreement.id, payload]);
+            const key = adjustmentRequestKeys.current.get(signature) ?? globalThis.crypto.randomUUID();
+            adjustmentRequestKeys.current.set(signature, key);
+            const result = await createAgreementFinancialAdjustment(kind, agreement.id, { ...payload, idempotency_key: key });
+            adjustmentRequestKeys.current.delete(signature);
 
             setFeedback(
-                `Successfully issued ${adjustmentType === 'credit_note' ? 'Credit Note' : 'Debit Note'} ${result.invoice_number}.`,
+                result.status === 'draft' ? `Created draft ${result.invoice_number}. It will affect balances after posting.`
+                    : ['posted', 'partially_paid', 'paid'].includes(result.status)
+                        ? `Posted ${result.invoice_number}.`
+                        : `Document ${result.invoice_number} is ${result.status}.`,
             );
             setShowAdjustmentDialog(false);
             setAmount('');
@@ -196,8 +221,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
 
     async function handleAllocateDeposit(e: React.FormEvent) {
         e.preventDefault();
-        const deposit = summary?.deposit?.payments?.find(payment => payment.id === selectedDepositPaymentId);
-        if (!deposit || !selectedTargetInvoiceId || !depositAllocateAmount) return;
+        if (!selectedDeposit || !depositInvoice || !canAllocateDeposit) return;
 
         setDepositSubmitting(true);
         setError(null);
@@ -205,9 +229,9 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
 
         try {
             await allocateDeposit(agreement.id, {
-                payment_id: deposit.id,
-                expected_version: deposit.row_version,
-                invoice_id: selectedTargetInvoiceId,
+                payment_id: selectedDeposit.id,
+                expected_version: selectedDeposit.row_version,
+                invoice_id: depositInvoice.id,
                 amount: depositAllocateAmount,
             });
 
@@ -226,25 +250,11 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
 
     async function handleExecuteRefund(e: React.FormEvent) {
         e.preventDefault();
-        if (!refundTarget || !refundAmount || !refundReason.trim() || refundSubmitting) return;
-
-        if (!isPositiveDecimal(refundAmount)) {
-            setError(toApiError(new Error('Refund amount must be greater than zero.')));
-            return;
-        }
-        if (compareDecimalStrings(refundAmount, refundTarget.unapplied_amount) > 0) {
-            setError(toApiError(new Error(`Refund amount cannot exceed ${formatMoney(refundTarget.unapplied_amount, refundTarget.currency_code ?? agreement.currency.code)}.`)));
-            return;
-        }
-
-        if (!refundMethod || !lineIsValid(refundLine, refundMethod, '', refundDirection) || !isPositiveDecimal(refundRate)) {
-            setError(toApiError(new Error('Enter the refund exchange rate and complete the required payment method details.')));
-            return;
-        }
+        if (!refundTarget || !refundMethod || !canRefund) return;
 
         const methodPayload = linePayload(refundLine, refundMethod, refundDirection);
         setRefundSubmitting(true);
-        setError(null);
+        setRefundError(null);
         try {
             await refundAgreementPayment(kind, agreement.id, refundTarget.id, {
                 amount: refundAmount,
@@ -267,7 +277,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
             setRefundReference('');
             reloadSummary();
         } catch (err) {
-            setError(toApiError(err));
+            setRefundError(toApiError(err));
         } finally {
             setRefundSubmitting(false);
         }
@@ -280,84 +290,112 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
     const cur = summary?.agreement.currency.code ?? agreement.currency.code;
     const isCustomer = kind === AgreementKind.Customer;
     const permissions = summary?.payment_capabilities;
-    const canRecordPayment = permissions?.record && permissions.allocate;
-    const openDocuments = (summary?.documents ?? []).filter(document => document.invoice_type !== 'credit'
-        && ['posted', 'partially_paid'].includes(document.status) && isPositiveDecimal(document.balance_due)
-        && (document.currency_id === undefined || document.currency_id === agreement.currency.id));
+    const canRecordPayment = permissions?.record;
+    const netAccountBalance = summary?.summary.net_account_balance;
+    const netBalance = netAccountBalance ?? summary?.summary.net_document_balance;
+    const settleableDocuments = (summary?.documents ?? []).filter(document => document.can_settle);
+    const openDocuments = settleableDocuments.filter(document => document.currency_id === agreement.currency.id);
+    const openDocumentIds = new Set(openDocuments.map(document => document.id));
     const openDeposits = (summary?.deposit?.payments ?? []).filter(payment => isPositiveDecimal(payment.unapplied_amount)
-        && (payment.posting_status === 'posted' || permissions?.post_deposit));
+        && (payment.posting_status === 'posted' || (permissions?.post_deposit
+            && ['draft', 'submitted', 'approved'].includes(payment.document_status)
+            && ['not_posted', 'failed'].includes(payment.posting_status))));
+    const selectedDeposit = openDeposits.find(payment => payment.id === selectedDepositPaymentId);
+    const depositInvoice = openDocuments.find(document => document.id === selectedTargetInvoiceId);
+    const depositLimit = selectedDeposit && depositInvoice
+        ? smallerAmount(selectedDeposit.unapplied_amount, depositInvoice.balance_due) : '';
+    const canAllocateDeposit = isPositiveDecimal(depositAllocateAmount) && depositLimit !== ''
+        && compareDecimalStrings(depositAllocateAmount, depositLimit) <= 0;
+    const adjustmentTarget = openDocuments.find(document => document.id === targetInvoiceId);
+    const documentOptions = openDocuments.map(document => ({
+        value: String(document.id),
+        label: `${document.invoice_number} (${formatBusinessDate(document.invoice_date)}) · ${cur} ${formatMoney(document.balance_due, '', 6)} due`,
+    }));
 
     return (
         <div className="space-y-6" aria-label="Agreement financial summary">
             <ErrorAlert error={error} inline />
+            {loading && <LoadingState label="Refreshing agreement financial position..." />}
+            {!summary && error && <Button variant="secondary" onClick={reloadSummary}>Retry</Button>}
 
             {feedback && (
                 <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 flex items-center justify-between">
-                    <span>{feedback}</span>
+                    <span role="status">{feedback}</span>
                     <Button variant="ghost" onClick={() => setFeedback(null)}>Dismiss</Button>
                 </div>
             )}
 
-            {summary && (
+            {summary && !loading && (
                 <>
                     {/* Key Metrics Cards */}
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Total Invoiced</span>
+                            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">{isCustomer ? 'Total invoiced' : 'Total billed'}</span>
                             <div className="mt-1 text-lg font-bold text-slate-900">
-                                <MoneyDisplay value={summary.summary.total_invoiced} currency={cur} />
+                                <MoneyDisplay value={summary.summary.total_invoiced} currency={cur} preservePrecision />
                             </div>
-                            <span className="text-[11px] text-slate-400">Base + Usage + Charges</span>
+                            <span className="text-[11px] text-slate-400">Posted charges including debit notes</span>
                         </div>
 
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Payments / Paid</span>
+                            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">{isCustomer ? 'Receipts applied' : 'Disbursements applied'}</span>
                             <div className="mt-1 text-lg font-bold text-emerald-600">
-                                <MoneyDisplay value={summary.summary.total_paid} currency={cur} />
+                                <MoneyDisplay value={summary.summary.total_paid} currency={cur} preservePrecision />
                             </div>
-                            <span className="text-[11px] text-slate-400">Settled receipts</span>
                         </div>
 
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Credit Notes</span>
                             <div className="mt-1 text-lg font-bold text-amber-600">
-                                <MoneyDisplay value={summary.summary.total_credit_notes} currency={cur} />
+                                <MoneyDisplay value={summary.summary.total_credit_notes} currency={cur} preservePrecision />
                             </div>
-                            <span className="text-[11px] text-slate-400">Allowances & rebates</span>
+                            <span className="text-[11px] text-slate-400">Posted allowances and rebates</span>
                         </div>
 
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Debit Notes</span>
                             <div className="mt-1 text-lg font-bold text-indigo-600">
-                                <MoneyDisplay value={summary.summary.total_debit_notes} currency={cur} />
+                                <MoneyDisplay value={summary.summary.total_debit_notes} currency={cur} preservePrecision />
                             </div>
-                            <span className="text-[11px] text-slate-400">Recoveries / adjustments</span>
+                            <span className="text-[11px] text-slate-400">Posted additional charges</span>
                         </div>
 
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Balance Due</span>
                             <div className="mt-1 text-lg font-bold text-rose-600">
-                                <MoneyDisplay value={summary.summary.total_remaining_balance} currency={cur} />
+                                <MoneyDisplay value={summary.summary.total_remaining_balance} currency={cur} preservePrecision />
                             </div>
-                            <span className="text-[11px] text-slate-400">Open receivables</span>
+                            <span className="text-[11px] text-slate-400">{isCustomer ? 'Open receivables' : 'Open payables'}</span>
+                            {isPositiveDecimal(summary.summary.total_overpayments) && (
+                                <div className="text-xs text-slate-600">
+                                    Overpayments <MoneyDisplay value={summary.summary.total_overpayments} currency={cur} preservePrecision />
+                                </div>
+                            )}
                         </div>
 
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Unallocated Credit</span>
                             <div className="mt-1 text-lg font-bold text-slate-700">
-                                <MoneyDisplay value={summary.summary.total_unallocated_credit} currency={cur} />
+                                <MoneyDisplay value={summary.summary.total_unallocated_credit} currency={cur} preservePrecision />
                             </div>
                             <span className="text-[11px] text-slate-400">Available credit balance</span>
                         </div>
 
-                        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Net Account Standing</span>
-                            <div className={`mt-1 text-lg font-bold ${Number(summary.summary.net_account_balance ?? summary.summary.total_remaining_balance) > 0 ? 'text-rose-600' : Number(summary.summary.net_account_balance ?? 0) < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
-                                <MoneyDisplay value={summary.summary.net_account_balance ?? summary.summary.total_remaining_balance} currency={cur} />
+                        {netBalance != null && <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+                            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">{netAccountBalance != null ? 'Net Account Standing' : 'Net Document Balance'}</span>
+                            <div className={`mt-1 text-lg font-bold ${Number(netBalance) > 0 ? 'text-rose-600' : Number(netBalance) < 0 ? 'text-emerald-600' : 'text-slate-700'}`}>
+                                <MoneyDisplay value={netBalance} currency={cur} preservePrecision />
                             </div>
-                            <span className="text-[11px] text-slate-400">Open balance minus credits</span>
-                        </div>
+                            <span className="text-[11px] text-slate-400">{netAccountBalance != null ? 'Open balance less credits, overpayments and agreement advances' : 'Open balance less credits and overpayments'}</span>
+                        </div>}
                     </div>
+
+                    {(isPositiveDecimal(summary.summary.total_unposted_charges) || isPositiveDecimal(summary.summary.total_unposted_credits)) && (
+                        <p className="text-sm text-slate-600">
+                            Awaiting posting · Charges <MoneyDisplay value={summary.summary.total_unposted_charges} currency={cur} preservePrecision />
+                            {' · Credit notes '}<MoneyDisplay value={summary.summary.total_unposted_credits} currency={cur} preservePrecision />
+                        </p>
+                    )}
 
                     {/* Security Deposit Summary (Customer Agreements) */}
                     {summary.deposit && (
@@ -365,13 +403,19 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             <div>
                                 <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">Security Deposit Status</h4>
                                 <div className="mt-1 flex items-center gap-3 text-sm">
-                                    <span>Required: <span className="font-semibold">{summary.deposit.requirement ? <MoneyDisplay value={summary.deposit.requirement} currency={cur} /> : 'None'}</span></span>
+                                    <span>Required: <span className="font-semibold">{summary.deposit.requirement ? <MoneyDisplay value={summary.deposit.requirement} currency={cur} preservePrecision /> : 'None'}</span></span>
                                     <span>·</span>
-                                    <span>Collected: <span className="font-semibold text-emerald-700"><MoneyDisplay value={summary.deposit.net_receipts} currency={cur} /></span> ({summary.deposit.receipts_count} receipt{summary.deposit.receipts_count === 1 ? '' : 's'})</span>
-                                    {summary.deposit.remaining && Number(summary.deposit.remaining) > 0 && (
+                                    <span>Collected: <span className="font-semibold text-emerald-700"><MoneyDisplay value={summary.deposit.net_receipts} currency={cur} preservePrecision /></span> ({summary.deposit.receipts_count} receipt{summary.deposit.receipts_count === 1 ? '' : 's'})</span>
+                                    {summary.deposit.unapplied_receipts != null && (
+                                        <span>Unapplied <MoneyDisplay value={summary.deposit.unapplied_receipts} currency={cur} preservePrecision /></span>
+                                    )}
+                                    {isPositiveDecimal(summary.deposit.pending_receipts) && (
+                                        <span>Unposted reservations <MoneyDisplay value={summary.deposit.pending_receipts} currency={cur} preservePrecision /></span>
+                                    )}
+                                    {summary.deposit.remaining && isPositiveDecimal(summary.deposit.remaining) && (
                                         <>
                                             <span>·</span>
-                                            <span>Remaining Requirement: <span className="font-semibold text-amber-700"><MoneyDisplay value={summary.deposit.remaining} currency={cur} /></span></span>
+                                            <span>Remaining Requirement: <span className="font-semibold text-amber-700"><MoneyDisplay value={summary.deposit.remaining} currency={cur} preservePrecision /></span></span>
                                         </>
                                     )}
                                 </div>
@@ -391,8 +435,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                         const [invoice] = openDocuments;
                                         setSelectedDepositPaymentId(deposit.id);
                                         setSelectedTargetInvoiceId(invoice.id);
-                                        setDepositAllocateAmount(compareDecimalStrings(deposit.unapplied_amount, invoice.balance_due) < 0
-                                            ? deposit.unapplied_amount : invoice.balance_due);
+                                        setDepositAllocateAmount(smallerAmount(deposit.unapplied_amount, invoice.balance_due));
                                         setShowDepositAllocateDialog(true);
                                     }}
                                 >
@@ -419,7 +462,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     {isCustomer ? '+ Receive Payment / Advance' : '+ Disburse Payment'}
                                 </Button>
                             )}
-                            {canManageAdjustments && agreement.status === AgreementStatus.Active && (
+                            {canManageAdjustments && agreement.status !== AgreementStatus.Draft && (
                                 <Button
                                     variant="secondary"
                                     onClick={() => setShowAdjustmentDialog(true)}
@@ -450,12 +493,17 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 <Select
                                     label="Deposit Payment Receipt"
                                     value={selectedDepositPaymentId ? String(selectedDepositPaymentId) : ''}
-                                    onChange={e => setSelectedDepositPaymentId(e.target.value ? Number(e.target.value) : null)}
+                                    onChange={e => {
+                                        const payment = openDeposits.find(p => String(p.id) === e.target.value);
+                                        setSelectedDepositPaymentId(payment?.id ?? null);
+                                        setDepositAllocateAmount(payment && depositInvoice
+                                            ? smallerAmount(payment.unapplied_amount, depositInvoice.balance_due) : '');
+                                    }}
                                     options={[
                                         { value: '', label: 'Select Deposit Payment...' },
                                         ...(openDeposits.map(p => ({
                                             value: String(p.id),
-                                            label: `${p.payment_number} · Available ${formatMoney(p.unapplied_amount, cur)}`,
+                                            label: `${p.payment_number} · Available ${cur} ${formatMoney(p.unapplied_amount, '', 6)}`,
                                         }))),
                                     ]}
                                     required
@@ -465,21 +513,14 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     label="Target Outstanding Invoice"
                                     value={selectedTargetInvoiceId ? String(selectedTargetInvoiceId) : ''}
                                     onChange={e => {
-                                        const invId = e.target.value ? Number(e.target.value) : null;
-                                        setSelectedTargetInvoiceId(invId);
-                                        if (invId) {
-                                            const matched = (summary?.documents || []).find(d => d.id === invId);
-                                            if (matched) {
-                                                setDepositAllocateAmount(matched.balance_due);
-                                            }
-                                        }
+                                        const invoice = openDocuments.find(document => String(document.id) === e.target.value);
+                                        setSelectedTargetInvoiceId(invoice?.id ?? null);
+                                        setDepositAllocateAmount(invoice && selectedDeposit
+                                            ? smallerAmount(selectedDeposit.unapplied_amount, invoice.balance_due) : '');
                                     }}
                                     options={[
                                         { value: '', label: 'Select Outstanding Invoice...' },
-                                        ...(openDocuments.map(inv => ({
-                                            value: String(inv.id),
-                                            label: `${inv.invoice_number} (${formatBusinessDate(inv.invoice_date)}) · Balance: ${cur} ${Number(inv.balance_due).toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
-                                        }))),
+                                        ...documentOptions,
                                     ]}
                                     required
                                 />
@@ -489,6 +530,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     type="number"
                                     step="0.000001"
                                     min="0.000001"
+                                    max={depositLimit || undefined}
                                     value={depositAllocateAmount}
                                     onChange={e => setDepositAllocateAmount(e.target.value)}
                                     placeholder="0.000000"
@@ -500,7 +542,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 <Button type="button" variant="secondary" onClick={() => setShowDepositAllocateDialog(false)} disabled={depositSubmitting}>
                                     Cancel
                                 </Button>
-                                <Button type="submit" variant="primary" loading={depositSubmitting} disabled={!selectedDepositPaymentId || !selectedTargetInvoiceId || !depositAllocateAmount}>
+                                <Button type="submit" variant="primary" loading={depositSubmitting} disabled={!canAllocateDeposit}>
                                     Confirm Deposit Allocation
                                 </Button>
                             </div>
@@ -519,18 +561,17 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 </Button>
                             </div>
 
-                            <p className="text-xs text-slate-600">
-                                Issue an explicitly authorized Credit Note (rebate/allowance reducing customer receivable) or Debit Note (additional chargeback/recovery).
-                            </p>
-
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                                 <Select
                                     label="Adjustment Type"
                                     value={adjustmentType}
-                                    onChange={e => setAdjustmentType(e.target.value as 'credit_note' | 'debit_note')}
+                                    onChange={e => {
+                                        setAdjustmentType(e.target.value as 'credit_note' | 'debit_note');
+                                        setTargetInvoiceId(null);
+                                    }}
                                     options={[
-                                        { value: 'credit_note', label: isCustomer ? 'Credit Note (Rebate / Allowance to Customer)' : 'Credit Note (Rebate to Owner)' },
-                                        { value: 'debit_note', label: isCustomer ? 'Debit Note (Chargeback / Recovery to Customer)' : 'Debit Note (Deduction from Owner)' },
+                                        { value: 'credit_note', label: isCustomer ? 'Credit Note (Reduce Receivable)' : 'Credit Note (Reduce Payable)' },
+                                        { value: 'debit_note', label: isCustomer ? 'Debit Note (Increase Receivable)' : 'Debit Note (Increase Payable)' },
                                     ]}
                                     required
                                 />
@@ -550,29 +591,35 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     label="Invoice Date"
                                     type="date"
                                     value={invoiceDate}
+                                    min={adjustmentTarget?.invoice_date}
+                                    max={today}
                                     onChange={e => setInvoiceDate(e.target.value)}
                                     required
                                 />
                             </div>
 
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                                <Select
-                                    label="Target Invoice (Optional)"
-                                    value={targetInvoiceId ? String(targetInvoiceId) : ''}
-                                    onChange={e => setTargetInvoiceId(e.target.value ? Number(e.target.value) : null)}
-                                    options={[
-                                        { value: '', label: 'General / No Specific Invoice' },
-                                        ...((summary?.documents || []).filter(d => d.invoice_type !== 'credit').map(inv => ({
-                                            value: String(inv.id),
-                                            label: `${inv.invoice_number} (${formatBusinessDate(inv.invoice_date)}) · Balance: ${cur} ${Number(inv.balance_due).toLocaleString(undefined, { minimumFractionDigits: 2 })}`,
-                                        }))),
-                                    ]}
-                                />
+                                {adjustmentType === 'credit_note' && summary.can_apply_credit && documentOptions.length > 0 && (
+                                    <Select
+                                        label="Apply Credit to Document (Optional)"
+                                        value={targetInvoiceId ? String(targetInvoiceId) : ''}
+                                        onChange={e => {
+                                            const document = openDocuments.find(item => String(item.id) === e.target.value);
+                                            setTargetInvoiceId(document?.id ?? null);
+                                            if (document?.exchange_rate) setExchangeRate(document.exchange_rate);
+                                        }}
+                                        options={[
+                                            { value: '', label: 'Create an Unapplied Credit Note Draft' },
+                                            ...documentOptions,
+                                        ]}
+                                    />
+                                )}
 
                                 <Input
                                     label="Due Date (Optional)"
                                     type="date"
                                     value={dueDate}
+                                    min={invoiceDate}
                                     onChange={e => setDueDate(e.target.value)}
                                 />
 
@@ -597,7 +644,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 <Button type="button" variant="secondary" onClick={() => setShowAdjustmentDialog(false)} disabled={submitting}>
                                     Cancel
                                 </Button>
-                                <Button type="submit" variant="primary" loading={submitting}>
+                                <Button type="submit" variant="primary" loading={submitting} disabled={targetInvoiceId !== null && !adjustmentTarget}>
                                     Confirm & Issue {adjustmentType === 'credit_note' ? 'Credit Note' : 'Debit Note'}
                                 </Button>
                             </div>
@@ -614,9 +661,11 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     <th className="px-4 py-3">Date</th>
                                     <th className="px-4 py-3">Due Date</th>
                                     <th className="px-4 py-3">Status</th>
+                                    <th className="px-4 py-3">Currency</th>
                                     <th className="px-4 py-3 text-right">Grand Total</th>
                                     <th className="px-4 py-3 text-right">Paid</th>
-                                    <th className="px-4 py-3 text-right">Balance Due</th>
+                                    <th className="px-4 py-3 text-right">Credit Applied</th>
+                                    <th className="px-4 py-3 text-right">Open Balance / Credit</th>
                                     <th className="px-4 py-3 text-right">Actions</th>
                                 </tr>
                             </thead>
@@ -624,12 +673,13 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 {summary.documents.map(doc => (
                                     <tr key={doc.id} className="transition-colors hover:bg-blue-50/30">
                                         <td className="px-4 py-3 font-medium text-slate-900">
-                                            <Link
-                                                to={`/invoices/${doc.id}`}
+                                            <button
+                                                type="button"
+                                                onClick={() => setSelectedDocumentId(doc.id)}
                                                 className="font-semibold text-blue-600 hover:text-blue-800 hover:underline"
                                             >
                                                 {doc.invoice_number}
-                                            </Link>
+                                            </button>
                                         </td>
                                         <td className="px-4 py-3">
                                             <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold ${
@@ -639,23 +689,30 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                         ? 'bg-indigo-100 text-indigo-800'
                                                         : 'bg-blue-100 text-blue-800'
                                             }`}>
-                                                {doc.invoice_type === 'credit' ? 'Credit Note' : doc.invoice_type === 'debit' ? 'Debit Note' : 'Standard Invoice'}
+                                                {doc.document_title}
                                             </span>
                                         </td>
                                         <td className="px-4 py-3 text-slate-600">{formatBusinessDate(doc.invoice_date)}</td>
                                         <td className="px-4 py-3 text-slate-600">{doc.due_date ? formatBusinessDate(doc.due_date) : '—'}</td>
-                                        <td className="px-4 py-3"><StatusBadge status={doc.status} /></td>
+                                        <td className="px-4 py-3"><RentalDocumentStatusBadge {...doc} /></td>
+                                        <td className="px-4 py-3 text-slate-600">{doc.currency_code ?? '—'}</td>
                                         <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                            <MoneyDisplay value={doc.grand_total} currency={doc.currency_code ?? cur} />
+                                            <MoneyDisplay value={doc.grand_total} currency={doc.currency_code ?? ''} preservePrecision />
                                         </td>
                                         <td className="px-4 py-3 text-right text-emerald-700">
-                                            <MoneyDisplay value={doc.paid_total} currency={doc.currency_code ?? cur} />
+                                            <MoneyDisplay value={doc.paid_total} currency={doc.currency_code ?? ''} preservePrecision />
                                         </td>
-                                        <td className="px-4 py-3 text-right font-semibold text-rose-700">
-                                            <MoneyDisplay value={doc.balance_due} currency={doc.currency_code ?? cur} />
+                                        <td className="px-4 py-3 text-right text-emerald-700">
+                                            <MoneyDisplay value={doc.credit_total} currency={doc.currency_code ?? ''} preservePrecision />
+                                        </td>
+                                        <td className={`px-4 py-3 text-right font-semibold ${doc.invoice_type === 'credit' ? 'text-emerald-700' : 'text-rose-700'}`}>
+                                            {doc.balance_status !== 'unposted' && doc.balance_status !== 'cancelled'
+                                                ? <MoneyDisplay value={doc.balance_due} currency={doc.currency_code ?? ''} preservePrecision />
+                                                : '—'}
                                         </td>
                                         <td className="px-4 py-3 text-right">
-                                            {canRecordPayment && openDocuments.some(document => document.id === doc.id) && (
+                                            {canRecordPayment && permissions?.allocate && agreement.status !== AgreementStatus.Draft
+                                                && openDocumentIds.has(doc.id) && (
                                                 <Button
                                                     variant="secondary"
                                                     onClick={() => {
@@ -673,8 +730,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 ))}
                                 {summary.documents.length === 0 && (
                                     <tr>
-                                        <td colSpan={9} className="px-4 py-6 text-center text-slate-500">
-                                            No financial invoices or adjustment notes issued yet for this agreement.
+                                        <td colSpan={11} className="px-4 py-6 text-center text-slate-500">
+                                            No financial documents have been issued for this agreement.
                                         </td>
                                     </tr>
                                 )}
@@ -687,10 +744,10 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                         <div className="flex items-center justify-between">
                             <div>
                                 <h3 className="text-base font-semibold text-slate-900">
-                                    Recorded Payments & Receipts
+                                    {isCustomer ? 'Customer payment history' : 'Owner payment history'}
                                 </h3>
                                 <p className="text-xs text-slate-500">
-                                    Audit trail of customer payment receipts, advances, owner disbursements, and receipt vouchers linked to this agreement.
+                                    {isCustomer ? 'Receipts, advances and refunds linked to this agreement.' : 'Disbursements and refunds linked to this agreement.'}
                                 </p>
                             </div>
                             {canRecordPayment && agreement.status === AgreementStatus.Active && (
@@ -726,15 +783,9 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                     {(summary.payments || []).map(p => (
                                         <tr key={p.id} className="transition-colors hover:bg-blue-50/30">
                                             <td className="px-4 py-3 font-semibold text-slate-900">
-                                                <button
-                                                    type="button"
-                                                    onClick={() => exportDocument(getPaymentReceiptPrintUrl(p.id), 'print')}
-                                                    className="font-semibold text-blue-600 hover:text-blue-800 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                                                    title="Click to view and print official receipt"
-                                                >
-                                                    <span>{p.payment_number}</span>
-                                                    <span className="text-[11px]">🖨️</span>
-                                                </button>
+                                                <Link to={`/payments/${p.id}`} className="font-semibold text-blue-600 hover:underline">
+                                                    {p.payment_number}
+                                                </Link>
                                             </td>
                                             <td className="px-4 py-3 text-slate-600">{formatBusinessDate(p.payment_date)}</td>
                                             <td className="px-4 py-3">
@@ -748,25 +799,25 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                         <div key={idx} className="flex items-center gap-1">
                                                             <span className="font-medium text-slate-700">{m.method_name}</span>
                                                             {m.reference && <span className="text-slate-400">({m.reference})</span>}
-                                                            <span className="text-slate-500">· <MoneyDisplay value={m.amount} currency={cur} /></span>
+                                                            <span className="text-slate-500">· <MoneyDisplay value={m.amount} currency={p.currency_code ?? ''} preservePrecision /></span>
                                                         </div>
                                                     ))}
                                                     {p.methods.length === 0 && <span className="text-slate-400 italic">—</span>}
                                                 </div>
                                             </td>
                                             <td className="px-4 py-3">
-                                                <StatusBadge status={p.posting_status === 'posted' ? 'posted' : p.document_status} />
+                                                <StatusBadge status={p.posting_status === 'not_posted' ? p.document_status : p.posting_status} />
                                             </td>
                                             <td className="px-4 py-3 text-right font-bold text-slate-900">
-                                                <MoneyDisplay value={p.total_amount} currency={cur} />
+                                                <MoneyDisplay value={p.total_amount} currency={p.currency_code ?? ''} preservePrecision />
                                             </td>
                                             <td className="px-4 py-3 text-right text-emerald-700 font-medium">
-                                                <MoneyDisplay value={p.allocated_amount} currency={cur} />
+                                                <MoneyDisplay value={p.allocated_amount} currency={p.currency_code ?? ''} preservePrecision />
                                             </td>
                                             <td className="px-4 py-3 text-right">
-                                                {Number(p.unapplied_amount) > 0 ? (
+                                                {isPositiveDecimal(p.unapplied_amount) ? (
                                                     <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800">
-                                                        <MoneyDisplay value={p.unapplied_amount} currency={cur} />
+                                                        <MoneyDisplay value={p.unapplied_amount} currency={p.currency_code ?? ''} preservePrecision />
                                                     </span>
                                                 ) : (
                                                     <span className="text-slate-400">—</span>
@@ -774,7 +825,8 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                             </td>
                                             <td className="px-4 py-3 text-right">
                                                 <div className="flex justify-end gap-1.5">
-                                                    {isPositiveDecimal(p.unapplied_amount) && p.posting_status === 'posted' && p.payment_type !== 'refund' && (
+                                                    {p.can_manage_from_agreement !== false && isPositiveDecimal(p.unapplied_amount)
+                                                        && p.posting_status === 'posted' && p.payment_type !== 'refund' && (
                                                         <>
                                                             {permissions.allocate && (
                                                                 <Button
@@ -799,7 +851,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                                         setRefundRate(p.exchange_rate ?? '1.000000');
                                                                         setRefundDate(businessDateInputValue());
                                                                         setRefundMetadata({});
-                                                                        setError(null);
+                                                                        setRefundError(null);
                                                                         setRefundMethodId(paymentMethods[0]?.id ? String(paymentMethods[0].id) : '');
                                                                         setShowRefundModal(true);
                                                                     }}
@@ -815,12 +867,17 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                         onClick={() => exportDocument(getPaymentReceiptPrintUrl(p.id), 'print')}
                                                         className="text-xs py-1 px-2"
                                                     >
-                                                        Receipt
+                                                        {p.document_status === 'reversed' ? (p.direction === 'inbound' ? 'Reversed receipt' : 'Reversed voucher')
+                                                            : p.posting_status === 'posted' ? (p.direction === 'inbound' ? 'Receipt' : 'Voucher') : 'Payment record'}
                                                     </Button>
-                                                    {p.posting_status === 'posted' && permissions.reverse && (
+                                                    {p.can_manage_from_agreement !== false && p.posting_status === 'posted' && permissions.reverse && (
                                                         <Button
                                                             variant="ghost"
-                                                            onClick={() => setReversalTarget(p)}
+                                                            onClick={() => {
+                                                                setReversalTarget(p);
+                                                                setReversalReason('');
+                                                                setReversalError(null);
+                                                            }}
                                                             className="text-xs py-1 px-2 text-rose-600 hover:text-rose-800"
                                                         >
                                                             Reverse
@@ -861,20 +918,24 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
-                                        {summary.allocations.map(alloc => (
+                                        {summary.allocations.map(({ invoice, ...alloc }) => (
                                             <tr key={alloc.id} className="transition-colors hover:bg-blue-50/30">
                                                 <td className="px-4 py-3 font-medium text-slate-900">{alloc.expense.expense_number}</td>
                                                 <td className="px-4 py-3 text-slate-600">{alloc.expense.expense_type}</td>
                                                 <td className="px-4 py-3 text-slate-600">{formatBusinessDate(alloc.expense.expense_date)}</td>
                                                 <td className="px-4 py-3 font-medium text-slate-700">{alloc.allocation_type_label}</td>
                                                 <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                                    <MoneyDisplay value={alloc.total_amount} currency={cur} />
+                                                    <MoneyDisplay value={alloc.total_amount} currency={alloc.expense.currency_code ?? ''} preservePrecision />
                                                 </td>
                                                 <td className="px-4 py-3">
-                                                    {alloc.invoice ? (
+                                                    {invoice ? (
                                                         <div className="flex items-center gap-2">
-                                                            <span className="font-semibold text-blue-700">{alloc.invoice.invoice_number}</span>
-                                                            <StatusBadge status={alloc.invoice.status} />
+                                                            <button type="button" aria-label={`Open allocation document ${invoice.invoice_number}`}
+                                                                onClick={() => setSelectedDocumentId(invoice.id)}
+                                                                className="font-semibold text-blue-700 hover:underline">
+                                                                {invoice.invoice_number}
+                                                            </button>
+                                                            <RentalDocumentStatusBadge status={invoice.status} balance_status={invoice.balance_status} />
                                                         </div>
                                                     ) : (
                                                         <span className="text-slate-400 italic">Not billed yet</span>
@@ -951,7 +1012,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                                 )}
                                             </td>
                                             <td className="px-4 py-3 text-right font-bold text-slate-900">
-                                                <MoneyDisplay value={cycle.total_billed_amount || cycle.base_rent_amount} currency={cur} />
+                                                <MoneyDisplay value={cycle.total_billed_amount || cycle.base_rent_amount} currency={cur} preservePrecision />
                                             </td>
                                             <td className="px-4 py-3 text-right">
                                                 <div className="flex justify-end gap-1.5">
@@ -1003,6 +1064,16 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                 </>
             )}
 
+            {selectedDocumentId !== null && (
+                <RentalBillingDocumentDetailModal
+                    key={selectedDocumentId}
+                    open
+                    documentId={selectedDocumentId}
+                    onClose={() => setSelectedDocumentId(null)}
+                    onDocumentUpdated={reloadSummary}
+                />
+            )}
+
             {showCycleModal && (
                 <BillingCycleWizardModal
                     open={showCycleModal}
@@ -1042,12 +1113,16 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                     }}
                     kind={kind}
                     agreement={agreement}
-                    openInvoices={summary.documents}
+                    openInvoices={settleableDocuments}
                     initialInvoiceId={initialPaymentInvoiceId}
                     initialPayment={selectedPaymentForAllocation}
+                    canAllocate={permissions?.allocate ?? false}
+                    canViewReceipts={permissions?.view ?? false}
                     onPaymentSuccess={() => {
                         reloadSummary();
-                        setFeedback(isCustomer ? 'Payment receipt recorded successfully.' : 'Payment disbursement recorded successfully.');
+                        setFeedback(selectedPaymentForAllocation
+                            ? 'Payment allocation recorded.'
+                            : isCustomer ? 'Payment receipt recorded.' : 'Payment disbursement recorded.');
                     }}
                 />
             )}
@@ -1064,6 +1139,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             e.preventDefault();
                             if (!reversalReason.trim() || reversalSubmitting) return;
                             setReversalSubmitting(true);
+                            setReversalError(null);
                             try {
                                 await reverseAgreementPayment(kind, agreement.id, reversalTarget.id, {
                                     expected_version: reversalTarget.row_version,
@@ -1074,21 +1150,23 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 setReversalReason('');
                                 reloadSummary();
                             } catch (err) {
-                                setError(toApiError(err));
+                                setReversalError(toApiError(err));
                             } finally {
                                 setReversalSubmitting(false);
                             }
                         }}
                         className="space-y-4 p-1"
                     >
+                        <ErrorAlert error={reversalError} inline />
                         <p className="text-sm text-slate-600">
-                            Reversing this payment will restore the open balances on all allocated invoices, record a financial reversal voucher in the GL, and mark the receipt as reversed.
+                            Reversing this payment restores balances on linked documents and records the reversal in the general ledger.
                         </p>
                         <Textarea
                             label="Reason for Reversal"
                             value={reversalReason}
                             onChange={e => setReversalReason(e.target.value)}
                             placeholder="Specify the reason for reversing this payment..."
+                            maxLength={500}
                             rows={3}
                             required
                         />
@@ -1125,14 +1203,14 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                     closeDisabled={refundSubmitting}
                 >
                     <form onSubmit={handleExecuteRefund} className="space-y-4 p-1">
-                        <ErrorAlert error={error ?? methodsApi.error} inline />
+                        <ErrorAlert error={refundError ?? methodsApi.error} inline />
                         <p className="text-sm text-slate-600">
-                            Issue a refund from the unapplied credit balance of this payment. An authentic refund transaction and general ledger entry will be posted.
+                            {isCustomer ? 'Return unapplied funds to the customer.' : 'Record unapplied funds returned by the owner.'}
                         </p>
 
                         <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-700 space-y-1">
-                            <div><span className="font-semibold">Original Total:</span> <MoneyDisplay value={refundTarget.total_amount} currency={cur} /></div>
-                            <div><span className="font-semibold">Available Unapplied Credit:</span> <MoneyDisplay value={refundTarget.unapplied_amount} currency={cur} /></div>
+                            <div><span className="font-semibold">Original Total:</span> <MoneyDisplay value={refundTarget.total_amount} currency={refundTarget.currency_code ?? undefined} preservePrecision /></div>
+                            <div><span className="font-semibold">Available Unapplied Credit:</span> <MoneyDisplay value={refundTarget.unapplied_amount} currency={refundTarget.currency_code ?? undefined} preservePrecision /></div>
                         </div>
 
                         <Input
@@ -1142,19 +1220,20 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             min="0.000001"
                             max={refundTarget.unapplied_amount}
                             value={refundAmount}
+                            error={compareDecimalStrings(refundAmount, refundTarget.unapplied_amount) > 0 ? 'Refund amount exceeds the unapplied balance.' : undefined}
                             onChange={e => setRefundAmount(e.target.value)}
                             required
                         />
 
                         {methodsApi.loading && (
                             <div className="text-xs text-slate-500 italic py-1">
-                                Loading disbursement methods...
+                                Loading refund methods…
                             </div>
                         )}
 
                         {!methodsApi.loading && paymentMethods.length > 0 && (
                             <Select
-                                label="Disbursement Method"
+                                label={isCustomer ? 'Refund payment method' : 'Refund receipt method'}
                                 value={refundMethodId || String(paymentMethods[0]?.id ?? '')}
                                 onChange={e => {
                                     setRefundMethodId(e.target.value);
@@ -1164,9 +1243,11 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             />
                         )}
 
-                        {!methodsApi.loading && paymentMethods.length === 0 && (
+                        {methodsApi.error ? (
+                            <Button type="button" variant="secondary" onClick={methodsApi.reload}>Retry loading refund methods</Button>
+                        ) : !methodsApi.loading && paymentMethods.length === 0 && (
                             <div className="rounded-lg bg-amber-50 border border-amber-200 p-2 text-xs text-amber-800">
-                                No active disbursement methods found. Please ensure a payment method is configured.
+                                No active refund methods are available for this transaction direction.
                             </div>
                         )}
 
@@ -1174,8 +1255,10 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             label="Refund Date"
                             type="date"
                             min={refundTarget.payment_date}
+                            max={today}
                             value={refundDate}
                             onChange={e => setRefundDate(e.target.value)}
+                            error={refundDate && !validRefundDate ? 'Enter a date from the original payment date through today.' : undefined}
                             required
                         />
 
@@ -1189,6 +1272,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             value={refundReference}
                             onChange={e => setRefundReference(e.target.value)}
                             placeholder="e.g. Bank Transfer Ref, Check number"
+                            maxLength={100}
                         />
                         <PaymentMethodFields
                             kind={paymentMethodKind(refundMethod)}
@@ -1202,6 +1286,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                             value={refundReason}
                             onChange={e => setRefundReason(e.target.value)}
                             placeholder="Provide reason for refunding the unapplied advance/deposit..."
+                            maxLength={500}
                             rows={3}
                             required
                         />
@@ -1222,7 +1307,7 @@ export function AgreementFinancialSummaryPanel({ kind, agreement, canManageAdjus
                                 type="submit"
                                 variant="primary"
                                 loading={refundSubmitting}
-                                disabled={!refundAmount || Number(refundAmount) <= 0 || !refundReason.trim()}
+                                disabled={!canRefund}
                             >
                                 Confirm Refund
                             </Button>

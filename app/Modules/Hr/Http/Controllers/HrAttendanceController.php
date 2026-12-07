@@ -49,11 +49,14 @@ final class HrAttendanceController
             'punch_time' => ['nullable', 'date'],
             'punch_source' => ['nullable', 'string', Rule::enum(PunchSource::class)],
             'device_id' => ['nullable', 'string', 'max:64'],
-            'ip_address' => ['nullable', 'string', 'max:45'],
-            'latitude' => ['nullable', 'numeric'],
-            'longitude' => ['nullable', 'numeric'],
+            'latitude' => ['nullable', 'numeric', 'between:-90,90'],
+            'longitude' => ['nullable', 'numeric', 'between:-180,180'],
             'notes' => ['nullable', 'string', 'max:255'],
         ]);
+
+        if (! $this->authorizeAttendanceEmployee($request, (int) $validated['employee_id'])) {
+            abort_if(isset($validated['punch_time']) || isset($validated['punch_source']), 403, 'Only attendance managers can enter historical punches or choose the punch source.');
+        }
 
         $data = new PunchData(
             employeeId: (int) $validated['employee_id'],
@@ -61,7 +64,7 @@ final class HrAttendanceController
             punchTime: $validated['punch_time'] ?? null,
             punchSource: isset($validated['punch_source']) ? PunchSource::from($validated['punch_source']) : PunchSource::Web,
             deviceId: $validated['device_id'] ?? null,
-            ipAddress: $validated['ip_address'] ?? $request->ip(),
+            ipAddress: $request->ip(),
             latitude: isset($validated['latitude']) ? (string) $validated['latitude'] : null,
             longitude: isset($validated['longitude']) ? (string) $validated['longitude'] : null,
             notes: $validated['notes'] ?? null,
@@ -78,7 +81,7 @@ final class HrAttendanceController
         $today = $request->workspaceToday();
 
         $record = HrAttendanceRecord::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('employee_id', $employee)
             ->whereDate('attendance_date', $today)
             ->with(['shift', 'punches' => fn ($q) => $q->orderBy('punch_time', 'asc')])
@@ -109,9 +112,10 @@ final class HrAttendanceController
         ]);
 
         $query = HrAttendanceRecord::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->with(['employee.department', 'shift', 'punches'])
-            ->orderBy('attendance_date', 'desc');
+            ->orderBy('attendance_date', 'desc')
+            ->orderByDesc('id');
 
         if (! empty($validated['start_date'])) {
             $query->whereDate('attendance_date', '>=', $validated['start_date']);
@@ -138,7 +142,7 @@ final class HrAttendanceController
     {
         $validated = $request->validate([
             'employee_id' => ['required', 'integer'],
-            'attendance_date' => ['required', 'date'],
+            'attendance_date' => ['required', 'date_format:Y-m-d'],
             'regularization_type' => ['required', 'string', Rule::enum(RegularizationType::class)],
             'proposed_clock_in' => ['nullable', 'date'],
             'proposed_clock_out' => ['nullable', 'date'],
@@ -146,6 +150,8 @@ final class HrAttendanceController
             'employee_notes' => ['required', 'string'],
             'attendance_record_id' => ['nullable', 'integer'],
         ]);
+
+        $this->authorizeAttendanceEmployee($request, (int) $validated['employee_id']);
 
         $data = new AttendanceRegularizationData(
             employeeId: (int) $validated['employee_id'],
@@ -173,10 +179,14 @@ final class HrAttendanceController
         ]);
 
         $query = HrAttendanceRegularization::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->with(['employee', 'attendanceRecord', 'actioner'])
             ->orderBy('attendance_date', 'desc')
             ->orderBy('id', 'desc');
+
+        if (! $this->permissions->allows((int) $request->userId(), $request->tenantId(), HrAuthorizationService::MANAGE_ATTENDANCE)) {
+            $query->whereRelation('employee', 'user_id', $request->userId());
+        }
 
         if (! empty($validated['status'])) {
             $query->where('status', $validated['status']);
@@ -191,22 +201,22 @@ final class HrAttendanceController
     public function actionRegularization(TenantScopedRequest $request, int $regularization): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'approve' => ['required', 'boolean'],
             'notes' => ['nullable', 'string'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         try {
             $actioned = DB::transaction(function () use ($request, $regularization, $validated, $expectedVersion): ?HrAttendanceRegularization {
                 $regularizationModel = HrAttendanceRegularization::query()
-                    ->where('tenant_id', $request->tenantId())
+                    ->forTenant($request->tenantId(), $request->organizationUnitId())
                     ->where('id', $regularization)
                     ->lockForUpdate()
                     ->firstOrFail();
 
-                if ($expectedVersion !== null && (int) $regularizationModel->row_version !== $expectedVersion) {
+                if ((int) $regularizationModel->row_version !== $expectedVersion) {
                     return null;
                 }
 
@@ -241,9 +251,9 @@ final class HrAttendanceController
         $canManage = $this->permissions->allows($currentUserId, $tenantId, HrAuthorizationService::MANAGE_ATTENDANCE);
 
         try {
-            $result = DB::transaction(function () use ($tenantId, $regularization, $expectedVersion, $currentUserId, $canManage, $validated): HrAttendanceRegularization|string {
+            $result = DB::transaction(function () use ($tenantId, $request, $regularization, $expectedVersion, $currentUserId, $canManage, $validated): HrAttendanceRegularization|string {
                 $regularizationModel = HrAttendanceRegularization::query()
-                    ->where('tenant_id', $tenantId)
+                    ->forTenant($tenantId, $request->organizationUnitId())
                     ->where('id', $regularization)
                     ->lockForUpdate()
                     ->firstOrFail();
@@ -287,25 +297,25 @@ final class HrAttendanceController
     public function directAdjust(TenantScopedRequest $request, int $record): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'new_status' => ['required', 'string', Rule::enum(AttendanceStatus::class)],
-            'new_worked_minutes' => ['required', 'integer', 'min:0'],
-            'new_overtime_minutes' => ['required', 'integer', 'min:0'],
+            'new_worked_minutes' => ['required', 'integer', 'between:0,65535'],
+            'new_overtime_minutes' => ['required', 'integer', 'min:0', 'lte:new_worked_minutes'],
             'adjustment_reason' => ['required', 'string'],
             'regularization_id' => ['nullable', 'integer'],
         ]);
 
         $tenantId = $request->tenantId();
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $adjustment = DB::transaction(function () use ($tenantId, $record, $validated, $request, $expectedVersion) {
             $recordModel = HrAttendanceRecord::query()
-                ->where('tenant_id', $tenantId)
+                ->forTenant($tenantId, $request->organizationUnitId())
                 ->where('id', $record)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $recordModel->row_version !== $expectedVersion) {
+            if ((int) $recordModel->row_version !== $expectedVersion) {
                 return null;
             }
 
@@ -332,12 +342,25 @@ final class HrAttendanceController
     public function lock(TenantScopedRequest $request): JsonResponse
     {
         $validated = $request->validate([
-            'start_date' => ['required', 'date'],
-            'end_date' => ['required', 'date', 'after_or_equal:start_date'],
+            'start_date' => ['required', 'date_format:Y-m-d'],
+            'end_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:start_date'],
         ]);
 
-        $count = $this->regularizationService->lockRecords($request->tenantId(), $validated['start_date'], $validated['end_date']);
+        $count = $this->regularizationService->lockRecords(
+            $request->tenantId(), $validated['start_date'], $validated['end_date'], $request->organizationUnitId(), $request->userId(),
+        );
 
         return response()->json(['data' => ['locked_count' => $count]]);
+    }
+
+    private function authorizeAttendanceEmployee(TenantScopedRequest $request, int $employeeId): bool
+    {
+        $employee = HrEmployee::query()->forTenant($request->tenantId(), $request->organizationUnitId())->findOrFail($employeeId);
+        $userId = (int) $request->userId();
+
+        $canManage = $this->permissions->allows($userId, $request->tenantId(), HrAuthorizationService::MANAGE_ATTENDANCE);
+        abort_unless($canManage || $employee->user_id === $userId, 403, 'You can only record or regularize attendance for your own employee profile.');
+
+        return $canManage;
     }
 }

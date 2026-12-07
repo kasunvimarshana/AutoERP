@@ -272,7 +272,7 @@ export function ShiftRotationsTab({ canManage }: ShiftRotationsTabProps) {
         if (!ok) return;
         setModalError(null);
         try {
-            await deleteRotationStep(stepsRotation.id, step.id);
+            await deleteRotationStep(stepsRotation.id, step.id, step.row_version);
             if (editingStep?.id === step.id) resetStepForm();
             await refreshStepsRotation(stepsRotation.id);
             fetchRotations(rotPage);

@@ -126,6 +126,7 @@ describe('SupplierBillsPage', () => {
     it('opens draft edit modal and submits update', async () => {
         vi.mocked(rentalBillingApi.updateRentalBillingDocument).mockResolvedValue({
             ...mockDraftOwnerBill,
+            document_title: 'Owner Payable Voucher',
             due_date: '2026-10-10',
             lines: [],
             adjustments: [],
@@ -186,6 +187,7 @@ describe('SupplierBillsPage', () => {
     it('opens draft void modal and cancels with audit reason', async () => {
         vi.mocked(rentalBillingApi.cancelRentalBillingDocument).mockResolvedValue({
             ...mockDraftOwnerBill,
+            document_title: 'Owner Payable Voucher',
             status: 'cancelled',
             lines: [],
             adjustments: [],

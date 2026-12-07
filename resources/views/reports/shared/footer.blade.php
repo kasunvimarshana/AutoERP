@@ -5,9 +5,11 @@ AutoERP Enterprise System
 
 Phone: +94713525253
 --}}
-<table class="report-footer" role="presentation">
-    <tr>
-        <td>{{ $branding['tenant_name'] ?? $branding['company_name'] }}</td>
-        <td class="footer-right">{{ $definition->title }} &middot; {{ count($rows) }} rows</td>
-    </tr>
-</table>
+<div class="report-footer">
+    <table role="presentation">
+        <tr>
+            <td>{{ $branding['tenant_name'] ?? $branding['company_name'] }}</td>
+            <td class="footer-right">{{ $definition->title }} &middot; {{ count($rows) }} {{ count($rows) === 1 ? 'row' : 'rows' }}</td>
+        </tr>
+    </table>
+</div>

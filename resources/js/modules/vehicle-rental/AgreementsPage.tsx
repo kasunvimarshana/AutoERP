@@ -21,6 +21,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '@/modules/auth/AuthProvider';
 import { hasPermission } from '@/modules/auth/accessControl';
+import { TENANT_MODULE_CODE } from '@/app/access/tenantModules';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { Button } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
@@ -43,6 +44,7 @@ type ReviewTab = 'billing' | 'vehicles' | 'deposits' | 'financials' | 'history';
 export default function AgreementsPage({ kind }: { kind: AgreementKind }) {
     const auth = useAuth();
     const canBill = hasPermission(auth, BILLING_PERMISSION[kind]);
+    const invoiceEnabled = auth.enabledModules?.includes(TENANT_MODULE_CODE.INVOICE) === true;
     const canManage = hasPermission(auth, agreementPermissions[kind].manage);
     const canViewUse = hasPermission(auth, USE_PERMISSION.view);
     const canManageUse = hasPermission(auth, USE_PERMISSION.manage);
@@ -237,7 +239,7 @@ export default function AgreementsPage({ kind }: { kind: AgreementKind }) {
                             id: 'deposits' as const,
                             label: 'Security Deposits',
                         }] : []),
-                        { id: 'financials', label: 'Financial Position & Notes' },
+                        ...(invoiceEnabled ? [{ id: 'financials' as const, label: 'Financial Position & Notes' }] : []),
                         { id: 'history', label: 'Audit History' },
                     ]}
                     active={activeReviewTab}
@@ -279,9 +281,9 @@ export default function AgreementsPage({ kind }: { kind: AgreementKind }) {
                 <DepositPanel key={selected.id} agreement={selected} canCreate={hasPermission(auth, DEPOSIT_PERMISSION.create)} />
             )}
 
-            {activeReviewTab === 'financials' && (
+            {activeReviewTab === 'financials' && invoiceEnabled && (
                 <AgreementFinancialSummaryPanel
-                    key={`financials-${selected.id}-${selected.row_version}`}
+                    key={`financials-${kind}-${selected.id}-${selected.row_version}`}
                     kind={kind}
                     agreement={selected}
                     canManageAdjustments={canBill}

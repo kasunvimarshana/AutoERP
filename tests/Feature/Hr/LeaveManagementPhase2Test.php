@@ -12,25 +12,35 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Hr;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Modules\Configuration\Constants\ConfigurationKey;
+use Modules\Configuration\Contracts\ConfigurationResolverInterface;
+use Modules\Core\Contracts\PermissionCheckerInterface;
 use Modules\Hr\Enums\AttendanceLockStatus;
 use Modules\Hr\Enums\AttendanceStatus;
 use Modules\Hr\Enums\CompOffStatus;
 use Modules\Hr\Enums\EmployeeStatus;
+use Modules\Hr\Enums\LeaveAccrualFrequency;
 use Modules\Hr\Enums\LeaveRequestStatus;
 use Modules\Hr\Enums\ShiftAssignmentType;
 use Modules\Hr\Models\HrAttendanceRecord;
+use Modules\Hr\Models\HrCompOffClaim;
 use Modules\Hr\Models\HrDepartment;
 use Modules\Hr\Models\HrEmployee;
 use Modules\Hr\Models\HrEmploymentType;
 use Modules\Hr\Models\HrHoliday;
 use Modules\Hr\Models\HrHolidayCalendar;
 use Modules\Hr\Models\HrLeaveBalance;
+use Modules\Hr\Models\HrLeavePolicy;
+use Modules\Hr\Models\HrLeaveRequest;
 use Modules\Hr\Models\HrLeaveType;
 use Modules\Hr\Models\HrShift;
 use Modules\Hr\Models\HrShiftAssignment;
+use Modules\Hr\Services\HrAuthorizationService;
+use Modules\Hr\Services\LeaveManagementService;
 use Modules\User\Models\UserModel;
 use Tests\Support\ActiveTenantSubscriptionFixture;
 use Tests\Support\OrganizationUnitFixture;
@@ -40,6 +50,161 @@ use Tests\TestCase;
 final class LeaveManagementPhase2Test extends TestCase
 {
     use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->mock(PermissionCheckerInterface::class)->shouldReceive('allows')
+            ->withAnyArgs()->andReturnUsing(static fn (int $userId, int $tenantId, string $permission): bool => $permission === HrAuthorizationService::MANAGE_LEAVES);
+    }
+
+    public function test_periodic_accrual_closes_periods_and_prorates_the_first_installment(): void
+    {
+        $this->withoutMiddleware();
+        $this->trustTenantScopedRequestContextFromPayload();
+        $tenant = $this->tenant();
+        $this->withTenantExecutionContext($tenant, function () use ($tenant): void {
+            $user = $this->createUser($tenant);
+            $this->actingAs(UserModel::query()->findOrFail($user));
+            $org = OrganizationUnitFixture::create(['tenant_id' => $tenant, 'name' => 'HQ', 'code' => 'HQ-ACCRUAL']);
+            $this->mock(ConfigurationResolverInterface::class)->shouldReceive('value')
+                ->with(ConfigurationKey::WORKSPACE_TIMEZONE, $tenant, $org)->andReturn('Asia/Colombo')->byDefault();
+            $employee = $this->createEmployee($tenant, $org, 'Periodic worker', 'EMP-PERIODIC');
+            $employee->update(['joined_date' => '2026-02-15']);
+            $scope = ['tenant_id' => $tenant, 'organization_unit_id' => $org];
+            $types = [];
+            foreach ([LeaveAccrualFrequency::MonthlyProrated, LeaveAccrualFrequency::Quarterly] as $frequency) {
+                $type = HrLeaveType::query()->create($scope + ['code' => $frequency->value, 'name' => $frequency->value, 'is_paid' => true]);
+                HrLeavePolicy::query()->create($scope + [
+                    'name' => $frequency->value, 'leave_type_id' => $type->id, 'effective_from' => '2026-01-01',
+                    'accrual_frequency' => $frequency, 'annual_allocation_days' => $frequency === LeaveAccrualFrequency::Quarterly ? '16.00' : '18.00',
+                ]);
+                $types[$frequency->value] = $type;
+            }
+            $monthly = $types[LeaveAccrualFrequency::MonthlyProrated->value];
+            $quarterly = $types[LeaveAccrualFrequency::Quarterly->value];
+            $leave = $scope + ['employee_id' => $employee->id, 'start_date' => '2026-03-09', 'end_date' => '2026-03-09', 'reason' => 'Time off'];
+
+            $this->travelTo(CarbonImmutable::parse('2026-02-28 18:29:59', 'UTC'));
+            $this->postJson('/api/v1/hr/leave-requests', $leave + ['leave_type_id' => $monthly->id])->assertUnprocessable();
+            $this->travelTo(CarbonImmutable::parse('2026-02-28 18:30:00', 'UTC'));
+            app(LeaveManagementService::class)->refreshEntitlementsForTenant($tenant);
+
+            $monthlyBalance = $employee->leaveBalances()->where('leave_type_id', $monthly->id)->firstOrFail();
+            self::assertSame('0.75', $monthlyBalance->accrued_days);
+            self::assertSame(1, $monthlyBalance->installments()->count());
+            $this->postJson('/api/v1/hr/leave-requests', $leave + ['leave_type_id' => $monthly->id])->assertUnprocessable();
+            $this->postJson('/api/v1/hr/leave-requests', $leave + ['leave_type_id' => $quarterly->id])->assertUnprocessable();
+
+            $this->travelTo(CarbonImmutable::parse('2026-04-01 00:00:00', 'Asia/Colombo'));
+            app(LeaveManagementService::class)->refreshEntitlementsForTenant($tenant);
+            app(LeaveManagementService::class)->refreshEntitlementsForTenant($tenant);
+            self::assertSame('2.25', $monthlyBalance->refresh()->accrued_days);
+            self::assertSame(2, $monthlyBalance->installments()->count());
+            $quarterBalance = $employee->leaveBalances()->where('leave_type_id', $quarterly->id)->firstOrFail();
+            self::assertSame('2.00', $quarterBalance->accrued_days);
+            self::assertSame(2, $quarterBalance->installments()->count());
+            $this->postJson('/api/v1/hr/leave-requests', array_replace($leave, [
+                'leave_type_id' => $monthly->id, 'start_date' => '2026-04-09', 'end_date' => '2026-04-09',
+            ]))->assertCreated();
+            self::assertSame('1.00', $monthlyBalance->refresh()->pending_approval_days);
+        });
+        $this->artisan('hr:refresh-leave-entitlements', ['--tenant' => $tenant])->assertSuccessful();
+    }
+
+    public function test_carry_forward_reserves_earliest_and_expires_unspent_or_released_days(): void
+    {
+        $this->travelTo(CarbonImmutable::parse('2027-02-20 12:00:00', 'UTC'));
+        $this->withoutMiddleware();
+        $this->trustTenantScopedRequestContextFromPayload();
+        $tenant = $this->tenant();
+
+        $this->withTenantExecutionContext($tenant, function () use ($tenant): void {
+            $user = $this->createUser($tenant);
+            $this->actingAs(UserModel::query()->findOrFail($user));
+            $org = OrganizationUnitFixture::create(['tenant_id' => $tenant, 'name' => 'HQ', 'code' => 'HQ-CARRY']);
+            $employee = $this->createEmployee($tenant, $org, 'Carry worker', 'EMP-CARRY');
+            $scope = ['tenant_id' => $tenant, 'organization_unit_id' => $org];
+            $type = HrLeaveType::query()->create($scope + ['code' => 'CARRY', 'name' => 'Carry leave', 'is_paid' => true]);
+            HrLeavePolicy::query()->create($scope + [
+                'name' => 'Carry leave', 'leave_type_id' => $type->id, 'effective_from' => '2026-01-01',
+                'accrual_frequency' => LeaveAccrualFrequency::NoAccrual, 'annual_allocation_days' => '0.00',
+                'max_carry_forward_days' => '2.00', 'carry_forward_expiry_months' => 3,
+            ]);
+            $source = $employee->leaveBalances()->create($scope + [
+                'leave_type_id' => $type->id, 'calendar_year' => 2026, 'accrued_days' => '4.00', 'current_balance' => '4.00',
+            ]);
+            app(LeaveManagementService::class)->refreshEntitlementsForTenant($tenant);
+            self::assertSame('2.00', $source->refresh()->current_balance);
+            $target = $employee->leaveBalances()->where('calendar_year', 2027)->firstOrFail();
+            self::assertSame('2.00', $target->carried_forward_days);
+            self::assertSame('2027-04-01', $target->carryover()->firstOrFail()->expires_on->toDateString());
+
+            $leave = $scope + ['employee_id' => $employee->id, 'leave_type_id' => $type->id, 'reason' => 'Use carry days'];
+            $this->postJson('/api/v1/hr/leave-requests', $leave + ['start_date' => '2027-04-01', 'end_date' => '2027-04-01'])
+                ->assertUnprocessable();
+            $id = $this->postJson('/api/v1/hr/leave-requests', $leave + ['start_date' => '2027-03-01', 'end_date' => '2027-03-01'])
+                ->assertCreated()->json('data.id');
+            self::assertSame('1.00', HrLeaveRequest::query()->findOrFail($id)->days()->firstOrFail()->carried_forward_days);
+
+            $this->travelTo(CarbonImmutable::parse('2027-04-01 12:00:00', 'UTC'));
+            app(LeaveManagementService::class)->refreshEntitlementsForTenant($tenant);
+            self::assertSame('1.00', $target->refresh()->current_balance);
+            self::assertSame('1.00', $target->expired_days);
+            $this->patchJson("/api/v1/hr/leave-requests/{$id}/action", $scope + ['expected_version' => 1, 'approve' => false])->assertOk();
+            self::assertSame('0.00', $target->refresh()->current_balance);
+            self::assertSame('2.00', $target->expired_days);
+            self::assertSame('0.00', $target->pending_approval_days);
+            self::assertSame('2.00', $source->refresh()->current_balance);
+        });
+    }
+
+    public function test_comp_off_is_reserved_across_years_and_expires_when_returned_after_validity(): void
+    {
+        $this->travelTo(CarbonImmutable::parse('2026-12-07 12:00:00', 'UTC'));
+        $this->withoutMiddleware();
+        $this->trustTenantScopedRequestContextFromPayload();
+        $tenant = $this->tenant();
+
+        $this->withTenantExecutionContext($tenant, function () use ($tenant): void {
+            $user = $this->createUser($tenant);
+            $this->actingAs(UserModel::query()->findOrFail($user));
+            $org = OrganizationUnitFixture::create(['tenant_id' => $tenant, 'name' => 'HQ', 'code' => 'HQ-OFF']);
+            $employee = $this->createEmployee($tenant, $org, 'Comp-off worker', 'EMP-OFF');
+            $employee->attendanceRecords()->create([
+                'tenant_id' => $tenant, 'organization_unit_id' => $org, 'attendance_date' => '2026-12-06',
+                'status' => AttendanceStatus::RestDay, 'total_worked_minutes' => 480,
+            ]);
+            $scope = ['tenant_id' => $tenant, 'organization_unit_id' => $org];
+            $claimId = $this->postJson('/api/v1/hr/comp-off/claim', $scope + [
+                'employee_id' => $employee->id, 'worked_date' => '2026-12-06', 'reason' => 'Weekend cover',
+            ])->assertCreated()->json('data.id');
+            $this->patchJson("/api/v1/hr/comp-off/claims/{$claimId}/action", $scope + ['expected_version' => 1, 'approve' => true])
+                ->assertOk()->assertJsonPath('data.status', 'approved');
+
+            $balance = $employee->leaveBalances()->where('calendar_year', 2026)->firstOrFail();
+            $leave = ['employee_id' => $employee->id, 'leave_type_id' => $balance->leave_type_id, 'reason' => 'Use earned time off'];
+            $this->postJson('/api/v1/hr/leave-requests', $scope + $leave + ['start_date' => '2027-04-01', 'end_date' => '2027-04-01'])->assertUnprocessable();
+            $requestId = $this->postJson('/api/v1/hr/leave-requests', $scope + $leave + ['start_date' => '2027-01-05', 'end_date' => '2027-01-05'])
+                ->assertCreated()->json('data.id');
+            self::assertSame('1.00', $balance->refresh()->pending_approval_days);
+            self::assertFalse($employee->leaveBalances()->where('calendar_year', 2027)->exists());
+
+            $this->patchJson("/api/v1/hr/leave-requests/{$requestId}/action", $scope + ['expected_version' => 1, 'approve' => true])->assertOk();
+            $claim = HrCompOffClaim::query()->findOrFail($claimId);
+            self::assertSame(CompOffStatus::Used, $claim->status);
+            self::assertSame('1.00', $balance->refresh()->used_days);
+
+            $this->travelTo(CarbonImmutable::parse('2027-04-01 12:00:00', 'UTC'));
+            $this->postJson("/api/v1/hr/leave-requests/{$requestId}/cancel", $scope + ['expected_version' => 2, 'reason' => 'Cancelled by employee'])->assertOk();
+            self::assertSame(CompOffStatus::Expired, $claim->refresh()->status);
+            self::assertSame('0.00', $balance->refresh()->used_days);
+            self::assertSame('0.00', $balance->current_balance);
+            self::assertSame('1.00', $balance->expired_days);
+            self::assertSame(2, $claim->allocations()->count());
+        });
+    }
 
     public function test_leave_type_soft_delete_unique_code_reuse_and_balance_guard(): void
     {
@@ -326,6 +491,9 @@ final class LeaveManagementPhase2Test extends TestCase
             $this->assertSame('2.00', (string) $bal2026->pending_approval_days);
             $this->assertSame('1.00', (string) $bal2027->pending_approval_days);
 
+            $holiday = $cal2027->holidays()->whereDate('holiday_date', '2027-01-01')->firstOrFail();
+            $holiday->update(['holiday_date' => '2027-01-03']);
+
             // Stale OCC on action -> 409
             $this->patchJson("/api/v1/hr/leave-requests/{$reqId}/action", [
                 'tenant_id' => $tenantId,
@@ -349,6 +517,8 @@ final class LeaveManagementPhase2Test extends TestCase
             $this->assertSame('3.00', (string) $bal2026->current_balance);
             $this->assertSame('1.00', (string) $bal2027->used_days);
             $this->assertSame('4.00', (string) $bal2027->current_balance);
+            $this->assertFalse($employee->attendanceRecords()->whereDate('attendance_date', '2027-01-01')->exists());
+            $this->assertSame(AttendanceStatus::OnLeave, $employee->attendanceRecords()->whereDate('attendance_date', '2027-01-02')->firstOrFail()->status);
 
             // Cancel with valid expected_version=2 -> restores 2.00 to 2026 and 1.00 to 2027
             $this->postJson("/api/v1/hr/leave-requests/{$reqId}/cancel", [
@@ -367,6 +537,7 @@ final class LeaveManagementPhase2Test extends TestCase
             $this->assertSame('5.00', (string) $bal2027->current_balance);
 
             // Sandwich rule = true includes the holiday -> 4.00 days
+            $holiday->update(['holiday_date' => '2027-01-01']);
             $sandwichType = HrLeaveType::create([
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,

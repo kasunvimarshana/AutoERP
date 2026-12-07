@@ -14,6 +14,7 @@ namespace Modules\Payment\Services;
 
 use Modules\Payment\DTOs\PaymentReversalData;
 use Modules\Payment\Models\Payment;
+use Modules\Payment\Models\PaymentReversal;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use RuntimeException;
 
@@ -31,7 +32,14 @@ final class PaymentReversalNumberService
             'at_date' => $data->reversalDate,
             'prefix' => 'REV-{PERIOD}-',
             'padding' => 6,
-        ]);
+        ],
+            numberExists: static fn (string $number): bool => PaymentReversal::query()
+                ->forTenant((int) $payment->tenant_id)
+                ->where('reversal_number', $number)
+                ->exists(),
+            continueFromOrganizationUnits: true,
+            maxLength: 100,
+        );
 
         if ($result->isFailure()) {
             throw new RuntimeException($result->errorOrFail()->message);

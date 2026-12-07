@@ -19,6 +19,7 @@ use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentDirection;
 use Modules\Payment\Enums\PaymentPostingStatus;
+use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Payment\Models\PaymentAllocation;
 
 final class InvoicePaymentMethodProvider implements InvoicePaymentMethodProviderInterface
@@ -77,6 +78,8 @@ final class InvoicePaymentMethodProvider implements InvoicePaymentMethodProvider
                 'date' => $allocation->allocation_date?->toDateString(),
                 'method' => $allocation->payment->lines->pluck('payment_method_name_snapshot')->filter()->unique()->implode(', '),
                 'amount' => (string) $allocation->allocated_amount,
+                'description' => PaymentSourceType::tryFrom((string) $allocation->payment->source_type)?->isRentalDeposit()
+                    ? 'Security deposit applied' : null,
             ])->all(),
         );
     }

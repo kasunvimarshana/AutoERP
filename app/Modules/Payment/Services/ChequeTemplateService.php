@@ -25,6 +25,14 @@ final class ChequeTemplateService
 {
     public function __construct(private readonly ChequeLayout $layout) {}
 
+    public function sample(array $payload): array
+    {
+        $template = new ChequeTemplate($this->attributes($payload));
+        $this->layout->validateTemplate($template);
+
+        return $this->layout->calibrationSample($template);
+    }
+
     /**
      * @return LengthAwarePaginator<ChequeTemplate>
      */
@@ -144,7 +152,8 @@ final class ChequeTemplateService
             $attributes['row_version'] = ((int) $template->row_version) + 1;
             $previousLayout = ChequeLayout::fingerprint($template);
             $template->fill($attributes);
-            $this->layout->validateTemplate($template);
+            $this->layout->validateTemplate($template, validateLegacyLeafNumber: array_key_exists('cheque_number_x_mm', $attributes)
+                || array_key_exists('cheque_number_y_mm', $attributes));
             if ($payload['confirm_calibration'] ?? false) {
                 $this->calibrate($template, $previousLayout);
             }
@@ -219,6 +228,12 @@ final class ChequeTemplateService
         unset($payload['id'], $payload['tenant_id'], $payload['organization_unit_id'], $payload['expected_version'],
             $payload['confirm_calibration'], $payload['default_scope_key'], $payload['row_version'],
             $payload['metadata'][ChequeLayout::CALIBRATION_KEY]);
+
+        foreach (['amount_prefix', 'amount_suffix'] as $key) {
+            if (isset($payload['metadata']) && array_key_exists($key, $payload['metadata'])) {
+                $payload['metadata'][$key] ??= '';
+            }
+        }
 
         return $payload;
     }

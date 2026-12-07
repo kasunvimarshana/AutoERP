@@ -30,5 +30,7 @@ final readonly class ResolvedShiftData
         public int $graceInMinutes,
         public int $graceOutMinutes,
         public string $resolutionSource, // 'reallocation', 'swap', 'specific_date', 'date_range', 'recurring', 'holiday', 'rest_day'
+        public bool $holidayCompOffEligible = false,
+        public ?string $holidayOvertimeMultiplier = null,
     ) {}
 }

@@ -38,6 +38,7 @@ export const commerceRouteEntitlements: readonly EntitlementRule[] = [
     operational('/vehicle-rental/running-chart/report', [TENANT_MODULE_CODE.VEHICLE_RENTAL], [CHART_PERMISSION.view]),
     operational(RENTAL_REPORTS_PATH, [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_REPORTS_PERMISSION]),
     operational(`${RENTAL_REPORTS_PATH}/:report`, [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_REPORTS_PERMISSION]),
+    operational(`${RENTAL_REPORTS_PATH}/work/:report`, [TENANT_MODULE_CODE.VEHICLE_RENTAL], [RENTAL_REPORTS_PERMISSION]),
     operational('/purchase/fast-purchase', ['purchase'], [
         purchasePermissions.fastPurchasesView,
         purchasePermissions.fastPurchasesExecute,

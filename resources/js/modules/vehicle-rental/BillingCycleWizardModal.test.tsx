@@ -15,6 +15,7 @@ import * as agreementApi from './agreementApi';
 vi.mock('./agreementApi', () => ({
     createBillingCycle: vi.fn(),
     getBillingCycle: vi.fn(),
+    getEligibleCycleCharts: vi.fn(),
     attachCycleCharts: vi.fn(),
     addCycleItem: vi.fn(),
     removeCycleItem: vi.fn(),
@@ -111,6 +112,46 @@ describe('BillingCycleWizardModal', () => {
         });
     });
 
+    it('starts a complete customer invoice with finalized chart selection and no advance draft', async () => {
+        const cycle = {
+            ...mockExistingCycle,
+            status: 'draft',
+            billing_mode: 'with_running_chart',
+            finalization_mode: 'consolidated_revision',
+            initial_invoice: null,
+        };
+        const chart: agreementApi.EligibleRunningChart = {
+            id: 31, reference: 'RC-031', starts_at: '2026-09-10T08:00:00Z', ends_at: '2026-09-10T12:00:00Z',
+            commercial_km: '150', normal_ot_minutes: 20, double_ot_minutes: 0, night_outs: 0,
+            driver_name: 'Rental driver', driver_reference: 'DRV-01', vehicle_number: 'RV-001', vehicle_label: 'RV-001',
+            is_replacement: false, is_attached: false, is_already_finalized: false, billing_blocker: null,
+        };
+        vi.mocked(agreementApi.createBillingCycle).mockResolvedValue(cycle);
+        vi.mocked(agreementApi.getEligibleCycleCharts).mockResolvedValue([
+            chart,
+            { ...chart, id: 32, reference: 'RC-032', is_already_finalized: true, billing_blocker: 'Billed in another cycle' },
+            { ...chart, id: 33, reference: 'RC-033', billing_blocker: 'Usage billed separately' },
+        ]);
+
+        render(
+            <BillingCycleWizardModal open onClose={vi.fn()} kind={AgreementKind.Customer} agreement={mockAgreement} startWithCompleteInvoice />,
+        );
+        fireEvent.click(screen.getByRole('button', { name: /Initialize Billing Cycle/i }));
+
+        expect(await screen.findByRole('button', { name: 'Save Chart Selection (1)' })).toBeInTheDocument();
+        expect(screen.getByRole('checkbox', { name: 'Select chart RC-031' })).toBeChecked();
+        expect(screen.getByRole('checkbox', { name: 'Select chart RC-032' })).toBeDisabled();
+        expect(screen.getByRole('checkbox', { name: 'Select chart RC-033' })).toBeDisabled();
+        expect(screen.getByText('Usage billed separately')).toBeVisible();
+        expect(agreementApi.createBillingCycle).toHaveBeenCalledWith(AgreementKind.Customer, mockAgreement.id, expect.objectContaining({
+            billing_mode: 'with_running_chart',
+            finalization_mode: 'consolidated_revision',
+            issue_initial_invoice: false,
+        }));
+        expect(agreementApi.getEligibleCycleCharts).toHaveBeenCalledWith(cycle.id);
+        expect(agreementApi.attachCycleCharts).not.toHaveBeenCalled();
+    });
+
     it('recalculates excluded charges before finalizing the reviewed cycle', async () => {
         const review = {
             cycle_id: 25,
@@ -149,6 +190,12 @@ describe('BillingCycleWizardModal', () => {
         vi.mocked(agreementApi.previewCycleFinal).mockResolvedValueOnce(review).mockResolvedValueOnce({
             ...review,
             preview_token: 'c'.repeat(64),
+            document_preview_token: 'd'.repeat(64),
+            document_preview: {
+                kind: 'sales', invoice_date: '2026-09-30', due_date: null, charges: '3500',
+                line_allowances: '0', included_tax: '0', subtotal_before_tax: '3500', ordinary_tax: '350',
+                withholding: '0', grand_total: '3850', lines: [],
+            },
             net_subtotal: '48500.000000',
             review_lines: [{ ...review.review_lines[0], amount: null, reason: 'Allowance confirmed' }],
         });
@@ -184,11 +231,14 @@ describe('BillingCycleWizardModal', () => {
         fireEvent.change(screen.getByLabelText('Reason for excluding Excess mileage'), { target: { value: 'Allowance confirmed' } });
         fireEvent.click(screen.getByRole('button', { name: 'Review selected items' }));
         const choices = [{ key: 'b'.repeat(64), amount: null, reason: 'Allowance confirmed' }];
-        expect(agreementApi.previewCycleFinal).toHaveBeenLastCalledWith(25, choices);
+        expect(agreementApi.previewCycleFinal).toHaveBeenLastCalledWith(25, choices, expect.objectContaining({
+            finalization_mode: 'supplementary', invoice_date: expect.any(String),
+        }));
         expect(agreementApi.finalizeBillingCycle).not.toHaveBeenCalled();
+        expect(await screen.findByRole('region', { name: 'Customer Rental Invoice preview' })).toBeInTheDocument();
         fireEvent.click(await screen.findByRole('button', { name: /Finalize Cycle & Issue Document/ }));
         expect(agreementApi.finalizeBillingCycle).toHaveBeenCalledWith(25, expect.objectContaining({
-            preview_token: 'c'.repeat(64), line_choices: choices,
+            preview_token: 'c'.repeat(64), document_preview_token: 'd'.repeat(64), line_choices: choices,
         }), 1);
     });
 });

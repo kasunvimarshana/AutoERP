@@ -14,7 +14,6 @@ namespace Modules\VehicleRental\Services;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Tenant\Models\TenantModel;
@@ -59,8 +58,8 @@ final class FleetUtilizationReportService
         }
 
         $end = $lastDay->addDay();
-        $periodDays = (int) $start->diffInDays($end);
         $today = $this->calendar->now($context);
+        $observedUntil = min($end, $today);
         $statusAt = min($today, $end->subMicrosecond());
         $startUtc = OperationalTime::database($start);
         $endUtc = OperationalTime::database($end);
@@ -68,24 +67,49 @@ final class FleetUtilizationReportService
         $custodyFilter = (string) ($params['custody_status'] ?? 'all');
         $selectedVehicleId = ! empty($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
 
-        // Query fleet vehicles
-        $vehicles = Vehicle::query()
+        $cutoffUtc = OperationalTime::database($statusAt);
+        $useEvidence = VehicleUse::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->whereColumn('vehicle_id', 'vehicles.id');
+        $chartEvidence = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->where('status', RunningChartStatus::Finalized)
+            ->whereHas('vehicleUse', fn (Builder $q) => $q->whereColumn('vehicle_id', 'vehicles.id'))
+            ->whereNotNull('end_odometer')->where('ends_at', '<=', $cutoffUtc)->latest('ends_at')->latest('id')->limit(1);
+        $returnEvidence = (clone $useEvidence)->whereNotNull('return_odometer')->where('returned_at', '<=', $cutoffUtc)
+            ->latest('returned_at')->latest('id')->limit(1);
+        $handoverEvidence = (clone $useEvidence)->whereNotNull('handover_odometer')->where('handed_over_at', '<=', $cutoffUtc)
+            ->latest('handed_over_at')->latest('id')->limit(1);
+
+        $vehicles = Vehicle::query()->withTrashed()
             ->forTenant($context->tenantId, $context->organizationUnitId)
+            ->where(fn (Builder $q) => $q->whereNull('deleted_at')->orWhere('deleted_at', '>', $startUtc))
+            ->addSelect([
+                'chart_odometer' => (clone $chartEvidence)->select('end_odometer'), 'chart_at' => $chartEvidence->select('ends_at'),
+                'return_odometer' => (clone $returnEvidence)->select('return_odometer'), 'return_at' => $returnEvidence->select('returned_at'),
+                'handover_odometer' => (clone $handoverEvidence)->select('handover_odometer'), 'handover_at' => $handoverEvidence->select('handed_over_at'),
+            ])->withCasts(['chart_odometer' => 'decimal:6', 'return_odometer' => 'decimal:6', 'handover_odometer' => 'decimal:6'])
             ->with(['make:id,name', 'model:id,name'])
             ->when($selectedVehicleId !== null, fn (Builder $q) => $q->where('id', $selectedVehicleId))
             ->orderBy('vehicle_number')
             ->get();
 
         $company = $this->coverage->company($context->tenantId, $start, $end)
-            ->whereIn('vehicle_id', $vehicles->modelKeys())->pluck('vehicle_id')->flip();
+            ->whereIn('vehicle_id', $vehicles->modelKeys())->get(['vehicle_id', 'started_at', 'ended_at'])->groupBy('vehicle_id');
         $ownerAgreements = $this->coverage->leases($context->tenantId, $context->organizationUnitId, $startDate, $endDate)
-            ->whereIn('vehicle_id', $vehicles->modelKeys())->latest('starts_on')->latest('id')->get()->unique('vehicle_id')->keyBy('vehicle_id');
+            ->whereIn('vehicle_id', $vehicles->modelKeys())->latest('starts_on')->latest('id')->get([
+                'id', 'vehicle_id', 'starts_on', 'ends_on', 'closed_on', 'party_name_snapshot', 'reference',
+            ])->groupBy('vehicle_id');
 
-        // Query vehicle uses in period
+        $lastDriver = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
+            ->whereColumn('vehicle_use_id', 'vehicle_rental_uses.id')
+            ->where('status', RunningChartStatus::Finalized)
+            ->whereNotNull('driver_name_snapshot')
+            ->where('ends_at', '<=', $cutoffUtc)->latest('ends_at')->latest('id')->limit(1)
+            ->select('driver_name_snapshot');
         $vehicleUses = VehicleUse::query()
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->whereIn('vehicle_id', $vehicles->modelKeys())
-            ->with('customerAgreement')
+            ->addSelect(['last_driver_name' => $lastDriver])
+            ->with(['customerAgreement' => fn ($agreement) => $agreement->where('organization_unit_id', $context->organizationUnitId)])
             ->where(fn (Builder $q) => $q
                 ->where(fn (Builder $planned) => $planned->where('status', VehicleUseStatus::Planned)
                     ->where('starts_at', '<', $endUtc)
@@ -101,26 +125,32 @@ final class FleetUtilizationReportService
             ->forContext($context->tenantId, $context->organizationUnitId)
             ->where('starts_at', '>=', $startUtc)
             ->where('starts_at', '<', $endUtc)
+            ->where('ends_at', '<=', OperationalTime::database($today))
             ->where('status', RunningChartStatus::Finalized)
-            ->withWhereHas('vehicleUse', fn ($q) => $q->whereIn('vehicle_id', $vehicles->modelKeys()))
+            ->withWhereHas('vehicleUse', fn ($q) => $q->where('organization_unit_id', $context->organizationUnitId)
+                ->whereIn('vehicle_id', $vehicles->modelKeys()))
             ->orderBy('ends_at')->orderBy('id')
             ->get()
             ->groupBy(fn (RunningChart $c): int => (int) $c->vehicleUse?->vehicle_id);
 
         $rows = [];
-        $totalDistance = '0.000';
+        $totalDistance = $this->math->normalize('0', RentalReportDistance::SCALE);
         $totalInCustody = 0;
         $totalAvailable = 0;
         $totalPlanned = 0;
         $totalCompanyOwned = 0;
         $totalOwnerLeased = 0;
-        $totalCustodyDays = 0;
+        $totalSupplyDays = 0;
+        $totalCoveredCustodyDays = 0;
+        $totalUncoveredCustodyDays = 0;
 
         foreach ($vehicles as $vehicle) {
-            $activeOwnerAgreement = $ownerAgreements->get($vehicle->id);
+            $leases = $ownerAgreements->get($vehicle->id, collect());
+            $ownership = $company->get($vehicle->id, collect());
+            $activeOwnerAgreement = $leases->first();
             $isOwnerLeased = $activeOwnerAgreement !== null;
 
-            $isCompany = ! $isOwnerLeased && $company->has($vehicle->id);
+            $isCompany = ! $isOwnerLeased && $ownership->isNotEmpty();
             if ($ownershipFilter === 'company' && ! $isCompany) {
                 continue;
             }
@@ -155,28 +185,39 @@ final class FleetUtilizationReportService
                 continue;
             }
 
-            $daysInCustody = $this->custodyDays($uses, $start, min($end, $today));
-            $utilizationRate = round(100 * $daysInCustody / $periodDays, 1);
+            $supply = $ownership->map(fn ($record): array => [$record->started_at->toImmutable(), $record->ended_at?->toImmutable()])
+                ->concat($leases->map(function ($lease) use ($timezone): array {
+                    $lastDay = collect([$lease->ends_on, $lease->closed_on])->filter()->min()?->toDateString();
+
+                    return [
+                        CarbonImmutable::parse($lease->starts_on->toDateString(), $timezone),
+                        $lastDay === null ? null : CarbonImmutable::parse($lastDay, $timezone)->addDay(),
+                    ];
+                }));
+            $supplyDates = $this->civilDateRanges($supply, $start, $observedUntil);
+            $custodyDates = $this->civilDateRanges(
+                $uses->whereNotNull('handed_over_at')->map(fn (VehicleUse $use): array => [$use->handed_over_at, $use->returned_at]),
+                $start,
+                $observedUntil,
+            );
+            $supplyDays = $this->countDays($supplyDates);
+            $daysInCustody = $this->countDays($custodyDates);
+            $coveredCustodyDays = $this->intersectionDays($supplyDates, $custodyDates);
+            $utilizationRate = $supplyDays > 0 ? round(100 * $coveredCustodyDays / $supplyDays, 1) : null;
 
             // Compute distance from charts
             $vehicleCharts = $charts->get($vehicle->id) ?? collect();
-            $vehicleDistance = $this->distance->total($vehicleCharts);
-            $lastChart = $vehicleCharts->last(fn (RunningChart $chart) => $chart->ends_at <= $statusAt && $chart->end_odometer !== null);
-            $lastReturn = $uses->filter(fn (VehicleUse $use) => $use->returned_at !== null && $use->returned_at <= $statusAt
-                && $use->return_odometer !== null)->sortBy('returned_at')->last();
-            $lastHandover = $uses->filter(fn (VehicleUse $use) => $use->handed_over_at !== null && $use->handed_over_at <= $statusAt
-                && $use->handover_odometer !== null)->sortBy('handed_over_at')->last();
+            $vehicleDistance = $this->distance->total($vehicleCharts, physical: true);
             $observations = collect([
-                [$lastChart?->ends_at, $lastChart?->end_odometer],
-                [$lastReturn?->returned_at, $lastReturn?->return_odometer],
-                [$lastHandover?->handed_over_at, $lastHandover?->handover_odometer],
+                [$vehicle->chart_at, $vehicle->chart_odometer],
+                [$vehicle->handover_at, $vehicle->handover_odometer],
+                [$vehicle->return_at, $vehicle->return_odometer],
             ])->filter(fn (array $observation) => $observation[0] !== null)->sortBy(0);
             $lastOdometer = $observations->last()[1] ?? ($statusAt === $today ? $vehicle->odometer_reading : null);
 
             $customerName = $activeUse?->customerAgreement?->party_name_snapshot ?? '-';
             $agreementRef = $activeUse?->customerAgreement?->reference ?? '-';
-            $driverName = $activeUse === null ? '-' : ($vehicleCharts->last(fn (RunningChart $chart) => $chart->vehicle_use_id === $activeUse->id
-                && $chart->starts_at <= $statusAt)?->driver_name_snapshot ?? '-');
+            $driverName = $inCustodyUse?->last_driver_name ?? '-';
 
             if ($isOwnerLeased) {
                 $totalOwnerLeased++;
@@ -192,8 +233,10 @@ final class FleetUtilizationReportService
                 $totalPlanned++;
             }
 
-            $totalDistance = $this->math->add($totalDistance, $vehicleDistance, 3);
-            $totalCustodyDays += $daysInCustody;
+            $totalDistance = $this->math->add($totalDistance, $vehicleDistance, RentalReportDistance::SCALE);
+            $totalSupplyDays += $supplyDays;
+            $totalCoveredCustodyDays += $coveredCustodyDays;
+            $totalUncoveredCustodyDays += $daysInCustody - $coveredCustodyDays;
 
             $rows[] = [
                 'vehicle_id' => $vehicle->id,
@@ -207,17 +250,17 @@ final class FleetUtilizationReportService
                 'current_customer' => $customerName,
                 'current_agreement' => $agreementRef,
                 'current_driver' => $driverName,
-                'current_odometer' => $lastOdometer === null ? '-' : $this->math->round((string) $lastOdometer, 0),
-                'period_distance_km' => (int) round((float) $vehicleDistance),
+                'current_odometer' => $lastOdometer === null ? '-' : rtrim(rtrim($this->math->normalize((string) $lastOdometer), '0'), '.'),
+                'period_distance_km' => rtrim(rtrim($vehicleDistance, '0'), '.') + 0,
                 'days_in_custody' => $daysInCustody,
+                'supply_days' => $supplyDays,
+                'covered_custody_days' => $coveredCustodyDays,
                 'utilization_rate' => $utilizationRate,
             ];
         }
 
         $totalEvaluated = count($rows);
-        $averageUtilization = $totalEvaluated > 0
-            ? round(100 * $totalCustodyDays / ($totalEvaluated * $periodDays), 1)
-            : 0.0;
+        $averageUtilization = $totalSupplyDays > 0 ? round(100 * $totalCoveredCustodyDays / $totalSupplyDays, 1) : null;
         $tenantName = TenantModel::query()->find($context->tenantId)?->name ?? (config('app.name') ?: 'AutoERP');
 
         return [
@@ -229,6 +272,7 @@ final class FleetUtilizationReportService
                 'end_date' => $endDate,
                 'report_date' => $today->format('d/m/Y'),
                 'status_at' => $statusAt->toIso8601String(),
+                'status_at_label' => $statusAt->format('d/m/Y H:i T'),
             ],
             'filters' => [
                 'ownership_type' => $ownershipFilter,
@@ -243,7 +287,10 @@ final class FleetUtilizationReportService
                 'available_count' => $totalAvailable,
                 'planned_count' => $totalPlanned,
                 'average_utilization_rate' => $averageUtilization,
-                'total_distance_km' => (int) round((float) $totalDistance),
+                'supply_days' => $totalSupplyDays,
+                'covered_custody_days' => $totalCoveredCustodyDays,
+                'uncovered_custody_days' => $totalUncoveredCustodyDays,
+                'total_distance_km' => rtrim(rtrim($totalDistance, '0'), '.') + 0,
             ],
             'rows' => $rows,
             'footer' => [
@@ -252,25 +299,60 @@ final class FleetUtilizationReportService
         ];
     }
 
-    /** @param Collection<int, VehicleUse> $uses */
-    private function custodyDays(Collection $uses, CarbonImmutable $start, CarbonImmutable $end): int
+    /**
+     * @param  iterable<array{CarbonImmutable, ?CarbonImmutable}>  $intervals
+     * @return list<array{CarbonImmutable, CarbonImmutable}>
+     */
+    private function civilDateRanges(iterable $intervals, CarbonImmutable $start, CarbonImmutable $end): array
     {
-        $days = 0;
-        $countedUntil = $start;
-        foreach ($uses->whereNotNull('handed_over_at')->sortBy('handed_over_at') as $use) {
-            $from = max($start, $use->handed_over_at);
-            $until = min($end, $use->returned_at ?? $end);
+        $ranges = [];
+        foreach ($intervals as [$begins, $ends]) {
+            $from = max($start, $begins);
+            $until = min($end, $ends ?? $end);
             if ($from >= $until) {
                 continue;
             }
+            $ranges[] = [
+                $from->setTimezone($start->timezone)->startOfDay(),
+                $until->setTimezone($start->timezone)->subMicrosecond()->startOfDay()->addDay(),
+            ];
+        }
+        usort($ranges, static fn (array $left, array $right): int => $left[0] <=> $right[0]);
+        $merged = [];
+        foreach ($ranges as [$from, $until]) {
+            $last = array_key_last($merged);
+            if ($last !== null && $merged[$last][1] >= $from) {
+                $merged[$last][1] = max($merged[$last][1], $until);
+            } else {
+                $merged[] = [$from, $until];
+            }
+        }
 
-            // Count each local calendar date touched by physical custody once.
-            $firstDay = $from->setTimezone($start->timezone)->startOfDay();
-            $lastDay = $until->setTimezone($start->timezone)->subMicrosecond()->startOfDay();
-            $firstUncounted = max($countedUntil, $firstDay);
-            if ($firstUncounted <= $lastDay) {
-                $countedUntil = $lastDay->addDay();
-                $days += (int) $firstUncounted->diffInDays($countedUntil);
+        return $merged;
+    }
+
+    private function countDays(array $ranges): int
+    {
+        return array_sum(array_map(static fn (array $range): int => (int) $range[0]->diffInDays($range[1]), $ranges));
+    }
+
+    private function intersectionDays(array $supply, array $custody): int
+    {
+        $days = 0;
+        $supplyIndex = 0;
+        $custodyIndex = 0;
+        while (isset($supply[$supplyIndex], $custody[$custodyIndex])) {
+            [$supplyFrom, $supplyUntil] = $supply[$supplyIndex];
+            [$custodyFrom, $custodyUntil] = $custody[$custodyIndex];
+            $from = max($supplyFrom, $custodyFrom);
+            $until = min($supplyUntil, $custodyUntil);
+            if ($from < $until) {
+                $days += (int) $from->diffInDays($until);
+            }
+            if ($supplyUntil <= $custodyUntil) {
+                $supplyIndex++;
+            } else {
+                $custodyIndex++;
             }
         }
 

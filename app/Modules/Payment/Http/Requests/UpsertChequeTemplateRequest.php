@@ -30,6 +30,15 @@ final class UpsertChequeTemplateRequest extends TenantScopedRequest
             'confirm_calibration' => ['sometimes', 'boolean'],
             'bank_name' => ['nullable', 'string', 'max:255'],
             'template_name' => array_merge($required, ['string', 'max:255']),
+            'is_default' => ['nullable', 'boolean'],
+            'is_active' => ['nullable', 'boolean'],
+            ...self::layoutRules($required),
+        ];
+    }
+
+    public static function layoutRules(array $required): array
+    {
+        return [
             'page_width_mm' => array_merge($required, ['numeric', 'gt:0', 'max:1000']),
             'page_height_mm' => array_merge($required, ['numeric', 'gt:0', 'max:1000']),
             'date_x_mm' => array_merge($required, ['numeric', 'min:0', 'max:1000']),
@@ -44,8 +53,6 @@ final class UpsertChequeTemplateRequest extends TenantScopedRequest
             'cheque_number_y_mm' => ['nullable', 'numeric', 'min:0', 'max:1000'],
             'font_size' => array_merge($required, ['numeric', 'between:6,72']),
             'font_family' => ['nullable', 'string', 'max:255', 'regex:/^[a-zA-Z0-9\s,\-_\'\"]+$/'],
-            'is_default' => ['nullable', 'boolean'],
-            'is_active' => ['nullable', 'boolean'],
             'metadata' => ['nullable', 'array'],
             'metadata.date_format' => ['nullable', Rule::in(ChequeLayout::DATE_FORMATS)],
             'metadata.date_letter_spacing' => ['nullable', 'numeric', 'min:0', 'max:50'],

@@ -13,11 +13,10 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
-use Modules\Invoice\Enums\InvoiceStatus;
-use Modules\Invoice\Enums\InvoiceType;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\DTOs\CreatePaymentData;
 use Modules\Payment\DTOs\PaymentAllocationData;
@@ -52,6 +51,7 @@ final class DepositReceipts
         private readonly PaymentPostingService $postingService,
         private readonly DecimalMath $math,
         private readonly RentalInvoiceQuery $rentalInvoices,
+        private readonly RentalDocumentSettlement $settlement,
         private readonly RentalCalendar $calendar,
     ) {}
 
@@ -59,17 +59,31 @@ final class DepositReceipts
     {
         $this->authorize($context, PaymentPermission::PAYMENTS_VIEW);
         $agreement = CustomerAgreement::query()->forContext($context->tenantId, $context->organizationUnitId)->findOrFail($agreementId);
-        $documents = $this->sources->documents($context->tenantId, $context->organizationUnitId, PaymentSourceType::RentalAgreementDeposit, $agreementId);
+        $documents = $this->depositDocuments($context, $agreement);
+        $posted = $documents->where('document_status', PaymentDocumentStatus::Approved)->where('posting_status', PaymentPostingStatus::Posted);
         $net = $this->sources->netReceipts($documents);
+        $received = $this->sources->netReceipts($posted);
         $required = $agreement->terms['deposit_requirement'] ?? null;
 
-        return ['requirement' => $required, 'net_receipts' => $net,
-            'remaining_to_receive' => $required === null ? null : $this->math->sub($required, $net), 'payments' => $documents];
+        return [
+            'requirement' => $required,
+            'net_receipts' => $net,
+            'posted_receipts' => $received,
+            'pending_receipts' => $this->math->sub($net, $received),
+            'unapplied_receipts' => $this->math->sum($posted->pluck('unapplied_amount')),
+            'receipts_count' => $posted->count(),
+            'remaining_requirement' => $required === null ? null : $this->math->sub($required, $received),
+            'remaining_to_receive' => $required === null ? null : $this->math->sub($required, $net),
+            'payments' => $documents,
+        ];
     }
 
     public function receive(AgreementContext $context, int $agreementId, int $expectedVersion, string $key, array $input, array $lines): Payment
     {
         $this->authorize($context, PaymentPermission::PAYMENTS_CREATE);
+        if ($input['payment_date'] > $this->calendar->today($context)->toDateString()) {
+            throw ValidationException::withMessages(['payment_date' => ['The payment date cannot be in the future.']]);
+        }
 
         return DB::transaction(function () use ($context, $agreementId, $expectedVersion, $key, $input, $lines): Payment {
             $agreement = CustomerAgreement::query()->forContext($context->tenantId, $context->organizationUnitId)->lockForUpdate()->findOrFail($agreementId);
@@ -93,13 +107,24 @@ final class DepositReceipts
                 metadata: ['agreement_reference' => $agreement->reference, 'agreement_version' => $agreement->row_version, 'deposit_requirement' => $required],
             ));
             // Check after idempotent creation so an exact retry at the limit still succeeds.
-            $documents = $this->sources->documents($context->tenantId, $context->organizationUnitId, PaymentSourceType::RentalAgreementDeposit, $agreementId);
+            $documents = $this->depositDocuments($context, $agreement);
             if ($this->math->compare($this->sources->netReceipts($documents), $required) > 0) {
                 throw new ConflictHttpException('This receipt exceeds the remaining agreed deposit. Review existing payments, including drafts.');
             }
 
             return $payment;
         });
+    }
+
+    /** @return Collection<int, Payment> */
+    private function depositDocuments(AgreementContext $context, CustomerAgreement $agreement): Collection
+    {
+        return $this->sources->documents($context->tenantId, $context->organizationUnitId, PaymentSourceType::RentalAgreementDeposit, $agreement->id)
+            ->where('party_type', AgreementKind::Customer->value)
+            ->where('party_id', $agreement->customer_id)
+            ->where('direction', PaymentDirection::Inbound)
+            ->where('currency_id', $agreement->currency_id)
+            ->values();
     }
 
     public function allocateDeposit(
@@ -112,6 +137,11 @@ final class DepositReceipts
         int $expectedVersion,
     ): Payment {
         $this->authorize($context, PaymentPermission::PAYMENTS_ALLOCATE);
+        $today = $this->calendar->today($context)->toDateString();
+        $allocationDate ??= $today;
+        if ($allocationDate > $today) {
+            throw ValidationException::withMessages(['allocation_date' => ['The allocation date cannot be in the future.']]);
+        }
 
         return DB::transaction(function () use ($context, $agreementId, $paymentId, $invoiceId, $amount, $allocationDate, $expectedVersion): Payment {
             $agreement = CustomerAgreement::query()->forContext($context->tenantId, $context->organizationUnitId)->findOrFail($agreementId);
@@ -121,16 +151,18 @@ final class DepositReceipts
                 ->where('organization_unit_id', $context->organizationUnitId)
                 ->where('source_type', PaymentSourceType::RentalAgreementDeposit->value)
                 ->where('source_id', $agreement->id)
+                ->where('party_type', AgreementKind::Customer->value)
+                ->where('party_id', $agreement->customer_id)
+                ->where('direction', PaymentDirection::Inbound)
+                ->where('currency_id', $agreement->currency_id)
                 ->lockForUpdate()
                 ->findOrFail($paymentId);
 
             if ((int) $payment->row_version !== $expectedVersion) {
                 throw new ConflictHttpException('The deposit changed. Reload it before applying the receipt.');
             }
-            $invoice = $this->rentalInvoices->forAgreement($context, $agreement)
-                ->where('invoice_type', '!=', InvoiceType::Credit)
+            $invoice = $this->settlement->whereOpenCharge($this->rentalInvoices->forAgreement($context, $agreement))
                 ->where('currency_id', $payment->currency_id)
-                ->whereIn('status', [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid])
                 ->with('balance')
                 ->lockForUpdate()
                 ->find($invoiceId);
@@ -159,7 +191,7 @@ final class DepositReceipts
                 throw ValidationException::withMessages(['amount' => ['Allocation amount cannot exceed the unapplied security deposit balance ('.$unappliedPayment.').']]);
             }
 
-            $invoiceRemaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due ?? '0.000000');
+            $invoiceRemaining = (string) $invoice->balance->remaining_amount;
             if ($this->math->compare($amount, $invoiceRemaining) > 0) {
                 throw ValidationException::withMessages(['amount' => ['Allocation amount cannot exceed the open invoice balance ('.$invoiceRemaining.').']]);
             }
@@ -170,7 +202,7 @@ final class DepositReceipts
                     new PaymentAllocationData(
                         invoiceId: $invoice->id,
                         allocatedAmount: $amount,
-                        allocationDate: $allocationDate ?? $this->calendar->today($context)->toDateString(),
+                        allocationDate: $allocationDate,
                         metadata: [
                             'source' => 'security_deposit_allocation',
                             'agreement_reference' => $agreement->reference,

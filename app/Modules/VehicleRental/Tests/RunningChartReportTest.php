@@ -43,7 +43,9 @@ final class RunningChartReportTest extends TestCase
 
         $this->custodyFixture(function ($context, $use, $facts): void {
             $charts = app(RunningChartService::class);
-            $chart = $charts->create($context, (int) $use->id, (int) $use->row_version, $facts);
+            $chart = $charts->create($context, (int) $use->id, (int) $use->row_version, array_replace($facts, [
+                'end_odometer' => '150.250125', 'garage_km' => '0.000125',
+            ]));
             $charts->change($context, (int) $chart->id, (int) $chart->row_version, RunningChartAction::Finalize);
 
             $reports = app(RunningChartReportService::class);
@@ -66,13 +68,15 @@ final class RunningChartReportTest extends TestCase
             $activeDay = $activeRows[0];
             self::assertSame('07/09/2026', $activeDay['date']);
             self::assertSame('100', $activeDay['start_odometer']);
-            self::assertSame('150', $activeDay['finish_odometer']);
-            self::assertSame(50, $activeDay['comparative_mileage']);
+            self::assertSame('150.250125', $activeDay['finish_odometer']);
+            self::assertSame('', $data['rows'][0]['finish_odometer']);
+            self::assertSame(50.250125, $activeDay['comparative_mileage']);
+            self::assertSame('0.000125', $activeDay['garage_km']);
             self::assertSame('1.50', $activeDay['ot_hours']);
             self::assertSame('N', $activeDay['ot_type']);
 
-            self::assertSame(50, $data['summary']['total_comparative_mileage']);
-            self::assertSame(50, $data['summary']['final_cumulative_mileage']);
+            self::assertSame(50.250125, $data['summary']['total_comparative_mileage']);
+            self::assertSame(50.250125, $data['summary']['final_cumulative_mileage']);
             self::assertSame('1.50', $data['summary']['total_normal_ot_hours']);
             self::assertSame('1.50', $data['summary']['total_ot_hours']);
 
@@ -81,7 +85,7 @@ final class RunningChartReportTest extends TestCase
                 ->where('id', $use->customer_agreement_id)
                 ->value('terms');
             $decodedTerms = json_decode((string) $currentTerms, true) ?? [];
-            $decodedTerms['included_km'] = '30.000000';
+            $decodedTerms['included_km'] = '0.000000';
             DB::table('vehicle_rental_customer_agreements')
                 ->where('id', $use->customer_agreement_id)
                 ->update(['terms' => json_encode($decodedTerms)]);
@@ -92,8 +96,9 @@ final class RunningChartReportTest extends TestCase
                 'end_date' => '2026-09-30',
             ]);
 
-            self::assertSame(30, $dataWithTerms['summary']['included_km']);
-            self::assertSame(20, $dataWithTerms['summary']['excess_km']); // 50 km total - 30 km included = 20 km excess
+            self::assertTrue($dataWithTerms['summary']['has_contract_allowance']);
+            self::assertSame(0, $dataWithTerms['summary']['included_km']);
+            self::assertSame(50.250125, $dataWithTerms['summary']['excess_km']);
         });
     }
 
@@ -288,6 +293,8 @@ final class RunningChartReportTest extends TestCase
         ]);
         $o2 = $this->postJson(self::ROOT.'/owner/agreements', $ownerInput2)->assertCreated()->json('data');
         $o2 = $this->postJson(self::ROOT.'/owner/agreements/'.$o2['id'].'/activate', ['expected_version' => $o2['row_version']])->assertOk()->json('data');
+        DB::table('customers')->where('id', $customerInput['party_id'])->update(['name' => 'Renamed Customer']);
+        DB::table('suppliers')->where('id', $ownerInput['party_id'])->update(['name' => 'Renamed Owner']);
 
         // 4. Plan Use 1 with Vehicle 1 (company supply, owner_agreement_id null)
         $use1 = $this->postJson(self::ROOT.'/customer/agreements/'.$c['id'].'/vehicles', [
@@ -326,6 +333,8 @@ final class RunningChartReportTest extends TestCase
             'ends_at' => '2026-09-08T17:00:00+05:30',
             'start_odometer' => '500',
             'end_odometer' => '580',
+            'notes' => 'Dispatch note',
+            'driver_observation' => 'Driver observation',
         ])->assertCreated()->json('data');
 
         $this->postJson(self::ROOT.'/running-charts/'.$chart['id'].'/finalize', [
@@ -346,11 +355,28 @@ final class RunningChartReportTest extends TestCase
         $res->assertJsonPath('header.vehicle_use_id', $use2['id']);
         $res->assertJsonPath('header.agreement_number', $o2['reference']);
         $res->assertJsonPath('header.agreement_vehicle_number', 'WP-REP-9999');
+        $res->assertJsonPath('header.client_name', $c['party']['name']);
+        $res->assertJsonPath('header.owner_name', $o2['party']['name']);
+        $res->assertJsonPath('header.agreement_selection_label', $c['reference'].' — '.$c['party']['name']);
 
         // Also test HTML print endpoint for the replacement owner sheet
         $printRes = $this->get(self::ROOT.'/reports/running-chart-sheet/export/print?'.http_build_query($params))->assertOk();
         $printRes->assertSee('RUNNING CHART FOR VEHICLE OWNER');
         $printRes->assertSee('WP-REP-9999');
+        $printRes->assertSee($o2['party']['name'])->assertDontSee('Renamed Owner');
+        $printRes->assertDontSee('format=pdf', false);
+        $printRes->assertSee('Dispatch note')->assertSee('Driver observation');
+
+        $lesseeReport = array_replace($params, ['sheet_mode' => 'lessee', 'agreement_kind' => 'customer']);
+        unset($lesseeReport['vehicle_use_id']);
+        $this->getJson(self::ROOT.'/reports/running-chart-sheet?'.http_build_query($lesseeReport))
+            ->assertOk()->assertJsonPath('header.agreement_vehicle_number', 'WP-REP-9999')
+            ->assertJsonPath('rows.7.is_replacement_day', true);
+
+        unset($params['agreement_id']);
+        $params['vehicle_use_id'] = $use1['id'];
+        $this->getJson(self::ROOT.'/reports/running-chart-sheet?'.http_build_query($params))
+            ->assertUnprocessable()->assertJsonValidationErrors('sheet_mode', 'error.details.fields');
     }
 
     private function loginFixture(): array

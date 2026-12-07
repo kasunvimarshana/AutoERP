@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\Invoice\Services;
 
 use Modules\Invoice\DTOs\CreateInvoiceData;
+use Modules\Invoice\Models\Invoice;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use RuntimeException;
 
@@ -34,7 +35,15 @@ final class InvoiceNumberService
             'at_date' => $data->invoiceDate,
             'prefix' => strtoupper($data->invoiceType->value).'-{PERIOD}-',
             'padding' => 6,
-        ]);
+        ],
+            numberExists: static fn (string $number): bool => Invoice::query()
+                ->withTrashed()
+                ->forTenant($data->tenantId)
+                ->where('invoice_number', $number)
+                ->exists(),
+            continueFromOrganizationUnits: true,
+            maxLength: 100,
+        );
 
         if ($result->isFailure()) {
             throw new RuntimeException($result->errorOrFail()->message);

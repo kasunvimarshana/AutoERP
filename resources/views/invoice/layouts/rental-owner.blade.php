@@ -6,8 +6,7 @@ AutoERP Enterprise System
 Phone: +94713525253
 --}}
 @include('invoice.partials.rental-financial-document', [
-    'documentTitle' => in_array($document['kind'], ['credit_note', 'debit_note'], true)
-        ? 'Vehicle Owner '.$document['title'] : 'Vehicle Owner Bill',
+    'documentTitle' => $rentalDocumentTitle,
     'partyLabels' => ['supplier' => 'Vehicle owner', 'purchaser' => 'Payable by'],
     'numberLabel' => in_array($document['kind'], ['credit_note', 'debit_note'], true) ? $document['number_label'] : 'Bill number',
     'chargeHeading' => 'Owner charges and services',

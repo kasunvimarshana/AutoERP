@@ -12,10 +12,20 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Hr;
 
+use Carbon\CarbonImmutable;
+use HafizAsifAli\ZkTeco\Protocol\DeviceClock;
+use HafizAsifAli\ZkTeco\Protocol\Opcode;
+use HafizAsifAli\ZkTeco\Protocol\PacketCodec;
+use HafizAsifAli\ZkTeco\Transport\Transport;
+use HafizAsifAli\ZkTeco\ZkDevice;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use LogicException;
+use Mockery;
+use Modules\Hr\Biometric\Adapters\HikvisionIsapiAdapter;
 use Modules\Hr\Biometric\Services\BiometricDeviceService;
 use Modules\Hr\Biometric\Services\BiometricLogIngestionService;
 use Modules\Hr\DTOs\BiometricDeviceData;
@@ -39,6 +49,131 @@ use Tests\TestCase;
 final class BiometricIntegrationTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_zkteco_socket_polling_downloads_a_punch_instead_of_reporting_an_empty_success(): void
+    {
+        $tenantId = $this->tenant();
+        $this->withTenantExecutionContext($tenantId, function () use ($tenantId): void {
+            $device = app(BiometricDeviceService::class)->createDevice($tenantId, new BiometricDeviceData(
+                deviceCode: 'ZK-SOCKET',
+                name: 'Standalone terminal',
+                protocol: BiometricProtocol::ZkTecoSocket,
+                ipAddress: '192.0.2.51',
+            ));
+
+            $codec = new PacketCodec();
+            $stamp = DeviceClock::encode(CarbonImmutable::parse('2026-12-07T09:00:00Z'));
+            $record = pack('v', 1).str_pad('ZK-EMP', 24, "\0").chr(1).$stamp.chr(0).str_repeat("\0", 8);
+            $capacity = array_fill(0, 20, 0);
+            $capacity[8] = 1;
+
+            $transport = Mockery::mock(Transport::class);
+            $transport->expects('open')->once();
+            $transport->expects('isOpen')->andReturnTrue();
+            $transport->expects('close')->once();
+            $commands = [];
+            $transport->shouldReceive('write')->times(4)->andReturnUsing(function (string $bytes) use (&$commands, $codec): void {
+                $commands[] = $codec->decode($bytes)->code;
+            });
+            $transport->shouldReceive('read')->times(4)->andReturn(
+                $codec->encode(Opcode::AckOk, '', 10, 0),
+                $codec->encode(Opcode::AckOk, pack('V*', ...$capacity), 10, 1),
+                $codec->encode(Opcode::DataChunk, pack('V', strlen($record)).$record, 10, 2),
+                $codec->encode(Opcode::AckOk, '', 10, 3),
+            );
+            $this->app->bind(ZkDevice::class, static fn ($app, array $parameters): ZkDevice => new ZkDevice($parameters['config'], $transport));
+
+            $result = app(BiometricDeviceService::class)->syncDeviceLogs($device);
+            self::assertTrue($result->isSuccess, $result->errorMessage ?? '');
+            self::assertSame(1, $result->fetchedCount);
+            self::assertSame([Opcode::Connect->value, Opcode::ReadCapacity->value, Opcode::PrepareBuffer->value, Opcode::Disconnect->value], $commands);
+            $raw = $device->rawPunches()->firstOrFail();
+            self::assertSame('ZK-EMP', $raw->biometric_user_id);
+            self::assertSame(BiometricPunchState::CheckIn, $raw->punch_state);
+            self::assertSame(BiometricVerifyMethod::Fingerprint, $raw->verify_method);
+        });
+    }
+
+    public function test_dahua_log_sync_pages_through_results_and_uses_verification_outcomes(): void
+    {
+        $tenantId = $this->tenant();
+        $this->withTenantExecutionContext($tenantId, function () use ($tenantId): void {
+            $device = app(BiometricDeviceService::class)->createDevice($tenantId, new BiometricDeviceData(
+                deviceCode: 'DAHUA-PAGED',
+                name: 'Dahua terminal',
+                protocol: BiometricProtocol::DahuaCgi,
+                ipAddress: '192.0.2.52',
+            ));
+            Http::preventStrayRequests();
+            Http::fakeSequence('http://192.0.2.52/cgi-bin/recordFinder.cgi*')
+                ->push("totalCount=3\nfound=2\nrecords[0].UserID=42\nrecords[0].CreateTime=1714500000\nrecords[0].Type=Entry\nrecords[0].Status=1\nrecords[0].Method=6\nrecords[0].Password=excluded\nrecords[1].UserID=42\nrecords[1].CreateTime=1714501000\nrecords[1].Status=0\n")
+                ->push("totalCount=2\nfound=2\nrecords[0].UserID=42\nrecords[0].CreateTime=1714501000\nrecords[0].Status=0\nrecords[1].UserID=42\nrecords[1].CreateTime=1714502000\nrecords[1].Type=Exit\nrecords[1].Status=1\nrecords[1].Method=15\n");
+
+            $result = app(BiometricDeviceService::class)->syncDeviceLogs($device);
+            self::assertTrue($result->isSuccess, $result->errorMessage ?? '');
+            self::assertSame(2, $result->fetchedCount);
+            self::assertSame([BiometricPunchState::CheckIn, BiometricPunchState::CheckOut], $device->rawPunches()->orderBy('id')->get()->pluck('punch_state')->all());
+            self::assertSame([BiometricVerifyMethod::Fingerprint, BiometricVerifyMethod::Face], $device->rawPunches()->orderBy('id')->get()->pluck('verify_method')->all());
+            self::assertStringNotContainsString('Password', $device->rawPunches()->firstOrFail()->raw_payload);
+            Http::assertSent(fn (Request $request): bool => str_contains($request->url(), 'StartTime=1714501000'));
+        });
+    }
+
+    public function test_hikvision_sync_follows_device_pages_and_preserves_absolute_punch_times(): void
+    {
+        $tenantId = $this->tenant();
+        $this->withTenantExecutionContext($tenantId, function () use ($tenantId): void {
+            $device = app(BiometricDeviceService::class)->createDevice($tenantId, new BiometricDeviceData(
+                deviceCode: 'HK-PAGED',
+                name: 'Polling terminal',
+                protocol: BiometricProtocol::HikvisionIsapi,
+                ipAddress: '192.0.2.50',
+            ));
+
+            Http::preventStrayRequests();
+            Http::fakeSequence('http://192.0.2.50/ISAPI/AccessControl/*')
+                ->push(['AcsEvent' => ['responseStatusStrg' => 'MORE', 'numOfMatches' => 2, 'totalMatches' => 3, 'InfoList' => [
+                    ['employeeNoString' => '100', 'time' => '2026-12-07T17:00:00+05:30'],
+                    ['employeeNoString' => '101', 'time' => '2026-12-32T09:00:00+05:30'],
+                ]]])
+                ->push(['AcsEvent' => ['responseStatusStrg' => 'OK', 'numOfMatches' => 1, 'totalMatches' => 3, 'InfoList' => [
+                    ['employeeNoString' => '100', 'time' => '2026-12-07T09:00:00+05:30'],
+                ]]]);
+
+            $result = app(BiometricDeviceService::class)->syncDeviceLogs($device);
+
+            self::assertTrue($result->isSuccess, $result->errorMessage ?? '');
+            self::assertSame(2, $result->fetchedCount);
+            $requests = Http::recorded()->map(fn (array $record): array => $record[0]->data()['AcsEventCond']);
+            self::assertSame([0, 2], $requests->pluck('searchResultPosition')->all());
+            self::assertCount(1, $requests->pluck('searchID')->unique());
+            self::assertSame(
+                ['2026-12-07T03:30:00+00:00', '2026-12-07T11:30:00+00:00'],
+                $device->rawPunches()->orderBy('id')->get()
+                    ->map(fn (HrBiometricRawPunch $raw): string => $raw->punch_time->utc()->toIso8601String())->all(),
+            );
+
+            $retry = app(BiometricLogIngestionService::class)->ingest($device, [
+                new RawBiometricPunchData('100', '2026-12-07T03:30:00Z'),
+            ]);
+            self::assertSame(1, $retry['duplicates']);
+        });
+    }
+
+    public function test_hikvision_clock_update_sends_raw_xml_and_uses_target_offset(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake(['http://192.0.2.50/ISAPI/System/time' => Http::response()]);
+
+        $device = new HrBiometricDevice(['ip_address' => '192.0.2.50']);
+        $target = CarbonImmutable::parse('2026-12-07T09:00:00-04:00');
+        self::assertTrue(app(HikvisionIsapiAdapter::class)->syncTime($device, $target));
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'PUT'
+            && $request->hasHeader('Content-Type', 'application/xml')
+            && str_contains($request->body(), '<localTime>2026-12-07T09:00:00</localTime>')
+            && str_contains($request->body(), '<timeZone>CST+4:00:00</timeZone>'));
+    }
 
     public function test_biometric_device_lifecycle_and_optimistic_locking(): void
     {
@@ -277,6 +412,7 @@ final class BiometricIntegrationTest extends TestCase
                 'name' => 'Warehouse Clock',
                 'protocol' => BiometricProtocol::ZkTecoPush,
                 'serial_number' => 'ZK-SER-9999',
+                'ip_address' => '127.0.0.1',
                 'auto_map_users' => true,
             ]);
         });

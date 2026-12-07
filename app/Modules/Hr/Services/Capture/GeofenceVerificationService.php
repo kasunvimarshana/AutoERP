@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\Hr\Services\Capture;
 
 use Modules\Hr\Models\HrAttendanceGeofence;
+use Symfony\Component\HttpFoundation\IpUtils;
 
 final class GeofenceVerificationService
 {
@@ -30,6 +31,7 @@ final class GeofenceVerificationService
             + cos(deg2rad($lat1)) * cos(deg2rad($lat2))
             * sin($lonDistance / 2) * sin($lonDistance / 2);
 
+        $a = min(1.0, max(0.0, $a));
         $c = 2 * atan2(sqrt($a), sqrt(1 - $a));
 
         return self::EARTH_RADIUS_METERS * $c;
@@ -61,55 +63,15 @@ final class GeofenceVerificationService
      */
     public function isIpWhitelisted(HrAttendanceGeofence $geofence, ?string $clientIp): bool
     {
-        if ($clientIp === null || empty($geofence->ip_whitelist)) {
-            return true;
-        }
-
         $allowedEntries = array_filter(
             array_map('trim', explode(',', (string) $geofence->ip_whitelist)),
+            static fn (string $entry): bool => $entry !== '',
         );
 
         if (empty($allowedEntries)) {
             return true;
         }
 
-        foreach ($allowedEntries as $entry) {
-            if ($entry === $clientIp) {
-                return true;
-            }
-
-            if (str_contains($entry, '/') && $this->cidrMatch($clientIp, $entry)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Validate IPv4 CIDR subnet match.
-     */
-    private function cidrMatch(string $ip, string $cidr): bool
-    {
-        [$subnet, $mask] = explode('/', $cidr, 2);
-        if (! filter_var($subnet, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-            return false;
-        }
-
-        $maskInt = (int) $mask;
-        if ($maskInt < 0 || $maskInt > 32) {
-            return false;
-        }
-
-        $ipLong = ip2long($ip);
-        $subnetLong = ip2long($subnet);
-
-        if ($ipLong === false || $subnetLong === false) {
-            return false;
-        }
-
-        $netmask = ~((1 << (32 - $maskInt)) - 1);
-
-        return ($ipLong & $netmask) === ($subnetLong & $netmask);
+        return $clientIp !== null && IpUtils::checkIp($clientIp, $allowedEntries);
     }
 }

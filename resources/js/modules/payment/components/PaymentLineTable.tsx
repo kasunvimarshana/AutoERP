@@ -16,12 +16,15 @@ import { PaymentMethodFields } from './PaymentMethodFields';
 import { PaymentSummary } from './PaymentSummary';
 
 export const PAYMENT_AMOUNT_FRACTION_DIGITS = 2;
+export const PAYMENT_RECORD_FRACTION_DIGITS = 6;
 
 export type PaymentLineDraft = {
     key: number;
     paymentMethodId: string;
     amount: string;
     reference: string;
+    cashReceivedAmount?: string;
+    notes?: string;
     metadata: Record<string, string>;
 };
 
@@ -30,6 +33,8 @@ interface PaymentLineTableProps {
     methods: PaymentMethod[];
     methodsLoading: boolean;
     total: string;
+    hideTotal?: boolean;
+    maxFractionDigits?: number;
     onLineChange: (key: number, patch: Partial<PaymentLineDraft>) => void;
     onMetadataChange: (key: number, field: string, value: string) => void;
     onAddLine: () => void;
@@ -45,6 +50,8 @@ export function PaymentLineTable({
     methods,
     methodsLoading,
     total,
+    hideTotal = false,
+    maxFractionDigits = PAYMENT_AMOUNT_FRACTION_DIGITS,
     onLineChange,
     onMetadataChange,
     onAddLine,
@@ -63,21 +70,26 @@ export function PaymentLineTable({
 
                 return (
                     <div key={line.key} className="rounded-lg border border-slate-200 bg-white p-4">
-                        <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_180px_220px_auto] md:items-end">
+                        <div className="grid gap-4 sm:grid-cols-2 sm:items-end lg:grid-cols-[minmax(0,1fr)_minmax(7rem,0.8fr)_minmax(0,1fr)_auto]">
                             <Select
                                 label="Method"
                                 value={line.paymentMethodId}
                                 options={methodOptions}
                                 placeholder={methodsLoading ? 'Loading methods...' : 'Configured method'}
-                                onChange={(event) => onLineChange(line.key, { paymentMethodId: event.target.value, metadata: {} })}
+                                onChange={(event) => onLineChange(line.key, { paymentMethodId: event.target.value, metadata: {}, cashReceivedAmount: undefined })}
                             />
-                            <DecimalInput label="Amount" maxFractionDigits={PAYMENT_AMOUNT_FRACTION_DIGITS} value={line.amount} onChange={(event) => onLineChange(line.key, { amount: event.target.value })} />
-                            <Input label="Line reference" value={line.reference} onChange={(event) => onLineChange(line.key, { reference: event.target.value })} />
+                            <DecimalInput label="Amount" maxFractionDigits={maxFractionDigits} value={line.amount} onChange={(event) => onLineChange(line.key, { amount: event.target.value })} />
+                            <Input label="Line reference" value={line.reference} maxLength={150} onChange={(event) => onLineChange(line.key, { reference: event.target.value })} />
                             <Button type="button" variant="danger" disabled={lines.length === 1} onClick={() => onRemoveLine(line.key)}>Remove</Button>
                         </div>
+                        {kind === 'cash' && line.cashReceivedAmount !== undefined && (
+                            <DecimalInput className="sm:max-w-xs" label="Cash received" maxFractionDigits={maxFractionDigits} value={line.cashReceivedAmount}
+                                onChange={(event) => onLineChange(line.key, { cashReceivedAmount: event.target.value })} />
+                        )}
                         <PaymentMethodFields
                             kind={kind}
                             metadata={line.metadata}
+                            showCardBrand
                             onChange={(field, value) => onMetadataChange(line.key, field, value)}
                         />
                     </div>
@@ -86,7 +98,7 @@ export function PaymentLineTable({
 
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <Button type="button" variant="secondary" onClick={onAddLine}>Add method</Button>
-                <PaymentSummary total={total} lineCount={lines.length} />
+                {!hideTotal && <PaymentSummary total={total} lineCount={lines.length} />}
             </div>
         </div>
     );

@@ -12,13 +12,16 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChequePreviewCanvas } from './ChequePreviewCanvas';
 import ChequePrintPreviewPage from './ChequePrintPreviewPage';
+import ChequeTemplateFormPage from './ChequeTemplateFormPage';
 import ChequeTemplateListPage from './ChequeTemplateListPage';
-import type { ChequePrintPayment, ChequeTemplate } from './chequePrintTypes';
+import { ApiError } from '@/shared/api/apiError';
+import type { ChequeLayout, ChequePrintPayment, ChequeTemplate } from './chequePrintTypes';
 
 const api = vi.hoisted(() => ({
     listChequeTemplates: vi.fn(),
     listChequePrintTemplates: vi.fn(),
     previewCheque: vi.fn(),
+    previewChequeTemplate: vi.fn(),
     updateChequeTemplate: vi.fn(),
     markChequePrinted: vi.fn(),
     listChequePrintLogs: vi.fn(),
@@ -44,6 +47,7 @@ vi.mock('./chequePrintApi', async (importOriginal) => {
         listChequeTemplates: api.listChequeTemplates,
         listChequePrintTemplates: api.listChequePrintTemplates,
         previewCheque: api.previewCheque,
+        previewChequeTemplate: api.previewChequeTemplate,
         updateChequeTemplate: api.updateChequeTemplate,
         markChequePrinted: api.markChequePrinted,
         listChequePrintLogs: api.listChequePrintLogs,
@@ -122,6 +126,17 @@ function mockPayment(): ChequePrintPayment {
     };
 }
 
+function mockLayout(payee = 'Ceylon Auto Supplies'): ChequeLayout {
+    return {
+        font: 'DejaVu Sans', width: 210, height: 99, clearing_band: 16, errors: [],
+        fields: [
+            { key: 'payee', label: 'Payee', text: payee, x: 27, y: 33, width: 50, height: 5, size: 12, bold: true, kind: 'text' },
+            { key: 'amount', label: 'Amount in figures', text: '**45,000.00**', x: 160, y: 45, width: 30, height: 5, size: 12, bold: true, kind: 'text' },
+            { key: 'crossing', label: 'Crossing', text: 'A/C PAYEE ONLY', x: 0, y: 1, width: 34, height: 17, size: 8, bold: true, kind: 'crossing' },
+        ],
+    };
+}
+
 describe('ChequePrint Component Suite', () => {
     beforeEach(() => {
         vi.clearAllMocks();
@@ -129,62 +144,60 @@ describe('ChequePrint Component Suite', () => {
         api.exportReportBlob.mockResolvedValue(undefined);
     });
 
-    describe('ChequePreviewCanvas', () => {
-        it('renders accurate layout elements, formatted figures, payee and crossing', () => {
+    it('renders server positions and supports keyboard field selection and zoom', async () => {
+        const user = userEvent.setup();
+        const onSelect = vi.fn();
+        render(<ChequePreviewCanvas layout={mockLayout()} label="Cheque sample" activeField="payee" onSelectField={onSelect} />);
+        const field = screen.getByRole('button', { name: 'Edit Payee' });
+        expect(field).toHaveTextContent('Ceylon Auto Supplies');
+        expect(field.style.left).toBe('27mm');
+        expect(field.style.top).toBe('33mm');
+        expect(screen.getByText('**45,000.00**')).toBeInTheDocument();
+        expect(screen.getByText('A/C PAYEE ONLY')).toBeInTheDocument();
+        field.focus();
+        await user.keyboard('{Enter}');
+        expect(onSelect).toHaveBeenCalledWith('payee');
+        await user.click(screen.getByRole('checkbox', { name: '10 mm grid' }));
+        expect(screen.getByRole('checkbox', { name: '10 mm grid' })).toBeChecked();
+        await user.click(screen.getByRole('button', { name: '100% zoom' }));
+        expect(screen.getByRole('region', { name: 'Cheque sample' })).toHaveAttribute('tabindex', '0');
+    });
+
+    describe('ChequeTemplateFormPage', () => {
+        it('updates the draft, focuses fields and calibrates only the downloaded version', async () => {
+            const user = userEvent.setup();
             const template = mockTemplate();
-            const payment = mockPayment();
-            const onSelect = vi.fn();
+            api.getChequeTemplate.mockResolvedValue(template);
+            api.previewChequeTemplate.mockResolvedValue(mockLayout());
+            api.updateChequeTemplate.mockResolvedValue({ ...template, row_version: 4, is_calibrated: true });
+            render(<MemoryRouter initialEntries={['/payments/cheque-templates/10/edit']}>
+                <Routes><Route path="/payments/cheque-templates/:id/edit" element={<ChequeTemplateFormPage />} /></Routes>
+            </MemoryRouter>);
 
-            render(
-                <ChequePreviewCanvas
-                    template={template}
-                    payment={payment}
-                    showGrid={true}
-                    activeField="payee"
-                    onSelectField={onSelect}
-                />,
-            );
+            await user.click(await screen.findByRole('button', { name: 'Edit Payee' }));
+            const payee = screen.getByRole('textbox', { name: 'Payee X (mm)' });
+            expect(payee).toHaveFocus();
+            fireEvent.change(payee, { target: { value: '0' } });
+            expect(screen.getByRole('button', { name: 'Download calibration PDF' })).toBeDisabled();
+            await waitFor(() => expect(api.previewChequeTemplate).toHaveBeenLastCalledWith(expect.objectContaining({ payee_x_mm: '0' }), expect.any(AbortSignal)));
 
-            expect(screen.getByText('Ceylon Auto Supplies')).toBeInTheDocument();
-            expect(screen.getByText('**45,000.00**')).toBeInTheDocument();
-            expect(screen.getByText('Forty Five Thousand')).toBeInTheDocument();
-            expect(screen.getByText('Rupees Only')).toBeInTheDocument();
-            expect(screen.getByText('A/C PAYEE ONLY')).toBeInTheDocument();
-            expect(screen.getByText('009821')).toBeInTheDocument();
-            expect(screen.getByText('Payment for invoice INV-1002')).toBeInTheDocument();
-
-            // Date digits boxed
-            expect(screen.getAllByText('2').length).toBeGreaterThan(0);
-
-            // Clicking payee calls onSelectField
-            fireEvent.click(screen.getByText('Ceylon Auto Supplies'));
-            expect(onSelect).toHaveBeenCalledWith('payee');
+            await user.click(screen.getByRole('button', { name: 'Save changes' }));
+            await waitFor(() => expect(api.updateChequeTemplate).toHaveBeenCalledWith(10, expect.objectContaining({ payee_x_mm: '0', expected_version: 3 })));
+            const download = screen.getByRole('button', { name: 'Download calibration PDF' });
+            await waitFor(() => expect(download).toBeEnabled());
+            await user.click(download);
+            expect(api.exportReportBlob).toHaveBeenCalledWith(expect.objectContaining({ format: 'pdf', params: { expected_version: 4 } }));
+            await user.click(screen.getByRole('checkbox', { name: /I verified this saved layout/ }));
+            await user.click(screen.getByRole('button', { name: 'Confirm calibration' }));
+            await waitFor(() => expect(api.updateChequeTemplate).toHaveBeenLastCalledWith(10, { expected_version: 4, confirm_calibration: true }));
         });
 
-        it('renders signatory title and applies printer offsets when configured', () => {
-            const template = {
-                ...mockTemplate(),
-                metadata: {
-                    ...mockTemplate().metadata,
-                    signatory_text: 'FOR AUTOERP (PVT) LTD',
-                    signatory_x_mm: 140,
-                    signatory_y_mm: 75,
-                    printer_offset_x_mm: 2,
-                    printer_offset_y_mm: -1,
-                },
-            };
-            const payment = mockPayment();
-
-            render(
-                <ChequePreviewCanvas
-                    template={template}
-                    payment={payment}
-                />,
-            );
-
-            expect(screen.getByText('FOR AUTOERP (PVT) LTD')).toBeInTheDocument();
-            const canvas = screen.getByLabelText(`Cheque preview for ${payment.payment_number}`);
-            expect(canvas.style.transform).toBe('translate(2mm, -1mm)');
+        it('shows a recoverable source-load error without offering to create a blank copy', async () => {
+            api.getChequeTemplate.mockRejectedValueOnce(new ApiError('Template unavailable.', 404));
+            render(<MemoryRouter initialEntries={['/payments/cheque-templates/create?copy=10']}><ChequeTemplateFormPage /></MemoryRouter>);
+            expect(await screen.findByText('Template unavailable.')).toBeInTheDocument();
+            expect(screen.queryByRole('button', { name: 'Create template' })).not.toBeInTheDocument();
+            expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
         });
     });
 
@@ -227,10 +240,11 @@ describe('ChequePrint Component Suite', () => {
             const template = mockTemplate();
             const payment = mockPayment();
 
-            api.listChequePrintTemplates.mockResolvedValue({ data: [template] });
+            api.listChequePrintTemplates.mockImplementation(async (search: string) => ({ data: search ? [] : [template] }));
             api.previewCheque.mockResolvedValue({
                 payment,
                 template,
+                layout: mockLayout(),
                 print_token: 'current-token',
                 print_blockers: [],
             });
@@ -262,6 +276,10 @@ describe('ChequePrint Component Suite', () => {
             const markBtn = screen.getByRole('button', { name: 'Confirm physical print' });
             expect(download).toBeDisabled();
             expect(markBtn).toBeDisabled();
+            await user.type(screen.getByRole('textbox', { name: 'Find templates' }), 'No match');
+            expect(await screen.findByText('No active templates match this search.')).toBeInTheDocument();
+            expect(screen.getByRole('region', { name: 'Cheque preview for PAY-5050' })).toBeInTheDocument();
+            expect(api.previewCheque).toHaveBeenCalledTimes(1);
             await user.click(screen.getByRole('checkbox', { name: /I checked that the stock matches/i }));
             await user.click(open);
             await waitFor(() => expect(markBtn).toBeEnabled());
@@ -283,6 +301,7 @@ describe('ChequePrint Component Suite', () => {
             api.previewCheque.mockResolvedValue({
                 payment,
                 template,
+                layout: mockLayout(),
                 print_token: 'current-token',
                 print_blockers: ['Calibrate this template before printing.'],
             });
@@ -317,7 +336,7 @@ describe('ChequePrint Component Suite', () => {
             };
 
             api.listChequePrintTemplates.mockResolvedValue({ data: [template] });
-            api.previewCheque.mockResolvedValue({ payment, template, print_token: 'reprint-token', print_blockers: [] });
+            api.previewCheque.mockResolvedValue({ payment, template, layout: mockLayout(), print_token: 'reprint-token', print_blockers: [] });
 
             render(
                 <MemoryRouter initialEntries={['/payments/50/lines/1/cheque-print']}>

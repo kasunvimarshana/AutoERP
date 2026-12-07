@@ -125,6 +125,7 @@ describe('CustomerInvoicesPage', () => {
     it('opens draft edit modal and submits update', async () => {
         vi.mocked(rentalBillingApi.updateRentalBillingDocument).mockResolvedValue({
             ...mockDraftInvoice,
+            document_title: 'Invoice',
             due_date: '2026-10-15',
             lines: [],
             adjustments: [],
@@ -185,6 +186,7 @@ describe('CustomerInvoicesPage', () => {
     it('opens draft void modal and cancels with audit reason', async () => {
         vi.mocked(rentalBillingApi.cancelRentalBillingDocument).mockResolvedValue({
             ...mockDraftInvoice,
+            document_title: 'Invoice',
             status: 'cancelled',
             lines: [],
             adjustments: [],

@@ -13,6 +13,8 @@ declare(strict_types=1);
 namespace Modules\Hr\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Models\Concerns\ScopesHrTenant;
 
@@ -51,5 +53,20 @@ final class HrLeaveBalance extends TenantOwnedModel
     public function leaveType(): BelongsTo
     {
         return $this->belongsTo(HrLeaveType::class, 'leave_type_id');
+    }
+
+    public function installments(): HasMany
+    {
+        return $this->hasMany(HrLeaveAccrualInstallment::class, 'leave_balance_id');
+    }
+
+    public function carryover(): HasOne
+    {
+        return $this->hasOne(HrLeaveCarryover::class, 'target_balance_id');
+    }
+
+    public function carriedToNextYear(): HasOne
+    {
+        return $this->hasOne(HrLeaveCarryover::class, 'source_balance_id');
     }
 }

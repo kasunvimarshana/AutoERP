@@ -54,6 +54,11 @@ final class InvoiceCreditAllocation extends TenantOwnedModel
         return $this->belongsTo(Invoice::class, 'invoice_id');
     }
 
+    public function creditNote(): BelongsTo
+    {
+        return $this->belongsTo(Invoice::class, 'credit_source_id');
+    }
+
     public function tenant(): BelongsTo
     {
         return $this->belongsTo(TenantModel::class, 'tenant_id');

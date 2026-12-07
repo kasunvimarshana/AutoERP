@@ -18,20 +18,23 @@ import { LoadingState } from '@/shared/components/LoadingState';
 import { Panel } from '@/shared/components/Panel';
 import { useUnsavedChanges } from '@/shared/hooks/useUnsavedChanges';
 import { useAuth } from '@/modules/auth/AuthProvider';
-import { createVehicle } from './vehicleApi';
+import { createVehicle, createVehicleWithRelations } from './vehicleApi';
 import { defaultVehiclePayload, loadVehicleCreationDefaults } from './vehicleCreateDefaults';
 import { hasVehiclePermission, vehiclePermissions } from './vehiclePermissions';
 import { VehicleBasicFields } from './components/VehicleBasicFields';
-import type { VehicleMake, VehicleModel, VehiclePayload, VehicleType } from './vehicleTypes';
+import { VehicleDocumentDraftEditor } from './components/VehicleDocumentDraftEditor';
+import type { VehicleDocumentPayload, VehicleMake, VehicleModel, VehiclePayload, VehicleType } from './vehicleTypes';
 
 export default function VehicleCreatePage() {
     const navigate = useNavigate();
     const auth = useAuth();
     const canCreate = hasVehiclePermission(auth, vehiclePermissions.create);
+    const canManageDocuments = hasVehiclePermission(auth, vehiclePermissions.manageDocuments);
     const [make, setMake] = useState<VehicleMake | null>(null);
     const [model, setModel] = useState<VehicleModel | null>(null);
     const [type, setType] = useState<VehicleType | null>(null);
     const [payload, setPayload] = useState<VehiclePayload>(defaultVehiclePayload());
+    const [documents, setDocuments] = useState<VehicleDocumentPayload[]>([]);
     const [initialSnapshot, setInitialSnapshot] = useState<string | null>(null);
     const [loadingDefaults, setLoadingDefaults] = useState(true);
     const [submitting, setSubmitting] = useState(false);
@@ -45,7 +48,7 @@ export default function VehicleCreatePage() {
         vehicle_category_id: null,
     }), [make, model, payload, type]);
     const snapshot = JSON.stringify(finalPayload);
-    const confirmDiscard = useUnsavedChanges(initialSnapshot !== null && snapshot !== initialSnapshot && !submitting);
+    const confirmDiscard = useUnsavedChanges(initialSnapshot !== null && (snapshot !== initialSnapshot || documents.length > 0) && !submitting);
 
     useEffect(() => {
         const controller = new AbortController();
@@ -86,7 +89,9 @@ export default function VehicleCreatePage() {
         setSubmitting(true);
         setError(null);
         try {
-            const vehicle = await createVehicle(finalPayload);
+            const vehicle = canManageDocuments && documents.length > 0
+                ? await createVehicleWithRelations({ vehicle: finalPayload, documents, ownerships: [], attributes: [] })
+                : await createVehicle(finalPayload);
             navigate(`/vehicles/${vehicle.id}`);
         } catch (requestError) {
             setError(toApiError(requestError));
@@ -114,6 +119,11 @@ export default function VehicleCreatePage() {
                         error={error}
                         creating
                     />
+                    {canManageDocuments && <details className="mt-5 rounded-lg border border-slate-200 p-4"
+                        open={Object.keys(error?.fields ?? {}).some(key => key.startsWith('documents.')) || undefined}>
+                        <summary className="cursor-pointer font-medium text-slate-900">Insurance and revenue licence (optional)</summary>
+                        <VehicleDocumentDraftEditor documents={documents} onChange={setDocuments} error={error} />
+                    </details>}
                 </Panel>
             )}
             {!loadingDefaults && initialSnapshot !== null && (

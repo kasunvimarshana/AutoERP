@@ -14,8 +14,10 @@ namespace Modules\Payment\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Validation\ValidationException;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\Http\Requests\ListChequeTemplateRequest;
+use Modules\Payment\Http\Requests\PreviewChequeTemplateRequest;
 use Modules\Payment\Http\Requests\UpsertChequeTemplateRequest;
 use Modules\Payment\Http\Resources\ChequeTemplateResource;
 use Modules\Payment\Services\ChequeLayout;
@@ -23,6 +25,7 @@ use Modules\Payment\Services\ChequeTemplateService;
 use Modules\Payment\Services\PaymentAuthorizationService;
 use Spatie\LaravelPdf\Facades\Pdf;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class ChequeTemplateController
 {
@@ -100,11 +103,17 @@ final class ChequeTemplateController
         ChequeLayout $layout,
     ): Response {
         $this->authorization->assert($request->currentUserId(), $request->tenantId(), PaymentPermission::TEMPLATES_VIEW);
-        $template = $service->find($id, $request->tenantId(), $request->organizationUnitId());
         $this->authorization->assert($request->currentUserId(), $request->tenantId(), PaymentPermission::TEMPLATES_UPDATE);
+        $template = $service->findForWrite($id, $request->tenantId(), $request->organizationUnitId());
+        if ($request->filled('expected_version') && $template->row_version !== (int) $request->validated('expected_version')) {
+            throw new ConflictHttpException('The saved template changed. Reload it before downloading its calibration PDF.');
+        }
         $sample = $layout->calibrationSample($template);
+        if ($sample['errors'] !== []) {
+            throw ValidationException::withMessages(['confirm_calibration' => $sample['errors']]);
+        }
 
-        return Pdf::view('payment.cheque-print', [
+        $response = Pdf::view('payment.cheque-print', [
             'template' => $template->toArray(),
             'layout' => $sample,
             'mode' => 'calibration',
@@ -114,6 +123,14 @@ final class ChequeTemplateController
             ->name('cheque-calibration.pdf')
             ->download()
             ->toResponse($request);
+        $response->headers->set('Cache-Control', 'private, no-store');
+
+        return $response;
+    }
+
+    public function sample(PreviewChequeTemplateRequest $request, ChequeTemplateService $service): JsonResponse
+    {
+        return response()->json(['data' => $service->sample($request->validated())], headers: ['Cache-Control' => 'private, no-store']);
     }
 
     public function destroy(

@@ -29,8 +29,8 @@ abstract class VehicleDocumentRequest extends TenantScopedRequest
             'organization_unit_id' => ['nullable', 'integer', 'min:1'],
             'document_type' => ['required', Rule::enum(VehicleDocumentType::class)],
             'document_number' => ['nullable', 'string', 'max:150'],
-            'issued_date' => ['nullable', 'date'],
-            'expiry_date' => ['nullable', 'date'],
+            'issued_date' => ['nullable', 'date_format:Y-m-d'],
+            'expiry_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:issued_date'],
             'file' => [
                 'nullable',
                 'file',

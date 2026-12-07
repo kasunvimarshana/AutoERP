@@ -16,6 +16,7 @@ import { useRentalReport } from './useRentalReport';
 
 interface Props<Filters extends RentalPeriodFilters, Tab extends string> {
     endpoint: string;
+    filenamePrefix?: string;
     title: string;
     initialFilters: Filters;
     fetchReport: (filters: Filters, signal?: AbortSignal) => Promise<RentalFinancialReportData>;
@@ -26,7 +27,7 @@ interface Props<Filters extends RentalPeriodFilters, Tab extends string> {
 }
 
 export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab extends string>({
-    endpoint, title, initialFilters, fetchReport, dateLabels = ['Start date', 'End date'], renderFilters, tabs, activeTab,
+    endpoint, filenamePrefix = endpoint, title, initialFilters, fetchReport, dateLabels = ['Start date', 'End date'], renderFilters, tabs, activeTab,
 }: Props<Filters, Tab>) {
     const [filters, setFilters] = useState(initialFilters);
     const [tab, setTab] = useState(activeTab);
@@ -37,14 +38,14 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
 
     function selectTab(nextTab: Tab) {
         if (nextTab === tab) return;
-        const next = { ...filters, report_type: nextTab };
         setTab(nextTab);
-        setFilters(next);
-        run(next);
+        setFilters(current => ({ ...current, report_type: nextTab }));
+        run({ ...appliedFilters, report_type: nextTab, page: undefined });
     }
 
     async function exportReport(format: 'print' | 'pdf') {
         setExporting(format);
+        setError(null);
         const preview = format === 'print' ? window.open('', '_blank') : null;
         if (preview) {
             preview.document.title = 'Preparing report';
@@ -52,7 +53,8 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
         }
         try {
             const params = Object.fromEntries(Object.entries(appliedFilters).filter(([key]) => key !== 'page'));
-            await exportRentalReport(endpoint, params, format, preview, `${endpoint}-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
+            const variant = tab ? `-${tab.replaceAll('_', '-')}` : '';
+            await exportRentalReport(endpoint, params, format, preview, `${filenamePrefix}${variant}-${appliedFilters.start_date}-to-${appliedFilters.end_date}.${format === 'pdf' ? 'pdf' : 'html'}`);
         } catch (failure) {
             preview?.close();
             setError(toApiError(failure));
@@ -77,9 +79,9 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
                     event.preventDefault();
                     run({ ...filters, page: undefined });
                 }}>
-                    <Input label={dateLabels[0]} type="date" required value={filters.start_date} max={filters.end_date}
+                    <Input label={dateLabels[0]} type="date" required value={filters.start_date} max={filters.end_date} error={error?.fields.start_date?.[0]}
                         onChange={event => setFilters(previous => ({ ...previous, start_date: event.target.value }))} />
-                    <Input label={dateLabels[1]} type="date" required value={filters.end_date} min={filters.start_date}
+                    <Input label={dateLabels[1]} type="date" required value={filters.end_date} min={filters.start_date} error={error?.fields.end_date?.[0]}
                         onChange={event => setFilters(previous => ({ ...previous, end_date: event.target.value }))} />
                     {renderFilters?.(filters, setFilters)}
                     <div><Button type="submit" loading={loading}>Generate Report</Button></div>
@@ -90,6 +92,7 @@ export function FinancialReportPage<Filters extends RentalPeriodFilters, Tab ext
             {loading && <p role="status" className="text-sm text-slate-600">Generating report…</p>}
             {data && <div className="space-y-5" role={tab ? 'tabpanel' : undefined}
                 id={tab ? `${endpoint}-${tab}-panel` : undefined} aria-labelledby={tab ? `${endpoint}-${tab}-tab` : undefined}>
+                <p className="text-sm text-slate-600">{data.header.company_name} · {data.header.duration} · Generated {data.header.report_date}</p>
                 <p className="text-sm text-slate-700">{data.description}</p>
                 {pending && <p className="text-sm text-slate-600">Generate the report to apply the edited filters before exporting.</p>}
                 {data.tables.map(table => <Panel key={table.title} title={table.title}>

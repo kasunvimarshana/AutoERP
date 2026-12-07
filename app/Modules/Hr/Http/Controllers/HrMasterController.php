@@ -46,7 +46,7 @@ abstract class HrMasterController
 
     public function destroy(HrMasterRequest $request, int $id): JsonResponse
     {
-        $this->service->delete($this->service->find($id, $request->tenantId(), $request->organizationUnitId()));
+        $this->service->delete($this->service->find($id, $request->tenantId(), $request->organizationUnitId()), (int) $request->expectedVersion());
 
         return response()->json(null, 204);
     }

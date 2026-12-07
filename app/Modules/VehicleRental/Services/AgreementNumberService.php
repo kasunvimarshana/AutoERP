@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
+use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Models\CustomerAgreement;
@@ -33,8 +34,6 @@ final class AgreementNumberService
 
     private const PADDING = 5;
 
-    private const MAX_GENERATION_ATTEMPTS = 5;
-
     public function __construct(private readonly GenerateSequenceNumberService $sequences) {}
 
     public function next(AgreementKind $kind, AgreementContext $context, ?string $agreedOn = null): string
@@ -47,33 +46,26 @@ final class AgreementNumberService
             ? self::CUSTOMER_PREFIX
             : self::OWNER_PREFIX;
 
-        for ($attempt = 0; $attempt < self::MAX_GENERATION_ATTEMPTS; $attempt++) {
-            $result = $this->sequences->execute([
-                'tenant_id' => $context->tenantId,
-                'organization_unit_id' => null,
-                'document_type' => $docType,
-                'period_type' => self::PERIOD_TYPE,
-                'at_date' => $agreedOn ?: now()->toDateString(),
-                'prefix' => $prefix,
-                'padding' => self::PADDING,
-            ]);
-
-            if ($result->isFailure()) {
-                throw new RuntimeException($result->errorOrFail()->message);
-            }
-
-            $candidate = (string) $result->valueOrFail()['generated_number'];
-
-            $exists = $model::query()
+        $result = $this->sequences->execute([
+            'tenant_id' => $context->tenantId,
+            'organization_unit_id' => null,
+            'document_type' => $docType,
+            'period_type' => self::PERIOD_TYPE,
+            'at_date' => $agreedOn,
+            'prefix' => $prefix,
+            'padding' => self::PADDING,
+        ],
+            numberExists: static fn (string $number): bool => $model::query()
                 ->forTenant($context->tenantId)
-                ->where('reference', $candidate)
-                ->exists();
+                ->where('reference', $number)
+                ->exists(),
+            maxLength: AgreementFields::REFERENCE_LENGTH,
+        );
 
-            if (! $exists) {
-                return $candidate;
-            }
+        if ($result->isFailure()) {
+            throw new RuntimeException($result->errorOrFail()->message);
         }
 
-        throw new RuntimeException('Unable to generate a unique agreement reference.');
+        return (string) $result->valueOrFail()['generated_number'];
     }
 }

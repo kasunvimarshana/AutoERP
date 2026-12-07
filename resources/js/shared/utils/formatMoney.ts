@@ -26,7 +26,7 @@ export function formatMoney(
         : resolveCurrencyDecimalPlaces(currency);
 
     const decimal = normalizeDecimalWithPlaces(value, places);
-    const symbol = currencySymbol(currencyCode);
+    const symbol = currencyCode === '' ? '' : currencySymbol(currencyCode);
     const fractionPart = places > 0 ? `.${decimal.fraction}` : '';
 
     return `${symbol}${symbol.length > 1 ? ' ' : ''}${decimal.sign}${groupInteger(decimal.integer)}${fractionPart}`;

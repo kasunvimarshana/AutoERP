@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 landscape;
             margin: 8mm 10mm 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -55,7 +55,7 @@ Phone: +94713525253
             display: flex;
             gap: 8px;
         }
-        .screen-toolbar button, .screen-toolbar a {
+        .screen-toolbar button {
             display: inline-flex;
             align-items: center;
             gap: 4px;
@@ -69,12 +69,12 @@ Phone: +94713525253
             text-decoration: none;
             cursor: pointer;
         }
-        .screen-toolbar button.primary, .screen-toolbar a.primary {
+        .screen-toolbar button.primary {
             background: #0284c7;
             color: #fff;
             border-color: #0284c7;
         }
-        .screen-toolbar button:hover, .screen-toolbar a:hover {
+        .screen-toolbar button:hover {
             background: #e2e8f0;
         }
         .screen-toolbar button.primary:hover, .screen-toolbar a.primary:hover {
@@ -133,17 +133,17 @@ Phone: +94713525253
         .data-table {
             width: 100%;
             border-collapse: collapse;
-            font-size: 8.5px;
+            font-size: 7pt;
         }
         .data-table th, .data-table td {
             border: 1px solid #777;
-            padding: 2.5px 3px;
+            padding: 1.5px 3px;
         }
         .data-table th {
             background: #f8fafc;
             font-weight: 700;
             text-align: center;
-            font-size: 8.5px;
+            font-size: 7pt;
             color: #000;
         }
         .data-table tr.idle-day td {
@@ -206,7 +206,7 @@ Phone: +94713525253
         /* Signatures Block */
         .signature-table {
             width: 100%;
-            margin-top: 25px;
+            margin-top: 20px;
             border-collapse: collapse;
         }
         .signature-table td {
@@ -222,16 +222,37 @@ Phone: +94713525253
             font-size: 8.5px;
         }
 
+        .mode-pdf .data-table tbody td,
+        .mode-print .data-table tbody td {
+            padding-top: 1px;
+            padding-bottom: 1px;
+        }
+        .mode-pdf .signature-table,
+        .mode-print .signature-table {
+            margin-top: 15px;
+            page-break-inside: avoid;
+        }
+        .mode-pdf .footer-branding,
+        .mode-print .footer-branding {
+            margin-top: 6px;
+        }
+        .data-table tfoot {
+            display: table-row-group;
+        }
+
         @media print {
             .no-print { display: none !important; }
             body { font-size: 8.5pt; }
-            .data-table th, .data-table td { padding: 2px 3px; font-size: 7.5pt; }
+            .sheet-container { padding: 0; max-width: 100%; }
+            .data-table tbody td { padding-top: 1px; padding-bottom: 1px; }
+            .signature-table { margin-top: 15px; page-break-inside: avoid; }
+            .footer-branding { margin-top: 6px; }
         }
     </style>
 </head>
 <body class="mode-{{ $mode }}">
 <div class="sheet-container">
-    @if ($mode === 'preview')
+    @if ($mode !== 'pdf')
     <div class="no-print screen-toolbar">
         <div class="title">
             📄 Running Chart Sheet Preview &mdash; {{ $header['agreement_number'] }} ({{ $header['client_name'] }})
@@ -240,9 +261,6 @@ Phone: +94713525253
             <button onclick="window.print()" class="primary">
                 🖨️ Print
             </button>
-            <a href="{{ request()->fullUrlWithQuery(['format' => 'pdf']) }}" target="_blank">
-                📥 Export PDF
-            </a>
             <button onclick="window.close()">
                 ✖ Close
             </button>
@@ -274,8 +292,6 @@ Phone: +94713525253
                 <span class="meta-label">Lessor ID :</span> <span class="meta-val">{{ $header['lessor_id'] }}</span>
             </td>
             <td style="width: 42%; text-align: right;">
-                <span class="meta-label">Page</span> <span class="meta-val">{{ $header['page'] }}</span>
-                &nbsp;&nbsp;&nbsp;&nbsp;
                 <span class="meta-label">Report Date :</span> <span class="meta-val">{{ $header['report_date'] }}</span>
             </td>
         </tr>
@@ -301,8 +317,6 @@ Phone: +94713525253
                 <span class="meta-label">Name of Client :</span> <span class="meta-val">{{ $header['client_name'] }}</span>
             </td>
             <td style="width: 42%; text-align: right;">
-                <span class="meta-label">Page</span> <span class="meta-val">{{ $header['page'] }}</span>
-                &nbsp;&nbsp;&nbsp;&nbsp;
                 <span class="meta-label">Report Date :</span> <span class="meta-val">{{ $header['report_date'] }}</span>
             </td>
         </tr>
@@ -369,6 +383,9 @@ Phone: +94713525253
                     @else
                         {{ $row['remarks'] }}
                     @endif
+                    @if ($row['garage_km'] !== '')
+                        <div>Garage {{ $row['garage_km'] }} km</div>
+                    @endif
                 </td>
             </tr>
             @endforeach
@@ -377,9 +394,13 @@ Phone: +94713525253
             <tr style="border-top: 2px solid #000; font-weight: 700; background: #f8fafc;">
                 <td colspan="3" style="text-align: left; padding: 6px 4px; vertical-align: top;">
                     <div style="line-height: 1.5;">
-                        <div>Excess KM &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; : <strong>{{ $summary['excess_km'] }}</strong></div>
-                        <div>Total Night Out &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; : <strong>{{ $summary['total_night_out'] }}</strong></div>
-                        <div>Total Garage KM &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; : <strong>{{ $summary['total_garage_km'] }}</strong></div>
+                        @if ($summary['has_contract_allowance'])
+                            <div>Above allowance <strong>{{ $summary['excess_km'] }} km</strong></div>
+                        @else
+                            <div>Allowance unavailable</div>
+                        @endif
+                        <div>Night-outs <strong>{{ $summary['total_night_out'] }}</strong></div>
+                        <div>Garage <strong>{{ $summary['total_garage_km'] }} km</strong></div>
                     </div>
                 </td>
                 <td class="text-right" style="vertical-align: top; padding: 6px 4px;">
@@ -389,10 +410,12 @@ Phone: +94713525253
                     <div>{{ $summary['final_cumulative_mileage'] }}</div>
                 </td>
                 <td colspan="{{ !empty($header['is_owner_sheet']) ? 3 : 2 }}" style="text-align: right; vertical-align: top; padding: 6px 4px;">
-                    Normal OT Hrs
+                    Overtime (hrs)
                 </td>
                 <td class="text-right" style="vertical-align: top; padding: 6px 4px;">
-                    {{ $summary['total_normal_ot_hours'] }}
+                    <div>N {{ $summary['total_normal_ot_hours'] }}</div>
+                    <div>D {{ $summary['total_double_ot_hours'] }}</div>
+                    <div>T {{ $summary['total_triple_ot_hours'] }}</div>
                 </td>
                 <td colspan="2" style="text-align: right; vertical-align: top; padding: 6px 4px;">
                     Total Pass
@@ -415,7 +438,7 @@ Phone: +94713525253
                 <div class="sig-line">Checked By (Fleet Operations)</div>
             </td>
             <td>
-                <div class="sig-line">{{ !empty($header['is_owner_sheet']) ? 'Owner / Authorized Signature' : 'Customer Authorized Signature' }}</div>
+                <div class="sig-line">{{ $header['signature_label'] }}</div>
             </td>
         </tr>
     </table>
@@ -423,16 +446,8 @@ Phone: +94713525253
     <!-- Software Footer -->
     <div class="footer-branding">
         <div>{{ $footer['software_provider'] }}</div>
-        <div>Generated on {{ now()->format('d/m/Y H:i') }}</div>
     </div>
 </div>
 
-@if ($mode === 'print')
-<script>
-    window.addEventListener('load', function () {
-        window.print();
-    });
-</script>
-@endif
 </body>
 </html>

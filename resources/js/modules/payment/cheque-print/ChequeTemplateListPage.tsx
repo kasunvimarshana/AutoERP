@@ -26,12 +26,17 @@ import { hasPaymentPermission, paymentPermissions } from '../paymentPermissions'
 
 export default function ChequeTemplateListPage() {
     const auth = useAuth();
+    return <ChequeTemplateList key={`${auth.tenant?.id}/${auth.organizationUnit?.id}`} />;
+}
+
+function ChequeTemplateList() {
+    const auth = useAuth();
     const canCreate = hasPaymentPermission(auth, paymentPermissions.templatesCreate);
     const canUpdate = hasPaymentPermission(auth, paymentPermissions.templatesUpdate);
     const canDelete = hasPaymentPermission(auth, paymentPermissions.templatesDelete);
     const [search, setSearch] = useState('');
     const [page, setPage] = useState(1);
-    const templates = useApi((signal) => listChequeTemplates({ search: search || undefined, page }, signal), [search, page]);
+    const templates = useApi((signal) => listChequeTemplates({ search: search.trim() || undefined, page }, signal), [search.trim(), page]);
     const [deleting, setDeleting] = useState<ChequeTemplate | null>(null);
     const [busy, setBusy] = useState(false);
     const [actionError, setActionError] = useState<ApiError | null>(null);
@@ -71,7 +76,7 @@ export default function ChequeTemplateListPage() {
             header: 'Typography',
             render: (row) => (
                 <span className="text-sm text-slate-600">
-                    {row.font_family || 'Arial'} &bull; {row.font_size}pt
+                    {row.print_font ?? row.font_family ?? 'DejaVu Sans'} &bull; {row.font_size}pt
                 </span>
             ),
         },
@@ -83,7 +88,7 @@ export default function ChequeTemplateListPage() {
                 const tags: string[] = [];
                 if (meta.crossing_type && meta.crossing_type !== 'none') tags.push('Crossing');
                 if (meta.bearer_strike_through) tags.push('Bearer strike');
-                if (meta.date_letter_spacing) tags.push('Boxed date');
+                if (Number(meta.date_letter_spacing) > 0) tags.push('Boxed date');
                 return (
                     <span className="text-xs text-slate-500">
                         {tags.length > 0 ? tags.join(', ') : 'Standard'}
@@ -107,7 +112,7 @@ export default function ChequeTemplateListPage() {
             className: 'text-right',
             mobile: false,
             render: (row) => (
-                <div className="flex justify-end items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3 sm:justify-end">
                     {(isShared(row) ? canCreate : canUpdate) && <Link
                         className="font-semibold text-blue-600 hover:text-blue-800 hover:underline"
                         to={isShared(row) ? `/payments/cheque-templates/create?copy=${row.id}` : `/payments/cheque-templates/${row.id}/edit`}
@@ -157,11 +162,12 @@ export default function ChequeTemplateListPage() {
                 description="Manage bank-specific cheque dimensions, millimeter alignments, and print configurations."
                 actions={canCreate && <LinkButton to="/payments/cheque-templates/create">New template</LinkButton>}
             />
-            <ErrorAlert error={actionError ?? templates.error} />
+            <ErrorAlert error={actionError ?? templates.error} inline />
 
             <div className="mb-4 max-w-sm">
                 <Input
-                    placeholder="Search templates or banks..."
+                    label="Search templates or banks"
+                    maxLength={100}
                     value={search}
                     onChange={(e) => { setSearch(e.target.value); setPage(1); }}
                 />
@@ -169,12 +175,13 @@ export default function ChequeTemplateListPage() {
 
             {templates.loading ? (
                 <LoadingState />
-            ) : (
+            ) : !templates.error && (
                 <DataTable
                     rows={rows}
                     columns={columns}
                     rowKey={(row) => row.id}
-                    emptyMessage="No cheque templates have been configured."
+                    mobileActions={canCreate || canUpdate || canDelete ? columns.find((column) => column.key === 'actions')?.render : undefined}
+                    emptyMessage={search.trim() ? 'No cheque templates match this search.' : 'No cheque templates have been configured.'}
                 />
             )}
             <Pagination meta={templates.data?.meta} onPageChange={setPage} />

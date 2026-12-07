@@ -29,8 +29,6 @@ final class SupplierNumberService
 
     private const PADDING = 6;
 
-    private const MAX_GENERATION_ATTEMPTS = 3;
-
     public function __construct(
         private readonly GenerateSequenceNumberService $sequences,
         private readonly SequenceRepositoryInterface $sequenceRepository,
@@ -48,19 +46,17 @@ final class SupplierNumberService
 
     private function nextUnique(int $tenantId, string $documentType, string $column): string
     {
-        for ($attempt = 0; $attempt < self::MAX_GENERATION_ATTEMPTS; $attempt++) {
-            $candidate = $this->generate($tenantId, $documentType);
-            if (! $this->exists($tenantId, $column, $candidate)) {
-                return $candidate;
-            }
-
-            $this->advanceSequencePastExistingReferences($tenantId, $documentType, $column);
+        $candidate = $this->generate($tenantId, $documentType);
+        if (! $this->exists($tenantId, $column, $candidate)) {
+            return $candidate;
         }
 
-        throw new RuntimeException('Unable to generate a unique supplier reference.');
+        $this->advanceSequencePastExistingReferences($tenantId, $documentType, $column);
+
+        return $this->generate($tenantId, $documentType, fn (string $number): bool => $this->exists($tenantId, $column, $number));
     }
 
-    private function generate(int $tenantId, string $documentType): string
+    private function generate(int $tenantId, string $documentType, ?callable $numberExists = null): string
     {
         $result = $this->sequences->execute([
             'tenant_id' => $tenantId,
@@ -69,7 +65,7 @@ final class SupplierNumberService
             'period_type' => self::PERIOD_TYPE,
             'prefix' => self::PREFIX,
             'padding' => self::PADDING,
-        ]);
+        ], numberExists: $numberExists, maxLength: 255);
 
         if ($result->isFailure()) {
             throw new RuntimeException($result->errorOrFail()->message);
@@ -99,12 +95,15 @@ final class SupplierNumberService
             null,
         );
 
-        if ($sequence === null) {
+        if ($sequence === null || $sequence->get('prefix') !== self::PREFIX || $sequence->get('suffix') !== '') {
             return;
         }
 
         $currentNextNumber = (int) $sequence->get('next_number', 1);
         $highestExistingNumber = $this->highestExistingNumber($tenantId, $column);
+        if ($highestExistingNumber === PHP_INT_MAX) {
+            throw new RuntimeException('The supplier sequence has exhausted its supported number range.');
+        }
         $nextAvailableNumber = max($currentNextNumber, $highestExistingNumber + 1);
 
         if ($nextAvailableNumber === $currentNextNumber) {

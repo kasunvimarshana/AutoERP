@@ -63,7 +63,7 @@ final class WebPortalCaptureAdapter implements AttendanceCaptureAdapterInterface
         return $this->calculationEngine->recordPunch($tenantId, new PunchData(
             employeeId: $employeeId,
             punchType: $punchType,
-            punchTime: $now->toDateTimeString(),
+            punchTime: isset($payload['punch_time']) ? (string) $payload['punch_time'] : $now->toIso8601String(),
             punchSource: PunchSource::Web,
             captureMethod: CaptureMethod::WebPortal,
             ipAddress: isset($payload['ip_address']) ? (string) $payload['ip_address'] : null,

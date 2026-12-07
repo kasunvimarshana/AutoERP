@@ -7,6 +7,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
 import { useAuth } from '@/modules/auth/AuthProvider';
 import { hasPermission } from '@/modules/auth/accessControl';
 import { AccessDeniedPage } from '@/app/errors/AccessDeniedPage';
@@ -17,10 +18,13 @@ import { useConfirmDialog } from '@/shared/components/ConfirmDialog';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Modal } from '@/shared/components/Modal';
+import { Pagination } from '@/shared/components/Pagination';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import { businessDateInputValue, formatBusinessDate } from '@/shared/utils/businessDate';
+import type { PaginationMeta } from '@/shared/types/pagination';
 import { GeofencesAndKiosksTab } from './components/attendance/GeofencesAndKiosksTab';
 import { EmployeeLookupSelect } from './components/EmployeeLookupSelect';
+import { KioskPunchForm, kioskTokenFromLocation } from './components/KioskPunchForm';
 import {
     actionAttendanceRegularization,
     cancelAttendanceRegularization,
@@ -57,7 +61,7 @@ export default function AttendanceManagementPage() {
     const canRegularize = hasPermission(auth, hrPermissions.attendanceRegularize);
     const { confirm, confirmDialog } = useConfirmDialog();
 
-    const [activeTab, setActiveTab] = useState<ActiveTab>('records');
+    const [activeTab, setActiveTab] = useState<ActiveTab>(() => kioskTokenFromLocation() ? 'kiosk' : 'records');
 
     // Filter states
     const [startDate, setStartDate] = useState(() => businessDateInputValue(new Date(), undefined, -7));
@@ -68,6 +72,12 @@ export default function AttendanceManagementPage() {
     const [records, setRecords] = useState<HrAttendanceRecord[]>([]);
     const [regularizations, setRegularizations] = useState<HrAttendanceRegularization[]>([]);
     const [anomalies, setAnomalies] = useState<HrAttendanceRecord[]>([]);
+    const [recordsPage, setRecordsPage] = useState(1);
+    const [anomaliesPage, setAnomaliesPage] = useState(1);
+    const [regularizationsPage, setRegularizationsPage] = useState(1);
+    const [recordsMeta, setRecordsMeta] = useState<PaginationMeta>();
+    const [anomaliesMeta, setAnomaliesMeta] = useState<PaginationMeta>();
+    const [regularizationsMeta, setRegularizationsMeta] = useState<PaginationMeta>();
     const [kiosks, setKiosks] = useState<HrAttendanceKiosk[]>([]);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -90,6 +100,7 @@ export default function AttendanceManagementPage() {
     const [regType, setRegType] = useState<'missing_in' | 'missing_out' | 'both_missing' | 'incorrect_time' | 'forgot_to_punch' | 'on_duty'>('forgot_to_punch');
     const [regInTime, setRegInTime] = useState('');
     const [regOutTime, setRegOutTime] = useState('');
+    const [regOutDate, setRegOutDate] = useState('');
     const [regReason, setRegReason] = useState('forgot_to_punch');
     const [regNotes, setRegNotes] = useState('');
 
@@ -123,32 +134,41 @@ export default function AttendanceManagementPage() {
             start_date: startDate,
             end_date: endDate,
             employee_id: selectedEmployee?.id,
+            page: recordsPage,
         })
-            .then((res) => setRecords(res.data))
+            .then((res) => {
+                setRecords(res.data);
+                setRecordsMeta(res.meta);
+            })
             .catch((err) => setError(err?.response?.data?.message || 'Failed to load attendance records'))
             .finally(() => setLoading(false));
-    }, [startDate, endDate, selectedEmployee?.id]);
+    }, [startDate, endDate, selectedEmployee?.id, recordsPage]);
 
     const fetchRegularizations = useCallback(() => {
-        listAttendanceRegularizations({ status: 'pending' })
-            .then((res) => setRegularizations(res.data))
-            .catch(() => {});
-    }, []);
+        if (!canRegularize && !canManage) return;
+        listAttendanceRegularizations({ page: regularizationsPage })
+            .then((res) => {
+                setRegularizations(res.data);
+                setRegularizationsMeta(res.meta);
+            })
+            .catch((err) => setError(toApiError(err).message));
+    }, [canManage, canRegularize, regularizationsPage]);
 
     const fetchAnomalies = useCallback(() => {
-        listAttendanceAnomalies()
-            .then((res) => setAnomalies(res.data))
-            .catch(() => {});
-    }, []);
+        listAttendanceAnomalies({ page: anomaliesPage })
+            .then((res) => {
+                setAnomalies(res.data);
+                setAnomaliesMeta(res.meta);
+            })
+            .catch((err) => setError(toApiError(err).message));
+    }, [anomaliesPage]);
 
     const fetchKiosks = useCallback(() => {
         listAttendanceKiosks({ per_page: 100 })
             .then((res) => {
-                const data = res.data;
+                const data = res.data.filter((kiosk) => kiosk.is_active);
                 setKiosks(data);
-                if (data.length > 0) {
-                    setSelectedKioskId((prev) => (prev === null ? data[0].id : prev));
-                }
+                setSelectedKioskId((prev) => data.some(({ id }) => id === prev) ? prev : data[0]?.id ?? null);
             })
             .catch(() => {});
     }, []);
@@ -159,28 +179,45 @@ export default function AttendanceManagementPage() {
                 fetchRecords();
                 fetchRegularizations();
                 fetchAnomalies();
-                fetchKiosks();
+                if (canManage) fetchKiosks();
             });
         }
-    }, [canView, fetchRecords, fetchRegularizations, fetchAnomalies, fetchKiosks]);
+    }, [canView, canManage, fetchRecords, fetchRegularizations, fetchAnomalies, fetchKiosks]);
 
     // Dynamic Kiosk Timer
     useEffect(() => {
         if (activeTab !== 'kiosk' || !selectedKioskId || !canManage) return;
 
+        let cancelled = false;
+        let refreshTimer: number | undefined;
+        let expiresAt = 0;
         const refreshQr = () => {
             getKioskQrToken(selectedKioskId)
                 .then((data) => {
+                    if (cancelled) return;
                     setKioskToken(data.token);
                     setKioskExpiresIn(data.expires_in_seconds);
+                    expiresAt = Date.now() + data.expires_in_seconds * 1000;
+                    refreshTimer = window.setTimeout(refreshQr, data.expires_in_seconds * 1000 + 250);
                 })
-                .catch(() => {});
+                .catch(() => {
+                    if (cancelled) return;
+                    setKioskToken(null);
+                    setError('Could not refresh the kiosk QR code. Retrying…');
+                    refreshTimer = window.setTimeout(refreshQr, 5000);
+                });
         };
 
         refreshQr();
-        const interval = setInterval(refreshQr, 10000);
+        const interval = window.setInterval(() => {
+            if (expiresAt > 0) setKioskExpiresIn(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)));
+        }, 250);
 
-        return () => clearInterval(interval);
+        return () => {
+            cancelled = true;
+            window.clearInterval(interval);
+            window.clearTimeout(refreshTimer);
+        };
     }, [activeTab, selectedKioskId, canManage]);
 
     if (!canView) return <AccessDeniedPage />;
@@ -214,7 +251,7 @@ export default function AttendanceManagementPage() {
                 reason_code: regReason,
                 employee_notes: regNotes,
                 proposed_clock_in: regInTime ? `${regDate} ${regInTime}:00` : undefined,
-                proposed_clock_out: regOutTime ? `${regDate} ${regOutTime}:00` : undefined,
+                proposed_clock_out: regOutTime ? `${regOutDate || regDate} ${regOutTime}:00` : undefined,
             });
             setShowRegularizeModal(false);
             fetchRecords();
@@ -284,6 +321,7 @@ export default function AttendanceManagementPage() {
                 in_time: quickInTime || undefined,
                 out_time: quickOutTime || undefined,
                 resolution_reason: quickReason,
+                expected_version: selectedRecordForQuickResolve.row_version,
             });
             setShowQuickResolveModal(false);
             setSelectedRecordForQuickResolve(null);
@@ -306,7 +344,7 @@ export default function AttendanceManagementPage() {
                 end_date: lockEndDate,
             });
             setShowLockModal(false);
-            setLockSuccessMessage(`Finalized ${res.locked_count} attendance record(s) from ${lockStartDate} to ${lockEndDate}.`);
+            setLockSuccessMessage(`Closed attendance from ${lockStartDate} to ${lockEndDate}. Finalized ${res.locked_count} existing records.`);
             fetchRecords();
         } catch (err: unknown) {
             setModalError(toApiError(err));
@@ -432,7 +470,8 @@ export default function AttendanceManagementPage() {
                                 <EmployeeLookupSelect
                                     label="Select Active Employee"
                                     value={selectedEmployee}
-                                    onChange={setSelectedEmployee}
+                                    onChange={(employee) => { setSelectedEmployee(employee); setRecordsPage(1); }}
+                                    selfOnly={!canManage}
                                 />
                             </div>
                             <div>
@@ -511,7 +550,7 @@ export default function AttendanceManagementPage() {
                                 type="date"
                                 className="rounded-md border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
                                 value={startDate}
-                                onChange={(e) => setStartDate(e.target.value)}
+                                onChange={(e) => { setStartDate(e.target.value); setRecordsPage(1); }}
                             />
                         </div>
                         <div className="flex items-center gap-2">
@@ -520,7 +559,7 @@ export default function AttendanceManagementPage() {
                                 type="date"
                                 className="rounded-md border border-gray-300 px-3 py-1.5 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
                                 value={endDate}
-                                onChange={(e) => setEndDate(e.target.value)}
+                                onChange={(e) => { setEndDate(e.target.value); setRecordsPage(1); }}
                             />
                         </div>
                         <Button variant="secondary" onClick={fetchRecords}>
@@ -591,9 +630,9 @@ export default function AttendanceManagementPage() {
                                                             onClick={() => {
                                                                 setModalError(null);
                                                                 setSelectedRecordForQuickResolve(r);
-                                                                setQuickInTime(r.first_punch_in ? r.first_punch_in.slice(0, 19) : `${r.attendance_date} 08:00:00`);
-                                                                setQuickOutTime(r.last_punch_out ? r.last_punch_out.slice(0, 19) : `${r.attendance_date} 17:00:00`);
-                                                                setQuickReason('Admin quick resolution of missing punch');
+                                                                setQuickInTime('');
+                                                                setQuickOutTime('');
+                                                                setQuickReason('');
                                                                 setShowQuickResolveModal(true);
                                                             }}
                                                         >
@@ -623,6 +662,7 @@ export default function AttendanceManagementPage() {
                             </table>
                         </div>
                     )}
+                    <Pagination meta={recordsMeta} onPageChange={setRecordsPage} disabled={loading} />
                 </div>
             )}
 
@@ -690,8 +730,8 @@ export default function AttendanceManagementPage() {
                                                         onClick={() => {
                                                             setModalError(null);
                                                             setSelectedRecordForQuickResolve(a);
-                                                            setQuickInTime(a.first_punch_in ? a.first_punch_in.slice(0, 19) : `${a.attendance_date} 08:00:00`);
-                                                            setQuickOutTime(a.last_punch_out ? a.last_punch_out.slice(0, 19) : `${a.attendance_date} 17:00:00`);
+                                                            setQuickInTime('');
+                                                            setQuickOutTime('');
                                                             setQuickReason('Quick-resolved via Anomaly Desk');
                                                             setShowQuickResolveModal(true);
                                                         }}
@@ -706,6 +746,7 @@ export default function AttendanceManagementPage() {
                             </tbody>
                         </table>
                     </div>
+                    <Pagination meta={anomaliesMeta} onPageChange={setAnomaliesPage} />
                 </div>
             )}
 
@@ -774,58 +815,46 @@ export default function AttendanceManagementPage() {
                             </tbody>
                         </table>
                     </div>
+                    <Pagination meta={regularizationsMeta} onPageChange={setRegularizationsPage} />
                 </div>
             )}
 
-            {/* TAB 4: Dynamic QR Kiosk Terminal */}
             {activeTab === 'kiosk' && (
-                <div className="mx-auto max-w-2xl space-y-6 text-center">
-                    <div className="rounded-xl border border-gray-200 bg-white p-8 shadow-sm dark:border-gray-700 dark:bg-gray-850">
-                        <h3 className="text-xl font-bold text-gray-900 dark:text-gray-100">
-                            Stationary Kiosk Rotating QR Terminal
-                        </h3>
-                        <p className="mt-1 text-sm text-gray-500">
-                            Displays dynamic, cryptographic HMAC-SHA256 rotating tokens that change every 20 seconds. Prevents photo copying and buddy punching.
-                        </p>
-
-                        <div className="mt-6 flex justify-center gap-4">
-                            <label className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                                Select Active Kiosk Terminal:
-                            </label>
-                            <select
-                                className="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={selectedKioskId ?? ''}
-                                onChange={(e) => setSelectedKioskId(Number(e.target.value))}
-                            >
-                                {kiosks.map((k) => (
-                                    <option key={k.id} value={k.id}>
-                                        {k.name} ({k.kiosk_code})
-                                    </option>
-                                ))}
-                            </select>
-                        </div>
-
-                        <div className="mt-8 flex flex-col items-center justify-center">
-                            <div className="flex h-64 w-64 items-center justify-center rounded-2xl border-4 border-indigo-600 bg-gray-50 p-4 shadow-inner dark:border-indigo-500 dark:bg-gray-900">
-                                <div className="space-y-3 text-center">
-                                    <div className="mx-auto h-24 w-24 rounded-lg bg-indigo-100 p-2 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300">
-                                        <svg className="h-full w-full" fill="currentColor" viewBox="0 0 24 24">
-                                            <path d="M3 3h8v8H3V3zm2 2v4h4V5H5zm8-2h8v8h-8V3zm2 2v4h4V5h-4zM3 13h8v8H3v-8zm2 2v4h4v-4H5zm13-2h3v2h-3v-2zm-5 5h2v3h-2v-3zm2-3h3v2h-3v-2zm3 3h3v3h-3v-3z" />
-                                        </svg>
-                                    </div>
-                                    <span className="block font-mono text-[10px] break-all text-gray-600 dark:text-gray-400">
-                                        {kioskToken ?? 'Generating cryptographic token...'}
-                                    </span>
-                                </div>
+                <div className="mx-auto max-w-2xl space-y-6">
+                    <div className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm dark:border-gray-700 dark:bg-gray-900">
+                        <h3 className="text-xl font-bold text-gray-900 dark:text-gray-100">Stationary Kiosk Rotating QR Terminal</h3>
+                        {canManage && (
+                            <div className="mt-4 space-y-4 text-center">
+                                <label className="block text-sm font-medium">
+                                    Active kiosk
+                                    <select
+                                        className="ml-2 rounded-md border border-gray-300 bg-white px-3 py-1.5 dark:border-gray-700 dark:bg-gray-900"
+                                        value={selectedKioskId ?? ''}
+                                        onChange={(event) => {
+                                            setKioskToken(null);
+                                            setKioskExpiresIn(0);
+                                            setSelectedKioskId(Number(event.target.value));
+                                        }}
+                                    >
+                                        {kiosks.length === 0 && <option value="">No active kiosks</option>}
+                                        {kiosks.map((kiosk) => <option key={kiosk.id} value={kiosk.id}>{kiosk.name} ({kiosk.kiosk_code})</option>)}
+                                    </select>
+                                </label>
+                                {kioskToken && kioskExpiresIn > 0 ? (
+                                    <>
+                                        <QRCodeSVG
+                                            className="mx-auto max-w-full"
+                                            title="Scan with your phone to open the attendance punch form"
+                                            marginSize={4}
+                                            size={256}
+                                            value={new URL(`/hr/attendance/kiosk#attendance-qr=${encodeURIComponent(kioskToken)}`, window.location.origin).href}
+                                        />
+                                        <p className="text-sm">Refreshes in {kioskExpiresIn} seconds</p>
+                                    </>
+                                ) : selectedKioskId && <p className="text-sm">Waiting for the next QR code…</p>}
                             </div>
-
-                            <div className="mt-4 flex items-center gap-2">
-                                <span className="h-2.5 w-2.5 animate-ping rounded-full bg-emerald-500" />
-                                <span className="text-xs font-semibold text-gray-600 dark:text-gray-400">
-                                    Rotates in: {kioskExpiresIn}s
-                                </span>
-                            </div>
-                        </div>
+                        )}
+                        {canPunch && <KioskPunchForm selfOnly={!canManage || !hasPermission(auth, hrPermissions.employeesView)} onPunch={fetchRecords} />}
                     </div>
                 </div>
             )}
@@ -1024,6 +1053,7 @@ export default function AttendanceManagementPage() {
                         label="Employee"
                         value={selectedEmployee}
                         onChange={setSelectedEmployee}
+                        selfOnly={!canManage}
                     />
                     <div>
                         <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Attendance Date</label>
@@ -1031,7 +1061,7 @@ export default function AttendanceManagementPage() {
                             type="date"
                             className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
                             value={regDate}
-                            onChange={(e) => setRegDate(e.target.value)}
+                            onChange={(e) => { setRegDate(e.target.value); setRegOutDate(''); }}
                             required
                         />
                     </div>
@@ -1070,6 +1100,12 @@ export default function AttendanceManagementPage() {
                             />
                         </div>
                     </div>
+                    {regOutTime && (
+                        <label className="block text-sm font-medium">
+                            Clock-out date
+                            <input className="mt-1 w-full rounded-md border px-3 py-2" type="date" min={regDate} value={regOutDate || regDate} onChange={(event) => setRegOutDate(event.target.value)} />
+                        </label>
+                    )}
                     <div>
                         <label className="text-sm font-medium text-gray-700 dark:text-gray-300">Reason</label>
                         <input

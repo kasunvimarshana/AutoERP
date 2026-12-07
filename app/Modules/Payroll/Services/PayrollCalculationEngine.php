@@ -134,20 +134,22 @@ final class PayrollCalculationEngine
             );
         }
 
-        $doubleOtRate = bcmul($hourlyRate, '2.0', 4);
-        $doubleOtAmount = '0.0000';
-        if (bccomp($attendance['double_time_hours'], '0.00', 2) > 0) {
-            $doubleOtAmount = bcmul($attendance['double_time_hours'], $doubleOtRate, 4);
+        $holidayOvertimeAmount = '0.0000';
+        foreach ($attendance['holiday_overtime_minutes_by_multiplier'] as $multiplier => $minutes) {
+            $hours = bcdiv((string) $minutes, '60', 2);
+            $rate = bcmul($hourlyRate, (string) $multiplier, 4);
+            $amount = bcdiv(bcmul((string) $minutes, $rate, 4), '60', 4);
+            $holidayOvertimeAmount = bcadd($holidayOvertimeAmount, $amount, 4);
             $items[] = new CalculatedLineItemDTO(
                 itemType: PayslipItemType::Overtime,
-                itemCode: 'OT_DOUBLE',
-                itemName: 'Holiday/Rest Day Overtime (2.0x)',
-                rate: $doubleOtRate,
-                hoursOrQuantity: $attendance['double_time_hours'],
-                amount: $doubleOtAmount,
+                itemCode: $multiplier === '2.00' ? 'OT_DOUBLE' : 'OT_HOLIDAY_'.str_replace('.', '_', (string) $multiplier),
+                itemName: "Holiday/Rest Day Overtime ({$multiplier}x)",
+                rate: $rate,
+                hoursOrQuantity: $hours,
+                amount: $amount,
                 isTaxable: true,
                 isStatutory: false,
-                calculationBasis: sprintf('%s hrs @ %s/hr (2.0x)', $attendance['double_time_hours'], $doubleOtRate),
+                calculationBasis: "{$minutes} minutes @ {$rate}/hr ({$multiplier}x)",
             );
         }
 
@@ -291,7 +293,7 @@ final class PayrollCalculationEngine
         // Gross = Prorated Basic + Allowances + Normal OT + Double OT + Adjustment Additions
         $grossPay = bcadd($proratedBasic, $totalAllowances, 4);
         $grossPay = bcadd($grossPay, $normalOtAmount, 4);
-        $grossPay = bcadd($grossPay, $doubleOtAmount, 4);
+        $grossPay = bcadd($grossPay, $holidayOvertimeAmount, 4);
         $grossPay = bcadd($grossPay, $adjustmentAdditions, 4);
 
         // 7. Statutory Contributions

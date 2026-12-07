@@ -472,6 +472,7 @@ final class ShiftManagementPhase1ATest extends TestCase
             $this->patchJson("/api/v1/hr/shift-swaps/{$swapId}/peer-action", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 1,
                 'peer_employee_id' => $empB->id,
                 'accept' => true,
             ])->assertStatus(403);
@@ -557,12 +558,13 @@ final class ShiftManagementPhase1ATest extends TestCase
                 'calendar_year' => 2026,
                 'is_default' => false,
             ]);
-            HrHoliday::create([
+            $holiday = HrHoliday::create([
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgA,
                 'calendar_id' => $calA->id,
                 'name' => 'Org A Founders Day',
                 'holiday_date' => '2026-12-07',
+                'overtime_multiplier' => '2.50',
             ]);
 
             // Create Tenant Default calendar with holiday on Monday 2026-12-14
@@ -607,6 +609,10 @@ final class ShiftManagementPhase1ATest extends TestCase
 
             $agg = $payrollIntegration->aggregateAttendance($tenantId, (int) $empA->id, '2026-12-01', '2026-12-31');
             $this->assertSame('4.00', $agg['double_time_hours']);
+            $this->assertSame(['2.50' => 240], $agg['holiday_overtime_minutes_by_multiplier']);
+            $holiday->update(['overtime_multiplier' => '3.00']);
+            $updated = $payrollIntegration->aggregateAttendance($tenantId, (int) $empA->id, '2026-12-01', '2026-12-31');
+            $this->assertSame(['2.50' => 240], $updated['holiday_overtime_minutes_by_multiplier']);
 
             // Absent reallocation: empB is absent on 2026-12-21 (Monday), covered by empCover
             $rosterService->reallocateCover($tenantId, new ShiftReallocationData(
@@ -670,6 +676,14 @@ final class ShiftManagementPhase1ATest extends TestCase
             $orgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-CRUD']);
             $emp1 = $this->createEmployee($tenantId, $orgId, 'Emp 1', 'EMP-C1');
             $emp2 = $this->createEmployee($tenantId, $orgId, 'Emp 2', 'EMP-C2');
+            $anotherOrg = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'Other Team', 'code' => 'HQ-OTHER']);
+            $this->createEmployee($tenantId, $anotherOrg, 'Another employee', 'EMP-OTHER');
+            $roster = "/api/v1/hr/roster?tenant_id={$tenantId}&organization_unit_id={$orgId}&start_date=2026-12-01";
+            $this->getJson($roster.'&end_date=2026-12-03&per_page=1&page=2')
+                ->assertOk()->assertJsonPath('current_page', 2)->assertJsonPath('total', 2)
+                ->assertJsonCount(1, 'data')->assertJsonPath('data.0.employee.id', $emp2->id)
+                ->assertJsonCount(3, 'data.0.days');
+            $this->getJson($roster.'&end_date=2027-12-01')->assertUnprocessable()->assertJsonValidationErrors('end_date');
 
             $shiftRes = $this->postJson('/api/v1/hr/shifts', [
                 'tenant_id' => $tenantId,
@@ -793,6 +807,15 @@ final class ShiftManagementPhase1ATest extends TestCase
                 'reallocation_date' => '2026-12-28',
             ])->assertStatus(422);
 
+            $this->postJson('/api/v1/hr/shift-reallocations', [
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgId,
+                'absent_employee_id' => $emp2->id,
+                'cover_employee_id' => $emp1->id,
+                'shift_id' => $shiftId,
+                'reallocation_date' => '2026-12-28',
+            ])->assertUnprocessable();
+
             $this->getJson("/api/v1/hr/shift-reallocations/{$reallocId}?tenant_id={$tenantId}&organization_unit_id={$orgId}")
                 ->assertStatus(200);
 
@@ -855,7 +878,7 @@ final class ShiftManagementPhase1ATest extends TestCase
             $this->patchJson("/api/v1/hr/shift-rotations/{$rotId}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
-                'expected_version' => 1,
+                'expected_version' => 4,
                 'cycle_days' => 3,
             ])->assertStatus(200)
                 ->assertJsonCount(1, 'data.steps');

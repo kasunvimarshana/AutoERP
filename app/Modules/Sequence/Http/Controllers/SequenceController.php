@@ -14,11 +14,13 @@ namespace Modules\Sequence\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Routing\Controller;
-use Modules\Core\DTOs\PagedResult;
+use Modules\Core\Results\Error;
 use Modules\Sequence\Constants\SequenceErrorCode;
+use Modules\Sequence\Http\Requests\DeleteSequenceRequest;
 use Modules\Sequence\Http\Requests\GenerateSequenceNumberRequest;
 use Modules\Sequence\Http\Requests\ListSequenceRequest;
 use Modules\Sequence\Http\Requests\PreviewSequenceNumberRequest;
+use Modules\Sequence\Http\Requests\SequenceScopeRequest;
 use Modules\Sequence\Http\Requests\UpsertSequenceRequest;
 use Modules\Sequence\Http\Resources\SequenceResource;
 use Modules\Sequence\Services\Sequences\CreateSequenceService;
@@ -43,16 +45,7 @@ final class SequenceController extends Controller
 
     public function index(ListSequenceRequest $request): JsonResponse
     {
-        $result = $this->listSequences->execute($request->validated());
-
-        if ($result->isFailure()) {
-            return response()->json(['message' => $result->errorOrFail()->message], 422);
-        }
-
-        $page = $result->valueOrFail();
-        if (! $page instanceof PagedResult) {
-            return response()->json(['message' => 'Unexpected list response.'], 500);
-        }
+        $page = $this->listSequences->execute($request->validated());
 
         return response()->json([
             'data' => SequenceResource::collection($page->items)->resolve(),
@@ -60,89 +53,63 @@ final class SequenceController extends Controller
         ]);
     }
 
-    public function show(ListSequenceRequest $request, int|string $sequence): JsonResponse|SequenceResource
+    public function show(SequenceScopeRequest $request, int|string $sequence): JsonResponse|SequenceResource
     {
-        $result = $this->getSequence->execute($sequence, $request->tenantId());
+        $result = $this->getSequence->execute($sequence, $request->tenantId(), $request->sequenceOrganizationUnitId());
 
-        if ($result->isFailure()) {
-            return response()->json(['message' => $result->errorOrFail()->message], 404);
-        }
-
-        return new SequenceResource($result->valueOrFail());
+        return $result->isFailure() ? $this->failure($result->errorOrFail()) : new SequenceResource($result->valueOrFail());
     }
 
-    public function store(UpsertSequenceRequest $request): JsonResponse|SequenceResource
+    public function store(UpsertSequenceRequest $request): JsonResponse
     {
         $result = $this->createSequence->execute($request->validated());
 
-        if ($result->isFailure()) {
-            $error = $result->errorOrFail();
-            $status = $error->code === SequenceErrorCode::CONFLICT ? 409 : 422;
-
-            return response()->json(['message' => $error->message], $status);
-        }
-
-        return (new SequenceResource($result->valueOrFail()))->response()->setStatusCode(201);
+        return $result->isFailure()
+            ? $this->failure($result->errorOrFail())
+            : (new SequenceResource($result->valueOrFail()))->response()->setStatusCode(201);
     }
 
     public function update(UpsertSequenceRequest $request, int|string $sequence): JsonResponse|SequenceResource
     {
-        $result = $this->updateSequence->execute($sequence, $request->validated(), $request->tenantId());
+        $result = $this->updateSequence->execute($sequence, $request->validated(), $request->tenantId(), $request->sequenceOrganizationUnitId());
 
-        if ($result->isFailure()) {
-            $error = $result->errorOrFail();
-            $status = match ($error->code) {
-                SequenceErrorCode::NOT_FOUND => 404,
-                SequenceErrorCode::CONFLICT => 409,
-                default => 422,
-            };
-
-            return response()->json(['message' => $error->message], $status);
-        }
-
-        return new SequenceResource($result->valueOrFail());
+        return $result->isFailure() ? $this->failure($result->errorOrFail()) : new SequenceResource($result->valueOrFail());
     }
 
-    public function destroy(ListSequenceRequest $request, int|string $sequence): JsonResponse
+    public function destroy(DeleteSequenceRequest $request, int|string $sequence): JsonResponse
     {
-        $result = $this->deleteSequence->execute($sequence, $request->tenantId());
+        $result = $this->deleteSequence->execute($sequence, $request->tenantId(), $request->sequenceOrganizationUnitId(), $request->expectedVersion());
 
-        if ($result->isFailure()) {
-            $error = $result->errorOrFail();
-            $status = $error->code === SequenceErrorCode::CONFLICT ? 409 : 404;
-
-            return response()->json(['message' => $error->message], $status);
-        }
-
-        return response()->json(null, 204);
+        return $result->isFailure() ? $this->failure($result->errorOrFail()) : response()->json(null, 204);
     }
 
     public function previewNumber(PreviewSequenceNumberRequest $request): JsonResponse
     {
         $result = $this->previewSequenceNumber->execute($request->validated());
 
-        if ($result->isFailure()) {
-            return response()->json(['message' => $result->errorOrFail()->message], 422);
-        }
-
-        return response()->json($result->valueOrFail());
+        return $result->isFailure() ? $this->failure($result->errorOrFail()) : response()->json($result->valueOrFail());
     }
 
     public function generateNumber(GenerateSequenceNumberRequest $request): JsonResponse
     {
-        $result = $this->generateSequenceNumber->execute($request->validated());
+        $result = $this->generateSequenceNumber->execute(
+            $request->safe()->except('idempotency_key'),
+            idempotencyKey: $request->validated('idempotency_key'),
+            actorId: $request->userId(),
+        );
 
-        if ($result->isFailure()) {
-            $error = $result->errorOrFail();
-            $status = match ($error->code) {
-                SequenceErrorCode::CONCURRENCY_CONFLICT => 409,
-                SequenceErrorCode::INTERNAL_ERROR => 500,
-                default => 422,
-            };
+        return $result->isFailure() ? $this->failure($result->errorOrFail()) : response()->json($result->valueOrFail());
+    }
 
-            return response()->json(['message' => $error->message], $status);
-        }
+    private function failure(Error $error): JsonResponse
+    {
+        $status = match ($error->code) {
+            SequenceErrorCode::NOT_FOUND => 404,
+            SequenceErrorCode::CONFLICT, SequenceErrorCode::CONCURRENCY_CONFLICT => 409,
+            SequenceErrorCode::INTERNAL_ERROR => 500,
+            default => 422,
+        };
 
-        return response()->json($result->valueOrFail());
+        return response()->json(['message' => $error->message], $status);
     }
 }

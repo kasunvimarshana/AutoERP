@@ -20,7 +20,6 @@ use Modules\Hr\Enums\Gender;
 final class UpdateEmployeeRequest extends TenantScopedRequest
 {
     private const EDITABLE_FIELDS = [
-        'organization_unit_id',
         'code',
         'first_name',
         'middle_name',
@@ -83,7 +82,6 @@ final class UpdateEmployeeRequest extends TenantScopedRequest
         return new UpdateEmployeeData(
             rowVersion: (int) $v['row_version'],
             provided: array_values(array_intersect(self::EDITABLE_FIELDS, array_keys($v))),
-            organizationUnitId: $i('organization_unit_id'),
             code: $s('code'),
             firstName: $s('first_name'),
             middleName: $s('middle_name'),

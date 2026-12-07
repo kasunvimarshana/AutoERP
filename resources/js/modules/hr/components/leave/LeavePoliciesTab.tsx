@@ -350,8 +350,9 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
                             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Annual Allocation (Days)</label>
                             <input
                                 type="number"
-                                step="0.5"
+                                step="0.01"
                                 min="0"
+                                max="999.99"
                                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
                                 value={annualAllocationDays}
                                 onChange={(e) => setAnnualAllocationDays(e.target.value)}
@@ -371,6 +372,9 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
                                     </option>
                                 ))}
                             </select>
+                            {(accrualFrequency === 'monthly_prorated' || accrualFrequency === 'quarterly') && (
+                                <p className="mt-1 text-xs text-gray-500">Days become available after the period closes. Partial periods accrue for eligible calendar days.</p>
+                            )}
                         </div>
                         <div>
                             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Max Consecutive Days</label>
@@ -389,8 +393,9 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
                             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Max Carry Forward (Days)</label>
                             <input
                                 type="number"
-                                step="0.5"
+                                step="0.01"
                                 min="0"
+                                max="999.99"
                                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
                                 value={maxCarryForwardDays}
                                 onChange={(e) => setMaxCarryForwardDays(e.target.value)}
@@ -401,10 +406,12 @@ export function LeavePoliciesTab({ canManage }: LeavePoliciesTabProps) {
                             <input
                                 type="number"
                                 min={0}
+                                max={12}
                                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
                                 value={carryForwardExpiryMonths}
                                 onChange={(e) => setCarryForwardExpiryMonths(Number(e.target.value) || 0)}
                             />
+                            <p className="mt-1 text-xs text-gray-500">Enter 0 to keep carried days through the end of the year.</p>
                         </div>
                     </div>
                     <div className="grid grid-cols-2 gap-3">

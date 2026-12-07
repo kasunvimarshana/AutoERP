@@ -234,6 +234,9 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
     Route::get('vehicles/available', [VehicleUseController::class, 'available']);
 
     Route::prefix('reports')->middleware('tenant.permission:'.RentalAuthorization::REPORT_VIEW)->group(function (): void {
+        Route::get('work/{report}', [RentalReportsController::class, 'workReport']);
+        Route::get('work/{report}/export/{format}', [RentalReportsController::class, 'exportWorkReport'])->whereIn('format', ['pdf', 'print', 'html']);
+
         Route::get('running-chart-sheet', [RunningChartReportController::class, 'show']);
         Route::get('running-chart-sheet/export/{format}', [RunningChartReportController::class, 'export'])->whereIn('format', ['pdf', 'print', 'html']);
 
@@ -245,6 +248,8 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
 
         Route::get('revenue-licenses', [RentalReportsController::class, 'revenueLicenses']);
         Route::get('revenue-licenses/export/{format}', [RentalReportsController::class, 'exportRevenueLicenses'])->whereIn('format', ['pdf', 'print', 'html']);
+        Route::get('insurance-expiry', [RentalReportsController::class, 'insuranceExpiry']);
+        Route::get('insurance-expiry/export/{format}', [RentalReportsController::class, 'exportInsuranceExpiry'])->whereIn('format', ['pdf', 'print', 'html']);
 
         Route::get('rental-revenue', [RentalReportsController::class, 'rentalRevenue']);
         Route::get('rental-revenue/export/{format}', [RentalReportsController::class, 'exportRentalRevenue'])->whereIn('format', ['pdf', 'print', 'html']);
@@ -274,7 +279,8 @@ Route::prefix('api/v1/vehicle-rental')->middleware([
         Route::delete('{cycle}/items/{item}', [BillingCycleController::class, 'removeItem'])->whereNumber(['cycle', 'item']);
         Route::get('{cycle}/preview', [BillingCycleController::class, 'preview'])->whereNumber('cycle');
         Route::post('{cycle}/preview', [BillingCycleController::class, 'preview'])->whereNumber('cycle');
-        Route::post('{cycle}/finalize', [BillingCycleController::class, 'finalize'])->whereNumber('cycle');
+        Route::post('{cycle}/finalize', [BillingCycleController::class, 'finalize'])
+            ->whereNumber('cycle')->middleware('tenant.feature:'.TenantFeature::INVOICE);
     });
     Route::post('{kind}/agreements/{agreement}/billing-cycles', [BillingCycleController::class, 'store'])
         ->whereIn('kind', array_column(AgreementKind::cases(), 'value'))

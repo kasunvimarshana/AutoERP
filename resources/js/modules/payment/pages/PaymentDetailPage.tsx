@@ -110,7 +110,7 @@ export default function PaymentDetailPage() {
             key: 'amount',
             header: 'Amount',
             className: 'text-right',
-            render: (row) => <MoneyDisplay value={row.amount} currency={value.currency?.code ?? undefined} />,
+            render: (row) => <MoneyDisplay value={row.amount} currency={value.currency?.code ?? ''} preservePrecision />,
         },
         {
             key: 'payee_reference',
@@ -231,6 +231,10 @@ export default function PaymentDetailPage() {
         }
     }
 
+    const printDocument = value.posting_status === 'posted'
+        ? value.direction === 'inbound' ? 'receipt' : 'voucher'
+        : 'payment record';
+
     return <>
         <ContentHeader
             title={value.payment_number ?? 'Payment'}
@@ -246,9 +250,9 @@ export default function PaymentDetailPage() {
                 {canPreviewCheque && chequeLines.length === 1 && (
                     <LinkButton to={`/payments/${id}/lines/${chequeLines[0].id}/cheque-print`} variant="secondary">Preview cheque</LinkButton>
                 )}
-                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'print'), 'print')}>Print receipt</Button>
-                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'html'), 'html')}>View receipt</Button>
-                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'pdf'), 'pdf')}>PDF receipt</Button>
+                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'print'), 'print')}>Print {printDocument}</Button>
+                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'html'), 'html')}>View {printDocument}</Button>
+                <Button variant="secondary" onClick={() => exportDocument(getPaymentReceiptUrl(id, 'pdf'), 'pdf')}>Download PDF</Button>
             </div>}
         />
         <Panel className="p-0">
@@ -266,10 +270,10 @@ export default function PaymentDetailPage() {
                     { label: 'Direction', value: humanize(value.direction) },
                     { label: 'Currency', value: value.currency?.code ?? '-' },
                     { label: 'Exchange rate', value: value.exchange_rate ?? '-' },
-                    { label: 'Total', value: <MoneyDisplay value={value.total_amount} currency={value.currency?.code ?? undefined} /> },
-                    { label: 'Allocated', value: <MoneyDisplay value={value.allocated_amount} currency={value.currency?.code ?? undefined} /> },
-                    { label: 'Unapplied', value: <MoneyDisplay value={value.unapplied_amount} currency={value.currency?.code ?? undefined} /> },
-                    { label: 'Refunded', value: <MoneyDisplay value={value.refunded_amount} currency={value.currency?.code ?? undefined} /> },
+                    { label: 'Total', value: <MoneyDisplay value={value.total_amount} currency={value.currency?.code ?? ''} preservePrecision /> },
+                    { label: 'Allocated', value: <MoneyDisplay value={value.allocated_amount} currency={value.currency?.code ?? ''} preservePrecision /> },
+                    { label: 'Unapplied', value: <MoneyDisplay value={value.unapplied_amount} currency={value.currency?.code ?? ''} preservePrecision /> },
+                    { label: 'Refunded', value: <MoneyDisplay value={value.refunded_amount} currency={value.currency?.code ?? ''} preservePrecision /> },
                     { label: 'Finance posting', value: value.finance_posting_reference ?? '-' },
                     { label: 'Source', value: humanize(value.source_type) },
                 ]} />}

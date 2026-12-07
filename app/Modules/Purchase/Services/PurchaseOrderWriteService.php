@@ -46,11 +46,11 @@ final class PurchaseOrderWriteService
     {
         $this->validateOrderData($data);
 
-        $number = $data->purchaseOrderNumber
-            ?? $this->numbers->next($data->tenantId, 'PO', 'purchase_orders', 'purchase_order_number');
-        $this->assertUniqueNumber($data->tenantId, $number);
+        return DB::transaction(function () use ($data): PurchaseOrder {
+            $number = $data->purchaseOrderNumber
+                ?? $this->numbers->next($data->tenantId, 'PO', 'purchase_orders', 'purchase_order_number');
+            $this->assertUniqueNumber($data->tenantId, $number);
 
-        return DB::transaction(function () use ($data, $number): PurchaseOrder {
             $calculation = $this->calculator->calculate($data->lines, $data->adjustments);
             $order = PurchaseOrder::query()->create([
                 'tenant_id' => $data->tenantId,

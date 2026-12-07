@@ -16,6 +16,8 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Validation\Rule;
 use Modules\Core\Contracts\PermissionCheckerInterface;
 use Modules\Core\Http\Requests\TenantScopedRequest;
+use Modules\Hr\Enums\BiometricPunchState;
+use Modules\Hr\Enums\BiometricVerifyMethod;
 use Modules\Hr\Enums\CaptureMethod;
 use Modules\Hr\Enums\PunchType;
 use Modules\Hr\Models\HrAttendanceKiosk;
@@ -38,22 +40,45 @@ final class HrAttendanceCaptureController
     {
         $validated = $request->validate([
             'capture_method' => ['required', 'string', Rule::enum(CaptureMethod::class)],
-            'payload' => ['required', 'array'],
+            'payload' => ['required', 'array:employee_id,punch_type,punch_time,notes,device_id,device_uuid,latitude,longitude,accuracy_meters,photo_path,geofence_id,card_uid,tag_uid,barcode,credential_value,qr_token,biometric_device_id,device_code,biometric_user_id,punch_state,verify_method'],
+            'payload.employee_id' => ['nullable', 'integer', 'min:1'],
+            'payload.punch_type' => ['nullable', 'string', Rule::enum(PunchType::class)],
+            'payload.punch_time' => ['nullable', 'date'],
+            'payload.notes' => ['nullable', 'string', 'max:255'],
+            'payload.device_id' => ['nullable', 'string', 'max:64'],
+            'payload.device_uuid' => ['nullable', 'string', 'max:128'],
+            'payload.latitude' => ['nullable', 'numeric', 'between:-90,90'],
+            'payload.longitude' => ['nullable', 'numeric', 'between:-180,180'],
+            'payload.accuracy_meters' => ['nullable', 'integer', 'between:0,4294967295'],
+            'payload.photo_path' => ['nullable', 'string', 'max:255'],
+            'payload.geofence_id' => ['nullable', 'integer', 'min:1'],
+            'payload.card_uid' => ['nullable', 'string', 'max:128'],
+            'payload.tag_uid' => ['nullable', 'string', 'max:128'],
+            'payload.barcode' => ['nullable', 'string', 'max:128'],
+            'payload.credential_value' => ['nullable', 'string', 'max:128'],
+            'payload.qr_token' => ['nullable', 'string', 'max:512'],
+            'payload.biometric_device_id' => ['nullable', 'integer', 'min:1'],
+            'payload.device_code' => ['nullable', 'string', 'max:64'],
+            'payload.biometric_user_id' => ['nullable', 'string', 'max:64'],
+            'payload.punch_state' => ['nullable', 'string', Rule::enum(BiometricPunchState::class)],
+            'payload.verify_method' => ['nullable', 'string', Rule::enum(BiometricVerifyMethod::class)],
         ]);
 
         $method = CaptureMethod::from($validated['capture_method']);
         $payload = $validated['payload'];
-        if (isset($payload['employee_id']) && is_numeric($payload['employee_id'])) {
+        $canManage = $this->canManageAttendance($request);
+        if ($method === CaptureMethod::Biometric) {
+            abort_unless($this->permissions->allows((int) $request->userId(), $request->tenantId(), HrAuthorizationService::SYNC_BIOMETRIC_DEVICES), 403);
+        } elseif (! $canManage) {
+            abort_if(isset($payload['punch_time']) || in_array($method, [CaptureMethod::ManualAdmin, CaptureMethod::FileUpload], true), 403, 'Only attendance managers can enter historical punches.');
+        }
+        if (isset($payload['employee_id'])) {
             if ($forbidden = $this->authorizeEmployeeCapture($request, (int) $payload['employee_id'])) {
                 return $forbidden;
             }
         }
-        $payload['ip_address'] ??= $request->ip();
-        $payload['organization_unit_id'] ??= $request->organizationUnitId();
 
-        $punch = $this->captureService->capture($request->tenantId(), $method, $payload);
-
-        return response()->json(['data' => $punch], 201);
+        return $this->captureWithContext($request, $method, $payload);
     }
 
     public function webPunch(TenantScopedRequest $request): JsonResponse
@@ -84,9 +109,9 @@ final class HrAttendanceCaptureController
         $validated = $request->validate([
             'employee_id' => ['required', 'integer'],
             'punch_type' => ['required', 'string', Rule::enum(PunchType::class)],
-            'latitude' => ['required', 'numeric'],
-            'longitude' => ['required', 'numeric'],
-            'accuracy_meters' => ['nullable', 'integer', 'min:0'],
+            'latitude' => ['required', 'numeric', 'between:-90,90'],
+            'longitude' => ['required', 'numeric', 'between:-180,180'],
+            'accuracy_meters' => ['nullable', 'integer', 'between:0,4294967295'],
             'device_uuid' => ['nullable', 'string', 'max:128'],
             'photo_path' => ['nullable', 'string', 'max:255'],
             'geofence_id' => ['nullable', 'integer'],
@@ -122,15 +147,7 @@ final class HrAttendanceCaptureController
             'device_id' => ['nullable', 'string', 'max:64'],
         ]);
 
-        $punch = $this->captureService->recordRfidPunch(
-            tenantId: $request->tenantId(),
-            cardUid: $validated['card_uid'],
-            punchType: PunchType::from($validated['punch_type']),
-            deviceId: $validated['device_id'] ?? null,
-            ipAddress: $request->ip(),
-        );
-
-        return response()->json(['data' => $punch], 201);
+        return $this->captureWithContext($request, CaptureMethod::RfidCard, $validated);
     }
 
     public function nfcPunch(TenantScopedRequest $request): JsonResponse
@@ -142,16 +159,7 @@ final class HrAttendanceCaptureController
             'device_uuid' => ['nullable', 'string', 'max:128'],
         ]);
 
-        $punch = $this->captureService->recordNfcPunch(
-            tenantId: $request->tenantId(),
-            tagUid: $validated['tag_uid'],
-            punchType: PunchType::from($validated['punch_type']),
-            deviceId: $validated['device_id'] ?? null,
-            deviceUuid: $validated['device_uuid'] ?? null,
-            ipAddress: $request->ip(),
-        );
-
-        return response()->json(['data' => $punch], 201);
+        return $this->captureWithContext($request, CaptureMethod::NfcTag, $validated);
     }
 
     public function barcodePunch(TenantScopedRequest $request): JsonResponse
@@ -162,20 +170,13 @@ final class HrAttendanceCaptureController
             'device_id' => ['nullable', 'string', 'max:64'],
         ]);
 
-        $punch = $this->captureService->recordBarcodePunch(
-            tenantId: $request->tenantId(),
-            barcode: $validated['barcode'],
-            punchType: PunchType::from($validated['punch_type']),
-            deviceId: $validated['device_id'] ?? null,
-        );
-
-        return response()->json(['data' => $punch], 201);
+        return $this->captureWithContext($request, CaptureMethod::Barcode, $validated);
     }
 
     public function kioskQrToken(TenantScopedRequest $request, int $kiosk): JsonResponse
     {
         $kioskModel = HrAttendanceKiosk::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $kiosk)
             ->where('is_active', true)
             ->firstOrFail();
@@ -189,10 +190,10 @@ final class HrAttendanceCaptureController
     {
         $validated = $request->validate([
             'employee_id' => ['required', 'integer'],
-            'qr_token' => ['required', 'string'],
+            'qr_token' => ['required', 'string', 'max:512'],
             'punch_type' => ['required', 'string', Rule::enum(PunchType::class)],
-            'latitude' => ['nullable', 'numeric'],
-            'longitude' => ['nullable', 'numeric'],
+            'latitude' => ['nullable', 'numeric', 'between:-90,90'],
+            'longitude' => ['nullable', 'numeric', 'between:-180,180'],
             'device_uuid' => ['nullable', 'string', 'max:128'],
         ]);
 
@@ -200,17 +201,7 @@ final class HrAttendanceCaptureController
             return $forbidden;
         }
 
-        $punch = $this->captureService->recordKioskQrPunch(
-            tenantId: $request->tenantId(),
-            employeeId: (int) $validated['employee_id'],
-            qrToken: $validated['qr_token'],
-            punchType: PunchType::from($validated['punch_type']),
-            latitude: isset($validated['latitude']) ? (float) $validated['latitude'] : null,
-            longitude: isset($validated['longitude']) ? (float) $validated['longitude'] : null,
-            deviceUuid: $validated['device_uuid'] ?? null,
-        );
-
-        return response()->json(['data' => $punch], 201);
+        return $this->captureWithContext($request, CaptureMethod::TotpQr, $validated);
     }
 
     public function previewImport(TenantScopedRequest $request): JsonResponse
@@ -228,7 +219,7 @@ final class HrAttendanceCaptureController
             $csvContent = (string) ($validated['csv_content'] ?? '');
         }
 
-        $preview = $this->importService->preview($request->tenantId(), $csvContent, $filePath);
+        $preview = $this->importService->preview($request->tenantId(), $csvContent, $filePath, $request->organizationUnitId());
 
         return response()->json(['data' => $preview]);
     }
@@ -258,6 +249,7 @@ final class HrAttendanceCaptureController
             fileName: $fileName,
             csvContent: $csvContent,
             filePath: $filePath,
+            organizationUnitId: $request->organizationUnitId(),
         );
 
         return response()->json(['data' => $result], 201);
@@ -268,22 +260,28 @@ final class HrAttendanceCaptureController
         $tenantId = $request->tenantId();
         $currentUserId = (int) $request->currentUserId();
 
-        if ($this->permissions->allows($currentUserId, $tenantId, HrAuthorizationService::MANAGE_ATTENDANCE)) {
-            return null;
-        }
-
-        $ownsEmployee = HrEmployee::query()
-            ->where('tenant_id', $tenantId)
-            ->where('id', $employeeId)
-            ->where('user_id', $currentUserId)
-            ->exists();
-
-        if (! $ownsEmployee) {
+        $employee = HrEmployee::query()->forTenant($tenantId, $request->organizationUnitId())->findOrFail($employeeId);
+        if (! $this->canManageAttendance($request) && $employee->user_id !== $currentUserId) {
             return response()->json([
                 'message' => 'You can only record attendance punches for your own employee profile.',
             ], 403);
         }
 
         return null;
+    }
+
+    /** @param array<string, mixed> $payload */
+    private function captureWithContext(TenantScopedRequest $request, CaptureMethod $method, array $payload): JsonResponse
+    {
+        $payload['ip_address'] = $request->ip();
+        $payload['organization_unit_id'] = $request->organizationUnitId();
+        $payload['credential_user_id'] = $this->canManageAttendance($request) ? null : $request->userId();
+
+        return response()->json(['data' => $this->captureService->capture($request->tenantId(), $method, $payload)], 201);
+    }
+
+    private function canManageAttendance(TenantScopedRequest $request): bool
+    {
+        return $this->permissions->allows((int) $request->userId(), $request->tenantId(), HrAuthorizationService::MANAGE_ATTENDANCE);
     }
 }

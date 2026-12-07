@@ -25,6 +25,7 @@ use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\VehicleUseAction;
 use Modules\VehicleRental\Http\Requests\AgreementRequest;
 use Modules\VehicleRental\Services\AgreementService;
+use Modules\VehicleRental\Services\FleetUtilizationReportService;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RunningChartRegisterService;
@@ -32,6 +33,7 @@ use Modules\VehicleRental\Services\RunningChartReportService;
 use Modules\VehicleRental\Services\RunningChartService;
 use Modules\VehicleRental\Services\TwoStageInvoicingService;
 use Modules\VehicleRental\Services\UsageChargeBilling;
+use Modules\VehicleRental\Services\VehicleProfitabilityReportService;
 use Modules\VehicleRental\Services\VehicleUseService;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Tests\TestCase;
@@ -512,6 +514,19 @@ final class RunningChartFlexibleEntryTest extends TestCase
 
             self::assertSame(RunningChartStatus::Finalized, $custChart->fresh()->status);
             self::assertSame(RunningChartStatus::Finalized, $ownerChart->fresh()->status);
+
+            $nextTrip = $service->create($context, $use->id, $use->row_version, array_replace($facts, [
+                'reference' => 'CHART-OWNER-NEXT-TRIP',
+                'entry_type' => RunningChartEntryType::Owner->value,
+                'starts_at' => '2026-09-07T12:45:00+05:30',
+                'ends_at' => '2026-09-07T13:45:00+05:30',
+                'start_odometer' => '140',
+                'end_odometer' => '160',
+            ]));
+            $service->change($context, $nextTrip->id, $nextTrip->row_version, RunningChartAction::Finalize);
+            $period = ['start_date' => '2026-09-07', 'end_date' => '2026-09-07'];
+            self::assertSame(60, app(FleetUtilizationReportService::class)->generate($context, $period)['summary']['total_distance_km']);
+            self::assertSame('50.000', app(VehicleProfitabilityReportService::class)->generate($context, $period)['summary']['fleet_total_distance_km']);
 
             // 1. Another customer chart on the SAME vehicle in that period MUST fail with timeline conflict
             $duplicateCust = $service->create($context, $use->id, $use->row_version, array_replace($facts, [

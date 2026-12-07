@@ -28,7 +28,6 @@ use Modules\Payment\Enums\PaymentInstrumentStatus;
 use Modules\Payment\Enums\PaymentLifecycleDimension;
 use Modules\Payment\Enums\PaymentPostingStatus;
 use Modules\Payment\Enums\PaymentType;
-use Modules\Payment\Enums\UnappliedBalanceStatus;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentReversal;
 
@@ -41,6 +40,7 @@ final class PaymentReversalService
         private readonly FinancePaymentReversalInterface $financeReversals,
         private readonly PaymentLifecycleEventRecorder $events,
         private readonly PaymentBalanceSynchronizer $balances,
+        private readonly PaymentUnappliedBalanceService $unappliedBalances,
         private readonly PaymentAllocationFinanceService $allocationFinance,
         private readonly PaymentRefundFinanceService $refundFinance,
     ) {}
@@ -49,7 +49,7 @@ final class PaymentReversalService
     {
         return DB::transaction(function () use ($data): PaymentReversal {
             $payment = Payment::query()
-                ->with(['allocations', 'unappliedBalance'])
+                ->with('allocations')
                 ->lockForUpdate()
                 ->findOrFail($data->paymentId);
             $this->assertVersion($payment, $data->expectedVersion);
@@ -122,6 +122,14 @@ final class PaymentReversalService
                     'status' => AllocationStatus::Reversed->value,
                     'active_identity_slot' => null,
                     'row_version' => (int) $allocation->row_version + 1,
+                    'metadata' => array_merge($allocation->metadata ?? [], [
+                        'reversal' => [
+                            'reversal_date' => $data->reversalDate,
+                            'reason' => $data->reason,
+                            'reversed_at' => now()->toIso8601String(),
+                            'reversed_by' => $data->reversedBy,
+                        ],
+                    ]),
                 ])->save();
             }
             foreach ($payment->allocations()
@@ -171,15 +179,7 @@ final class PaymentReversalService
                 $data,
             );
 
-            if ($payment->unappliedBalance !== null) {
-                $payment->unappliedBalance->forceFill([
-                    'allocation_status' => PaymentAllocationState::Unallocated->value,
-                    'allocated_amount' => '0.000000',
-                    'remaining_amount' => '0.000000',
-                    'status' => UnappliedBalanceStatus::Cancelled->value,
-                    'row_version' => (int) $payment->unappliedBalance->row_version + 1,
-                ])->save();
-            }
+            $this->unappliedBalances->cancel($payment);
 
             $this->synchronizeOriginalAfterRefundReversal($payment, $data->reversedBy);
 

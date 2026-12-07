@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\Hr\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Enums\CompOffStatus;
 use Modules\Hr\Models\Concerns\ScopesHrTenant;
@@ -56,5 +57,10 @@ final class HrCompOffClaim extends TenantOwnedModel
     public function approver(): BelongsTo
     {
         return $this->belongsTo(UserModel::class, 'approved_by');
+    }
+
+    public function allocations(): HasMany
+    {
+        return $this->hasMany(HrCompOffAllocation::class, 'comp_off_claim_id');
     }
 }

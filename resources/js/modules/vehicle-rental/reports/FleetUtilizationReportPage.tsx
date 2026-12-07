@@ -68,7 +68,7 @@ export default function FleetUtilizationReportPage() {
                 title="Fleet Utilization & Vehicle Status Report"
                 description="Comprehensive physical fleet operational custody, period kilometer distance, and asset utilization analysis."
                 actions={
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                         <LinkButton
                             to="/vehicle-rental/reports"
                             variant="secondary"
@@ -163,6 +163,7 @@ export default function FleetUtilizationReportPage() {
 
             {data && (
                 <>
+                    <p className="text-sm text-slate-600">{data.header.duration} · Status at {data.header.status_at_label}</p>
                     {/* KPI Metrics */}
                     <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
                         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -179,16 +180,17 @@ export default function FleetUtilizationReportPage() {
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700">Idle in this report</div>
                             <div className="mt-1 text-2xl font-bold text-emerald-900">{data.summary.available_count}</div>
                             <div className="mt-1 text-xs text-slate-600">{data.summary.planned_count} planned</div>
-                            <div className="mt-1 text-[11px] text-emerald-600">Ready in garage</div>
                         </div>
                         <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-sm">
-                            <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">Average Utilization</div>
-                            <div className="mt-1 text-2xl font-bold text-blue-900">{data.summary.average_utilization_rate}%</div>
-                                <div className="mt-1 text-[11px] text-blue-600 font-medium">Mean of the vehicle utilization rates</div>
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">Fleet Utilization</div>
+                            <div className="mt-1 text-2xl font-bold text-blue-900">{data.summary.average_utilization_rate == null ? '—' : `${data.summary.average_utilization_rate}%`}</div>
+                            <div className="mt-1 text-[11px] text-blue-600 font-medium">
+                                {data.summary.covered_custody_days} of {data.summary.supply_days} supply days used
+                            </div>
                         </div>
                         <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-4 shadow-sm">
                             <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700">Total KM Driven</div>
-                            <div className="mt-1 text-2xl font-bold text-amber-900">{data.summary.total_distance_km.toLocaleString()}</div>
+                            <div className="mt-1 text-2xl font-bold text-amber-900">{data.summary.total_distance_km.toLocaleString(undefined, { maximumFractionDigits: 6 })}</div>
                             <div className="mt-1 text-[11px] text-amber-600">Sum of running chart distances</div>
                         </div>
                         <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 shadow-sm">
@@ -201,10 +203,13 @@ export default function FleetUtilizationReportPage() {
                     {/* Report Table */}
                     <Panel title={`Fleet Custody & Utilization (${data.rows.length} Vehicles)`}>
                         <p className="mb-3 text-sm text-slate-600">
-                            Utilization is the share of report days with physical custody. Each workspace calendar day counts once per vehicle, from actual handover to return. Status uses the end of the report period or the current time, whichever comes first. Distance comes from finalized Running Charts that start in the period.
+                            Utilization divides custody days within verified supply by recorded company or lease supply days. Each workspace date counts once per vehicle through the status cutoff. Distance comes from finalized Running Charts that start in the period.
                         </p>
                         {data.summary.unverified_supply_count > 0 && <p className="text-sm text-amber-800">
                             {data.summary.unverified_supply_count} vehicles have rental activity with unverified supply.
+                        </p>}
+                        {data.summary.uncovered_custody_days > 0 && <p className="text-sm text-amber-800">
+                            {data.summary.uncovered_custody_days} custody days lack matching supply evidence.
                         </p>}
                         <div className="overflow-x-auto">
                             <table className="w-full text-left text-xs">
@@ -220,6 +225,7 @@ export default function FleetUtilizationReportPage() {
                                         <th className="py-2.5 px-3 font-semibold text-right">Odometer</th>
                                         <th className="py-2.5 px-3 font-semibold text-right">Period KM</th>
                                         <th className="py-2.5 px-3 font-semibold text-right">Custody Days</th>
+                                        <th className="py-2.5 px-3 font-semibold text-right">Supply Days</th>
                                         <th className="py-2.5 px-3 font-semibold text-right">Utilization %</th>
                                     </tr>
                                 </thead>
@@ -255,22 +261,23 @@ export default function FleetUtilizationReportPage() {
                                             <td className="py-2.5 px-3 text-slate-600">{row.current_agreement}</td>
                                             <td className="py-2.5 px-3 text-slate-600">{row.current_driver}</td>
                                             <td className="py-2.5 px-3 text-right font-mono text-slate-700">{row.current_odometer}</td>
-                                            <td className="py-2.5 px-3 text-right font-semibold text-slate-900">{row.period_distance_km.toLocaleString()}</td>
+                                            <td className="py-2.5 px-3 text-right font-semibold text-slate-900">{row.period_distance_km.toLocaleString(undefined, { maximumFractionDigits: 6 })}</td>
                                             <td className="py-2.5 px-3 text-right text-slate-700">{row.days_in_custody}</td>
+                                            <td className="py-2.5 px-3 text-right text-slate-700">{row.supply_days}</td>
                                             <td className="py-2.5 px-3 text-right">
-                                                <div className="font-semibold text-slate-900">{row.utilization_rate}%</div>
-                                                <div className="h-1.5 w-16 bg-slate-200 rounded-full ml-auto mt-0.5 overflow-hidden">
+                                                <div className="font-semibold text-slate-900">{row.utilization_rate == null ? '—' : `${row.utilization_rate}%`}</div>
+                                                {row.utilization_rate != null && <div className="h-1.5 w-16 bg-slate-200 rounded-full ml-auto mt-0.5 overflow-hidden">
                                                     <div
                                                         className="h-full bg-blue-600 rounded-full"
-                                                        style={{ width: `${Math.min(100, row.utilization_rate)}%` }}
+                                                        style={{ width: `${row.utilization_rate}%` }}
                                                     />
-                                                </div>
+                                                </div>}
                                             </td>
                                         </tr>
                                     ))}
                                     {data.rows.length === 0 && (
                                         <tr>
-                                            <td colSpan={11} className="py-8 text-center text-slate-400">
+                                            <td colSpan={12} className="py-8 text-center text-slate-400">
                                                 No fleet vehicles match the selected criteria.
                                             </td>
                                         </tr>

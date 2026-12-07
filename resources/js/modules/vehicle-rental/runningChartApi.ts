@@ -62,10 +62,12 @@ export interface RunningChartReportData {
         report_date: string;
         agreement_number: string;
         agreement_id: number;
+        agreement_selection_label?: string | null;
         agreement_kind?: AgreementKind | null;
         vehicle_use_id?: number | null;
         agreement_vehicle_number: string;
         is_owner_sheet?: boolean;
+        signature_label?: string;
         lessor_id?: string;
         owner_name?: string;
     };
@@ -103,6 +105,7 @@ export interface RunningChartReportData {
         draft_chart_count?: number;
         included_km: number;
         excess_km: number;
+        has_contract_allowance?: boolean;
     };
     footer: {
         software_provider: string;

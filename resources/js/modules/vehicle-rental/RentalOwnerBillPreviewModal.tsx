@@ -227,7 +227,7 @@ export function RentalOwnerBillPreviewModal({
                                             <tr key={line.line_number} className="hover:bg-slate-50/50">
                                                 <td className="px-4 py-3 text-slate-400 font-mono text-xs">{line.line_number}</td>
                                                 <td className="px-4 py-3 font-medium text-slate-900">{line.description}</td>
-                                                <td className="px-4 py-3 text-right text-slate-600">{line.quantity}</td>
+                                                <td className="px-4 py-3 text-right text-slate-600">{line.quantity} {line.unit}</td>
                                                 <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900">
                                                     <MoneyDisplay currency={preview.currency_code} value={line.line_total} />
                                                 </td>

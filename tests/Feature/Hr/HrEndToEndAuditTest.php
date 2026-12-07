@@ -16,6 +16,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Modules\Core\Contracts\PermissionCheckerInterface;
 use Modules\Hr\Contracts\AttendanceCaptureAdapterInterface;
 use Modules\Hr\Enums\CaptureMethod;
 use Modules\Hr\Enums\CredentialStatus;
@@ -26,6 +27,7 @@ use Modules\Hr\Models\HrEmployee;
 use Modules\Hr\Models\HrEmployeeAttendanceCredential;
 use Modules\Hr\Models\HrLeaveType;
 use Modules\Hr\Services\Capture\AttendanceCaptureAdapterManager;
+use Modules\Hr\Services\HrAuthorizationService;
 use Modules\Payroll\Services\PayrollAttendanceIntegrationService;
 use Modules\User\Models\UserModel;
 use Tests\Support\ActiveTenantSubscriptionFixture;
@@ -49,6 +51,7 @@ final class HrEndToEndAuditTest extends TestCase
 
             $orgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-NFC']);
             $employee = $this->createEmployee($tenantId, $orgId, 'Kasun Perera', 'EMP-NFC-01');
+            $employee->update(['user_id' => $userId]);
 
             HrEmployeeAttendanceCredential::create([
                 'tenant_id' => $tenantId,
@@ -314,6 +317,7 @@ final class HrEndToEndAuditTest extends TestCase
 
             $orgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-LV']);
             $employee = $this->createEmployee($tenantId, $orgId, 'Dilshan Fernando', 'EMP-LV-01');
+            $employee->update(['user_id' => $userId]);
 
             $unpaidType = HrLeaveType::create([
                 'tenant_id' => $tenantId,
@@ -355,6 +359,7 @@ final class HrEndToEndAuditTest extends TestCase
             $this->patchJson("/api/v1/hr/leave-requests/{$leaveId}/action", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 1,
                 'approve' => true,
             ])->assertStatus(200)
                 ->assertJsonPath('data.status', LeaveRequestStatus::Approved->value);
@@ -381,6 +386,8 @@ final class HrEndToEndAuditTest extends TestCase
             $orgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-AUD']);
             $employee = $this->createEmployee($tenantId, $orgId, 'Audit Tester', 'EMP-AUD1');
             $employee->update(['user_id' => $userId]);
+            $this->mock(PermissionCheckerInterface::class)->shouldReceive('allows')
+                ->with($userId, $tenantId, HrAuthorizationService::MANAGE_ATTENDANCE)->andReturnTrue();
 
             // 1. Capture adapters must throw 422 (InvalidArgumentException), not 500 Undefined array key
             $this->postJson('/api/v1/hr/attendance/capture', [
@@ -583,11 +590,11 @@ final class HrEndToEndAuditTest extends TestCase
             $this->putJson("/api/v1/hr/shift-rotations/{$rotId}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
-                'expected_version' => 1,
+                'expected_version' => 2,
                 'name' => 'Updated 7-Day Rotation',
             ])->assertStatus(200)
                 ->assertJsonPath('data.name', 'Updated 7-Day Rotation')
-                ->assertJsonPath('data.row_version', 2);
+                ->assertJsonPath('data.row_version', 3);
 
             // Assign rotation & reject overlapping assignment
             $assignRes = $this->postJson('/api/v1/hr/shift-rotation-assignments', [
@@ -612,6 +619,7 @@ final class HrEndToEndAuditTest extends TestCase
             $this->deleteJson("/api/v1/hr/shift-rotations/{$rotId}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 3,
             ])->assertStatus(422);
 
             // Cancel rotation assignment with OCC
@@ -632,6 +640,12 @@ final class HrEndToEndAuditTest extends TestCase
             $this->deleteJson("/api/v1/hr/shift-rotations/{$rotId}/steps/{$stepId}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 99,
+            ])->assertConflict();
+            $this->deleteJson("/api/v1/hr/shift-rotations/{$rotId}/steps/{$stepId}", [
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgId,
+                'expected_version' => 1,
             ])->assertStatus(204);
         });
     }

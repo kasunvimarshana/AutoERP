@@ -21,6 +21,7 @@ use Modules\Hr\Enums\PunchSource;
 use Modules\Hr\Enums\PunchType;
 use Modules\Hr\Models\HrAttendanceGeofence;
 use Modules\Hr\Models\HrAttendancePunch;
+use Modules\Hr\Models\HrEmployee;
 use Modules\Hr\Services\AttendanceCalculationEngine;
 use Modules\Hr\Services\Capture\GeofenceVerificationService;
 
@@ -65,36 +66,24 @@ final class MobileGpsCaptureAdapter implements AttendanceCaptureAdapterInterface
         $ipAddress = isset($payload['ip_address']) ? (string) $payload['ip_address'] : null;
         $geofenceId = isset($payload['geofence_id']) ? (int) $payload['geofence_id'] : null;
 
-        $geofence = null;
-        if ($geofenceId !== null) {
-            $geofence = HrAttendanceGeofence::query()
-                ->where('tenant_id', $tenantId)
-                ->where('id', $geofenceId)
-                ->where('is_active', true)
-                ->first();
+        $employee = HrEmployee::query()->forTenant($tenantId)->findOrFail($employeeId);
+        $geofences = HrAttendanceGeofence::query()
+            ->forTenant($tenantId, $employee->organization_unit_id)
+            ->when($employee->organization_unit_id === null, static fn ($query) => $query->whereNull('organization_unit_id'))
+            ->where('is_active', true)
+            ->when($geofenceId !== null, static fn ($query) => $query->whereKey($geofenceId))
+            ->orderBy('id')
+            ->get();
+
+        if ($geofenceId !== null && $geofences->isEmpty()) {
+            throw new InvalidArgumentException('The selected geofence is unavailable for this employee.');
         }
 
-        if ($geofence === null) {
-            $activeGeofences = HrAttendanceGeofence::query()
-                ->where('tenant_id', $tenantId)
-                ->where('is_active', true)
-                ->get();
+        $geofence = $geofences->first(fn (HrAttendanceGeofence $candidate): bool => $this->geofenceService->isWithinGeofence($candidate, $latitude, $longitude, $accuracyMeters ?? 0)
+            && $this->geofenceService->isIpWhitelisted($candidate, $ipAddress));
 
-            foreach ($activeGeofences as $geo) {
-                if ($this->geofenceService->isWithinGeofence($geo, $latitude, $longitude, $accuracyMeters ?? 0)) {
-                    $geofence = $geo;
-                    break;
-                }
-            }
-        }
-
-        if ($geofence !== null) {
-            if (! $this->geofenceService->isWithinGeofence($geofence, $latitude, $longitude, $accuracyMeters ?? 0)) {
-                throw new InvalidArgumentException("Coordinates ({$latitude}, {$longitude}) violate geofence [{$geofence->name}].");
-            }
-            if (! $this->geofenceService->isIpWhitelisted($geofence, $ipAddress)) {
-                throw new InvalidArgumentException("Client IP [{$ipAddress}] is not authorized for geofence [{$geofence->name}].");
-            }
+        if ($geofence === null && $geofences->isNotEmpty()) {
+            throw new InvalidArgumentException('Your location or network settings violate geofence requirements.');
         }
 
         $now = isset($payload['punch_time'])
@@ -108,7 +97,7 @@ final class MobileGpsCaptureAdapter implements AttendanceCaptureAdapterInterface
         return $this->calculationEngine->recordPunch($tenantId, new PunchData(
             employeeId: $employeeId,
             punchType: $punchType,
-            punchTime: $now->toDateTimeString(),
+            punchTime: isset($payload['punch_time']) ? (string) $payload['punch_time'] : $now->toIso8601String(),
             punchSource: PunchSource::Mobile,
             captureMethod: CaptureMethod::MobileGps,
             ipAddress: $ipAddress,

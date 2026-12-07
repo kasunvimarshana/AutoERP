@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Payment\Constants\PaymentPermission;
+use Modules\Reporting\Services\ReportingAuthorizationService;
 use Modules\User\Constants\UserGuard;
 use Modules\User\Constants\UserOrganizationUnitStatus;
 use Modules\VehicleRental\Data\AgreementContext;
@@ -69,7 +70,7 @@ trait BuildsRentalFixture
 
     protected function grant(AgreementContext $context, array $permissions): void
     {
-        $allDescriptions = RentalAuthorization::descriptions() + PaymentPermission::descriptions();
+        $allDescriptions = RentalAuthorization::descriptions() + PaymentPermission::descriptions() + ReportingAuthorizationService::descriptions();
         foreach ($permissions as $name) {
             $permission = DB::table('permissions')->insertGetId([
                 'tenant_id' => $context->tenantId,

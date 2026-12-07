@@ -45,4 +45,11 @@ final class HrEmployeeAttendanceCredential extends TenantOwnedModel
     {
         return $this->belongsTo(HrEmployee::class, 'employee_id');
     }
+
+    public function assertCaptureOwner(?int $userId): void
+    {
+        if ($userId !== null) {
+            abort_unless($this->employee()->where('user_id', $userId)->exists(), 403, 'You can only record attendance with your own credential.');
+        }
+    }
 }

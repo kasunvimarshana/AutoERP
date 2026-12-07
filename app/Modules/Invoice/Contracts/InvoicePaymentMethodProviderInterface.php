@@ -23,7 +23,7 @@ interface InvoicePaymentMethodProviderInterface
         ?int $organizationUnitId,
     ): array;
 
-    /** @return list<array{number: string, date: ?string, method: string, amount: string}> */
+    /** @return list<array{number: string, date: ?string, method: string, amount: string, description?: ?string}> */
     public function settledAllocationsForInvoice(
         int $invoiceId,
         int $tenantId,

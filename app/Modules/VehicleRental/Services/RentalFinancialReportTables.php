@@ -9,6 +9,8 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Services;
 
+use Modules\VehicleRental\Enums\OwnerReportType;
+
 final class RentalFinancialReportTables
 {
     private const COMPONENTS = [
@@ -16,7 +18,10 @@ final class RentalFinancialReportTables
         'night_out' => 'Night-out', 'toll_pass' => 'Tolls', 'other' => 'Other',
     ];
 
-    private const REVENUE = ['net_of_tax' => 'Net revenue', 'tax_amount' => 'Tax', 'document_total' => 'Document total'];
+    private const REVENUE = [
+        'deductions' => 'Deductions', 'net_before_withholding' => 'Net revenue',
+        'tax_amount' => 'Tax', 'withholding' => 'Withholding', 'document_total' => 'Document total',
+    ];
 
     private const OWNER = [
         'commercial_amount' => 'Hire and charges', 'deductions' => 'Deductions', 'withholding' => 'Withholding',
@@ -35,7 +40,7 @@ final class RentalFinancialReportTables
     public function revenue(array $data): array
     {
         $listing = $data['header']['report_type'] === 'invoice_listing';
-        $columns = $listing ? ['invoice_date' => 'Date', 'invoice_number' => 'Document', 'invoice_type' => 'Type',
+        $columns = $listing ? ['invoice_date' => 'Date', 'invoice_number' => 'Document', 'document_title' => 'Type',
             'party_name' => 'Customer', 'agreement_reference' => 'Agreement', 'vehicle_number' => 'Vehicle'] : [
                 'customer_name' => 'Customer', 'agreement_reference' => 'Agreement', 'document_count' => 'Documents',
             ];
@@ -53,23 +58,74 @@ final class RentalFinancialReportTables
     public function owner(array $data): array
     {
         $type = $data['header']['report_type'];
+        if (OwnerReportType::from($type)->isStatement()) {
+            return $this->ownerStatement($data);
+        }
         $identity = ['invoice_number' => 'Bill', 'owner_name' => 'Owner', 'agreement_reference' => 'Agreement', 'vehicle_number' => 'Vehicle'];
         $tables = match ($type) {
             'wht_ledger' => [$this->table('Withholding on posted bills', $data['wht_ledger'], ['date' => 'Bill date'] + $identity, ['amount' => 'Withholding'])],
             'statement_detail_1' => [
-                $this->table('Allocated payments by currency', $data['summary']['settlements_by_currency'], [], ['amount' => 'Allocated']),
-                $this->table('Allocated payments', $data['settlements'], ['date' => 'Allocation date', 'reference' => 'Payment', 'cheque_number' => 'Cheque'] + $identity, ['amount' => 'Allocated']),
+                $this->table('Net allocations by currency', $data['summary']['settlements_by_currency'], [], ['amount' => 'Net allocated']),
+                $this->table('Allocated payments and reversals', $data['settlements'], ['date' => 'Business date', 'activity' => 'Activity', 'reference' => 'Payment', 'cheque_number' => 'Cheque'] + $identity, ['amount' => 'Movement']),
             ],
-            'statement_detail_2' => [$this->table('Bill breakdown', $data['rows'], ['invoice_date' => 'Bill date'] + $identity, self::COMPONENTS + self::OWNER)],
+            'statement_detail_2' => [
+                $this->table('Bill breakdown', $data['rows'], ['invoice_date' => 'Bill date'] + $identity, self::OWNER),
+                $this->table('Charges by bill', $data['rows'], ['invoice_number' => 'Bill'], self::COMPONENTS),
+            ],
             default => [
                 $this->table('Bill totals by currency', $data['summary']['by_currency'], [], self::OWNER),
+                ...($data['summary']['settlement_coverage_complete'] ? [
+                    $this->table('Net allocations by currency', $data['summary']['settlements_by_currency'], [], ['amount' => 'Net allocated']),
+                ] : []),
                 $this->table('Totals by owner and agreement', $data['owner_totals'], ['owner_name' => 'Owner', 'agreement_reference' => 'Agreement', 'vehicle_number' => 'Vehicle'], self::OWNER),
                 $this->table('Bills and credits', $data['rows'], ['invoice_date' => 'Bill date'] + $identity, self::OWNER),
             ],
         };
 
+        $description = 'Bills and withholding use the invoice date. Settlement activity includes allocations and reversals by business date, including those on earlier bills. Current unpaid reflects today’s recorded balances for bills in the period.';
+        if ($type === OwnerReportType::Summary->value && ! $data['summary']['settlement_coverage_complete']) {
+            $description .= ' Net settlements require reconciliation because at least one allocation reversal has an unverified business date.';
+        }
+
         return $data + [
-            'description' => 'Bills and withholding use the invoice date. Settlements use the allocation date and include payments on earlier bills. Current unpaid reflects today’s recorded balances for bills in the period.',
+            'description' => $description,
+            'tables' => $tables,
+        ];
+    }
+
+    private function ownerStatement(array $data): array
+    {
+        $identity = ['owner_label' => 'Owner / Code', 'vehicle_number' => 'Vehicle'];
+        $bill = ['invoice_number' => 'Document'] + $identity + ['agreement_reference' => 'Agreement'];
+        $payment = ['date' => 'Business date', 'reference' => 'Voucher', 'activity' => 'Activity'];
+        $tables = [
+            $this->table('Owner account balances', $data['balances'], $identity, [
+                'opening' => 'Balance brought forward', 'bills' => 'Bills and debits', 'credits' => 'Credits and deductions',
+                'reversals' => 'Document reversals', 'settlements' => 'Net settlements', 'closing' => 'Closing balance',
+            ], ['status' => 'Balance status']),
+            $this->table('Rental bills, credits and deductions', $data['statement_documents'], [
+                'date' => 'Business date', 'invoice_date' => 'Document date',
+            ] + $bill + ['activity' => 'Type', 'supply_period' => 'Supply period'], ['amount' => 'Movement']),
+            $this->table('Settlement vouchers', $data['statement_payments'], $payment
+                + ['payment_date' => 'Payment date'] + $identity + ['tender' => 'Tender and reference'], ['amount' => 'Applied movement']),
+            $this->table('Voucher allocations by bill', $data['statement_allocations'], $payment + $bill, ['amount' => 'Movement']),
+        ];
+        if ($data['header']['report_type'] === OwnerReportType::VehicleStatement->value) {
+            $tables[] = $this->table('Recorded bill lines', $data['statement_lines'], $bill + ['description' => 'Charge'], [
+                'quantity' => 'Quantity', 'unit_rate' => 'Unit rate', 'line_total' => 'Line total',
+            ]);
+        }
+        if ($data['statement_adjustments'] !== []) {
+            $tables[] = $this->table('Recorded document adjustments', $data['statement_adjustments'], $bill + [
+                'type' => 'Type', 'name' => 'Adjustment', 'description' => 'Description',
+            ], ['amount' => 'Effect on document total']);
+        }
+        if ($data['statement_issues'] !== []) {
+            $tables[] = $this->table('Evidence needing reconciliation', $data['statement_issues'], $bill, [], ['issue' => 'Reason']);
+        }
+
+        return $data + [
+            'description' => 'Opening balances include activity before the period. Bills and credits use posting dates where recorded. Settlements use allocation and reversal dates. Voucher amounts show allocations to the selected rental documents in their document currency. Unverified dates leave affected balances blank.',
             'tables' => $tables,
         ];
     }
@@ -89,7 +145,7 @@ final class RentalFinancialReportTables
         }
 
         return $data + [
-            'description' => 'Revenue and owner cost come from posted documents, excluding invoice tax. Owner cost includes recorded withholding. Direct expenses use approved gross amounts. Distance comes from finalized charts. Multi-vehicle documents without a unique vehicle stay unattributed.',
+            'description' => 'Revenue and owner cost come from posted documents before withholding and excluding invoice tax. Direct expenses use approved gross amounts. Distance uses finalized commercial kilometres or odometer movement when commercial distance is missing. Customer and combined charts take precedence over overlapping owner charts. Amounts without a unique vehicle in this workspace appear under unattributed amounts.',
             'tables' => [
                 $this->table('Fleet totals by currency', $data['summary']['by_currency'], [], self::PROFIT, ['margin_percentage' => 'Margin %']),
                 $this->table('Unattributed amounts', $data['summary']['unattributed_by_currency'], [], ['customer_revenue' => 'Net revenue', 'owner_lease_cost' => 'Owner cost']),
@@ -100,6 +156,13 @@ final class RentalFinancialReportTables
 
     public function reconciliation(array $data): array
     {
+        $side = match ($data['filters']['direction']) {
+            'outbound' => 'customer receivables',
+            'inbound' => 'owner payables',
+            default => 'customer receivables and owner payables',
+        };
+        $scope = $data['filters']['exceptions_only'] ? 'Exceptions only' : 'All posted documents';
+        $summary = $data['summary'];
         $rows = [];
         foreach ($data['rows'] as $row) {
             $row['agreement_reference'] = $row['agreement']['reference'] ?? null;
@@ -112,7 +175,7 @@ final class RentalFinancialReportTables
         }
 
         return $data + [
-            'description' => 'Traces posted rental documents dated in the selected period through their rental sources, active payment allocations, current balance and posted ledger entries. Receivables and payables retain their own direction and currency.',
+            'description' => "{$scope} for {$side} by invoice date. Reviewed {$summary['outbound']} customer and {$summary['inbound']} owner documents and found {$summary['exceptions']} with discrepancies.",
             'tables' => [
                 $this->table('Reconciliation results', $rows, [
                     'invoice_date' => 'Date', 'invoice_number' => 'Document', 'party_side' => 'Side',

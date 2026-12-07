@@ -18,23 +18,22 @@ Phone: +94713525253
             margin: 10mm 12mm 10mm 12mm;
         }
         html, body {
-            margin: 0;
-            padding: 0;
             background: #fff;
             color: #0f172a;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            font-family: "DejaVu Sans", Arial, Helvetica, sans-serif;
             font-size: 11px;
             line-height: 1.4;
         }
+        body { margin: 0; padding: 0; }
         .receipt-container {
             width: 100%;
             max-width: 820px;
             margin: 0 auto;
             padding: 20px;
         }
-        .mode-pdf .receipt-container, .mode-print .receipt-container {
+        .mode-pdf .receipt-container {
+            max-width: none;
             padding: 0;
-            max-width: 100%;
         }
         .screen-toolbar {
             display: flex;
@@ -86,13 +85,13 @@ Phone: +94713525253
         }
         .company-name {
             font-size: 20px;
-            font-weight: 800;
+            font-weight: 700;
             color: #0f172a;
             letter-spacing: -0.02em;
         }
         .doc-title {
             font-size: 16px;
-            font-weight: 800;
+            font-weight: 700;
             text-align: right;
             color: {{ $is_inbound ? '#059669' : '#2563eb' }};
             letter-spacing: 0.05em;
@@ -103,16 +102,6 @@ Phone: +94713525253
             color: #475569;
             margin-top: 4px;
         }
-        .badge {
-            display: inline-block;
-            padding: 2px 6px;
-            border-radius: 4px;
-            font-size: 10px;
-            font-weight: 700;
-            text-transform: uppercase;
-        }
-        .badge-posted { background: #dcfce7; color: #166534; }
-        .badge-approved { background: #e0f2fe; color: #075985; }
         .party-box {
             background: #f8fafc;
             border: 1px solid #e2e8f0;
@@ -163,19 +152,21 @@ Phone: +94713525253
             padding: 8px 10px;
             border-bottom: 1px solid #f1f5f9;
             font-size: 11px;
+            overflow-wrap: anywhere;
         }
         .text-right { text-align: right; }
         .text-center { text-align: center; }
         .summary-box {
             margin-top: 10px;
             margin-bottom: 16px;
-            display: flex;
-            justify-content: flex-end;
         }
         .summary-table {
-            width: 320px;
+            width: 100%;
+            max-width: 320px;
+            margin-left: auto;
             border-collapse: collapse;
         }
+        .mode-pdf .summary-table { width: 240pt; }
         .summary-table td {
             padding: 6px 10px;
             font-size: 11px;
@@ -184,7 +175,7 @@ Phone: +94713525253
             border-top: 2px solid #0f172a;
             border-bottom: 2px solid #0f172a;
             font-size: 14px;
-            font-weight: 800;
+            font-weight: 700;
         }
         .words-box {
             background: #f8fafc;
@@ -214,7 +205,8 @@ Phone: +94713525253
         @media print {
             .screen-toolbar { display: none !important; }
             body { background: #fff !important; }
-            .receipt-container { padding: 0 !important; width: 100% !important; max-width: 100% !important; }
+            .receipt-container { padding: 0; width: 100%; max-width: 100%; }
+            .data-table tr, .summary-box, .words-box, .signatures-table { page-break-inside: avoid; break-inside: avoid; }
         }
     </style>
 </head>
@@ -226,12 +218,12 @@ Phone: +94713525253
         <div>
             <div class="title">{{ $document_title }} · {{ $payment_number }}</div>
             <div style="font-size: 11px; color: #64748b; margin-top: 2px;">
-                Status: <span class="badge badge-posted">{{ $posting_status }}</span> · Date: {{ $payment_date }}
+                {{ ucfirst(str_replace('_', ' ', $is_posted ? $posting_status : $status)) }} · {{ $payment_date }}
             </div>
         </div>
         <div class="actions">
             <button type="button" class="primary" onclick="window.print()">
-                Print Receipt
+                Print {{ $is_posted ? ($is_inbound ? 'receipt' : 'voucher') : 'payment record' }}
             </button>
             <button type="button" onclick="window.close()">
                 Close
@@ -243,10 +235,10 @@ Phone: +94713525253
     <table class="header-table">
         <tr>
             <td>
-                <div class="company-name">AUTOERP ENTERPRISE</div>
-                <div style="font-size: 11px; color: #475569; margin-top: 3px;">
-                    Vehicle Rental & Fleet Management Solutions
-                </div>
+                <div class="company-name">{{ $issuer_name }}</div>
+                @if($issuer_unit)
+                    <div style="font-size: 11px; color: #475569; margin-top: 3px;">{{ $issuer_unit }}</div>
+                @endif
                 @if($agreement_reference)
                 <div style="font-size: 11px; font-weight: 600; color: #2563eb; margin-top: 4px;">
                     Agreement {{ count($agreement_references ?? []) > 1 ? 'References' : 'Ref' }}: {{ $agreement_reference }}
@@ -256,9 +248,12 @@ Phone: +94713525253
             <td>
                 <div class="doc-title">{{ $document_title }}</div>
                 <div class="doc-meta">
-                    <strong>Receipt #:</strong> {{ $payment_number }}<br>
-                    <strong>Date:</strong> {{ $payment_date }}<br>
-                    <strong>Status:</strong> <span class="badge badge-posted">{{ $posting_status }}</span>
+                    <strong>Payment #:</strong> {{ $payment_number }}<br>
+                    <strong>Payment date:</strong> {{ $payment_date }}<br>
+                    <strong>Status:</strong> {{ ucfirst(str_replace('_', ' ', $is_posted ? $posting_status : $status)) }}
+                    @if($original_payment_number)
+                        <br><strong>Original payment:</strong> {{ $original_payment_number }}
+                    @endif
                 </div>
             </td>
         </tr>
@@ -322,9 +317,8 @@ Phone: +94713525253
     <table class="data-table">
         <thead>
             <tr>
-                <th>Invoice / Bill #</th>
-                <th>Agreement Ref</th>
-                <th>Invoice Date</th>
+                <th>Invoice / Bill</th>
+                <th>Allocation Date</th>
                 <th class="text-right">Invoice Total</th>
                 <th class="text-right">Balance Before</th>
                 <th class="text-right">Paid Amount</th>
@@ -334,9 +328,13 @@ Phone: +94713525253
         <tbody>
             @foreach($allocations as $alloc)
             <tr>
-                <td style="font-weight: 600; color: #2563eb;">{{ $alloc['invoice_number'] }}</td>
-                <td style="color: #475569; font-weight: 600;">{{ $alloc['agreement_reference'] ?: '—' }}</td>
-                <td>{{ $alloc['invoice_date'] }}</td>
+                <td>
+                    <div style="font-weight: 700; color: #2563eb;">{{ $alloc['invoice_number'] }}</div>
+                    @if($alloc['agreement_reference'])
+                        <div style="color: #475569;">{{ $alloc['agreement_reference'] }}</div>
+                    @endif
+                </td>
+                <td>{{ $alloc['allocation_date'] }}</td>
                 <td class="text-right">{{ $alloc['display_invoice_total'] }}</td>
                 <td class="text-right">{{ $alloc['display_balance_before'] }}</td>
                 <td class="text-right" style="font-weight: 700; color: #059669;">{{ $alloc['display_allocated_amount'] }}</td>
@@ -350,6 +348,7 @@ Phone: +94713525253
     <!-- Totals Summary Table -->
     <div class="summary-box">
         <table class="summary-table">
+            @if($is_posted)
             <tr>
                 <td class="text-right" style="color: #64748b;">Total Amount Settled:</td>
                 <td class="text-right" style="font-weight: 600;">{{ $currency['symbol'] }} {{ $display_allocated_amount }}</td>
@@ -359,6 +358,13 @@ Phone: +94713525253
                 <td class="text-right" style="color: #059669; font-weight: 600;">Advance / Unapplied Surplus:</td>
                 <td class="text-right" style="color: #059669; font-weight: 700;">{{ $currency['symbol'] }} {{ $display_unapplied_amount }}</td>
             </tr>
+            @endif
+            @if($has_refunded_amount)
+            <tr>
+                <td class="text-right" style="color: #64748b;">Amount Refunded:</td>
+                <td class="text-right" style="font-weight: 600;">{{ $currency['symbol'] }} {{ $display_refunded_amount }}</td>
+            </tr>
+            @endif
             @endif
             <tr class="total-row">
                 <td class="text-right">Total Payment:</td>
@@ -373,6 +379,7 @@ Phone: +94713525253
     </div>
     @endif
 
+    @if($is_posted)
     <table class="signatures-table">
         <tr>
             <td>
@@ -383,6 +390,7 @@ Phone: +94713525253
             </td>
         </tr>
     </table>
+    @endif
 </div>
 
 </body>

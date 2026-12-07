@@ -14,6 +14,8 @@ namespace Modules\VehicleRental\Http\Controllers;
 
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\JsonResponse;
+use Modules\Core\Contracts\TenantEntitlementReaderInterface;
+use Modules\Core\Tenancy\TenantFeature;
 use Modules\VehicleRental\Enums\AgreementKind;
 use Modules\VehicleRental\Http\Requests\BillingCycleRequest;
 use Modules\VehicleRental\Models\BillingCycle;
@@ -28,6 +30,7 @@ final class BillingCycleController
     public function __construct(
         private readonly TwoStageInvoicingService $invoicingService,
         private readonly RentalAuthorization $authorization,
+        private readonly TenantEntitlementReaderInterface $entitlements,
     ) {}
 
     public function destroy(?int $cycle = null): JsonResponse
@@ -107,9 +110,18 @@ final class BillingCycleController
 
     public function store(BillingCycleRequest $request, string $kind, int $agreement): JsonResponse
     {
+        $context = $request->context();
+        if (($request->boolean('issue_initial_invoice') || $request->boolean('use_existing_base_invoice'))
+            && ! $this->entitlements->featureEnabled($context->tenantId, TenantFeature::INVOICE)) {
+            return response()->json([
+                'message' => 'This feature is not enabled for the active tenant plan.',
+                'code' => 'TENANT_FEATURE_NOT_ENABLED',
+                'feature' => TenantFeature::INVOICE,
+            ], Response::HTTP_FORBIDDEN);
+        }
         $cycle = $this->invoicingService->createCycle(
             AgreementKind::from($kind),
-            $request->context(),
+            $context,
             $agreement,
             $request->validated()
         );
@@ -184,6 +196,7 @@ final class BillingCycleController
             $request->context(),
             $cycle,
             $request->validated('line_choices', []),
+            $request->safe()->only(['finalization_mode', 'invoice_date', 'due_date']),
         );
 
         return response()->json(['data' => $preview]);

@@ -53,6 +53,7 @@ final class ChequeTemplateResource extends JsonResource
             'cheque_number_y_mm' => $this->cheque_number_y_mm !== null ? (string) $this->cheque_number_y_mm : null,
             'font_size' => (string) $this->font_size,
             'font_family' => $this->font_family !== null ? (string) $this->font_family : null,
+            'print_font' => ChequeLayout::fontFamily($this->font_family),
             'is_default' => (bool) $this->is_default,
             'is_active' => (bool) $this->is_active,
             'metadata' => $this->metadata === null ? null : array_diff_key($this->metadata, [ChequeLayout::CALIBRATION_KEY => true]),

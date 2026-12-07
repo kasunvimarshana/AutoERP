@@ -16,14 +16,15 @@
         }
     ],
     "require": {
+        "php": "^8.2",
+        "ext-bcmath": "*",
         "darkaonline/l5-swagger": "^11.0",
         "dompdf/dompdf": "^3.1",
-        "ext-bcmath": "*",
+        "hafizasifali/zkteco-php": "dev-main",
         "laravel/framework": "^12.0",
         "laravel/passport": "^13.7",
         "laravel/reverb": "^1.10",
         "laravel/tinker": "^3.2",
-        "php": "^8.2",
         "spatie/laravel-pdf": "^2.12"
     },
     "require-dev": {
@@ -110,7 +111,9 @@
     },
     "extra": {
         "laravel": {
-            "dont-discover": []
+            "dont-discover": [
+                "hafizasifali/zkteco-php"
+            ]
         }
     },
     "config": {

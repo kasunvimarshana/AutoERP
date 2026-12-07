@@ -16,14 +16,13 @@ use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
-use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Core\Services\DecimalMath;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Invoice\Constants\InvoicePermission;
-use Modules\Invoice\Contracts\InvoicePaymentMethodProviderInterface;
 use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
 use Modules\Invoice\Enums\InvoiceDirection;
@@ -34,24 +33,28 @@ use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Models\InvoiceAdjustment;
 use Modules\Invoice\Models\InvoiceLine;
-use Modules\Invoice\Services\InvoiceBalanceService;
 use Modules\Invoice\Services\InvoiceFinancialPresentation;
 use Modules\Invoice\Services\InvoiceStatusService;
 use Modules\Payment\Constants\PaymentPermission;
 use Modules\Payment\Enums\AllocationStatus;
 use Modules\Payment\Enums\PaymentDirection;
+use Modules\Payment\Enums\PaymentDocumentStatus;
 use Modules\Payment\Enums\PaymentPostingStatus;
+use Modules\Payment\Enums\PaymentSourceType;
 use Modules\Payment\Models\PaymentAllocation;
+use Modules\Tenant\Models\TenantModel;
 use Modules\Tenant\Services\TenantEntitlementService;
 use Modules\User\Services\UserAccessResolver;
 use Modules\VehicleRental\Constants\OperationalFields;
 use Modules\VehicleRental\Data\AgreementContext;
 use Modules\VehicleRental\Enums\AgreementKind;
+use Modules\VehicleRental\Enums\AgreementStatus;
 use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\BaseRentPolicy;
 use Modules\VehicleRental\Enums\BillingCycleItemCategory;
 use Modules\VehicleRental\Enums\BillingCycleStatus;
 use Modules\VehicleRental\Enums\RentalBasis;
+use Modules\VehicleRental\Enums\RentalDocumentBalanceStatus;
 use Modules\VehicleRental\Enums\RunningChartEntryType;
 use Modules\VehicleRental\Enums\RunningChartStatus;
 use Modules\VehicleRental\Enums\UsageChargeSource;
@@ -76,17 +79,15 @@ final class RentalBillingDocumentService
         private readonly RentalCalendar $calendar,
         private readonly RentalAuthorization $authorization,
         private readonly InvoiceStatusService $statusService,
-        private readonly InvoiceBalanceService $balanceService,
+        private readonly RentalDocumentSettlement $settlement,
         private readonly TwoStageInvoicingService $invoicingService,
         private readonly InvoiceFinancialPresentation $financialPresentation,
-        private readonly InvoicePaymentMethodProviderInterface $paymentMethods,
         private readonly RentalChargeDocuments $chargeDocuments,
         private readonly BaseRentPreview $baseRentPreview,
         private readonly RentalDriverPricing $driverPricing,
         private readonly RentalAirConditioningPricing $airConditioningPricing,
         private readonly OwnerSettlementBillingService $ownerSettlementBillingService,
         private readonly TenantEntitlementService $entitlements,
-        private readonly ?TimezoneResolverInterface $timezoneResolver = null,
     ) {}
 
     /**
@@ -99,6 +100,7 @@ final class RentalBillingDocumentService
 
     public function listDocuments(AgreementContext $context, array $filters, int $perPage = 25): LengthAwarePaginator
     {
+        $today = $this->calendar->today($context)->toDateString();
         $direction = $filters['direction'] ?? null;
         $query = $this->baseRentalInvoiceQuery($context)
             ->whereIn('direction', $this->visibleDirections($context, $direction));
@@ -134,7 +136,8 @@ final class RentalBillingDocumentService
                         ->whereHas('supplier', fn (Builder $party) => $party
                             ->where('name', 'like', "%{$search}%")->orWhere('code', 'like', "%{$search}%")))
                     ->orWhereHas('sources', function (Builder $sq) use ($search): void {
-                        $sq->where('source_document_number', 'like', "%{$search}%");
+                        $sq->whereColumn('invoice_sources.organization_unit_id', 'invoices.organization_unit_id')
+                            ->where('source_document_number', 'like', "%{$search}%");
                     });
             });
         }
@@ -154,22 +157,7 @@ final class RentalBillingDocumentService
         }
 
         if (! empty($filters['balance_status'])) {
-            $today = $this->timezoneResolver !== null
-                ? $this->timezoneResolver->todayDateString($context->tenantId, $context->organizationUnitId)
-                : CarbonImmutable::now()->toDateString();
-            $query->whereIn('status', $this->statusService->settlementStatuses())
-                ->where('invoice_type', '!=', InvoiceType::Credit);
-            match ($filters['balance_status']) {
-                'paid' => $query->where('balance_due', 0),
-                'overpaid' => $query->where('balance_due', '<', 0),
-                'unpaid', 'partially_paid' => $query->where('balance_due', '>', 0)
-                    ->where('status', $filters['balance_status'] === 'unpaid' ? InvoiceStatus::Posted : InvoiceStatus::PartiallyPaid)
-                    ->where(function (Builder $b) use ($today): void {
-                        $b->whereNull('due_date')->orWhereDate('due_date', '>=', $today);
-                    }),
-                'overdue' => $query->where('balance_due', '>', 0)->whereDate('due_date', '<', $today),
-                default => null,
-            };
+            $this->settlement->filter($query, RentalDocumentBalanceStatus::from($filters['balance_status']), $today);
         }
 
         $query->with([
@@ -187,16 +175,15 @@ final class RentalBillingDocumentService
 
         $contexts = $this->bulkLoadRentalContexts($context, $paginated->getCollection());
 
-        return $paginated->through(function (Invoice $invoice) use ($contexts): array {
-            return $this->formatDocumentItem($invoice, $contexts[$invoice->id] ?? null);
+        return $paginated->through(function (Invoice $invoice) use ($contexts, $today): array {
+            return $this->formatDocumentItem($invoice, $contexts[$invoice->id] ?? null, $today);
         });
     }
 
     public function getSummary(AgreementContext $context): array
     {
         $directions = $this->visibleDirections($context);
-        $today = $this->timezoneResolver?->todayDateString($context->tenantId, $context->organizationUnitId)
-            ?? CarbonImmutable::now()->toDateString();
+        $today = $this->calendar->today($context)->toDateString();
 
         $outbound = [
             'total_invoiced' => '0.000000',
@@ -232,10 +219,10 @@ final class RentalBillingDocumentService
                 'currency_code' => $code,
                 'decimal_places' => $invoice->currency?->decimal_places,
             ] + ($side === InvoiceDirection::Outbound->value ? $outbound : $inbound) + $defaults;
-            $remaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due);
+            $remaining = $this->settlement->remaining($invoice);
             if (! in_array($invoice->status->value, $settlementStatuses, true)) {
                 $counts[$side]['draft_count'] = ($counts[$side]['draft_count'] ?? 0) + 1;
-                $bucket['draft_amount'] = $this->math->add($bucket['draft_amount'], $remaining);
+                $bucket['draft_amount'] = $this->math->add($bucket['draft_amount'], $invoice->grand_total);
                 unset($bucket);
 
                 continue;
@@ -254,7 +241,7 @@ final class RentalBillingDocumentService
 
             if ($this->math->isPositive($remaining)) {
                 $bucket['total_outstanding'] = $this->math->add($bucket['total_outstanding'], $remaining);
-                if ($invoice->due_date !== null && $invoice->due_date->toDateString() < $today) {
+                if ($this->settlement->status($invoice, $today) === RentalDocumentBalanceStatus::Overdue) {
                     $counts[$side]['overdue_count'] = ($counts[$side]['overdue_count'] ?? 0) + 1;
                     $bucket['overdue_amount'] = $this->math->add($bucket['overdue_amount'], $remaining);
                 }
@@ -305,49 +292,18 @@ final class RentalBillingDocumentService
         $contexts = $this->bulkLoadRentalContexts($context, collect([$invoice]));
         $rentalContext = $contexts[$invoice->id] ?? null;
 
-        $allocations = PaymentAllocation::query()
-            ->where('tenant_id', $context->tenantId)
-            ->where('organization_unit_id', $context->organizationUnitId)
-            ->where('invoice_id', $invoice->id)
-            ->whereHas('payment', fn (Builder $payment) => $payment
-                ->where('tenant_id', $context->tenantId)
-                ->where('organization_unit_id', $context->organizationUnitId)
-                ->where('party_type', $invoice->party_type)
-                ->where('party_id', $invoice->party_id)
-                ->where('direction', $invoice->direction === InvoiceDirection::Outbound ? PaymentDirection::Inbound : PaymentDirection::Outbound))
-            ->with(['payment.lines'])
-            ->orderByDesc('allocation_date')
-            ->orderByDesc('id')
-            ->get();
-
-        $payments = $allocations->map(function (PaymentAllocation $alloc): array {
-            $payment = $alloc->payment;
-            $firstLine = $payment?->lines?->first();
-
-            return [
-                'id' => $alloc->id,
-                'payment_id' => $alloc->payment_id,
-                'payment_number' => $payment?->payment_number ?? ('#'.$alloc->payment_id),
-                'payment_date' => $alloc->allocation_date?->toDateString() ?? $payment?->payment_date?->toDateString(),
-                'method_name' => $payment?->lines->pluck('payment_method_name_snapshot')->filter()->unique()->implode(', ') ?: 'Payment',
-                'reference' => $firstLine?->reference_number ?? $firstLine?->instrument_number ?? '-',
-                'allocated_amount' => (string) $alloc->allocated_amount,
-                'realized_at' => $alloc->realized_at?->toIso8601String(),
-                'status' => $alloc->status instanceof AllocationStatus ? $alloc->status->value : (string) $alloc->status,
-                'applied' => $alloc->status === AllocationStatus::Active
-                    && $payment?->posting_status === PaymentPostingStatus::Posted,
-                'receipt_url' => $alloc->payment_id ? "/api/v1/payments/{$alloc->payment_id}/receipt/export/print" : null,
-            ];
-        })->values()->all();
+        $canViewPaymentReceipt = $this->canViewPayments($context);
+        $payments = $canViewPaymentReceipt ? $this->documentPayments($invoice)->all() : [];
 
         $status = $invoice->status instanceof InvoiceStatus ? $invoice->status : InvoiceStatus::from((string) $invoice->status);
         $isDraft = $status === InvoiceStatus::Draft;
         $isUnposted = in_array($status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
-        $balanceDue = (string) ($invoice->balance_due ?? $invoice->balance?->remaining_amount ?? '0.000000');
-        $hasOpenBalance = $this->math->compare($balanceDue, '0.000000') > 0;
-        $isPosted = in_array($status, [InvoiceStatus::Posted, InvoiceStatus::PartiallyPaid], true);
-        $canRecordPayment = $isPosted && $hasOpenBalance && $invoice->invoice_type !== InvoiceType::Credit
-            && isset($rentalContext['agreement']['id']);
+        $balanceDue = $this->settlement->remaining($invoice);
+        $canRecordPayment = $this->settlement->isOpenCharge($invoice)
+            && isset($rentalContext['agreement']['id'])
+            && ($rentalContext['agreement']['status'] ?? null) !== AgreementStatus::Draft->value
+            && ($rentalContext['agreement']['currency_id'] ?? null) === $invoice->currency_id
+            && $this->entitlements->featureEnabled($context->tenantId, TenantFeature::PAYMENT);
         foreach ([PaymentPermission::PAYMENTS_CREATE, PaymentPermission::PAYMENTS_SUBMIT, PaymentPermission::PAYMENTS_APPROVE, PaymentPermission::PAYMENTS_POST, PaymentPermission::PAYMENTS_ALLOCATE, PaymentPermission::METHODS_VIEW] as $permission) {
             $canRecordPayment = $canRecordPayment && $this->access->can($context->actorId, $context->tenantId, $permission);
         }
@@ -356,7 +312,7 @@ final class RentalBillingDocumentService
         $canBill = false;
         try {
             $this->authorization->assertBilling($context, $kind);
-            $canBill = true;
+            $canBill = ! $invoice->invoice_type->belongsToRetiredSourceModule();
         } catch (AuthorizationException) {
             $canBill = false;
         }
@@ -396,13 +352,14 @@ final class RentalBillingDocumentService
         $financialBreakdown = $this->documentBreakdown($invoice, $documentTotals);
         $financialBreakdown['balance_due'] = $balanceDue;
 
-        $baseItem = $this->formatDocumentItem($invoice, $rentalContext);
+        $baseItem = $this->formatDocumentItem($invoice, $rentalContext, $this->calendar->today($context)->toDateString());
         $snapshot = $invoice->documentSnapshot;
         $customer = $invoice->direction === InvoiceDirection::Outbound;
         $canViewInvoice = $this->access->can($context->actorId, $context->tenantId, InvoicePermission::VIEW)
             && $this->entitlements->featureEnabled($context->tenantId, TenantFeature::INVOICE);
 
         return array_merge($baseItem, [
+            'document_title' => $this->financialPresentation->rentalDocumentKind($invoice)->title(),
             'party' => [
                 ...$baseItem['party'],
                 'name' => ($customer ? $snapshot?->buyer_legal_name : $snapshot?->seller_legal_name) ?: $baseItem['party']['name'],
@@ -431,6 +388,8 @@ final class RentalBillingDocumentService
             'can_cancel' => $isUnposted && $canBill,
             'can_edit' => $isDraft && $canBill,
             'can_record_payment' => $canRecordPayment,
+            'can_view_payment_receipt' => $canViewPaymentReceipt,
+            'exchange_rate' => (string) $invoice->exchange_rate,
             'can_review_invoice' => $canViewInvoice,
             'can_print' => $canViewInvoice,
         ]);
@@ -463,20 +422,27 @@ final class RentalBillingDocumentService
         $organizationName = $isCustomerInvoice ? $snapshot?->seller_legal_name : $snapshot?->buyer_legal_name;
         $partyAddress = $isCustomerInvoice ? $snapshot?->buyer_address : $snapshot?->seller_address;
         $currencyCode = $invoice->currency_code_snapshot ?? $invoice->currency?->code ?? '';
-        $remaining = (string) ($invoice->balance?->remaining_amount ?? $invoice->balance_due);
+        $remaining = $this->settlement->remaining($invoice);
+        $paid = (string) ($invoice->balance?->paid_amount ?? $invoice->paid_total ?? '0.000000');
         $posted = in_array($invoice->status->value, $this->statusService->settlementStatuses(), true);
         $unposted = in_array($invoice->status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true);
 
         $documentTotals = $this->financialPresentation->totals($invoice);
         $breakdown = $this->documentBreakdown($invoice, $documentTotals);
+        $generated = $this->calendar->now($context);
+        $balanceStatus = $this->settlement->status($invoice, $generated->toDateString());
 
         return [
             'header' => [
-                'company_name' => $organizationName ?: 'Vehicle Rental Operations',
+                'company_name' => $organizationName ?: (TenantModel::query()->find($context->tenantId)?->name ?? 'Vehicle Rental Operations'),
                 'report_title' => $invoice->direction === InvoiceDirection::Outbound ? 'Customer Rental Billing Statement' : 'Vehicle Owner Bill Statement',
+                'document_title' => $this->financialPresentation->rentalDocumentKind($invoice)->title(),
+                'is_owner_statement' => ! $isCustomerInvoice,
                 'cycle_number' => $invoice->invoice_number,
-                'as_of_date' => $this->calendar->today($context)->toDateString(),
+                'as_of_date' => $generated->toDateString(),
+                'generated_at' => $generated->format('d/m/Y H:i:s T'),
                 'status' => strtoupper($invoice->status instanceof InvoiceStatus ? $invoice->status->value : (string) $invoice->status),
+                'status_label' => $this->settlement->label($invoice, $balanceStatus),
                 'mode' => 'Single document',
                 'finalization_mode' => 'Invoice or bill',
             ],
@@ -487,6 +453,7 @@ final class RentalBillingDocumentService
                 'ends_on' => $agreement['ends_on'] ?? 'Open-ended',
                 'period_from' => $invoice->documentSnapshot?->supply_period_start?->format('d/m/Y') ?? $invoice->invoice_date?->format('d/m/Y'),
                 'period_until' => $invoice->documentSnapshot?->supply_period_end?->format('d/m/Y') ?? $invoice->invoice_date?->format('d/m/Y'),
+                'has_supply_period' => $snapshot?->supply_period_start !== null && $snapshot->supply_period_end !== null,
                 'currency' => $currencyCode,
                 'currency_precision' => $invoice->currency?->decimal_places ?? 2,
                 'vehicle_number' => $vehicle['registration_number'] ?? null,
@@ -504,8 +471,8 @@ final class RentalBillingDocumentService
                 ...$breakdown,
                 'document_totals' => $documentTotals,
                 'total_billed_amount' => (string) $invoice->grand_total,
-                'total_paid_amount' => (string) ($invoice->paid_total ?? $invoice->balance?->paid_amount ?? '0.000000'),
-                'total_credit_amount' => (string) $invoice->credit_total,
+                'total_paid_amount' => $paid,
+                'total_credit_amount' => (string) ($invoice->balance?->credit_allocated_amount ?? $invoice->credit_total),
                 'unposted_amount' => $unposted ? $remaining : '0.000000',
                 'balance_due' => $posted ? $remaining : '0.000000',
                 'balance_label' => match (true) {
@@ -522,7 +489,7 @@ final class RentalBillingDocumentService
                     'number' => $invoice->invoice_number,
                     'date' => $invoice->invoice_date?->format('d/m/Y') ?? '—',
                     'total' => (string) $invoice->grand_total,
-                    'paid' => (string) ($invoice->paid_total ?? $invoice->balance?->paid_amount ?? '0.000000'),
+                    'paid' => $paid,
                     'status' => $invoice->status instanceof InvoiceStatus ? $invoice->status->value : (string) $invoice->status,
                 ],
                 'supplementary' => null,
@@ -559,19 +526,99 @@ final class RentalBillingDocumentService
                     ? $this->math->sub('0', $adjustment->amount)
                     : (string) $adjustment->amount,
             ])->values()->all(),
-            'document_payments' => $invoice->party_id === null ? [] : $this->paymentMethods->settledAllocationsForInvoice(
-                (int) $invoice->id,
-                (int) $invoice->tenant_id,
-                $invoice->organization_unit_id,
-                $invoice->direction,
-                $invoice->party_type,
-                (int) $invoice->party_id,
-            ),
+            'document_payments' => ! $this->canViewPayments($context) ? [] : $this->documentPayments($invoice, settledOnly: true)
+                ->map(fn (array $payment): array => [
+                    'number' => $payment['payment_number'],
+                    'payment_date' => $payment['payment_date'],
+                    'date' => $payment['allocation_date'],
+                    'method' => $payment['method_name'],
+                    'reference' => $payment['reference'],
+                    'description' => $payment['description'],
+                    'amount' => $payment['allocated_amount'],
+                ])->all(),
             'document_credits' => $this->financialPresentation->credits($invoice),
             'document_credit_note' => $invoice->invoice_type === InvoiceType::Credit,
             'document_payment_heading' => $isCustomerInvoice ? 'Payments received' : 'Disbursements to owner',
             'reassignments' => [],
         ];
+    }
+
+    private function documentPayments(Invoice $invoice, bool $settledOnly = false): Collection
+    {
+        if ($invoice->party_id === null || $invoice->invoice_type === InvoiceType::Credit) {
+            return collect();
+        }
+
+        $invoicePosted = in_array($invoice->status->value, $this->statusService->settlementStatuses(), true);
+        if ($settledOnly && ! $invoicePosted) {
+            return collect();
+        }
+
+        return PaymentAllocation::query()
+            ->where('tenant_id', $invoice->tenant_id)
+            ->where('organization_unit_id', $invoice->organization_unit_id)
+            ->where('invoice_id', $invoice->id)
+            ->when($settledOnly, fn (Builder $allocations) => $allocations->where('status', AllocationStatus::Active))
+            ->withWhereHas('payment', fn (Builder|BelongsTo $payment) => $payment
+                ->where('tenant_id', $invoice->tenant_id)
+                ->where('organization_unit_id', $invoice->organization_unit_id)
+                ->where('party_type', $invoice->party_type)
+                ->where('party_id', $invoice->party_id)
+                ->where('currency_id', $invoice->currency_id)
+                ->where('direction', $invoice->direction === InvoiceDirection::Outbound ? PaymentDirection::Inbound : PaymentDirection::Outbound)
+                ->when($settledOnly, fn (Builder $posted) => $posted
+                    ->where('posting_status', PaymentPostingStatus::Posted)
+                    ->where('document_status', PaymentDocumentStatus::Approved))
+                ->with(['lines' => fn ($lines) => $lines->orderBy('line_number')]))
+            ->orderBy('allocation_date', $settledOnly ? 'asc' : 'desc')
+            ->orderBy('id', $settledOnly ? 'asc' : 'desc')
+            ->get()
+            ->map(function (PaymentAllocation $allocation) use ($invoice, $invoicePosted): array {
+                $payment = $allocation->payment;
+                $posted = $payment->posting_status === PaymentPostingStatus::Posted
+                    && $payment->document_status === PaymentDocumentStatus::Approved;
+                $applied = $invoicePosted && $posted && $allocation->status === AllocationStatus::Active;
+                $description = PaymentSourceType::tryFrom((string) $payment->source_type)?->isRentalDeposit()
+                    ? 'Security deposit applied' : null;
+                $references = $payment->lines->flatMap(fn ($line) => [$line->reference_number, $line->instrument_number]);
+                $statusLabel = match (true) {
+                    $applied => 'Applied',
+                    $allocation->status === AllocationStatus::Reversed => 'Reversed',
+                    $allocation->status === AllocationStatus::Void || $payment->document_status === PaymentDocumentStatus::Voided => 'Void',
+                    $payment->document_status === PaymentDocumentStatus::Reversed => 'Reversed',
+                    $payment->document_status === PaymentDocumentStatus::Rejected => 'Payment rejected',
+                    $payment->posting_status === PaymentPostingStatus::Failed => 'Posting failed',
+                    in_array($invoice->status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true) => 'Document closed',
+                    $posted => 'Pending allocation',
+                    default => 'Awaiting posting',
+                };
+
+                return [
+                    'id' => $allocation->id,
+                    'payment_id' => $allocation->payment_id,
+                    'payment_number' => $payment->payment_number,
+                    'payment_date' => $payment->payment_date?->toDateString(),
+                    'payment_document_status' => $payment->document_status->value,
+                    'allocation_date' => $allocation->allocation_date?->toDateString(),
+                    'method_name' => $payment->lines->pluck('payment_method_name_snapshot')->filter()->unique()->implode(', ') ?: 'Payment',
+                    'reference' => $references->prepend($payment->reference_number)
+                        ->filter(fn ($reference) => $reference !== null && trim($reference) !== '')->unique()->implode(', '),
+                    'description' => $applied ? $description : null,
+                    'allocated_amount' => (string) $allocation->allocated_amount,
+                    'realized_at' => $allocation->realized_at?->toIso8601String(),
+                    'status' => $allocation->status->value,
+                    'status_label' => $statusLabel,
+                    'applied' => $applied,
+                    'payment_posted' => $posted,
+                    'receipt_url' => "/api/v1/payments/{$allocation->payment_id}/receipt/export/print",
+                ];
+            });
+    }
+
+    private function canViewPayments(AgreementContext $context): bool
+    {
+        return $this->entitlements->featureEnabled($context->tenantId, TenantFeature::PAYMENT)
+            && $this->access->can($context->actorId, $context->tenantId, PaymentPermission::PAYMENTS_VIEW);
     }
 
     private function documentBreakdown(Invoice $invoice, array $totals): array
@@ -654,23 +701,30 @@ final class RentalBillingDocumentService
 
     private function documentTelematics(AgreementContext $context, Invoice $invoice): ?array
     {
-        $source = $invoice->sources->first(fn ($row): bool => in_array($row->source_type, [
-            'vehicle_rental_billing_cycle_supplementary', 'vehicle_rental_billing_cycle_consolidated',
-        ], true));
-        $charts = $source === null ? collect() : BillingCycle::query()
-            ->forContext($context->tenantId, $context->organizationUnitId)
-            ->with('charts.vehicle')
-            ->find($source->source_id)?->charts ?? collect();
-        $vehicles = $charts->pluck('vehicle');
-        if ($source === null) {
-            $chartIds = $invoice->sources->where('source_type', OwnerSettlementBillingService::CHART_SOURCE_TYPE)->pluck('source_id');
-            if ($chartIds->isNotEmpty()) {
-                $charts = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
-                    ->with('vehicleUse.vehicle')
-                    ->whereKey($chartIds->all())
-                    ->get();
-                $vehicles = $charts->pluck('vehicleUse.vehicle');
-            }
+        $customer = $invoice->direction === InvoiceDirection::Outbound;
+        $chartTypes = $customer ? [RentalInvoiceQuery::CUSTOMER_CYCLE_CHART]
+            : [RentalInvoiceQuery::OWNER_CYCLE_CHART, OwnerSettlementBillingService::CHART_SOURCE_TYPE];
+        $sources = $invoice->sources->where('organization_unit_id', $context->organizationUnitId);
+        $chartIds = $sources->whereIn('source_type', $chartTypes)->pluck('source_id')->unique();
+        if ($chartIds->isNotEmpty()) {
+            $charts = RunningChart::query()->forContext($context->tenantId, $context->organizationUnitId)
+                ->with('vehicleUse.vehicle')
+                ->whereKey($chartIds->all())->orderBy('id')->get();
+            $vehicles = $charts->pluck('vehicleUse.vehicle');
+        } else {
+            // Older invoices did not store chart source IDs. A reopened cycle can have different charts.
+            $source = $sources->first(fn ($row): bool => in_array($row->source_type, [
+                'vehicle_rental_billing_cycle_supplementary', 'vehicle_rental_billing_cycle_consolidated',
+                'vehicle_rental_billing_cycle_credit_note',
+            ], true));
+            $charts = $source === null ? collect() : BillingCycle::query()
+                ->forContext($context->tenantId, $context->organizationUnitId)
+                ->where('status', BillingCycleStatus::Finalized)
+                ->where($source->source_type === 'vehicle_rental_billing_cycle_consolidated'
+                    ? 'final_invoice_id' : 'supplementary_invoice_id', $invoice->id)
+                ->with('charts.vehicle')
+                ->find($source->source_id)?->charts ?? collect();
+            $vehicles = $charts->pluck('vehicle');
         }
 
         if ($charts->isEmpty()) {
@@ -741,14 +795,10 @@ final class RentalBillingDocumentService
                 reason: $reason,
             );
 
-            $refreshed = $invoice->fresh(['balance', 'sources']);
-            if ($refreshed->balance !== null) {
-                $this->balanceService->cancel($refreshed);
-            }
-
             // A standalone base-rent document owns the charge created with it.
             // Usage assessments and sources adopted by a settlement have separate correction workflows.
-            $source = $refreshed->sources->count() === 1 ? $refreshed->sources->first() : null;
+            $sources = $invoice->sources()->where('organization_unit_id', $context->organizationUnitId)->get();
+            $source = $sources->count() === 1 ? $sources->first() : null;
             $baseSource = BaseChargeSource::forKind($kind)->value;
             if ($source?->source_type === $baseSource) {
                 $model = $kind === AgreementKind::Customer ? CustomerBaseCharge::class : OwnerBaseCharge::class;
@@ -794,35 +844,15 @@ final class RentalBillingDocumentService
         return $visible;
     }
 
-    private function formatDocumentItem(Invoice $invoice, ?array $context): array
+    private function formatDocumentItem(Invoice $invoice, ?array $context, string $today): array
     {
-        $today = $this->timezoneResolver !== null
-            ? $this->timezoneResolver->todayDateString((int) $invoice->tenant_id, $invoice->organization_unit_id === null ? null : (int) $invoice->organization_unit_id)
-            : CarbonImmutable::now()->toDateString();
-        $balanceDue = (string) ($invoice->balance_due ?? $invoice->balance?->remaining_amount ?? '0.000000');
-        $paidTotal = (string) ($invoice->paid_total ?? $invoice->balance?->paid_amount ?? '0.000000');
+        $balanceDue = $this->settlement->remaining($invoice);
+        $paidTotal = (string) ($invoice->balance?->paid_amount ?? $invoice->paid_total ?? '0.000000');
         $grandTotal = (string) $invoice->grand_total;
 
         $status = $invoice->status instanceof InvoiceStatus ? $invoice->status : InvoiceStatus::from((string) $invoice->status);
+        $balanceStatus = $this->settlement->status($invoice, $today);
         $direction = $invoice->direction instanceof InvoiceDirection ? $invoice->direction : InvoiceDirection::from((string) $invoice->direction);
-
-        if (in_array($status, [InvoiceStatus::Cancelled, InvoiceStatus::Void, InvoiceStatus::Reversed], true)) {
-            $balanceStatus = 'cancelled';
-        } elseif (in_array($status, [InvoiceStatus::Draft, InvoiceStatus::Approved], true)) {
-            $balanceStatus = 'unposted';
-        } elseif ($invoice->invoice_type === InvoiceType::Credit) {
-            $balanceStatus = $this->math->isPositive($balanceDue) ? 'credit_available' : 'credit_applied';
-        } elseif ($this->math->isNegative($balanceDue)) {
-            $balanceStatus = 'overpaid';
-        } elseif ($this->math->isZero($balanceDue)) {
-            $balanceStatus = 'paid';
-        } elseif ($invoice->due_date !== null && $invoice->due_date->toDateString() < $today && $this->math->compare($balanceDue, '0.000000') > 0) {
-            $balanceStatus = 'overdue';
-        } elseif ($status === InvoiceStatus::PartiallyPaid) {
-            $balanceStatus = 'partially_paid';
-        } else {
-            $balanceStatus = 'unpaid';
-        }
 
         $whtAmount = $this->financialPresentation->withholdingDeducted($invoice);
         $maintenanceAmount = '0.000000';
@@ -854,7 +884,8 @@ final class RentalBillingDocumentService
             'invoice_type' => $invoice->invoice_type instanceof InvoiceType ? $invoice->invoice_type->value : (string) $invoice->invoice_type,
             'direction' => $direction->value,
             'status' => $status->value,
-            'balance_status' => $balanceStatus,
+            'balance_status' => $balanceStatus->value,
+            'balance_status_label' => $this->settlement->label($invoice, $balanceStatus),
             'invoice_date' => $invoice->invoice_date?->toDateString(),
             'due_date' => $invoice->due_date?->toDateString(),
             'currency' => [
@@ -870,7 +901,7 @@ final class RentalBillingDocumentService
             'adjustment_total' => (string) $invoice->adjustment_total,
             'grand_total' => $grandTotal,
             'paid_total' => $paidTotal,
-            'credit_total' => (string) ($invoice->credit_total ?? $invoice->balance?->credit_allocated_amount ?? '0.000000'),
+            'credit_total' => (string) ($invoice->balance?->credit_allocated_amount ?? $invoice->credit_total ?? '0.000000'),
             'balance_due' => $balanceDue,
             'wht_amount' => $whtAmount,
             'deductions_total' => $this->documentDeductions($invoice),
@@ -919,25 +950,21 @@ final class RentalBillingDocumentService
                 'customerAgreement.vehicleUses.vehicle.make',
                 'customerAgreement.vehicleUses.vehicle.model',
                 'ownerAgreement.party',
+                'ownerAgreement.vehicle',
                 'ownerAgreement.vehicleUses.vehicle.make',
                 'ownerAgreement.vehicleUses.vehicle.model',
                 'items.vehicle.make',
                 'items.vehicle.model',
                 'items.driver',
                 'charts.vehicle',
+                'charts.runningChart',
             ])
             ->get();
 
-        $invoiceToCycle = [];
-        foreach ($billingCycles as $cycle) {
-            if ($cycle->initial_invoice_id) {
-                $invoiceToCycle[$cycle->initial_invoice_id] = $cycle;
-            }
-            if ($cycle->supplementary_invoice_id) {
-                $invoiceToCycle[$cycle->supplementary_invoice_id] = $cycle;
-            }
-            if ($cycle->final_invoice_id) {
-                $invoiceToCycle[$cycle->final_invoice_id] = $cycle;
+        $invoiceToCycles = [];
+        foreach ($billingCycles->sortBy('id') as $cycle) {
+            foreach (array_unique(array_filter([$cycle->initial_invoice_id, $cycle->supplementary_invoice_id, $cycle->final_invoice_id])) as $id) {
+                $invoiceToCycles[$id][] = $cycle;
             }
         }
 
@@ -951,14 +978,17 @@ final class RentalBillingDocumentService
         $agreementReferences = [];
         $adjustmentIds = [];
         $recoveryIds = [];
+        $sourcesByInvoice = $invoices->mapWithKeys(fn (Invoice $invoice) => [
+            $invoice->id => $invoice->sources->where('organization_unit_id', $context->organizationUnitId),
+        ]);
 
-        foreach ($invoices as $inv) {
-            foreach ($inv->sources as $source) {
+        foreach ($sourcesByInvoice as $sources) {
+            foreach ($sources as $source) {
                 $st = (string) $source->source_type;
                 $sid = (int) $source->source_id;
-                if (str_starts_with($st, 'vehicle_rental_billing_cycle')) {
+                if (in_array($st, RentalInvoiceQuery::CYCLE_SOURCES, true)) {
                     $cycleIds[] = $sid;
-                } elseif ($st === 'vehicle_rental_owner_settlement') {
+                } elseif ($st === OwnerSettlementBillingService::SOURCE_TYPE) {
                     $ownerAgreementIds[] = $sid;
                 } elseif ($st === BaseChargeSource::Customer->value) {
                     $customerBaseChargeIds[] = $sid;
@@ -974,11 +1004,7 @@ final class RentalBillingDocumentService
                     $recoveryIds[] = $sid;
                 }
 
-                if ($source->source_document_number) {
-                    $parts = explode('-', $source->source_document_number);
-                    if (count($parts) >= 3) {
-                        $agreementReferences[] = $parts[0].'-'.$parts[1].'-'.$parts[2];
-                    }
+                if ($source->source_document_number && RentalInvoiceQuery::isLegacyAgreementSource($st)) {
                     $agreementReferences[] = $source->source_document_number;
                 }
             }
@@ -993,12 +1019,14 @@ final class RentalBillingDocumentService
                     'customerAgreement.vehicleUses.vehicle.make',
                     'customerAgreement.vehicleUses.vehicle.model',
                     'ownerAgreement.party',
+                    'ownerAgreement.vehicle',
                     'ownerAgreement.vehicleUses.vehicle.make',
                     'ownerAgreement.vehicleUses.vehicle.model',
                     'items.vehicle.make',
                     'items.vehicle.model',
                     'items.driver',
                     'charts.vehicle',
+                    'charts.runningChart',
                 ])
                 ->get()
                 ->keyBy('id');
@@ -1070,83 +1098,72 @@ final class RentalBillingDocumentService
 
         $result = [];
         foreach ($invoices as $inv) {
-            $agr = null;
+            $sources = $sourcesByInvoice[$inv->id];
             $veh = null;
             $drvName = null;
             $kind = $inv->direction === InvoiceDirection::Outbound ? 'customer' : 'owner';
+            $expectedPartyType = $kind === 'customer' ? InvoicePartyType::Customer : InvoicePartyType::Supplier;
+            if ($inv->party_type !== $expectedPartyType->value) {
+                continue;
+            }
 
-            // Check if from direct cycle
-            $cycle = $invoiceToCycle[$inv->id] ?? null;
+            $hasDirectCycle = isset($invoiceToCycles[$inv->id]);
+            $candidateCycles = $invoiceToCycles[$inv->id] ?? $sources->whereIn('source_type', RentalInvoiceQuery::CYCLE_SOURCES)
+                ->map(fn ($source) => $extraCycles->get($source->source_id))->filter()->sortBy('id')->all();
+            $typedAgreements = [];
+            $legacyAgreements = [];
+            $cyclesByAgreement = [];
+            foreach ($candidateCycles as $candidateCycle) {
+                $candidate = $kind === 'customer' ? $candidateCycle->customerAgreement : $candidateCycle->ownerAgreement;
+                if ($candidate !== null && (int) $candidate->party?->id === (int) $inv->party_id) {
+                    $typedAgreements[$candidate->id] = $candidate;
+                    $cyclesByAgreement[$candidate->id] ??= $candidateCycle;
+                }
+            }
+            if (! $hasDirectCycle) {
+                foreach ($sources as $source) {
+                    $st = (string) $source->source_type;
+                    $sid = (int) $source->source_id;
+                    $legacy = RentalInvoiceQuery::isLegacyAgreementSource($st);
+                    $candidate = match ($st) {
+                        OwnerSettlementBillingService::SOURCE_TYPE => $ownAgrById->get($sid),
+                        BaseChargeSource::Customer->value, UsageChargeSource::Customer->value => $custAgrById->get($chargeAgreements[$st]->get($sid)),
+                        BaseChargeSource::Owner->value, UsageChargeSource::Owner->value => $ownAgrById->get($chargeAgreements[$st]->get($sid)),
+                        RentalInvoiceQuery::ADJUSTMENT => $kind === 'customer'
+                            ? $custAgrById->get($adjustments->get($sid)?->customer_agreement_id)
+                            : $ownAgrById->get($adjustments->get($sid)?->owner_agreement_id),
+                        RentalInvoiceQuery::CUSTOMER_RECOVERY => $custAgrById->get($recoveries->get($sid)?->target_customer_agreement_id),
+                        default => null,
+                    };
+                    if ($legacy && $source->source_document_number) {
+                        $candidate = $kind === 'customer'
+                            ? $custAgrByRef->get($source->source_document_number)
+                            : $ownAgrByRef->get($source->source_document_number);
+                    }
 
-            // Check from sources if not direct
-            if ($cycle === null) {
-                foreach ($inv->sources as $source) {
-                    if (str_starts_with((string) $source->source_type, 'vehicle_rental_billing_cycle')) {
-                        $cycle = $extraCycles->get((int) $source->source_id);
-                        if ($cycle !== null) {
-                            break;
+                    if ($candidate !== null && ($candidate instanceof CustomerAgreement) === ($kind === 'customer')
+                        && (int) $candidate->party?->id === (int) $inv->party_id) {
+                        if ($legacy) {
+                            $legacyAgreements[$candidate->id] = $candidate;
+                        } else {
+                            $typedAgreements[$candidate->id] = $candidate;
                         }
                     }
                 }
             }
 
+            $hasTypedEvidence = $hasDirectCycle || $sources->contains(fn ($source) => RentalInvoiceQuery::isTypedAgreementSource($source->source_type));
+            $matches = $hasTypedEvidence ? $typedAgreements : $legacyAgreements;
+            $agr = count($matches) === 1 ? reset($matches) : null;
+            $cycle = $agr === null ? null : ($cyclesByAgreement[$agr->id] ?? null);
             if ($cycle !== null) {
-                $agr = $kind === 'customer' ? $cycle->customerAgreement : $cycle->ownerAgreement;
-                if ($agr !== null && (int) $agr->party?->id !== (int) $inv->party_id) {
-                    $agr = null;
-                }
-
                 $firstItem = $cycle->items->first();
-                if ($firstItem?->vehicle) {
-                    $veh = $firstItem->vehicle;
-                }
-                if ($firstItem?->driver) {
-                    $drvName = $firstItem->driver->display_name ?? trim($firstItem->driver->first_name.' '.$firstItem->driver->last_name);
-                }
-
-                if (empty($drvName) && $cycle->relationLoaded('charts')) {
-                    $chartDrivers = $cycle->charts->pluck('driver_name_snapshot')->filter()->unique()->values();
-                    if ($chartDrivers->isNotEmpty()) {
-                        $drvName = $chartDrivers->join(', ');
-                    }
-                }
-                if ($veh === null && $cycle->relationLoaded('charts') && $cycle->charts->isNotEmpty()) {
-                    $veh = $cycle->charts->first()?->vehicle;
-                }
-            }
-
-            // If not found via cycle, look via sources or document numbers
-            if ($agr === null) {
-                foreach ($inv->sources as $source) {
-                    $st = (string) $source->source_type;
-                    $sid = (int) $source->source_id;
-
-                    if ($st === 'vehicle_rental_owner_settlement') {
-                        $agr = $ownAgrById->get($sid);
-                    } elseif ($st === BaseChargeSource::Customer->value || $st === UsageChargeSource::Customer->value) {
-                        $agr = $custAgrById->get($chargeAgreements[$st]->get($sid));
-                    } elseif ($st === BaseChargeSource::Owner->value || $st === UsageChargeSource::Owner->value) {
-                        $agr = $ownAgrById->get($chargeAgreements[$st]->get($sid));
-                    } elseif ($st === RentalInvoiceQuery::ADJUSTMENT) {
-                        $adjustment = $adjustments->get($sid);
-                        $agr = $kind === 'customer' ? $custAgrById->get($adjustment?->customer_agreement_id) : $ownAgrById->get($adjustment?->owner_agreement_id);
-                    } elseif ($st === RentalInvoiceQuery::CUSTOMER_RECOVERY) {
-                        $agr = $custAgrById->get($recoveries->get($sid)?->target_customer_agreement_id);
-                    }
-
-                    if ($agr === null && $source->source_document_number) {
-                        $docNum = $source->source_document_number;
-                        $parts = explode('-', $docNum);
-                        $prefixRef = count($parts) >= 3 ? $parts[0].'-'.$parts[1].'-'.$parts[2] : $docNum;
-                        $agr = $kind === 'customer'
-                            ? ($custAgrByRef->get($docNum) ?? $custAgrByRef->get($prefixRef))
-                            : ($ownAgrByRef->get($docNum) ?? $ownAgrByRef->get($prefixRef));
-                    }
-
-                    if ($agr !== null && (int) $agr->party?->id === (int) $inv->party_id) {
-                        break;
-                    }
-                    $agr = null;
+                $veh = $firstItem?->vehicle ?? $cycle->charts->first()?->vehicle;
+                $driver = $firstItem?->driver;
+                $drvName = $driver === null ? null : ($driver->display_name ?? trim($driver->first_name.' '.$driver->last_name));
+                if (empty($drvName)) {
+                    $chartDrivers = $cycle->charts->pluck('runningChart.driver_name_snapshot')->filter()->unique();
+                    $drvName = $chartDrivers->isEmpty() ? null : $chartDrivers->join(', ');
                 }
             }
 
@@ -1167,7 +1184,7 @@ final class RentalBillingDocumentService
                 if ($cycle !== null && $cycle->customer_agreement_id === $agr->id) {
                     $explicitVehicles = $cycle->items->pluck('vehicle')->concat($cycle->charts->pluck('vehicle'));
                 }
-                foreach ($inv->sources as $source) {
+                foreach ($sources as $source) {
                     if ($source->source_type === UsageChargeSource::Customer->value
                         && (int) $chargeAgreements[$source->source_type]->get($source->source_id) === $agr->id) {
                         $explicitVehicles->push($usageCharts->get($customerUsageVehicles->get($source->source_id))?->vehicleUse?->vehicle);
@@ -1198,11 +1215,12 @@ final class RentalBillingDocumentService
                 }
             }
 
-            $sourceDocNum = $inv->sources->first()?->source_document_number;
+            $sourceDocNum = $hasTypedEvidence || count($matches) > 1 ? null : $sources->first()?->source_document_number;
 
             $result[$inv->id] = [
                 'agreement' => $agr !== null ? [
                     'id' => $agr->id,
+                    'currency_id' => $agr->currency_id,
                     'reference' => $agr->reference,
                     'party_name' => $agr->party_name_snapshot,
                     'party_code' => $agr->party_code_snapshot,
@@ -1225,7 +1243,8 @@ final class RentalBillingDocumentService
                 ] : null,
                 'report_vehicle' => $reportVehicle === null ? null : [
                     'id' => $reportVehicle->id,
-                    'registration_number' => $reportVehicle->registration_number ?? $reportVehicle->vehicle_number,
+                    'registration_number' => ($agr instanceof OwnerAgreement ? ($agr->vehicle_registration_snapshot ?: $agr->vehicle_number_snapshot) : null)
+                        ?: ($reportVehicle->registration_number ?: $reportVehicle->vehicle_number),
                 ],
                 'driver_name' => $drvName,
             ];

@@ -26,6 +26,8 @@ final class HrBiometricDevice extends TenantOwnedModel
 
     protected $guarded = ['id'];
 
+    protected $hidden = ['comm_key', 'auth_token', 'settings'];
+
     protected function casts(): array
     {
         return array_merge(parent::casts(), [

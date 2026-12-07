@@ -54,6 +54,7 @@ export interface PaymentLine {
     external_bank_name?: string | null;
     external_bank_branch?: string | null;
     instrument_number?: string | null;
+    payee_name?: string | null;
     card_brand?: 'visa' | 'master' | 'amex' | null;
     cash_received_amount?: string | null;
     cash_change_amount?: string | null;

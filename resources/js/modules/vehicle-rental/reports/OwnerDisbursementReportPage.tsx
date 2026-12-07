@@ -23,9 +23,11 @@ export default function OwnerDisbursementReportPage() {
 
     return <FinancialReportPage endpoint="owner-disbursements" title="Vehicle Owner Disbursement & Payables Ledger"
         initialFilters={initial} fetchReport={fetchOwnerDisbursementReport} activeTab="summary"
-        dateLabels={['Settlement Period From', 'Settlement Period Until']}
+        dateLabels={['Period from', 'Period through']}
         tabs={[
             { id: 'summary', label: 'Owner Settlements Summary' },
+            { id: 'owner_statement', label: 'Owner Statement' },
+            { id: 'vehicle_statement', label: 'Vehicle Statement' },
             { id: 'statement_detail_1', label: 'Payment Allocations' },
             { id: 'statement_detail_2', label: 'Bill Breakdown' },
             { id: 'wht_ledger', label: 'Recorded Withholding' },

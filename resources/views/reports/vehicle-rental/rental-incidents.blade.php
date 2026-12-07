@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 landscape;
             margin: 8mm 10mm 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -128,6 +128,8 @@ Phone: +94713525253
             padding: 6px 10px;
             background: #f8fafc;
         }
+        .mode-pdf .kpi-cards { display: table; table-layout: fixed; width: 100%; border-spacing: 4px 0; }
+        .mode-pdf .kpi-card { display: table-cell; vertical-align: top; }
         .kpi-title { font-size: 8.5px; text-transform: uppercase; color: #64748b; font-weight: 700; }
         .kpi-value { font-size: 14px; font-weight: 800; color: #0f172a; margin-top: 2px; }
 
@@ -172,7 +174,7 @@ Phone: +94713525253
 </head>
 <body class="mode-{{ $mode }}">
 <div class="sheet-container">
-    @if ($mode === 'preview')
+    @if ($mode !== 'pdf')
     <div class="no-print screen-toolbar">
         <div class="title">
             📄 {{ $header['report_title'] }} Preview &mdash; {{ $header['duration'] }}
@@ -181,9 +183,6 @@ Phone: +94713525253
             <button onclick="window.print()" class="primary">
                 🖨️ Print
             </button>
-            <a href="{{ request()->fullUrlWithQuery(['format' => 'pdf']) }}" target="_blank">
-                📥 Export PDF
-            </a>
             <button onclick="window.close()">
                 ✖ Close
             </button>
@@ -225,11 +224,11 @@ Phone: +94713525253
             <div class="kpi-value">{{ $summary['recorded_count'] }}</div>
         </div>
         <div class="kpi-card" style="background: #f0fdf4; border-color: #bbf7d0;">
-            <div class="kpi-title" style="color: #166534;">Confirmed & Settled</div>
+            <div class="kpi-title" style="color: #166534;">Confirmed Incidents</div>
             <div class="kpi-value" style="color: #14532d;">{{ $summary['confirmed_count'] }}</div>
         </div>
         <div class="kpi-card">
-            <div class="kpi-title">Rejected Claims</div>
+            <div class="kpi-title">Rejected Incidents</div>
             <div class="kpi-value">{{ $summary['rejected_count'] }}</div>
         </div>
     </div>
@@ -275,10 +274,10 @@ Phone: +94713525253
         <tfoot>
             <tr style="border-top: 2px solid #000; font-weight: 700; background: #f8fafc;">
                 <td colspan="6" class="text-right" style="padding: 6px 4px;">
-                    Incident Totals ({{ $summary['total_incidents'] }} recorded)
+                    Incident totals ({{ $summary['total_incidents'] }})
                 </td>
                 <td colspan="5" class="text-left" style="padding: 6px 4px;">
-                    Confirmed: {{ $summary['confirmed_count'] }} &bull; Pending: {{ $summary['recorded_count'] }} &bull; Rejected: {{ $summary['rejected_count'] }}
+                    Confirmed: {{ $summary['confirmed_count'] }} &bull; Recorded: {{ $summary['recorded_count'] }} &bull; Rejected: {{ $summary['rejected_count'] }}
                 </td>
             </tr>
         </tfoot>
@@ -286,16 +285,8 @@ Phone: +94713525253
 
     <div class="footer-branding">
         <div>{{ $footer['software_provider'] }}</div>
-        <div>Generated on {{ now()->format('d/m/Y H:i') }}</div>
     </div>
 </div>
 
-@if ($mode === 'print')
-<script>
-    window.addEventListener('load', function () {
-        window.print();
-    });
-</script>
-@endif
 </body>
 </html>

@@ -12,106 +12,69 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Repositories;
 
-use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Modules\Core\DTOs\DataRecord;
 use Modules\Core\DTOs\PagedResult;
 use Modules\Core\Repositories\EloquentRepository;
 use Modules\Sequence\Models\SequenceModel;
+use Modules\Sequence\Services\Contracts\SequenceDomainServiceInterface;
 
 final class EloquentSequenceRepository extends EloquentRepository implements SequenceRepositoryInterface
 {
-    public function __construct(SequenceModel $model)
+    public function __construct(SequenceModel $model, private readonly SequenceDomainServiceInterface $domain)
     {
         parent::__construct($model);
     }
 
-    public function findByIdInTenant(int|string $id, int $tenantId): ?DataRecord
+    public function findByIdInScope(int|string $id, int $tenantId, ?int $organizationUnitId): ?DataRecord
     {
         $model = $this->query()
-            ->where('tenant_id', $tenantId)
-            ->whereKey($id)
-            ->first();
+            ->forOrganizationScope($tenantId, $organizationUnitId)
+            ->find($id);
 
-        return $model !== null ? $this->toRecord($model) : null;
+        return $model === null ? null : $this->toRecord($model);
     }
 
-    public function findByScope(
-        int $tenantId,
-        ?int $organizationUnitId,
-        string $documentType,
-        ?string $periodValue,
-    ): ?DataRecord {
-        $query = $this->query()
-            ->where('tenant_id', $tenantId)
-            ->where('document_type', trim($documentType));
+    public function findByScope(int $tenantId, ?int $organizationUnitId, string $documentType, ?string $periodValue): ?DataRecord
+    {
+        $model = $this->scopeQuery($tenantId, $organizationUnitId, $documentType, $periodValue)->withTrashed()->first();
 
-        if ($organizationUnitId === null) {
-            $query->whereNull('organization_unit_id');
-        } else {
-            $query->where('organization_unit_id', $organizationUnitId);
-        }
-
-        if ($periodValue === null || trim($periodValue) === '') {
-            $query->whereNull('period_value');
-        } else {
-            $query->where('period_value', trim($periodValue));
-        }
-
-        $model = $query->first();
-
-        if (! $model instanceof Model) {
-            return null;
-        }
-
-        return $this->toRecord($model);
+        return $model === null ? null : $this->toRecord($model);
     }
 
-    public function findByScopeForUpdate(
-        int $tenantId,
-        ?int $organizationUnitId,
-        string $documentType,
-        ?string $periodValue,
-    ): ?DataRecord {
-        $query = $this->query()
-            ->where('tenant_id', $tenantId)
-            ->where('document_type', trim($documentType))
-            ->lockForUpdate();
+    public function findByScopeForUpdate(int $tenantId, ?int $organizationUnitId, string $documentType, ?string $periodValue): ?DataRecord
+    {
+        $model = $this->scopeQuery($tenantId, $organizationUnitId, $documentType, $periodValue)->lockForUpdate()->first();
 
-        if ($organizationUnitId === null) {
-            $query->whereNull('organization_unit_id');
-        } else {
-            $query->where('organization_unit_id', $organizationUnitId);
-        }
-
-        if ($periodValue === null || trim($periodValue) === '') {
-            $query->whereNull('period_value');
-        } else {
-            $query->where('period_value', trim($periodValue));
-        }
-
-        $model = $query->first();
-        if (! $model instanceof Model) {
-            return null;
-        }
-
-        return $this->toRecord($model);
+        return $model === null ? null : $this->toRecord($model);
     }
 
-    /** @param array<string, mixed> $attributes */
     public function insertIfMissing(array $attributes): bool
     {
-        $model = $this->model->newInstance($attributes);
-        if ($model->usesTimestamps()) {
-            $timestamp = $model->freshTimestampString();
-            $model->setCreatedAt($timestamp);
-            $model->setUpdatedAt($timestamp);
-        }
+        $query = $this->query();
+        try {
+            $query->withSavepointIfNeeded(fn () => $query->create($attributes));
 
-        return $this->query()->insertOrIgnore($model->getAttributes()) === 1;
+            return true;
+        } catch (UniqueConstraintViolationException) {
+            return false;
+        }
+    }
+
+    public function organizationUnitHighWaterMark(int $tenantId, string $documentType, ?string $periodValue): int
+    {
+        // Include retained counters from every unit when adopting a tenant-wide series.
+        return (int) $this->query()->withTrashed()
+            ->forTenant($tenantId)
+            ->where('document_type', $documentType)
+            ->where('period_value', $periodValue)
+            ->whereNotNull('organization_unit_id')
+            ->max('next_number');
     }
 
     public function pageByFilters(
-        ?int $tenantId,
+        int $tenantId,
         ?int $organizationUnitId,
         ?string $documentType,
         ?string $periodType,
@@ -119,57 +82,54 @@ final class EloquentSequenceRepository extends EloquentRepository implements Seq
         int $perPage,
         int $page,
     ): PagedResult {
-        $query = $this->query();
+        $paginator = $this->query()
+            ->forOrganizationScope($tenantId, $organizationUnitId)
+            ->when($documentType !== null, fn (Builder $query) => $query->where('document_type', $documentType))
+            ->when($periodType !== null, fn (Builder $query) => $query->where('period_type', $periodType))
+            ->when($periodValue !== null, fn (Builder $query) => $query->where('period_value', $periodValue))
+            ->orderBy('id')
+            ->paginate($perPage, ['*'], 'page', $page);
 
-        if ($tenantId !== null) {
-            $query->where('tenant_id', $tenantId);
-        }
-
-        if ($organizationUnitId !== null) {
-            $query->where('organization_unit_id', $organizationUnitId);
-        }
-
-        if ($documentType !== null && trim($documentType) !== '') {
-            $query->where('document_type', trim($documentType));
-        }
-
-        if ($periodType !== null && trim($periodType) !== '') {
-            $query->where('period_type', trim($periodType));
-        }
-
-        if ($periodValue !== null && trim($periodValue) !== '') {
-            $query->where('period_value', trim($periodValue));
-        }
-
-        $paginator = $query->paginate($perPage, ['*'], 'page', $page);
-
-        $items = [];
-        foreach ($paginator->items() as $model) {
-            if ($model instanceof Model) {
-                $items[] = $this->toRecord($model);
-            }
-        }
-
-        return new PagedResult($items, $paginator->total(), $paginator->currentPage(), $paginator->perPage());
+        return new PagedResult(
+            $paginator->getCollection()->map(fn (SequenceModel $sequence) => $this->toRecord($sequence))->all(),
+            $paginator->total(),
+            $paginator->currentPage(),
+            $paginator->perPage(),
+        );
     }
 
-    public function updateNextNumberWithVersion(
-        int|string $id,
-        int $expectedRowVersion,
-        int $nextNumber,
-    ): ?DataRecord {
+    public function updateNextNumberWithVersion(int|string $id, int $expectedRowVersion, int $nextNumber): ?DataRecord
+    {
+        if ($expectedRowVersion === PHP_INT_MAX) {
+            return null;
+        }
+
         $updatedRows = $this->query()
             ->whereKey($id)
             ->where('row_version', $expectedRowVersion)
+            ->where('next_number', '<', $nextNumber)
             ->update([
                 'next_number' => $nextNumber,
                 'row_version' => $expectedRowVersion + 1,
             ]);
 
-        if ($updatedRows !== 1) {
-            return null;
-        }
+        return $updatedRows === 1 ? $this->findById($id) : null;
+    }
 
-        return $this->findById($id);
+    public function delete(int|string $id): bool
+    {
+        // A draft may be removed permanently so its unique scope can be configured again.
+        $draft = $this->query()->whereKey($id)->where('next_number', 1)->first();
+
+        return $draft !== null && (bool) $draft->forceDelete();
+    }
+
+    private function scopeQuery(int $tenantId, ?int $organizationUnitId, string $documentType, ?string $periodValue): Builder
+    {
+        return $this->query()
+            ->forOrganizationScope($tenantId, $organizationUnitId)
+            ->where('document_type', $documentType)
+            ->where('scope_key', $this->domain->scopeKey($organizationUnitId, $periodValue))
+            ->where('period_value', $periodValue);
     }
 }

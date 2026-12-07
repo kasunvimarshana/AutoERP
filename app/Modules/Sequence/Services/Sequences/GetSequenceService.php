@@ -16,26 +16,17 @@ use Modules\Core\Results\Error;
 use Modules\Core\Results\Result;
 use Modules\Sequence\Constants\SequenceErrorCode;
 use Modules\Sequence\Repositories\SequenceRepositoryInterface;
-use Throwable;
 
 final class GetSequenceService
 {
     public function __construct(private readonly SequenceRepositoryInterface $sequences) {}
 
-    public function execute(int|string $id, ?int $tenantId = null): Result
+    public function execute(int|string $id, int $tenantId, ?int $organizationUnitId): Result
     {
-        try {
-            $record = $tenantId !== null
-                ? $this->sequences->findByIdInTenant($id, $tenantId)
-                : $this->sequences->findById($id);
+        $record = $this->sequences->findByIdInScope($id, $tenantId, $organizationUnitId);
 
-            if ($record === null) {
-                return Result::failure(new Error(SequenceErrorCode::NOT_FOUND, 'Sequence not found.'));
-            }
-
-            return Result::success($record);
-        } catch (Throwable $exception) {
-            return Result::failure(new Error(SequenceErrorCode::INVALID_VALUE, $exception->getMessage()));
-        }
+        return $record === null
+            ? Result::failure(new Error(SequenceErrorCode::NOT_FOUND, 'Sequence not found.'))
+            : Result::success($record);
     }
 }

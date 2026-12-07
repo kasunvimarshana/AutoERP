@@ -18,18 +18,19 @@ abstract class QueryRequest extends FormRequest
 {
     protected function prepareForValidation(): void
     {
-        if (! $this->isMethod('GET')) {
+        if (! $this->isMethod('GET') && ! $this->isMethod('HEAD')) {
             return;
         }
 
+        $query = $this->query->all();
         $normalized = [];
 
         foreach ($this->rules() as $field => $rules) {
-            if (! $this->hasBooleanRule($rules) || ! $this->query->has($field)) {
+            if (! $this->hasBooleanRule($rules) || ! array_key_exists($field, $query)) {
                 continue;
             }
 
-            $value = $this->normalizeBoolean($this->query->get($field));
+            $value = $this->normalizeBoolean($query[$field]);
             if ($value !== null) {
                 $normalized[$field] = $value;
             }

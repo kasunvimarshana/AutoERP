@@ -14,10 +14,10 @@ Phone: +94713525253
     <style>
         * { box-sizing: border-box; }
         @page {
-            size: A4 portrait;
-            margin: 10mm 15mm 10mm 15mm;
+            size: A4 landscape;
+            margin: 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -28,7 +28,7 @@ Phone: +94713525253
         }
         .sheet-container {
             width: 100%;
-            max-width: 800px;
+            max-width: 1100px;
             margin: 0 auto;
             padding: 15px;
         }
@@ -122,6 +122,8 @@ Phone: +94713525253
             color: #64748b;
             font-weight: 700;
         }
+        .mode-pdf .kpi-row { display: table; table-layout: fixed; width: 100%; border-spacing: 4px 0; }
+        .mode-pdf .kpi-box { display: table-cell; vertical-align: top; }
         .kpi-box .val {
             font-size: 14px;
             font-weight: 800;
@@ -171,20 +173,11 @@ Phone: +94713525253
             font-weight: 700;
             font-size: 9px;
         }
-        .report-footer {
-            margin-top: 20px;
-            padding-top: 8px;
-            border-top: 1px solid #94a3b8;
-            font-size: 9px;
-            color: #64748b;
-            display: flex;
-            justify-content: space-between;
-        }
     </style>
 </head>
 <body class="mode-{{ $mode ?? 'preview' }}">
 <div class="sheet-container">
-    @if(($mode ?? 'preview') === 'preview')
+    @if(($mode ?? 'preview') !== 'pdf')
     <div class="screen-toolbar">
         <div class="title">{{ $header['report_title'] }}</div>
         <div class="actions">
@@ -197,28 +190,30 @@ Phone: +94713525253
         <div class="company-title">{{ $header['company_name'] }}</div>
         <div class="system-subtitle">{{ $header['system_title'] }}</div>
         <div class="report-name">{{ $header['report_title'] }}</div>
-        <div class="filter-desc">{{ $header['period_description'] }}</div>
+        <div class="filter-desc">As of {{ $header['as_of_date'] }} · Warning window {{ $header['warning_days'] }} days</div>
+        <div class="filter-desc">{{ implode(' · ', $header['filter_summary']) }}</div>
+        <div class="filter-desc">Generated {{ $header['generated_at'] }}</div>
     </div>
 
     <div class="kpi-row">
         <div class="kpi-box">
-            <div class="lbl">Total Fleet Checked</div>
+            <div class="lbl">Matching vehicles</div>
             <div class="val">{{ $summary['total_vehicles'] }}</div>
         </div>
         <div class="kpi-box">
-            <div class="lbl">Expired Licences</div>
+            <div class="lbl">{{ $header['expired_label'] }}</div>
             <div class="val" style="color: #b91c1c;">{{ $summary['expired_count'] }}</div>
         </div>
         <div class="kpi-box">
-            <div class="lbl">Expiring in 30 Days</div>
+            <div class="lbl">Expiring soon</div>
             <div class="val" style="color: #d97706;">{{ $summary['expiring_soon_count'] }}</div>
         </div>
         <div class="kpi-box">
-            <div class="lbl">Valid Licences</div>
+            <div class="lbl">Valid beyond warning window</div>
             <div class="val" style="color: #15803d;">{{ $summary['active_count'] }}</div>
         </div>
         <div class="kpi-box">
-            <div class="lbl">Missing Licences</div>
+            <div class="lbl">Needs review</div>
             <div class="val">{{ $summary['missing_count'] }}</div>
         </div>
     </div>
@@ -226,44 +221,59 @@ Phone: +94713525253
     <table class="data-table">
         <thead>
             <tr>
-                <th style="width: 25%;">Vehicle No</th>
-                <th style="width: 45%;">Owner's Name</th>
-                <th style="width: 15%; text-align: center;">Expire Date</th>
-                <th style="width: 15%; text-align: center;">Status</th>
+                <th>Vehicle</th>
+                <th>Ownership and owner</th>
+                <th>{{ $header['document_number_label'] }}</th>
+                <th>Issued</th>
+                <th>Expiry</th>
+                <th>Days to expiry</th>
+                <th>Status</th>
+                <th>Evidence</th>
             </tr>
         </thead>
         <tbody>
             @forelse($data as $row)
             <tr>
-                <td style="font-weight: 700;">{{ $row['vehicle_no'] }}</td>
-                <td>{{ $row['owner_name'] ?: '-' }}</td>
-                <td class="align-center">{{ $row['expire_date'] }}</td>
+                <td>
+                    <strong>{{ $row['vehicle_no'] }}</strong>
+                    @if ($row['fleet_number'] !== $row['vehicle_no'])<div>{{ $row['fleet_number'] }}</div>@endif
+                    <div>{{ $row['vehicle_status'] }}</div>
+                </td>
+                <td>
+                    {{ $row['ownership_type'] }}
+                    @if ($row['owner_name'])<div>{{ $row['owner_name'] }}</div>@endif
+                    @if ($row['owner_agreement'])<div>{{ $row['owner_agreement'] }}</div>@endif
+                    @foreach ($row['ownership_records'] as $name)
+                        @if ($name !== $row['owner_name'])<div>Ownership record {{ $name }}</div>@endif
+                    @endforeach
+                </td>
+                <td>{{ $row['document_number'] }}</td>
+                <td class="align-center">{{ $row['issued_date'] ?? '—' }}</td>
+                <td class="align-center">{{ $row['raw_expire_date'] ?? '—' }}</td>
+                <td class="align-center">{{ $row['days_remaining_label'] }}</td>
                 <td class="align-center">
-                    @if($row['status'] === 'expired')
-                        <span class="badge-expired">EXPIRED</span>
-                    @elseif($row['status'] === 'expiring_soon')
-                        <span class="badge-soon">DUE SOON</span>
-                    @elseif($row['status'] === 'active')
-                        <span class="badge-active">VALID</span>
-                    @else
-                        <span>{{ $row['status_label'] }}</span>
-                    @endif
+                    <span @class([
+                        'badge-expired' => $row['status'] === 'expired',
+                        'badge-soon' => $row['status'] === 'expiring_soon',
+                        'badge-active' => $row['status'] === 'active',
+                    ])>{{ $row['status_label'] }}</span>
+                </td>
+                <td>
+                    {{ $row['evidence_label'] }}
+                    @if ($row['document_status'])<div>Record marked {{ strtolower($row['document_status']) }}</div>@endif
+                    @if (! $row['raw_expire_date'] && $row['recorded_expire_date'])<div>Recorded expiry {{ $row['recorded_expire_date'] }}</div>@endif
                 </td>
             </tr>
             @empty
             <tr>
-                <td colspan="4" style="text-align: center; padding: 20px; color: #64748b;">
-                    No vehicle revenue licences found for the selected criteria.
+                <td colspan="8" style="text-align: center; padding: 20px; color: #64748b;">
+                    No vehicles match these filters.
                 </td>
             </tr>
             @endforelse
         </tbody>
     </table>
 
-    <div class="report-footer">
-        <div>Software Provided by : AutoERP Rent A Car System</div>
-        <div>Generated: {{ $header['generated_at'] }}</div>
-    </div>
 </div>
 </body>
 </html>

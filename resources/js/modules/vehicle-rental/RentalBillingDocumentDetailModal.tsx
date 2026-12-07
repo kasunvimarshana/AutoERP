@@ -8,7 +8,8 @@
 
 import { openSameOriginPreview } from '@/shared/utils/safeNavigation';
 import { exportDocument } from '@/shared/utils/reportExport';
-import React, { useState, useEffect } from 'react';
+import { formatBusinessDate } from '@/shared/utils/businessDate';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { Modal } from '@/shared/components/Modal';
 import { Button } from '@/shared/components/Button';
@@ -17,8 +18,7 @@ import { Textarea } from '@/shared/components/Textarea';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { MoneyDisplay as CurrencyMoneyDisplay } from '@/shared/components/MoneyDisplay';
-import { StatusBadge } from '@/shared/components/StatusBadge';
-import { resolveCurrencyDecimalPlaces } from '@/shared/utils/currency';
+import { RentalDocumentStatusBadge } from './RentalDocumentStatusBadge';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
 import { getInvoiceSignedPrintLink } from '@/modules/invoice/invoiceApi';
 import { AgreementKind, type Agreement } from './agreements';
@@ -32,8 +32,7 @@ import {
 } from './rentalBillingApi';
 
 function MoneyDisplay(props: React.ComponentProps<typeof CurrencyMoneyDisplay>) {
-    const recordedPrecision = (String(props.value ?? '').split('.')[1] ?? '').replace(/0+$/, '').length;
-    return <CurrencyMoneyDisplay {...props} decimalPlaces={Math.max(resolveCurrencyDecimalPlaces(props.currency), recordedPrecision)} />;
+    return <CurrencyMoneyDisplay {...props} preservePrecision />;
 }
 
 interface Props {
@@ -71,6 +70,17 @@ export function RentalBillingDocumentDetailModal({
     const [openPaymentModal, setOpenPaymentModal] = useState(false);
     const [linkedAgreement, setLinkedAgreement] = useState<Agreement | null>(null);
     const [loadingPaymentContext, setLoadingPaymentContext] = useState(false);
+    const paymentContextRequest = useRef<AbortController | null>(null);
+    const paymentButtonRef = useRef<HTMLButtonElement>(null);
+
+    useEffect(() => {
+        queueMicrotask(() => {
+            setOpenPaymentModal(false);
+            setLinkedAgreement(null);
+            setLoadingPaymentContext(false);
+        });
+        return () => paymentContextRequest.current?.abort();
+    }, [open, documentId]);
 
     useEffect(() => {
         if (!open || !documentId) {
@@ -190,25 +200,29 @@ export function RentalBillingDocumentDetailModal({
             return;
         }
 
+        paymentContextRequest.current?.abort();
+        const request = new AbortController();
+        paymentContextRequest.current = request;
         setLoadingPaymentContext(true);
         setError(null);
 
         try {
             const kind = detail.direction === 'outbound' ? AgreementKind.Customer : AgreementKind.Owner;
-            const ag = await getAgreement(kind, detail.agreement.id);
+            const ag = await getAgreement(kind, detail.agreement.id, request.signal);
+            if (request.signal.aborted) return;
             setLinkedAgreement(ag);
             setOpenPaymentModal(true);
         } catch (err) {
-            setError(toApiError(err));
+            if (!request.signal.aborted) setError(toApiError(err));
         } finally {
-            setLoadingPaymentContext(false);
+            if (!request.signal.aborted) setLoadingPaymentContext(false);
         }
     }
 
     if (!open) return null;
 
     const title = detail
-        ? `${detail.direction === 'outbound' ? 'Customer Invoice' : 'Vehicle Owner Bill'} · ${detail.invoice_number}`
+        ? `${detail.document_title} · ${detail.invoice_number}`
         : 'Billing Document Details';
     const hasLineDiscounts = detail?.lines.some(line => Number(line.discount_amount) !== 0);
     const hasInclusiveTax = detail?.lines.some(line => Number(line.included_tax ?? 0) !== 0);
@@ -223,10 +237,10 @@ export function RentalBillingDocumentDetailModal({
                 closeDisabled={savingEdit || submittingCancel || printing || loadingPaymentContext}
             >
             {loading && <LoadingState label="Loading document details..." />}
+            <ErrorAlert error={error} inline />
 
-            {!loading && detail && (
+            {!loading && detail && detail.id === documentId && (
                 <div className="space-y-6">
-                    <ErrorAlert error={error} inline />
 
                     {/* Document Header & Status Strip */}
                     <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200">
@@ -248,21 +262,13 @@ export function RentalBillingDocumentDetailModal({
                             </div>
                         </div>
 
-                        <div className="flex items-center gap-2">
-                            <StatusBadge status={detail.status} />
-                            {!['draft', 'approved', 'cancelled', 'void', 'reversed'].includes(detail.status) && (
-                                <StatusBadge status={detail.balance_status} label={{
-                                    paid: 'Settled',
-                                    overdue: 'Overdue',
-                                    partially_paid: 'Partially settled',
-                                    cancelled: 'Closed',
-                                    unposted: 'Awaiting posting',
-                                    credit_available: 'Credit available',
-                                    credit_applied: 'Credit applied',
-                                    overpaid: 'Overpaid',
-                                    unpaid: 'Unpaid',
-                                }[detail.balance_status]} />
+                        <div className="flex flex-wrap items-center gap-2">
+                            {detail.can_record_payment && (
+                                <Button ref={paymentButtonRef} type="button" onClick={handleLaunchPayment} loading={loadingPaymentContext}>
+                                    {detail.direction === 'outbound' ? 'Receive customer payment' : 'Disburse owner payment'}
+                                </Button>
                             )}
+                            <RentalDocumentStatusBadge {...detail} />
                         </div>
                     </div>
 
@@ -416,7 +422,8 @@ export function RentalBillingDocumentDetailModal({
                                                     {line.description}
                                                     {line.deductions?.map((deduction, index) => (
                                                         <p key={index} className="mt-1 text-xs text-slate-600">
-                                                            Included in discount · {deduction.label} (<MoneyDisplay value={deduction.amount} currency={currency} />)
+                                                            {deduction.offset ? 'Offset by charge' : 'Included in discount'} · {deduction.label} (<MoneyDisplay value={deduction.amount} currency={currency} />)
+                                                            {deduction.reason && <> · {deduction.reason}</>}
                                                         </p>
                                                     ))}
                                                     {line.formula && <p className="mt-1 text-xs text-slate-600">{line.formula}</p>}
@@ -565,44 +572,39 @@ export function RentalBillingDocumentDetailModal({
                     )}
 
                     {/* Payment History & Allocations */}
-                    {detail.invoice_type !== 'credit' && <div className="space-y-2">
+                    {detail.invoice_type !== 'credit' && (detail.can_view_payment_receipt ?? detail.payments.length > 0) && <div className="space-y-2">
                         <div className="flex items-center justify-between">
                             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
                                 {detail.direction === 'outbound' ? 'Customer receipt allocations' : 'Owner disbursement allocations'}
                             </h4>
-                            {detail.can_record_payment && (
-                                <Button
-                                    type="button"
-                                    variant="secondary"
-                                    onClick={handleLaunchPayment}
-                                    loading={loadingPaymentContext}
-                                >
-                                    + Record Payment
-                                </Button>
-                            )}
                         </div>
 
                         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
                             <table className="min-w-full text-xs text-left">
                                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
                                     <tr>
-                                        <th className="py-2 px-3">Date</th>
+                                        <th className="py-2 px-3">Payment date</th>
+                                        <th className="py-2 px-3">Allocation date</th>
                                         <th className="py-2 px-3">Payment #</th>
                                         <th className="py-2 px-3">Method</th>
                                         <th className="py-2 px-3">Reference</th>
                                         <th className="py-2 px-3">Status</th>
-                                        <th className="py-2 px-3 text-right">Allocated Amount</th>
-                                        <th className="py-2 px-3 text-center">Receipt</th>
+                                        <th className="py-2 px-3 text-right">Allocation amount</th>
+                                        <th className="py-2 px-3 text-center">Document</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 text-slate-800">
                                     {detail.payments.map((p, idx) => (
                                         <tr key={p.id || idx}>
-                                            <td className="py-2 px-3 text-slate-600">{p.payment_date ?? '-'}</td>
-                                            <td className="py-2 px-3 font-mono font-medium text-slate-900">{p.payment_number}</td>
+                                            <td className="py-2 px-3 text-slate-600">{p.payment_date ? formatBusinessDate(p.payment_date) : '—'}</td>
+                                            <td className="py-2 px-3 text-slate-600">{p.allocation_date ? formatBusinessDate(p.allocation_date) : '—'}</td>
+                                            <td className="py-2 px-3 text-slate-900">
+                                                <span className="font-mono font-medium">{p.payment_number}</span>
+                                                {p.description && <div className="text-slate-600">{p.description}</div>}
+                                            </td>
                                             <td className="py-2 px-3 capitalize">{p.method_name}</td>
-                                            <td className="py-2 px-3 text-slate-500">{p.reference}</td>
-                                            <td className="py-2 px-3 capitalize text-slate-600">{p.applied ? 'Applied' : p.status === 'active' ? 'Awaiting posting' : p.status}</td>
+                                            <td className="py-2 px-3 text-slate-500">{p.reference || '—'}</td>
+                                            <td className="py-2 px-3 text-slate-600">{p.status_label ?? p.status}</td>
                                             <td className="py-2 px-3 text-right font-mono font-semibold">
                                                 <MoneyDisplay value={p.allocated_amount} currency={currency} />
                                             </td>
@@ -613,7 +615,9 @@ export function RentalBillingDocumentDetailModal({
                                                         onClick={() => exportDocument(p.receipt_url!, 'print')}
                                                         className="text-xs text-blue-600 hover:text-blue-800 font-medium underline"
                                                     >
-                                                        Print Receipt
+                                                        {p.payment_document_status === 'reversed'
+                                                            ? (detail.direction === 'outbound' ? 'Print reversed receipt' : 'Print reversed voucher')
+                                                            : (p.payment_posted ?? p.applied) ? (detail.direction === 'outbound' ? 'Print receipt' : 'Print voucher') : 'Print payment record'}
                                                     </button>
                                                 )}
                                             </td>
@@ -621,7 +625,7 @@ export function RentalBillingDocumentDetailModal({
                                     ))}
                                     {detail.payments.length === 0 && (
                                         <tr>
-                                            <td colSpan={7} className="py-4 text-center text-slate-400">
+                                            <td colSpan={8} className="py-4 text-center text-slate-400">
                                                 No payments have been allocated to this document yet.
                                             </td>
                                         </tr>
@@ -663,9 +667,9 @@ export function RentalBillingDocumentDetailModal({
                     {/* Cancellation Form Prompt */}
                     {cancelling && (
                         <form onSubmit={handleConfirmCancel} className="p-4 rounded-xl border border-rose-200 bg-rose-50 space-y-3">
-                            <h4 className="text-xs font-bold text-rose-900">Void / Cancel Document</h4>
+                            <h4 className="text-xs font-bold text-rose-900">Cancel document</h4>
                             <p className="text-xs text-rose-800">
-                                Cancelling will mark this document as void and release any reserved running charts or charges. A mandatory reason is required for accounting audit compliance.
+                                Cancellation closes this document and keeps it in the agreement history. It also voids any standalone base-rent charge or adjustment issued with the document.
                             </p>
                             <Input
                                 label="Mandatory Reason for Cancellation"
@@ -725,16 +729,6 @@ export function RentalBillingDocumentDetailModal({
                                     {['draft', 'approved'].includes(detail.status) ? 'Review in Invoice Register' : 'Open in Invoice Register'}
                                 </Link>
                             )}
-                            {detail.can_record_payment && (
-                                <Button
-                                    type="button"
-                                    variant="primary"
-                                    onClick={handleLaunchPayment}
-                                    loading={loadingPaymentContext}
-                                >
-                                    Record Payment
-                                </Button>
-                            )}
                             <Button type="button" variant="secondary" onClick={onClose}>
                                 Close
                             </Button>
@@ -744,21 +738,17 @@ export function RentalBillingDocumentDetailModal({
             )}
         </Modal>
 
-        {openPaymentModal && linkedAgreement && detail && (
+        {openPaymentModal && linkedAgreement && detail && detail.id === documentId && (
             <AgreementPaymentModal
                 open={openPaymentModal}
                 onClose={() => {
                     setOpenPaymentModal(false);
-                    if (detail.id) {
-                        getRentalBillingDetail(detail.id).then(setDetail);
-                    }
-                    if (onDocumentUpdated) {
-                        onDocumentUpdated();
-                    }
+                    window.requestAnimationFrame(() => paymentButtonRef.current?.focus());
                 }}
                 kind={detail.direction === 'outbound' ? AgreementKind.Customer : AgreementKind.Owner}
                 agreement={linkedAgreement}
                 initialInvoiceId={detail.id}
+                canViewReceipts={detail.can_view_payment_receipt ?? false}
                 openInvoices={[
                     {
                         id: detail.id,
@@ -772,16 +762,14 @@ export function RentalBillingDocumentDetailModal({
                         paid_total: detail.paid_total,
                         balance_due: detail.balance_due,
                         currency_id: detail.currency.id,
+                        exchange_rate: detail.exchange_rate,
                     },
                 ]}
                 onPaymentSuccess={() => {
-                    setOpenPaymentModal(false);
-                    if (detail.id) {
-                        getRentalBillingDetail(detail.id).then(setDetail);
-                    }
-                    if (onDocumentUpdated) {
-                        onDocumentUpdated();
-                    }
+                    void getRentalBillingDetail(detail.id)
+                        .then(updated => setDetail(current => current?.id === updated.id ? updated : current))
+                        .catch(err => setError(toApiError(err)));
+                    onDocumentUpdated?.();
                 }}
             />
         )}

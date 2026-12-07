@@ -16,22 +16,24 @@ export function HrLeaveTypeSelect({
     error,
     label = 'Leave Type',
     disabled = false,
+    activeOnly = false,
 }: {
     value: HrLeaveType | null;
     onChange: (value: HrLeaveType | null) => void;
     error?: string;
     label?: string;
     disabled?: boolean;
+    activeOnly?: boolean;
 }) {
     const [types, setTypes] = useState<HrLeaveType[]>([]);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
-        listLeaveTypes({ per_page: 100 })
+        listLeaveTypes({ per_page: 100, status: activeOnly ? 'active' : undefined })
             .then((res) => setTypes(res.data))
             .catch(() => setTypes([]))
             .finally(() => setLoading(false));
-    }, []);
+    }, [activeOnly]);
 
     return (
         <div className="flex flex-col gap-1">

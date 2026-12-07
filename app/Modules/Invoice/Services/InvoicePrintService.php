@@ -28,7 +28,6 @@ use Modules\Invoice\Data\InvoicePrintContext;
 use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
 use Modules\Invoice\Enums\InvoiceDirection;
-use Modules\Invoice\Enums\InvoiceDocumentKind;
 use Modules\Invoice\Enums\InvoicePrintLayout;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
@@ -109,9 +108,7 @@ final class InvoicePrintService
 
         $currency = $this->currency($invoice);
         $snapshot = $invoice->documentSnapshot;
-        $kind = $snapshot instanceof InvoiceDocumentSnapshot
-            ? $this->documentKind($snapshot->document_kind)
-            : $this->legacyDocumentKind($invoice);
+        $kind = $this->financialPresentation->documentKind($invoice);
         $supplier = $snapshot instanceof InvoiceDocumentSnapshot
             ? $this->snapshotParty($snapshot, 'seller')
             : $this->supplier($invoice);
@@ -182,6 +179,9 @@ final class InvoicePrintService
                     ? $invoice->invoice_date->format('d M Y')
                     : $this->dateString($invoice->invoice_date),
                 'due_date' => $this->dateString($invoice->due_date),
+                'due_date_display' => $invoice->due_date instanceof DateTimeInterface
+                    ? $invoice->due_date->format('d M Y')
+                    : $this->dateString($invoice->due_date),
                 'invoice_type' => $this->label($this->enumValue($invoice->invoice_type)),
                 'direction' => $this->label($this->enumValue($invoice->direction)),
                 'status' => $this->label($this->enumValue($invoice->status)),
@@ -269,6 +269,8 @@ final class InvoicePrintService
                 'line_deductions' => array_map(fn (array $deduction): array => [
                     'label' => $deduction['label'],
                     'amount' => $this->money($deduction['amount'], $currency, $showsFinancialDetail),
+                    'reason' => $this->nullableString($deduction['reason'] ?? null),
+                    'offset' => (bool) ($deduction['offset'] ?? false),
                 ], $line->metadata['rental_line_deductions'] ?? []),
                 'quantity' => [
                     'raw' => (string) $line->quantity,
@@ -537,44 +539,6 @@ final class InvoicePrintService
             'phone' => $this->nullableString($invoice->party_phone_snapshot),
             'email' => $this->nullableString($invoice->party_email_snapshot),
         ];
-    }
-
-    private function documentKind(mixed $value): InvoiceDocumentKind
-    {
-        return $value instanceof InvoiceDocumentKind
-            ? $value
-            : InvoiceDocumentKind::from((string) $value);
-    }
-
-    private function legacyDocumentKind(Invoice $invoice): InvoiceDocumentKind
-    {
-        $type = $this->enumValue($invoice->invoice_type);
-        $direction = $this->enumValue($invoice->direction);
-        if ($type === InvoiceType::Credit->value) {
-            return InvoiceDocumentKind::CreditNote;
-        }
-        if ($type === InvoiceType::Debit->value) {
-            return InvoiceDocumentKind::DebitNote;
-        }
-        if ($type === InvoiceType::Rental->value && $direction === InvoiceDirection::Inbound->value) {
-            return InvoiceDocumentKind::OwnerPayableVoucher;
-        }
-        if ($direction === InvoiceDirection::Inbound->value) {
-            return InvoiceDocumentKind::PurchaseInvoice;
-        }
-
-        return $invoice->lines->contains(static function (InvoiceLine $line): bool {
-            if (! is_array($line->tax_snapshot)) {
-                return false;
-            }
-            foreach ($line->tax_snapshot as $tax) {
-                if (is_array($tax) && ! (bool) ($tax['is_withholding'] ?? false)) {
-                    return true;
-                }
-            }
-
-            return false;
-        }) ? InvoiceDocumentKind::TaxInvoice : InvoiceDocumentKind::Invoice;
     }
 
     private function lineItemLabel(InvoiceLine $line): ?string

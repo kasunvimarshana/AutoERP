@@ -155,7 +155,7 @@ export function GeofencesAndKiosksTab({ canManage, onKiosksChanged }: Props) {
         if (!ok) return;
         setError(null);
         try {
-            await deleteAttendanceGeofence(gf.id);
+            await deleteAttendanceGeofence(gf.id, gf.row_version);
             loadAll();
         } catch (err: unknown) {
             setError(toApiError(err));
@@ -226,7 +226,7 @@ export function GeofencesAndKiosksTab({ canManage, onKiosksChanged }: Props) {
         if (!ok) return;
         setError(null);
         try {
-            await deleteAttendanceKiosk(kiosk.id);
+            await deleteAttendanceKiosk(kiosk.id, kiosk.row_version);
             loadAll();
             onKiosksChanged?.();
         } catch (err: unknown) {

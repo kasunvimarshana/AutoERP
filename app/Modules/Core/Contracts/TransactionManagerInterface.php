@@ -14,5 +14,5 @@ namespace Modules\Core\Contracts;
 
 interface TransactionManagerInterface
 {
-    public function runInTransaction(callable $callback): mixed;
+    public function runInTransaction(callable $callback, int $attempts = 1): mixed;
 }

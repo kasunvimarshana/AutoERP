@@ -12,6 +12,7 @@ import type { ApiCollection, ApiResource } from '@/shared/types/api';
 import type { NamedResource } from '@/shared/types/common';
 import type { LookupLoadParams, LookupResult } from '@/shared/types/lookup';
 import { AGREEMENT_API, PAGE_SIZE, AgreementKind, AgreementAction, AgreementStatus, type Agreement, type AgreementHistory, type AgreementPayload, type AgreementSuccessorPayload } from './agreements';
+import type { RentalDocumentBalanceStatus } from './rentalDocumentStatuses';
 export { AgreementKind, AgreementAction, AgreementStatus, type Agreement, type AgreementHistory, type AgreementPayload, type AgreementSuccessorPayload };
 
 const url = (kind: AgreementKind) => `${AGREEMENT_API}/${kind}/agreements`;
@@ -51,6 +52,7 @@ export const agreementHistory = (kind: AgreementKind, id: number, page: number, 
     apiClient.get<ApiCollection<AgreementHistory>>(`${url(kind)}/${id}/history`, { params: { page, per_page: PAGE_SIZE }, signal }).then(r => r.data);
 
 export interface AgreementFinancialSummary {
+    can_apply_credit: boolean;
     payment_capabilities?: {
         record: boolean;
         allocate: boolean;
@@ -77,9 +79,14 @@ export interface AgreementFinancialSummary {
         total_paid: string;
         total_credit_allocated: string;
         total_remaining_balance: string;
+        total_overpayments: string;
         total_unallocated_credit: string;
-        total_unapplied_advance?: string;
-        net_account_balance?: string;
+        total_unposted_charges: string;
+        total_unposted_credits: string;
+        total_unapplied_advance?: string | null;
+        party_unapplied_advance?: string | null;
+        net_account_balance?: string | null;
+        net_document_balance?: string;
     };
     base_charges: Array<{
         id: number;
@@ -87,7 +94,7 @@ export interface AgreementFinancialSummary {
         until: string;
         amount: string;
         voided_at?: string | null;
-        invoices: Array<{ id: number; invoice_number: string; status: string }>;
+        invoices: Array<{ id: number; number: string; status: string }>;
     }>;
     usage_charges: Array<{
         id: number;
@@ -96,7 +103,7 @@ export interface AgreementFinancialSummary {
         until: string;
         amount: string;
         voided_at?: string | null;
-        invoices: Array<{ id: number; invoice_number: string; status: string }>;
+        invoices: Array<{ id: number; number: string; status: string }>;
     }>;
     allocations: Array<{
         id: number;
@@ -112,11 +119,13 @@ export interface AgreementFinancialSummary {
             expense_number: string;
             expense_type: string;
             expense_date: string;
+            currency_code: string | null;
         };
         invoice?: {
             id: number;
             invoice_number: string;
             status: string;
+            balance_status: RentalDocumentBalanceStatus;
         } | null;
     }>;
     documents: Array<{
@@ -126,24 +135,32 @@ export interface AgreementFinancialSummary {
         due_date?: string | null;
         invoice_type: string;
         document_kind: string;
+        document_title: string;
         status: string;
+        balance_status: RentalDocumentBalanceStatus;
+        balance_status_label?: string;
+        can_settle: boolean;
         grand_total: string;
         paid_total: string;
         credit_total: string;
         balance_due: string;
         notes?: string | null;
-        currency_id?: number | null;
+        currency_id: number | null;
         currency_code?: string | null;
+        exchange_rate?: string;
     }>;
     deposit?: {
         requirement: string | null;
         net_receipts: string;
+        pending_receipts: string;
+        unapplied_receipts?: string;
         remaining: string | null;
         receipts_count: number;
         payments?: Array<{
             id: number;
             row_version: number;
             posting_status: string;
+            document_status: string;
             payment_number: string;
             unapplied_amount: string;
             total_amount: string;
@@ -187,6 +204,7 @@ export interface AgreementPayment {
     notes?: string | null;
     row_version: number;
     original_payment_id?: number | null;
+    can_manage_from_agreement?: boolean;
     methods: AgreementPaymentMethod[];
     allocations: AgreementPaymentAllocation[];
 }
@@ -259,6 +277,7 @@ export interface PartyOpenDocument {
     due_date?: string | null;
     currency_id?: number | null;
     currency_code: string | null;
+    exchange_rate: string;
     total_amount: string;
     remaining_amount: string;
     balance_due: string;
@@ -298,7 +317,10 @@ export interface PartyOpenDocumentsResponse {
 }
 
 export const getPartyOpenRentalDocuments = (kind: AgreementKind, partyId: number, signal?: AbortSignal) =>
-    apiClient.get<{ data: PartyOpenDocumentsResponse }>(`${AGREEMENT_API}/${kind}/parties/${partyId}/open-documents`, { signal }).then(r => r.data.data);
+    apiClient.get<{ data: PartyOpenDocumentsResponse }>(`${AGREEMENT_API}/${kind}/parties/${partyId}/open-documents`, {
+        signal,
+        params: { settlement_only: true },
+    }).then(r => r.data.data);
 
 export const recordPartyRentalPayment = (kind: AgreementKind, partyId: number, payload: RecordRentalPaymentPayload) =>
     apiClient.post<ApiResource<AgreementPayment>>(`${AGREEMENT_API}/${kind}/parties/${partyId}/payments`, payload).then(r => r.data.data);
@@ -325,6 +347,7 @@ export const getPaymentReceiptPrintUrl = (paymentId: number) => `/api/v1/payment
 
 export interface FinancialAdjustmentPayload {
     expected_version: number;
+    idempotency_key?: string;
     adjustment_type: 'credit_note' | 'debit_note';
     amount: string;
     reason: string;
@@ -338,7 +361,7 @@ export const getAgreementFinancialSummary = (kind: AgreementKind, id: number, si
     apiClient.get<ApiResource<AgreementFinancialSummary>>(`${url(kind)}/${id}/financial-summary`, { signal }).then(r => r.data.data);
 
 export const createAgreementFinancialAdjustment = (kind: AgreementKind, id: number, payload: FinancialAdjustmentPayload) =>
-    apiClient.post<ApiResource<{ id: number; invoice_number: string }>>(`${url(kind)}/${id}/financial-adjustments`, payload).then(r => r.data.data);
+    apiClient.post<ApiResource<{ id: number; invoice_number: string; status: string }>>(`${url(kind)}/${id}/financial-adjustments`, payload).then(r => r.data.data);
 
 
 // -------------------------------------------------------------------------
@@ -356,10 +379,11 @@ export interface BillingCycleChart {
     commercial_km: string;
     normal_ot_minutes: number;
     double_ot_minutes: number;
+    triple_ot_minutes?: number;
     night_outs: number;
     tolls_amount: string;
     is_replacement: boolean;
-    running_chart?: { id: number; reference: string; status: string };
+    running_chart?: { id: number; reference: string; status: string; driver_name_snapshot?: string | null };
     vehicle?: { id: number; vehicle_number: string; registration_number: string };
 }
 
@@ -384,6 +408,7 @@ export interface BillingCycle {
     id: number;
     cycle_number: string;
     customer_agreement_id?: number | null;
+    customer_base_charge_id?: number | null;
     owner_agreement_id?: number | null;
     period_from: string;
     period_until: string;
@@ -469,11 +494,51 @@ export interface EligibleRunningChart {
     is_replacement: boolean;
     is_attached: boolean;
     is_already_finalized: boolean;
+    billing_blocker: string | null;
+}
+
+export interface BillingCycleDocumentPreview {
+    kind: 'sales' | 'purchase' | 'credit';
+    invoice_date: string;
+    due_date: string | null;
+    period_from?: string | null;
+    period_until?: string | null;
+    references?: Array<{ label: string; value: string }>;
+    charges: string;
+    line_allowances: string;
+    included_tax: string;
+    subtotal_before_tax: string;
+    ordinary_tax: string;
+    withholding: string;
+    grand_total: string;
+    lines: Array<{
+        line_number: number;
+        description: string;
+        quantity: string;
+        unit: string | null;
+        unit_price: string;
+        formula: string | null;
+        original_amount?: string | null;
+        override_reason?: string | null;
+        discount_amount: string;
+        allowances: Array<{ label: string; amount: string; reason?: string | null }>;
+        ordinary_tax: string;
+        line_total: string;
+    }>;
+}
+
+interface BillingCycleDocumentOptions {
+    finalization_mode?: string;
+    invoice_date?: string;
+    due_date?: string | null;
 }
 
 export interface BillingCyclePreview {
     cycle_id: number;
     preview_token?: string;
+    document_preview_token?: string;
+    document_preview?: BillingCycleDocumentPreview | null;
+    document_preview_errors?: Record<string, string[]>;
     review_lines?: import('./rentalBillingApi').RentalReviewLine[];
     cycle_number: string;
     status: string;
@@ -491,9 +556,10 @@ export interface BillingCyclePreview {
     net_subtotal: string;
     tax_amount: string;
     total_billed_amount: string;
-    initial_invoice?: { id: number; invoice_number: string; invoice_date?: string; status?: string; grand_total: string; paid_total: string; balance_due: string } | null;
+    initial_invoice?: { id: number; invoice_number: string; invoice_date?: string; status?: string; grand_total: string; paid_total: string; credit_total?: string; balance_due: string } | null;
     gross_delta_amount: string;
     charts_count: number;
+    unattached_chart_count?: number;
     items_count: number;
     vehicle_attributions?: VehicleAttribution[];
     driver_attributions?: DriverAttribution[];
@@ -553,6 +619,8 @@ export const createBillingCycle = (kind: AgreementKind, agreementId: number, pay
     billing_mode?: string;
     finalization_mode?: string;
     issue_initial_invoice?: boolean;
+    use_existing_base_invoice?: boolean;
+    exchange_rate?: string;
     invoice_date?: string;
     due_date?: string | null;
     notes?: string;
@@ -597,19 +665,21 @@ export const removeCycleItem = (cycleId: number, itemId: number, expectedVersion
         params: { expected_version: expectedVersion },
     });
 
-export const previewCycleFinal = (cycleId: number, choices: import('./rentalBillingApi').RentalLineChoice[] = []) => {
+export const previewCycleFinal = (
+    cycleId: number,
+    choices: import('./rentalBillingApi').RentalLineChoice[] = [],
+    document?: BillingCycleDocumentOptions,
+) => {
     const url = `${AGREEMENT_API}/billing-cycles/${cycleId}/preview`;
-    const request = choices.length
-        ? apiClient.post<ApiResource<BillingCyclePreview>>(url, { line_choices: choices })
+    const request = choices.length || document
+        ? apiClient.post<ApiResource<BillingCyclePreview>>(url, { ...document, line_choices: choices })
         : apiClient.get<ApiResource<BillingCyclePreview>>(url);
     return request.then(r => r.data.data);
 };
 
-export const finalizeBillingCycle = (cycleId: number, payload: {
-    finalization_mode?: string;
-    invoice_date?: string;
-    due_date?: string | null;
+export const finalizeBillingCycle = (cycleId: number, payload: BillingCycleDocumentOptions & {
     preview_token?: string;
+    document_preview_token?: string;
     line_choices?: import('./rentalBillingApi').RentalLineChoice[];
 }, expectedVersion: number) =>
     apiClient.post<ApiResource<BillingCycle>>(`${AGREEMENT_API}/billing-cycles/${cycleId}/finalize`, {

@@ -17,9 +17,14 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Log;
+use Modules\Core\Contracts\TenantEntitlementReaderInterface;
+use Modules\Core\Contracts\TenantExecutionContextInterface;
+use Modules\Core\Tenancy\TenantFeature;
 use Modules\Hr\Biometric\Services\BiometricDeviceService;
 use Modules\Hr\Models\HrBiometricDevice;
+use Modules\Tenant\Constants\TenantStatus;
+use Modules\Tenant\Models\TenantModel;
+use RuntimeException;
 
 final class SyncBiometricDeviceJob implements ShouldQueue
 {
@@ -34,24 +39,31 @@ final class SyncBiometricDeviceJob implements ShouldQueue
 
     public function __construct(
         public readonly int $deviceId,
+        public readonly ?int $tenantId = null,
     ) {}
 
-    public function handle(BiometricDeviceService $deviceService): void
-    {
-        $device = HrBiometricDevice::find($this->deviceId);
-
-        if ($device === null || ! $device->is_enabled) {
+    public function handle(
+        BiometricDeviceService $deviceService,
+        TenantExecutionContextInterface $tenancy,
+        TenantEntitlementReaderInterface $entitlements,
+    ): void {
+        // Jobs serialized before tenant IDs were included can resolve the globally unique device key.
+        $tenantId = $this->tenantId ?? $tenancy->runAsControlPlane(fn () => HrBiometricDevice::query()->whereKey($this->deviceId)->value('tenant_id'));
+        if ($tenantId === null || ! TenantModel::query()->whereKey($tenantId)->where('status', TenantStatus::ACTIVE)->exists()
+            || ! $entitlements->featureEnabled((int) $tenantId, TenantFeature::HR)) {
             return;
         }
 
-        try {
+        $tenancy->runForTenant((int) $tenantId, function () use ($deviceService): void {
+            $device = HrBiometricDevice::query()->where('is_enabled', true)->find($this->deviceId);
+            if ($device === null) {
+                return;
+            }
+
             $result = $deviceService->syncDeviceLogs($device);
             if (! $result->isSuccess) {
-                Log::warning("Biometric device sync failed for [{$device->name}]: {$result->errorMessage}");
+                throw new RuntimeException('Biometric synchronization failed for device '.$this->deviceId.'.');
             }
-        } catch (\Throwable $e) {
-            Log::error("Exception syncing biometric device [{$device->name}]: {$e->getMessage()}");
-            throw $e;
-        }
+        });
     }
 }

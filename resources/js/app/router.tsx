@@ -123,6 +123,7 @@ const RentalExpensesPage = lazy(() => import("@/modules/vehicle-rental/RentalExp
 const VehicleAvailabilityPage = lazy(() => import("@/modules/vehicle-rental/VehicleAvailabilityPage"));
 const RentalRunningChartReportPage = lazy(() => import("@/modules/vehicle-rental/RentalRunningChartReportPage"));
 const RentalReportsPage = lazy(() => import("@/modules/vehicle-rental/RentalReportsPage"));
+const RentalWorkReportPage = lazy(() => import("@/modules/vehicle-rental/reports/RentalWorkReportPage"));
 const FleetUtilizationReportPage = lazy(() => import("@/modules/vehicle-rental/reports/FleetUtilizationReportPage"));
 const VehicleRevenueLicenseReportPage = lazy(() => import("@/modules/vehicle-rental/reports/VehicleRevenueLicenseReportPage"));
 const RentalReconciliationReportPage = lazy(() => import("@/modules/vehicle-rental/reports/RentalReconciliationReportPage"));
@@ -441,6 +442,7 @@ const EmployeeDetailPage = lazy(
 );
 const RosterSchedulerPage = lazy(() => import("@/modules/hr/RosterSchedulerPage"));
 const AttendanceManagementPage = lazy(() => import("@/modules/hr/AttendanceManagementPage"));
+const AttendanceKioskPunchPage = lazy(() => import("@/modules/hr/components/KioskPunchForm"));
 const LeaveManagementPage = lazy(() => import("@/modules/hr/LeaveManagementPage"));
 const BiometricDeviceManagementPage = lazy(() => import("@/modules/hr/BiometricDeviceManagementPage"));
 const SalaryStructurePage = lazy(() => import("@/modules/payroll/SalaryStructurePage"));
@@ -1145,6 +1147,10 @@ const appRouter = createBrowserRouter(
                             element={<AttendanceManagementPage />}
                         />
                         <Route
+                            path="/hr/attendance/kiosk"
+                            element={<AttendanceKioskPunchPage />}
+                        />
+                        <Route
                             path="/hr/leaves"
                             element={<LeaveManagementPage />}
                         />
@@ -1185,7 +1191,9 @@ const appRouter = createBrowserRouter(
                         <Route path="/vehicle-rental/running-chart/report" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><PermissionRoute permission={CHART_PERMISSION.view}><RentalRunningChartReportPage /></PermissionRoute></PermissionRoute>} />
                         <Route path={RENTAL_REPORTS_PATH} element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalReportsPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/fleet-utilization" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><FleetUtilizationReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/work/:report" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalWorkReportPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/revenue-licenses" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><VehicleRevenueLicenseReportPage /></PermissionRoute>} />
+                        <Route path="/vehicle-rental/reports/insurance-expiry" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><VehicleRevenueLicenseReportPage key="insurance" insurance /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/reconciliation" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalReconciliationReportPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/rental-revenue" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><RentalRevenueReportPage /></PermissionRoute>} />
                         <Route path="/vehicle-rental/reports/lessee-outstanding" element={<PermissionRoute permission={RENTAL_REPORTS_PERMISSION}><LesseeOutstandingReportPage /></PermissionRoute>} />

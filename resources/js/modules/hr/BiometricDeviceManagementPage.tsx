@@ -68,6 +68,8 @@ export default function BiometricDeviceManagementPage() {
     const [serialNumber, setSerialNumber] = useState('');
     const [commKey, setCommKey] = useState('');
     const [authToken, setAuthToken] = useState('');
+    const [clearCommKey, setClearCommKey] = useState(false);
+    const [clearAuthToken, setClearAuthToken] = useState(false);
     const [isEnabled, setIsEnabled] = useState(true);
     const [autoMapUsers, setAutoMapUsers] = useState(true);
     const [deviceSubmitting, setDeviceSubmitting] = useState(false);
@@ -141,6 +143,8 @@ export default function BiometricDeviceManagementPage() {
         setSerialNumber('');
         setCommKey('0');
         setAuthToken('');
+        setClearCommKey(false);
+        setClearAuthToken(false);
         setIsEnabled(true);
         setAutoMapUsers(true);
         setShowDeviceModal(true);
@@ -154,8 +158,10 @@ export default function BiometricDeviceManagementPage() {
         setIpAddress(dev.ip_address || '');
         setPort(dev.port ? String(dev.port) : '');
         setSerialNumber(dev.serial_number || '');
-        setCommKey(dev.comm_key || '');
-        setAuthToken(dev.auth_token || '');
+        setCommKey('');
+        setAuthToken('');
+        setClearCommKey(false);
+        setClearAuthToken(false);
         setIsEnabled(dev.is_enabled);
         setAutoMapUsers(dev.auto_map_users);
         setShowDeviceModal(true);
@@ -173,8 +179,8 @@ export default function BiometricDeviceManagementPage() {
             ip_address: ipAddress || null,
             port: port ? Number(port) : null,
             serial_number: serialNumber || null,
-            comm_key: commKey || null,
-            auth_token: authToken || null,
+            comm_key: clearCommKey ? null : commKey || undefined,
+            auth_token: clearAuthToken ? null : authToken || undefined,
             status: editingDevice ? editingDevice.status : 'active',
             is_enabled: isEnabled,
             auto_map_users: autoMapUsers,
@@ -207,7 +213,7 @@ export default function BiometricDeviceManagementPage() {
             return;
         }
         try {
-            await deleteBiometricDevice(dev.id);
+            await deleteBiometricDevice(dev.id, dev.row_version);
             setSuccessMessage(`Device [${dev.name}] deleted/disabled.`);
             loadDevices();
         } catch (err: unknown) {
@@ -238,7 +244,11 @@ export default function BiometricDeviceManagementPage() {
     const handleSync = async (dev: HrBiometricDevice) => {
         try {
             const res = await syncBiometricDevice(dev.id);
-            setSuccessMessage(`Sync completed for [${dev.name}]. ${JSON.stringify(res)}`);
+            if (res.data.isSuccess) {
+                setSuccessMessage(`Synced ${dev.name}. Received ${res.data.fetchedCount} punch records.`);
+            } else {
+                setError(res.data.errorMessage ?? 'Device sync failed');
+            }
             loadDevices();
         } catch (err: unknown) {
             setError(err instanceof Error ? err.message : 'Device sync failed');
@@ -518,7 +528,7 @@ export default function BiometricDeviceManagementPage() {
                                                 <Button size="sm" variant="ghost" onClick={() => handlePing(dev)} title="Diagnostics & Ping">
                                                     Ping
                                                 </Button>
-                                                {canSync && (
+                                                {canSync && dev.is_enabled && ['zkteco_socket', 'hikvision_isapi', 'dahua_cgi'].includes(dev.protocol) && (
                                                     <Button size="sm" variant="ghost" onClick={() => handleSync(dev)} title="Trigger Log Sync">
                                                         Sync
                                                     </Button>
@@ -668,23 +678,37 @@ export default function BiometricDeviceManagementPage() {
                             <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Comm Key / Device Password</label>
                             <input
                                 type="password"
-                                placeholder="0"
+                                placeholder={editingDevice ? 'Leave blank to keep current key' : 'Device password'}
                                 className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                                 value={commKey}
+                                disabled={clearCommKey}
                                 onChange={(e) => setCommKey(e.target.value)}
                             />
+                            {editingDevice && (
+                                <label className="mt-2 flex items-center gap-2 text-xs">
+                                    <input type="checkbox" checked={clearCommKey} onChange={(event) => setClearCommKey(event.target.checked)} />
+                                    Clear device password
+                                </label>
+                            )}
                         </div>
                     </div>
 
                     <div>
                         <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Auth Token / Webhook HMAC Secret</label>
                         <input
-                            type="text"
-                            placeholder="Optional shared secret token for webhooks"
+                            type="password"
+                            placeholder={editingDevice ? 'Leave blank to keep current token' : 'Device token or webhook secret'}
                             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                             value={authToken}
+                            disabled={clearAuthToken}
                             onChange={(e) => setAuthToken(e.target.value)}
                         />
+                        {editingDevice && (
+                            <label className="mt-2 flex items-center gap-2 text-xs">
+                                <input type="checkbox" checked={clearAuthToken} onChange={(event) => setClearAuthToken(event.target.checked)} />
+                                Clear device token
+                            </label>
+                        )}
                     </div>
 
                     <div className="flex items-center gap-6 pt-2">

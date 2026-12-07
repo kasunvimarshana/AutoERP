@@ -23,6 +23,7 @@ use Modules\Invoice\Models\InvoiceLayout;
 use Modules\VehicleRental\Enums\BaseChargeSource;
 use Modules\VehicleRental\Enums\UsageChargeSource;
 use Modules\VehicleRental\Services\OwnerSettlementBillingService;
+use Modules\VehicleRental\Services\RentalInvoiceQuery;
 
 final class RentalInvoicePrintLayoutProvider implements InvoiceDefaultPrintLayoutProviderInterface
 {
@@ -48,10 +49,13 @@ final class RentalInvoicePrintLayoutProvider implements InvoiceDefaultPrintLayou
             ? [BaseChargeSource::Customer->value, UsageChargeSource::Customer->value, 'vehicle_rental_customer_recovery']
             : [BaseChargeSource::Owner->value, UsageChargeSource::Owner->value, OwnerSettlementBillingService::SOURCE_TYPE];
         $primarySources = [...self::SHARED_SOURCES, ...$sideSources];
+        $supportingSources = $customer
+            ? [RentalInvoiceQuery::CUSTOMER_CYCLE_CHART]
+            : [OwnerSettlementBillingService::CHART_SOURCE_TYPE, RentalInvoiceQuery::OWNER_CYCLE_CHART];
         $invoice->loadMissing('sources');
         $sources = $invoice->sources->pluck('source_type');
         if ($sources->intersect($primarySources)->isEmpty()
-            || $sources->diff($owner ? [...$primarySources, OwnerSettlementBillingService::CHART_SOURCE_TYPE] : $primarySources)->isNotEmpty()) {
+            || $sources->diff([...$primarySources, ...$supportingSources])->isNotEmpty()) {
             return null;
         }
 
@@ -68,7 +72,7 @@ final class RentalInvoicePrintLayoutProvider implements InvoiceDefaultPrintLayou
                 'reference_labels' => [
                     'Agreement Reference', 'Cycle Number', 'Invoice Mode', 'Vehicle Registration',
                     'Assigned Vehicle(s)', 'Assigned Driver(s)', 'Credit Reason', 'Provisional document', 'Replaces provisional document',
-                    'Adjusted invoice',
+                    'Adjusted invoice', 'Replacement invoice', 'Base rent invoice',
                 ],
             ],
         ]);

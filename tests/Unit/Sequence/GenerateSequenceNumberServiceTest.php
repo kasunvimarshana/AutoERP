@@ -14,6 +14,7 @@ namespace Tests\Unit\Sequence;
 
 use Modules\Core\Contracts\TransactionManagerInterface;
 use Modules\Core\DTOs\DataRecord;
+use Modules\Idempotency\Services\IdempotencyService;
 use Modules\Sequence\Constants\SequenceErrorCode;
 use Modules\Sequence\Repositories\SequenceRepositoryInterface;
 use Modules\Sequence\Services\Rules\SequenceDomainService;
@@ -36,7 +37,10 @@ final class GenerateSequenceNumberServiceTest extends TestCase
     public function test_first_use_generation_reuses_a_concurrently_inserted_sequence(): void
     {
         $repository = $this->createMock(SequenceRepositoryInterface::class);
-        $repository->expects(self::exactly(2))
+        $repository->expects(self::once())
+            ->method('findByScope')
+            ->willReturn(null);
+        $repository->expects(self::once())
             ->method('findByScopeForUpdate')
             ->with(
                 self::TENANT_ID,
@@ -44,7 +48,7 @@ final class GenerateSequenceNumberServiceTest extends TestCase
                 self::DOCUMENT_TYPE,
                 self::PERIOD_VALUE,
             )
-            ->willReturnOnConsecutiveCalls(null, $this->sequenceRecord());
+            ->willReturn($this->sequenceRecord());
         $repository->expects(self::once())
             ->method('insertIfMissing')
             ->with(self::callback(static function (array $attributes): bool {
@@ -113,8 +117,9 @@ final class GenerateSequenceNumberServiceTest extends TestCase
 
         return new GenerateSequenceNumberService(
             $repository,
-            new SequenceDomainService,
+            app(SequenceDomainService::class),
             $transactions,
+            app(IdempotencyService::class),
         );
     }
 

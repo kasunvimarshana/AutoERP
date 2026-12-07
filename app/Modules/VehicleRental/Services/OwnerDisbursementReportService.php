@@ -10,11 +10,14 @@ declare(strict_types=1);
 namespace Modules\VehicleRental\Services;
 
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Validation\ValidationException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Tenant\Models\TenantModel;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\OwnerReportType;
 
 final class OwnerDisbursementReportService
 {
@@ -23,6 +26,7 @@ final class OwnerDisbursementReportService
         private readonly RentalReportDocuments $documents,
         private readonly RentalCalendar $calendar,
         private readonly DecimalMath $math,
+        private readonly OwnerAccountStatementService $statements,
     ) {}
 
     public function generate(AgreementContext $context, array $params): array
@@ -34,18 +38,23 @@ final class OwnerDisbursementReportService
         $supplierId = isset($params['supplier_id']) ? (int) $params['supplier_id'] : null;
         $agreementId = isset($params['owner_agreement_id']) ? (int) $params['owner_agreement_id'] : null;
         $vehicleId = isset($params['vehicle_id']) ? (int) $params['vehicle_id'] : null;
-        $type = $params['report_type'] ?? 'summary';
-        $paymentsInPeriod = $this->documents->inPeriod($this->documents->settlements($context), 'allocation_date', $start, $end)->select('invoice_id');
+        $type = OwnerReportType::from($params['report_type'] ?? OwnerReportType::Summary->value);
+        if ($type->isStatement()) {
+            return $this->statements->generate($context, $params, $type);
+        }
+        $paymentsInPeriod = $this->documents->settlementActivity($context, $start, $end)->select('invoice_id');
 
-        $query = $this->documents->posted($context)->where('direction', InvoiceDirection::Inbound)
+        $query = $this->documents->posted($context, includeReversed: true)->where('direction', InvoiceDirection::Inbound)
             ->when($supplierId !== null, fn (Builder $q) => $q->where('party_id', $supplierId))
-            ->where(fn (Builder $q) => $this->documents->inPeriod($q, 'invoice_date', $start, $end)->orWhereIn('invoices.id', $paymentsInPeriod));
+            ->where(fn (Builder $q) => $q->where(fn (Builder $bills) => $this->documents->inPeriod($bills, 'invoice_date', $start, $end)
+                ->where('invoices.status', '!=', InvoiceStatus::Reversed))->orWhereIn('invoices.id', $paymentsInPeriod));
 
         $bills = [];
         $withholding = [];
         $settlements = [];
+        $settlementCoverageComplete = true;
 
-        foreach ($this->documents->rows($context, $query, withSettlements: true) as $document) {
+        foreach ($this->documents->rows($context, $query, settlementPeriod: [$start, $end]) as $document) {
             $agreement = $document['agreement'];
             $vehicle = $document['vehicle'];
             if (($agreementId !== null && ($agreement['id'] ?? null) !== $agreementId)
@@ -62,12 +71,18 @@ final class OwnerDisbursementReportService
                 'precision' => $document['precision'],
             ];
             foreach ($document['settlements'] as $settlement) {
-                if ($settlement['date'] >= $start && $settlement['date'] <= $end) {
-                    $settlements[] = $identity + $settlement;
+                if ($settlement['date'] === null) {
+                    if ($type === OwnerReportType::PaymentAllocations) {
+                        throw ValidationException::withMessages(['start_date' => ['The settlement period cannot be verified because a reversed allocation has a missing or conflicting business date.']]);
+                    }
+                    $settlementCoverageComplete = false;
+
+                    continue;
                 }
+                $settlements[] = $identity + $settlement;
             }
 
-            if ($document['invoice_date'] < $start || $document['invoice_date'] > $end) {
+            if ($document['status'] === InvoiceStatus::Reversed->value || $document['invoice_date'] < $start || $document['invoice_date'] > $end) {
                 continue;
             }
 
@@ -91,23 +106,27 @@ final class OwnerDisbursementReportService
             ->flatMap(function ($group) use ($amountFields): array {
                 $owner = $group->first();
 
-                return array_map(fn (array $total): array => $total + [
-                    'owner_name' => $owner['owner_name'],
-                    'agreement_reference' => $owner['agreement_reference'],
-                    'vehicle_number' => $owner['vehicle_number'],
-                ], $this->documents->totals($group, $amountFields));
+                return array_map(function (array $total) use ($group, $owner): array {
+                    $vehicles = $group->where('currency_code', $total['currency_code'])->pluck('vehicle_number')->unique();
+
+                    return $total + [
+                        'owner_name' => $owner['owner_name'],
+                        'agreement_reference' => $owner['agreement_reference'],
+                        'vehicle_number' => $vehicles->count() === 1 ? $vehicles->first() : 'Multiple or unresolved',
+                    ];
+                }, $this->documents->totals($group, $amountFields));
             })->sortBy(['owner_name', 'agreement_reference', 'currency_code'])->values()->all();
 
         return [
             'header' => [
                 'company_name' => TenantModel::query()->find($context->tenantId)?->name ?? config('app.name', 'AutoERP'),
                 'report_title' => match ($type) {
-                    'wht_ledger' => 'Recorded Owner Withholding',
-                    'statement_detail_1' => 'Owner Settlement Activity',
-                    'statement_detail_2' => 'Owner Bill Breakdown',
+                    OwnerReportType::Withholding => 'Recorded Owner Withholding',
+                    OwnerReportType::PaymentAllocations => 'Owner Settlement Activity',
+                    OwnerReportType::BillBreakdown => 'Owner Bill Breakdown',
                     default => 'Owner Disbursements and Payables',
                 },
-                'report_type' => $type,
+                'report_type' => $type->value,
                 'duration' => $start.' to '.$end,
                 'start_date' => $start,
                 'end_date' => $end,
@@ -117,7 +136,8 @@ final class OwnerDisbursementReportService
                 'document_count' => count($bills),
                 'settlement_count' => count($settlements),
                 'by_currency' => $this->documents->totals($bills, $amountFields),
-                'settlements_by_currency' => $this->documents->totals($settlements, ['amount']),
+                'settlement_coverage_complete' => $settlementCoverageComplete,
+                'settlements_by_currency' => $settlementCoverageComplete ? $this->documents->totals($settlements, ['amount']) : [],
             ],
             'owner_totals' => $ownerTotals,
             'rows' => $bills,

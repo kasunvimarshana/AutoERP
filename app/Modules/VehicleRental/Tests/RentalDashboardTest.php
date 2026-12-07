@@ -78,16 +78,23 @@ final class RentalDashboardTest extends TestCase
         $this->custodyFixture(function ($context, $use, $facts): void {
             $charts = app(RunningChartService::class);
             $chart = $charts->create($context, (int) $use->id, (int) $use->row_version, $facts);
+            $chart->forceFill([
+                'start_odometer' => null, 'end_odometer' => null,
+                'commercial_km' => '45.125', 'garage_km' => '5.125',
+            ])->save();
 
             $service = app(RentalDashboardService::class);
             $summary = $service->getSummary($context->tenantId, $context->organizationUnitId);
 
+            $this->assertSame(1, $summary['metrics']['total_fleet']);
+            $this->assertSame(0, $summary['metrics']['available_fleet']);
             $this->assertNotEmpty($summary['recent_running_charts']);
             $first = $summary['recent_running_charts'][0];
             $this->assertSame($chart->reference, $first['reference']);
             $this->assertNotEmpty($first['vehicle_label']);
             $this->assertNotEmpty($first['starts_at']);
             $this->assertNotEmpty($first['ends_at']);
+            $this->assertSame('50.250000', $first['total_km']);
             $this->assertSame('draft', $first['status']);
         });
     }

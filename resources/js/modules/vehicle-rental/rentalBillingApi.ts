@@ -8,6 +8,7 @@
 
 import { apiClient } from '@/shared/api/apiClient';
 import type { PaginationMeta } from '@/shared/types/pagination';
+import type { RentalDocumentBalanceStatus } from './rentalDocumentStatuses';
 
 export const RENTAL_BILLING_API = '/api/v1/vehicle-rental/billing';
 
@@ -17,7 +18,8 @@ export interface RentalBillingDocument {
     invoice_type: string;
     direction: 'outbound' | 'inbound';
     status: string;
-    balance_status: 'unpaid' | 'partially_paid' | 'paid' | 'overdue' | 'cancelled' | 'unposted' | 'credit_available' | 'credit_applied' | 'overpaid';
+    balance_status: RentalDocumentBalanceStatus;
+    balance_status_label?: string;
     invoice_date: string | null;
     due_date: string | null;
     currency: {
@@ -85,7 +87,7 @@ export interface RentalBillingLine {
     grand_total: string;
     line_type: string;
     charge_amount?: string;
-    deductions?: Array<{ label: string; amount: string }>;
+    deductions?: Array<{ label: string; amount: string; reason?: string | null; offset?: boolean }>;
     formula?: string | null;
     generated_amount?: string | null;
     override_reason?: string | null;
@@ -106,13 +108,18 @@ export interface RentalBillingPayment {
     payment_id: number;
     payment_number: string;
     payment_date: string | null;
+    payment_document_status?: string;
+    allocation_date?: string | null;
     method_name: string;
     reference: string;
+    description?: string | null;
     allocated_amount: string;
     realized_at: string | null;
     status: string;
+    status_label?: string;
     receipt_url: string | null;
     applied?: boolean;
+    payment_posted?: boolean;
 }
 
 export interface RentalTelematicsSummary {
@@ -146,6 +153,7 @@ export interface RentalFinancialBreakdown {
 }
 
 export interface RentalBillingDetail extends RentalBillingDocument {
+    document_title: string;
     supply_date?: string | null;
     supply_period_start?: string | null;
     supply_period_end?: string | null;
@@ -176,6 +184,8 @@ export interface RentalBillingDetail extends RentalBillingDocument {
     can_cancel: boolean;
     can_edit: boolean;
     can_record_payment: boolean;
+    can_view_payment_receipt?: boolean;
+    exchange_rate?: string;
     can_review_invoice?: boolean;
     can_print: boolean;
 }
@@ -442,6 +452,7 @@ export interface RentalOwnerBillPreview {
     wht_rate: string;
     uses_configured_withholding?: boolean;
     lines: Array<RentalQuotationLine & {
+        unit?: string | null;
         original_key?: string;
         generated_amount?: string;
         can_override?: boolean;

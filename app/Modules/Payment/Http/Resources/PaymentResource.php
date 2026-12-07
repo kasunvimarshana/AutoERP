@@ -95,6 +95,7 @@ final class PaymentResource extends JsonResource
                 'external_bank_name' => $line->external_bank_name,
                 'external_bank_branch' => $line->external_bank_branch,
                 'instrument_number' => $line->instrument_number,
+                'payee_name' => ($line->metadata ?? [])['payee_name'] ?? null,
                 'instrument_date' => $line->instrument_date?->toDateString(),
                 'deposit_date' => $line->deposit_date?->toDateString(),
                 'realized_date' => $line->realized_date?->toDateString(),

@@ -24,4 +24,13 @@ enum IncidentType: string
     case Penalty = 'penalty';
     case Cleaning = 'cleaning';
     case Other = 'other';
+
+    public function label(): string
+    {
+        return match ($this) {
+            self::Toll => 'Highway / toll',
+            self::AccidentDamage => 'Accident / damage',
+            default => ucfirst($this->value),
+        };
+    }
 }

@@ -7,6 +7,7 @@
  */
 
 import { apiClient } from '@/shared/api/apiClient';
+import type { VehicleStatus } from '@/modules/vehicle/vehicleTypes';
 import { exportReportBlob } from '@/shared/utils/reportExport';
 
 export const RENTAL_REPORTS_PATH = '/vehicle-rental/reports';
@@ -35,7 +36,7 @@ export interface FleetUtilizationReportParams {
 }
 
 export interface FleetUtilizationReportData {
-    header: ReportHeader & { status_at: string };
+    header: ReportHeader & { status_at: string; status_at_label: string };
     filters: { ownership_type: string; custody_status: string };
     summary: {
         total_vehicles: number;
@@ -45,7 +46,10 @@ export interface FleetUtilizationReportData {
         in_custody_count: number;
         available_count: number;
         planned_count: number;
-        average_utilization_rate: number;
+        average_utilization_rate: number | null;
+        supply_days: number;
+        covered_custody_days: number;
+        uncovered_custody_days: number;
         total_distance_km: number;
     };
     rows: Array<{
@@ -63,7 +67,9 @@ export interface FleetUtilizationReportData {
         current_odometer: string;
         period_distance_km: number;
         days_in_custody: number;
-        utilization_rate: number;
+        utilization_rate: number | null;
+        supply_days: number;
+        covered_custody_days: number;
     }>;
     footer: ReportFooter;
 }
@@ -91,9 +97,17 @@ export interface RentalPeriodFilters {
 export interface RentalFinancialReportData {
     header: ReportHeader;
     description: string;
-    tables: Array<{ title: string; columns: string[]; numeric: boolean[]; rows: string[][] }>;
+    tables: Array<{ title: string; columns: string[]; numeric: boolean[]; rows: Array<Array<string | number>> }>;
     pagination?: { page: number; per_page: number; total: number };
 }
+
+export interface RentalWorkReportParams extends RentalPeriodFilters {
+    include_earlier?: 0 | 1;
+    unfinished_only?: 0 | 1;
+}
+
+export const fetchRentalWorkReport = (report: string, params: RentalWorkReportParams, signal?: AbortSignal) =>
+    apiClient.get<RentalFinancialReportData>(`/api/v1/vehicle-rental/reports/work/${report}`, { params, signal }).then(r => r.data);
 
 export interface RentalRevenueReportParams extends RentalPeriodFilters {
     customer_id?: number;
@@ -105,7 +119,7 @@ export interface OwnerDisbursementReportParams extends RentalPeriodFilters {
     supplier_id?: number;
     owner_agreement_id?: number;
     vehicle_id?: number;
-    report_type: 'summary' | 'wht_ledger' | 'statement_detail_1' | 'statement_detail_2';
+    report_type: 'summary' | 'wht_ledger' | 'statement_detail_1' | 'statement_detail_2' | 'owner_statement' | 'vehicle_statement';
 }
 
 export interface VehicleProfitabilityReportParams extends RentalPeriodFilters {
@@ -160,6 +174,7 @@ export interface RentalIncidentReportData {
         agreement_reference: string;
         incident_type: string;
         status: string;
+        status_key: 'recorded' | 'confirmed' | 'rejected';
         evidence_reference: string;
         description: string;
         attachment_count: number;
@@ -187,7 +202,13 @@ export interface VehicleRevenueLicenseReportParams {
     start_date?: string;
     end_date?: string;
     status?: 'all' | 'expired' | 'expiring_soon' | 'active' | 'missing';
+    evidence?: 'document' | 'legacy' | 'missing_expiry' | 'invalid_dates' | 'future_issue' | 'inactive' | 'no_record';
+    ownership_type?: 'company' | 'owner_leased' | 'unverified';
+    vehicle_status?: VehicleStatus;
+    warning_days?: number | string;
+    search?: string;
     vehicle_id?: number | null;
+    page?: number;
 }
 
 export interface VehicleRevenueLicenseReportData {
@@ -196,8 +217,11 @@ export interface VehicleRevenueLicenseReportData {
         system_title: string;
         report_title: string;
         period_description: string;
+        filter_summary: string[];
         start_date: string | null;
         end_date: string | null;
+        as_of_date: string;
+        warning_days: number;
         generated_at: string;
     };
     summary: {
@@ -210,27 +234,39 @@ export interface VehicleRevenueLicenseReportData {
     data: Array<{
         vehicle_id: number;
         vehicle_no: string;
+        fleet_number: string;
+        vehicle_status: string;
         owner_name: string;
+        owner_agreement: string | null;
+        ownership_records: string[];
         ownership_type: string;
+        issued_date: string | null;
         expire_date: string;
         raw_expire_date: string | null;
+        recorded_expire_date: string | null;
         days_remaining: number | null;
+        days_remaining_label: string;
         document_number: string;
-        status: string;
+        status: Exclude<NonNullable<VehicleRevenueLicenseReportParams['status']>, 'all'>;
         status_label: string;
+        document_status: string | null;
+        evidence: NonNullable<VehicleRevenueLicenseReportParams['evidence']>;
+        evidence_label: string;
     }>;
+    pagination: { page: number; per_page: number; total: number } | null;
 }
 
 export const fetchVehicleRevenueLicenseReport = (params: VehicleRevenueLicenseReportParams, signal?: AbortSignal) =>
     apiClient.get<VehicleRevenueLicenseReportData>('/api/v1/vehicle-rental/reports/revenue-licenses', { params, signal }).then(r => r.data);
 
+export const fetchVehicleInsuranceExpiryReport = (params: VehicleRevenueLicenseReportParams, signal?: AbortSignal) =>
+    apiClient.get<VehicleRevenueLicenseReportData>('/api/v1/vehicle-rental/reports/insurance-expiry', { params, signal }).then(r => r.data);
+
 export const getVehicleRevenueLicenseReportExportUrl = (params: VehicleRevenueLicenseReportParams, format: 'pdf' | 'print' | 'html') => {
-    const query = new URLSearchParams({
-        ...(params.start_date ? { start_date: params.start_date } : {}),
-        ...(params.end_date ? { end_date: params.end_date } : {}),
-        ...(params.status ? { status: params.status } : {}),
-        ...(params.vehicle_id ? { vehicle_id: String(params.vehicle_id) } : {}),
-    });
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+        if (key !== 'page' && value != null && value !== '') query.set(key, String(value));
+    }
     return `/api/v1/vehicle-rental/reports/revenue-licenses/export/${format}?${query.toString()}`;
 };
 
@@ -248,6 +284,7 @@ export interface LesseeOutstandingReportData {
         system_title: string;
         report_title: string;
         as_of_date: string;
+        report_today: string;
         generated_at: string;
     };
     summary: {

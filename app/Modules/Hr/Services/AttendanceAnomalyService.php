@@ -13,19 +13,26 @@ declare(strict_types=1);
 namespace Modules\Hr\Services;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Hr\DTOs\AttendanceRegularizationData;
 use Modules\Hr\Enums\AnomalyType;
 use Modules\Hr\Enums\AttendanceLockStatus;
-use Modules\Hr\Enums\AttendanceStatus;
+use Modules\Hr\Enums\EmployeeStatus;
 use Modules\Hr\Enums\RegularizationType;
 use Modules\Hr\Models\HrAttendanceRecord;
+use Modules\Hr\Models\HrEmployee;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class AttendanceAnomalyService
 {
     public function __construct(
         private readonly AttendanceCalculationEngine $calculationEngine,
         private readonly AttendanceRegularizationService $regularizationService,
+        private readonly TimezoneResolverInterface $timezones,
+        private readonly ShiftRosterService $roster,
+        private readonly AttendancePeriodService $periods,
     ) {}
 
     /**
@@ -33,13 +40,18 @@ final class AttendanceAnomalyService
      *
      * @return array{total_scanned: int, anomalies_detected: int, records: list<HrAttendanceRecord>}
      */
-    public function scanAnomalies(int $tenantId, ?string $date = null, ?int $employeeId = null): array
+    public function scanAnomalies(int $tenantId, ?string $date = null, ?int $employeeId = null, ?int $organizationUnitId = null): array
     {
-        $targetDate = $date ?? CarbonImmutable::yesterday()->toDateString();
+        $today = $this->timezones->today($tenantId, $organizationUnitId);
+        $targetDate = $date ?? $today->subDay()->toDateString();
+        if ($targetDate < $today->toDateString()) {
+            $this->recordMissingAttendance($tenantId, $targetDate, $employeeId, $organizationUnitId);
+        }
 
         $query = HrAttendanceRecord::query()
-            ->where('tenant_id', $tenantId)
+            ->forTenant($tenantId, $organizationUnitId)
             ->whereDate('attendance_date', $targetDate)
+            ->where('is_regularized', false)
             ->where('lock_status', '!=', AttendanceLockStatus::Finalized);
 
         if ($employeeId !== null) {
@@ -51,35 +63,9 @@ final class AttendanceAnomalyService
 
         foreach ($records as $record) {
             $empId = (int) $record->employee_id;
-            $recalculated = $this->calculationEngine->recalculateDailyRecord($tenantId, $empId, $targetDate);
-
-            $hasAnomaly = false;
-            $detectedType = null;
-
-            if ($recalculated->first_punch_in !== null && $recalculated->last_punch_out === null) {
-                $hasAnomaly = true;
-                $detectedType = AnomalyType::MissingOut;
-            } elseif ($recalculated->first_punch_in === null && $recalculated->last_punch_out !== null) {
-                $hasAnomaly = true;
-                $detectedType = AnomalyType::MissingIn;
-            } elseif ((int) $recalculated->total_worked_minutes > 16 * 60) {
-                $hasAnomaly = true;
-                $detectedType = AnomalyType::ExcessiveHours;
-            } elseif ((int) $recalculated->scheduled_minutes > 240 && (int) $recalculated->total_worked_minutes > 0 && (int) $recalculated->total_worked_minutes < 60) {
-                $hasAnomaly = true;
-                $detectedType = AnomalyType::ShortShift;
-            }
-
-            if ($hasAnomaly && $detectedType !== null) {
-                $recalculated->update([
-                    'status' => in_array($detectedType, [AnomalyType::MissingIn, AnomalyType::MissingOut], true)
-                        ? AttendanceStatus::MissingPunch
-                        : AttendanceStatus::Anomalous,
-                    'anomaly_type' => $detectedType,
-                    'requires_regularization' => true,
-                ]);
-
-                $anomalies[] = $recalculated->refresh();
+            $recalculated = $this->calculationEngine->recalculateDailyRecord($tenantId, $empId, $targetDate, scanAnomalies: true);
+            if ($recalculated !== null && $recalculated->lock_status !== AttendanceLockStatus::Finalized && $recalculated->requires_regularization) {
+                $anomalies[] = $recalculated;
             }
         }
 
@@ -88,6 +74,26 @@ final class AttendanceAnomalyService
             'anomalies_detected' => count($anomalies),
             'records' => $anomalies,
         ];
+    }
+
+    private function recordMissingAttendance(int $tenantId, string $date, ?int $employeeId, ?int $organizationUnitId): void
+    {
+        HrEmployee::query()->forTenant($tenantId, $organizationUnitId)
+            ->whereIn('status', [EmployeeStatus::Active, EmployeeStatus::OnLeave])
+            ->when($employeeId !== null, static fn ($query) => $query->whereKey($employeeId))
+            ->where(static fn ($dates) => $dates->whereNull('joined_date')->orWhereDate('joined_date', '<=', $date))
+            ->where(static fn ($dates) => $dates->whereNull('resigned_date')->orWhereDate('resigned_date', '>=', $date))
+            ->whereDoesntHave('attendanceRecords', static fn ($records) => $records->whereDate('attendance_date', $date))
+            ->select('id')->chunkById(100, function ($employees) use ($tenantId, $date): void {
+                $employeeIds = $employees->modelKeys();
+                $roster = $this->roster->resolveRosterBatch($tenantId, $employeeIds, $date, $date);
+
+                foreach ($employeeIds as $id) {
+                    if (($roster[$id][$date] ?? null)?->isWorkingDay === true) {
+                        $this->calculationEngine->recalculateDailyRecord($tenantId, $id, $date, scanAnomalies: true);
+                    }
+                }
+            });
     }
 
     /**
@@ -99,16 +105,34 @@ final class AttendanceAnomalyService
         ?string $inTime,
         ?string $outTime,
         string $resolutionReason,
+        ?int $expectedVersion = null,
     ): HrAttendanceRecord {
+        return DB::transaction(function () use ($record, $resolvedByUserId, $inTime, $outTime, $resolutionReason, $expectedVersion): HrAttendanceRecord {
+            $this->periods->lockForAttendanceWrite((int) $record->tenant_id);
+            $record->employee()->lockForUpdate()->firstOrFail();
+            $current = HrAttendanceRecord::query()->whereKey($record->getKey())->lockForUpdate()->firstOrFail();
+            if ($expectedVersion !== null && $current->row_version !== $expectedVersion) {
+                throw new ConflictHttpException('Attendance record was changed by someone else. Reload before resolving.');
+            }
+
+            return $this->applyQuickResolution($current, $resolvedByUserId, $inTime, $outTime, $resolutionReason);
+        }, attempts: 3);
+    }
+
+    private function applyQuickResolution(HrAttendanceRecord $record, int $resolvedByUserId, ?string $inTime, ?string $outTime, string $resolutionReason): HrAttendanceRecord
+    {
         if ($record->lock_status === AttendanceLockStatus::Finalized) {
             throw new InvalidArgumentException('Cannot resolve a finalized attendance record.');
+        }
+        if ($inTime === null && $outTime === null) {
+            throw new InvalidArgumentException('Enter at least one corrected punch time.');
         }
 
         $tenantId = (int) $record->tenant_id;
         $employeeId = (int) $record->employee_id;
         $attendanceDate = CarbonImmutable::parse($record->attendance_date)->toDateString();
 
-        $regType = RegularizationType::ForgotToPunch;
+        $regType = RegularizationType::IncorrectTime;
         if ($record->anomaly_type === AnomalyType::MissingOut) {
             $regType = RegularizationType::MissingOut;
         } elseif ($record->anomaly_type === AnomalyType::MissingIn) {
@@ -138,14 +162,11 @@ final class AttendanceAnomalyService
             "Quick-resolved by admin: {$resolutionReason}",
         );
 
-        // 3. Mark record anomaly as resolved
         $record->refresh();
-        $record->update([
-            'anomaly_type' => null,
-            'requires_regularization' => false,
-            'is_regularized' => true,
-        ]);
+        if ($record->requires_regularization) {
+            throw new InvalidArgumentException('The corrected punches do not resolve the attendance anomaly.');
+        }
 
-        return $record->refresh();
+        return $record;
     }
 }

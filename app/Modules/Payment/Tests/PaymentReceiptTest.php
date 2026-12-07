@@ -64,7 +64,7 @@ final class PaymentReceiptTest extends TestCase
 
     public function test_compile_receipt_for_outbound_supplier_disbursement(): void
     {
-        [$tenantId, $payment] = $this->paymentFixture(PaymentDirection::Outbound, PaymentType::SupplierPayment);
+        [$tenantId, $payment] = $this->paymentFixture(PaymentDirection::Outbound, PaymentType::SupplierPayment, '15000.001234');
 
         $this->withTenantExecutionContext($tenantId, function () use ($payment): void {
             $service = app(PaymentReceiptService::class);
@@ -73,6 +73,9 @@ final class PaymentReceiptTest extends TestCase
             self::assertSame('DISBURSEMENT VOUCHER', $receiptData['document_title']);
             self::assertFalse($receiptData['is_inbound']);
             self::assertSame('Test Supplier', $receiptData['party']['name']);
+            self::assertSame('15,000.001234', $receiptData['display_total_amount']);
+            self::assertSame('15,000.001234', $receiptData['lines'][0]['display_amount']);
+            self::assertStringContainsString('001234/1000000', $receiptData['amount_in_words']);
 
             $html = view('payment.receipt', $receiptData)->render();
             self::assertStringContainsString('DISBURSEMENT VOUCHER', $html);
@@ -218,7 +221,7 @@ final class PaymentReceiptTest extends TestCase
         });
     }
 
-    private function paymentFixture(PaymentDirection $direction, PaymentType $type): array
+    private function paymentFixture(PaymentDirection $direction, PaymentType $type, string $amount = '15000.000000'): array
     {
         $code = Str::upper(Str::random(10));
         $currency = CurrencyFixture::create(['name' => 'Currency '.$code, 'code' => 'LKR', 'symbol' => 'Rs']);
@@ -253,7 +256,7 @@ final class PaymentReceiptTest extends TestCase
             'status' => 'active',
         ]);
 
-        return $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $orgId, $currency, $user, $customer, $supplier, $direction, $type): array {
+        return $this->withTenantExecutionContext($tenantId, function () use ($tenantId, $orgId, $currency, $user, $customer, $supplier, $direction, $type, $amount): array {
             $method = PaymentMethod::query()->create([
                 'tenant_id' => $tenantId,
                 'code' => 'CASH-'.Str::upper(Str::random(6)),
@@ -281,9 +284,9 @@ final class PaymentReceiptTest extends TestCase
                 'currency_id' => $currency,
                 'exchange_rate' => '1.000000',
                 'reference_number' => 'REF-1002',
-                'total_amount' => '15000.000000',
+                'total_amount' => $amount,
                 'allocated_amount' => '0.000000',
-                'unapplied_amount' => '15000.000000',
+                'unapplied_amount' => $amount,
                 'refunded_amount' => '0.000000',
                 'notes' => 'Test payment receipt notes',
                 'created_by' => $user,
@@ -299,7 +302,7 @@ final class PaymentReceiptTest extends TestCase
                 'payment_method_code_snapshot' => (string) $method->code,
                 'payment_method_name_snapshot' => (string) $method->name,
                 'payment_method_type_snapshot' => PaymentMethodType::Cash->value,
-                'amount' => '15000.000000',
+                'amount' => $amount,
                 'reference_number' => 'CASH-REF',
             ]);
             $line->save();

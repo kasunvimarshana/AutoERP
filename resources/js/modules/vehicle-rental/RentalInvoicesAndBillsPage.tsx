@@ -14,7 +14,8 @@ import { Button } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Input } from '@/shared/components/Input';
 import { Select } from '@/shared/components/Select';
-import { StatusBadge } from '@/shared/components/StatusBadge';
+import { RentalDocumentStatusBadge } from './RentalDocumentStatusBadge';
+import { rentalBalanceStatusOptions, rentalDocumentStatusOptions } from './rentalDocumentStatuses';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { RentalBillingSummaryMoney } from './RentalBillingSummaryMoney';
 import { LoadingState } from '@/shared/components/LoadingState';
@@ -35,23 +36,6 @@ import { RentalInvoiceCreateModal } from './RentalInvoiceCreateModal';
 import { OwnerSettlementModal } from './OwnerSettlementModal';
 import { RentalQuotationPreviewModal } from './RentalQuotationPreviewModal';
 import { RentalOwnerBillPreviewModal } from './RentalOwnerBillPreviewModal';
-
-const STATUS_OPTIONS = [
-    { value: 'draft', label: 'Draft' },
-    { value: 'approved', label: 'Approved' },
-    { value: 'posted', label: 'Posted' },
-    { value: 'partially_paid', label: 'Partially Paid' },
-    { value: 'paid', label: 'Fully Paid' },
-    { value: 'cancelled', label: 'Cancelled' },
-];
-
-const BALANCE_STATUS_OPTIONS = [
-    { value: 'unpaid', label: 'Unpaid' },
-    { value: 'partially_paid', label: 'Partially Paid' },
-    { value: 'paid', label: 'Fully Paid' },
-    { value: 'overdue', label: 'Overdue' },
-    { value: 'overpaid', label: 'Overpaid' },
-];
 
 export default function RentalInvoicesAndBillsPage() {
     const auth = useAuth();
@@ -389,7 +373,7 @@ export default function RentalInvoicesAndBillsPage() {
 
                     <Select
                         label="Document Status"
-                        options={STATUS_OPTIONS}
+                        options={rentalDocumentStatusOptions}
                         value={statusFilter}
                         onChange={e => {
                             setStatusFilter(e.target.value);
@@ -400,7 +384,7 @@ export default function RentalInvoicesAndBillsPage() {
 
                     <Select
                         label="Balance Status"
-                        options={BALANCE_STATUS_OPTIONS}
+                        options={rentalBalanceStatusOptions}
                         value={balanceFilter}
                         onChange={e => {
                             setBalanceFilter(e.target.value);
@@ -493,35 +477,32 @@ export default function RentalInvoicesAndBillsPage() {
                                     </td>
                                     {tab === 'ap' && (
                                         <td className="py-3 px-4 text-right font-mono text-slate-700">
-                                            <MoneyDisplay value={doc.gross_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                            <MoneyDisplay value={doc.gross_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                         </td>
                                     )}
                                     {tab === 'ap' && (
                                         <td className="py-3 px-4 text-right font-mono text-amber-700">
                                             {Number(doc.wht_amount) > 0 ? (
-                                                <>- <MoneyDisplay value={doc.wht_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} /></>
+                                                <>- <MoneyDisplay value={doc.wht_amount} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision /></>
                                             ) : (
                                                 '-'
                                             )}
                                         </td>
                                     )}
                                     <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
-                                        <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                        <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                     </td>
                                     <td className="py-3 px-4 text-right font-mono font-medium text-emerald-600">
-                                        <MoneyDisplay value={doc.paid_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                        <MoneyDisplay value={doc.paid_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                     </td>
                                     <td className="py-3 px-4 text-right font-mono font-bold">
                                         <span className={Number(doc.balance_due) > 0 ? 'text-rose-600' : 'text-slate-400'}>
-                                            <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                            <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                         </span>
                                     </td>
                                     <td className="py-3 px-4 text-center">
                                         <div className="flex flex-col items-center gap-1">
-                                            <StatusBadge status={doc.status} />
-                                            {doc.balance_status === 'overdue' && (
-                                                <span className="text-2xs font-bold text-rose-700">Overdue</span>
-                                            )}
+                                            <RentalDocumentStatusBadge {...doc} />
                                         </div>
                                     </td>
                                     <td className="py-3 px-4 text-right" onClick={e => e.stopPropagation()}>

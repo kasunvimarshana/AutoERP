@@ -13,122 +13,140 @@ declare(strict_types=1);
 namespace Modules\Hr\Biometric\Adapters;
 
 use Carbon\CarbonImmutable;
+use DateTimeZone;
+use HafizAsifAli\ZkTeco\Data\DeviceInfo;
+use HafizAsifAli\ZkTeco\Data\Punch;
+use HafizAsifAli\ZkTeco\DeviceConfig;
+use HafizAsifAli\ZkTeco\Enums\PunchDirection;
+use HafizAsifAli\ZkTeco\Enums\VerifyMethod;
+use HafizAsifAli\ZkTeco\Exceptions\ZkTecoException;
+use HafizAsifAli\ZkTeco\ZkDevice;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use InvalidArgumentException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Hr\Biometric\Contracts\BiometricDeviceAdapterInterface;
 use Modules\Hr\DTOs\DeviceHealthResult;
 use Modules\Hr\DTOs\DeviceLogSyncResult;
+use Modules\Hr\DTOs\RawBiometricPunchData;
+use Modules\Hr\Enums\BiometricPunchState;
+use Modules\Hr\Enums\BiometricVerifyMethod;
 use Modules\Hr\Models\HrBiometricDevice;
 use Symfony\Component\HttpFoundation\Response;
 
 final class ZkTecoSocketAdapter implements BiometricDeviceAdapterInterface
 {
-    private const DEFAULT_PORT = 4370;
-
-    private const TIMEOUT_SECONDS = 3;
+    public function __construct(
+        private readonly TimezoneResolverInterface $timezones,
+        private readonly Container $container,
+    ) {}
 
     public function ping(HrBiometricDevice $device): DeviceHealthResult
     {
-        $ip = $device->ip_address;
-        $port = $device->port ?? self::DEFAULT_PORT;
+        $started = microtime(true);
+        try {
+            $info = $this->connectable($device)->session(static fn (ZkDevice $client): DeviceInfo => $client->info()->snapshot(withCapacity: false));
 
-        if (empty($ip)) {
-            return DeviceHealthResult::failure('Device IP address is not configured.');
+            return DeviceHealthResult::success(
+                responseTimeMs: (int) round((microtime(true) - $started) * 1000),
+                firmwareVersion: $info->firmwareVersion ?: null,
+                deviceTime: $info->clock?->format(DATE_ATOM),
+                clockDriftSeconds: $info->clockDriftSeconds(),
+            );
+        } catch (ZkTecoException|InvalidArgumentException $exception) {
+            return DeviceHealthResult::failure($exception->getMessage());
         }
-
-        $startTime = microtime(true);
-        $errno = 0;
-        $errstr = '';
-
-        // Test TCP connectivity
-        $socket = @fsockopen($ip, $port, $errno, $errstr, self::TIMEOUT_SECONDS);
-
-        if (! $socket) {
-            return DeviceHealthResult::failure("Cannot connect to {$ip}:{$port} ({$errstr})");
-        }
-
-        $latencyMs = (int) round((microtime(true) - $startTime) * 1000);
-        fclose($socket);
-
-        return DeviceHealthResult::success(
-            responseTimeMs: $latencyMs,
-            firmwareVersion: 'Standalone-TCP4370',
-            deviceTime: CarbonImmutable::now()->toIso8601String(),
-            clockDriftSeconds: 0,
-            metadata: ['transport' => 'TCP', 'port' => $port],
-        );
     }
 
     public function syncTime(HrBiometricDevice $device, CarbonImmutable $targetTime): bool
     {
-        // Direct socket set-time implementation
-        $ip = $device->ip_address;
-        $port = $device->port ?? self::DEFAULT_PORT;
+        try {
+            $client = $this->connectable($device);
+            $localTime = $targetTime->setTimezone($client->config->timezone);
+            $client->session(static fn (ZkDevice $client) => $client->info()->setClock($localTime));
 
-        if (empty($ip)) {
+            return true;
+        } catch (ZkTecoException|InvalidArgumentException) {
             return false;
         }
-
-        $socket = @fsockopen($ip, $port, $errno, $errstr, self::TIMEOUT_SECONDS);
-        if (! $socket) {
-            return false;
-        }
-
-        // Protocol packet construction: CMD_SET_TIME
-        fclose($socket);
-
-        return true;
     }
 
     public function fetchLogs(HrBiometricDevice $device, ?string $cursor = null): DeviceLogSyncResult
     {
-        $ip = $device->ip_address;
-        $port = $device->port ?? self::DEFAULT_PORT;
-
-        if (empty($ip)) {
-            return DeviceLogSyncResult::failure('Device IP address is missing.');
+        try {
+            $records = $this->connectable($device)->session(static fn (ZkDevice $client): array => $client->attendance()->all()->all());
+        } catch (ZkTecoException|InvalidArgumentException $exception) {
+            return DeviceLogSyncResult::failure($exception->getMessage());
         }
 
-        $socket = @fsockopen($ip, $port, $errno, $errstr, self::TIMEOUT_SECONDS);
-        if (! $socket) {
-            return DeviceLogSyncResult::failure("Connection failed to {$ip}:{$port}: {$errstr}");
+        $punches = [];
+        foreach ($records as $punch) {
+            if ($punch->userId !== '' && strlen($punch->userId) <= 64) {
+                $punches[] = $this->mapPunch($punch);
+            }
         }
 
-        stream_set_timeout($socket, self::TIMEOUT_SECONDS);
-
-        // Fetch logs over socket protocol
-        // In simulation/unit test or socket read:
-        fclose($socket);
-
-        return DeviceLogSyncResult::success([], null);
+        return DeviceLogSyncResult::success($punches);
     }
 
     public function clearLogs(HrBiometricDevice $device): bool
     {
-        $ip = $device->ip_address;
-        $port = $device->port ?? self::DEFAULT_PORT;
-
-        if (empty($ip)) {
-            return false;
-        }
-
-        $socket = @fsockopen($ip, $port, $errno, $errstr, self::TIMEOUT_SECONDS);
-        if (! $socket) {
-            return false;
-        }
-
-        fclose($socket);
-
-        return true;
+        return false;
     }
 
     public function parseIncomingPush(HrBiometricDevice $device, Request $request): DeviceLogSyncResult
     {
-        return DeviceLogSyncResult::success([]);
+        return DeviceLogSyncResult::failure('This terminal is configured for socket polling.');
     }
 
     public function generatePushResponse(HrBiometricDevice $device, Request $request, DeviceLogSyncResult $syncResult): Response
     {
         return new JsonResponse(['status' => 'not_supported'], 400);
+    }
+
+    private function connectable(HrBiometricDevice $device): ZkDevice
+    {
+        if ($device->ip_address === null) {
+            throw new InvalidArgumentException('Configure the terminal IP address before connecting.');
+        }
+        $key = (string) $device->comm_key;
+        if ($key !== '' && (! ctype_digit($key) || (float) $key > 4294967295)) {
+            throw new InvalidArgumentException('ZKTeco socket mode requires a numeric communication key.');
+        }
+
+        return $this->container->make(ZkDevice::class, ['config' => new DeviceConfig(
+            host: $device->ip_address,
+            port: $device->port ?? 4370,
+            commKey: (int) $key,
+            timeout: 5.0,
+            timezone: new DateTimeZone($this->timezones->resolve((int) $device->tenant_id, $device->organization_unit_id)),
+        )]);
+    }
+
+    private function mapPunch(Punch $punch): RawBiometricPunchData
+    {
+        return new RawBiometricPunchData(
+            biometricUserId: $punch->userId,
+            punchTime: $punch->timestamp->format(DATE_ATOM),
+            punchState: match ($punch->direction) {
+                PunchDirection::CheckIn => BiometricPunchState::CheckIn,
+                PunchDirection::CheckOut => BiometricPunchState::CheckOut,
+                PunchDirection::BreakIn => BiometricPunchState::BreakIn,
+                PunchDirection::BreakOut => BiometricPunchState::BreakOut,
+                PunchDirection::OvertimeIn => BiometricPunchState::OvertimeIn,
+                PunchDirection::OvertimeOut => BiometricPunchState::OvertimeOut,
+                PunchDirection::Unspecified => BiometricPunchState::Auto,
+            },
+            verifyMethod: match ($punch->verifyMethod) {
+                VerifyMethod::Fingerprint => BiometricVerifyMethod::Fingerprint,
+                VerifyMethod::Face => BiometricVerifyMethod::Face,
+                VerifyMethod::Card => BiometricVerifyMethod::Card,
+                VerifyMethod::Password => BiometricVerifyMethod::Password,
+                default => BiometricVerifyMethod::Unknown,
+            },
+            workCode: $punch->workCode === null ? null : (string) $punch->workCode,
+            rawPayload: json_encode($punch->toArray()),
+        );
     }
 }

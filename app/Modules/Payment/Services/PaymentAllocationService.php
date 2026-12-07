@@ -271,11 +271,15 @@ final class PaymentAllocationService
             ->lockForUpdate()
             ->first();
 
-        if ($existing instanceof PaymentAllocation && $existing->status === AllocationStatus::Pending->value) {
+        if ($existing instanceof PaymentAllocation && $existing->status === AllocationStatus::Pending) {
             throw new InvalidArgumentException('Payment has a pending allocation to this invoice. Realize or cancel it before topping up.');
         }
 
         if ($existing instanceof PaymentAllocation) {
+            if ($allocation->allocationDate < $existing->allocation_date->toDateString()) {
+                throw new InvalidArgumentException('A top-up date cannot be before the current allocation date.');
+            }
+
             $previousAmount = $this->math->normalize((string) $existing->allocated_amount);
             $newTotalAmount = $this->math->add($previousAmount, $allocation->allocatedAmount);
 
@@ -328,6 +332,8 @@ final class PaymentAllocationService
                 'realized_at' => now(),
                 'realized_by' => $actorId,
                 'metadata' => [
+                    ...($allocation->metadata ?? []),
+                    'agreement_reference' => $allocation->metadata['agreement_reference'] ?? $existing->metadata['agreement_reference'] ?? null,
                     'supersedes_allocation_id' => (int) $existing->getKey(),
                     'top_up_amount' => $this->math->normalize($allocation->allocatedAmount),
                 ],
@@ -412,7 +418,8 @@ final class PaymentAllocationService
             organizationUnitId: $payment->organization_unit_id,
             partyType: (string) $payment->party_type,
             partyId: (int) $payment->party_id,
-            currencyId: $payment->currency_id === null ? null : (int) $payment->currency_id,
+            // The allocation validator checks currency after the scoped invoice lookup.
+            inferCurrency: true,
         );
     }
 

@@ -14,6 +14,7 @@ namespace Modules\Finance\Services;
 
 use Modules\Finance\DTOs\CreateJournalEntryData;
 use Modules\Finance\Enums\JournalType;
+use Modules\Finance\Models\FinanceJournalEntry;
 use Modules\Sequence\Services\Sequences\GenerateSequenceNumberService;
 use RuntimeException;
 
@@ -37,7 +38,15 @@ final class JournalNumberService
             'at_date' => $data->journalDate,
             'prefix' => $prefix,
             'padding' => 6,
-        ]);
+        ],
+            numberExists: static fn (string $number): bool => FinanceJournalEntry::query()
+                ->withTrashed()
+                ->forTenant($data->tenantId)
+                ->where('journal_number', $number)
+                ->exists(),
+            continueFromOrganizationUnits: true,
+            maxLength: 100,
+        );
 
         if ($result->isFailure()) {
             throw new RuntimeException($result->errorOrFail()->message);

@@ -10,6 +10,7 @@ import { apiClient } from '@/shared/api/apiClient';
 import { endpoints } from '@/shared/api/endpoints';
 import { requestLookup } from '@/shared/api/lookupRequest';
 import type { ApiCollection, ApiResource, ListParams } from '@/shared/types/api';
+import type { NamedResource } from '@/shared/types/common';
 import type { LookupLoadParams, LookupResult } from '@/shared/types/lookup';
 import type {
     Employee, EmployeeAddress, EmployeeAddressPayload, EmployeeAvailability, EmployeeAvailabilityPayload,
@@ -28,7 +29,13 @@ export const updateEmployee = (id: number, payload: Partial<EmployeePayload>) =>
 export const deleteEmployee = (id: number, rowVersion: number) => apiClient.delete(`${endpoints.hrEmployees}/${id}`, { data: { row_version: rowVersion } });
 export const setEmployeeActive = (id: number, active: boolean, rowVersion: number) => apiClient.patch<ApiResource<Employee>>(`${endpoints.hrEmployees}/${id}/${active ? 'activate' : 'deactivate'}`, { row_version: rowVersion }).then((r) => r.data.data);
 export const changeEmployeeStatus = (id: number, status: string, rowVersion: number, reason?: string) => apiClient.patch<ApiResource<Employee>>(`${endpoints.hrEmployees}/${id}/status`, { status, row_version: rowVersion, reason }).then((r) => r.data.data);
-export const changeEmployeeAvailability = (id: number, payload: EmployeeAvailabilityPayload) => apiClient.patch<ApiResource<Employee>>(`${endpoints.hrEmployees}/${id}/availability`, payload).then((r) => r.data.data);
+export const changeEmployeeAvailability = (id: number, payload: EmployeeAvailabilityPayload & { row_version: number }) => apiClient.patch<ApiResource<Employee>>(`${endpoints.hrEmployees}/${id}/availability`, payload).then((r) => r.data.data);
+export const getEmployeeAccount = (id: number) =>
+    apiClient.get<ApiResource<NamedResource | null>>(`${endpoints.hrEmployees}/${id}/account`).then((r) => r.data.data);
+export const searchEmployeeAccounts = (id: number, { search, page, perPage, signal }: LookupLoadParams) =>
+    apiClient.get<LaravelPaginator<NamedResource>>(`${endpoints.hrEmployees}/${id}/account/lookup`, { params: { search, page, per_page: perPage }, signal }).then((r) => normalizePaginated(r.data));
+export const linkEmployeeAccount = (id: number, userId: number | null, rowVersion: number) =>
+    apiClient.put<ApiResource<Employee>>(`${endpoints.hrEmployees}/${id}/account`, { user_id: userId, row_version: rowVersion }).then((r) => r.data.data);
 
 export function searchEmployees(params: LookupLoadParams, kind = 'active'): Promise<LookupResult<EmployeeSummary>> {
     return requestLookup<EmployeeSummary>(`${endpoints.hrEmployees}/lookup/${kind}`, params);
@@ -45,12 +52,12 @@ export const searchCertifications = (params: LookupLoadParams) => searchMaster<H
 export const searchLicenses = (params: LookupLoadParams) => searchMaster<HrLicense>(endpoints.hrLicenses, params);
 
 const path = (employeeId: number, relation: string) => `${endpoints.hrEmployees}/${employeeId}/${relation}`;
-function relationApi<T, P>(relation: string) {
+function relationApi<T, P extends object>(relation: string) {
     return {
         list: (employeeId: number, page: number, signal: AbortSignal) => apiClient.get<ApiCollection<T>>(path(employeeId, relation), { params: { page, per_page: 20 }, signal }).then((r) => r.data),
         create: (employeeId: number, payload: P) => apiClient.post<ApiResource<T>>(path(employeeId, relation), payload).then((r) => r.data.data),
-        update: (employeeId: number, id: number, payload: P) => apiClient.put<ApiResource<T>>(`${path(employeeId, relation)}/${id}`, payload).then((r) => r.data.data),
-        remove: (employeeId: number, id: number) => apiClient.delete(`${path(employeeId, relation)}/${id}`),
+        update: (employeeId: number, id: number, payload: P, expectedVersion: number) => apiClient.put<ApiResource<T>>(`${path(employeeId, relation)}/${id}`, { ...payload, expected_version: expectedVersion }).then((r) => r.data.data),
+        remove: (employeeId: number, id: number, expectedVersion: number) => apiClient.delete(`${path(employeeId, relation)}/${id}`, { data: { expected_version: expectedVersion } }),
     };
 }
 function createOnlyRelationApi<T, P>(relation: string) {
@@ -68,7 +75,7 @@ export const licenseApi = relationApi<EmployeeLicenseAssignment, EmployeeLicense
 export const rateApi = createOnlyRelationApi<EmployeeRate, EmployeeRatePayload>('rates');
 export const availabilityApi = {
     ...relationApi<EmployeeAvailability, EmployeeAvailabilityPayload>('availability'),
-    create: (employeeId: number, payload: EmployeeAvailabilityPayload) => apiClient.post<ApiResource<EmployeeAvailability>>(path(employeeId, 'availability'), payload).then((r) => r.data.data),
+    create: (employeeId: number, payload: EmployeeAvailabilityPayload & { row_version: number }) => apiClient.post<ApiResource<EmployeeAvailability>>(path(employeeId, 'availability'), payload).then((r) => r.data.data),
 };
 export const listEmployeeStatusHistory = (employeeId: number, page: number, signal: AbortSignal) => apiClient.get<ApiCollection<EmployeeStatusHistory>>(path(employeeId, 'status-history'), { params: { page, per_page: 20 }, signal }).then((r) => r.data);
 
@@ -131,8 +138,8 @@ export const updateShiftBreak = (shiftId: number, breakId: number, payload: Part
 export const deleteShiftBreak = (shiftId: number, breakId: number, expectedVersion?: number) =>
     apiClient.delete(`${endpoints.hrShifts}/${shiftId}/breaks/${breakId}`, expectedVersion !== undefined ? { data: { expected_version: expectedVersion } } : undefined);
 
-export const getRoster = (params: { start_date: string; end_date: string; employee_ids?: number[]; department_id?: number }) =>
-    apiClient.get<ApiResource<Array<{ employee: { id: number; employee_number: string; display_name: string }; days: Record<string, { shift: import('./hrTypes').HrShift | null; is_working: boolean; is_rest_day: boolean; is_holiday: boolean; holiday_name?: string | null; source: string }> }>>>(endpoints.hrRoster, { params }).then((r) => r.data.data);
+export const getRoster = (params: { start_date: string; end_date: string; employee_ids?: number[]; department_id?: number; page?: number }, signal?: AbortSignal) =>
+    apiClient.get<LaravelPaginator<import('./hrTypes').HrRosterRow>>(endpoints.hrRoster, { params, signal }).then((r) => normalizePaginated(r.data));
 
 // --- Shift Assignments API ---
 export const listShiftAssignments = (params?: { employee_id?: number; shift_id?: number; is_cancelled?: boolean; page?: number; per_page?: number }, signal?: AbortSignal) =>
@@ -221,8 +228,8 @@ export const createRotationStep = (rotationId: number, payload: import('./hrType
 export const updateRotationStep = (rotationId: number, stepId: number, payload: Partial<import('./hrTypes').HrShiftRotationStepPayload> & { expected_version: number }) =>
     apiClient.put<ApiResource<import('./hrTypes').HrShiftRotationStep>>(`${endpoints.hrShiftRotations}/${rotationId}/steps/${stepId}`, payload).then((r) => r.data.data);
 
-export const deleteRotationStep = (rotationId: number, stepId: number) =>
-    apiClient.delete(`${endpoints.hrShiftRotations}/${rotationId}/steps/${stepId}`);
+export const deleteRotationStep = (rotationId: number, stepId: number, expectedVersion: number) =>
+    apiClient.delete(`${endpoints.hrShiftRotations}/${rotationId}/steps/${stepId}`, { data: { expected_version: expectedVersion } });
 
 export const listRotationAssignments = (params?: { employee_id?: number; shift_rotation_id?: number; is_active?: boolean; page?: number; per_page?: number }, signal?: AbortSignal) =>
     apiClient.get<LaravelPaginator<import('./hrTypes').HrShiftRotationAssignment>>(endpoints.hrShiftRotationAssignments, { params, signal }).then((r) => normalizePaginated(r.data));
@@ -333,7 +340,10 @@ export const listLeaveBalances = (params?: { employee_id?: number; calendar_year
 export const listLeaveRequests = (params?: { employee_id?: number; status?: string; leave_type_id?: number; page?: number; per_page?: number }, signal?: AbortSignal) =>
     apiClient.get<LaravelPaginator<import('./hrTypes').HrLeaveRequest>>(endpoints.hrLeaveRequests, { params, signal }).then((r) => normalizePaginated(r.data));
 
-export const applyLeave = (payload: { employee_id: number; leave_type_id: number; start_date: string; end_date: string; total_days?: string; reason: string; duration_type?: string }) =>
+export const searchLeaveAttachments = (employeeId: number, { search, page, perPage, signal }: LookupLoadParams) =>
+    apiClient.get<LaravelPaginator<NamedResource>>(`${endpoints.hrLeaveRequests}/attachments/${employeeId}`, { params: { search, page, per_page: perPage }, signal }).then((r) => normalizePaginated(r.data));
+
+export const applyLeave = (payload: { employee_id: number; leave_type_id: number; start_date: string; end_date: string; total_days?: string; reason: string; duration_type?: string; attachment_document_id?: number }) =>
     apiClient.post<ApiResource<import('./hrTypes').HrLeaveRequest>>(endpoints.hrLeaveRequests, payload).then((r) => r.data.data);
 
 export const actionLeaveRequest = (requestId: number, approve: boolean, notes?: string, expectedVersion?: number) =>
@@ -374,8 +384,8 @@ export const createBiometricDevice = (payload: import('./hrTypes').HrBiometricDe
 export const updateBiometricDevice = (id: number, payload: Partial<import('./hrTypes').HrBiometricDevicePayload> & { expected_version: number }) =>
     apiClient.put<ApiResource<import('./hrTypes').HrBiometricDevice>>(`${endpoints.hrBiometricDevices}/${id}`, payload).then((r) => r.data.data);
 
-export const deleteBiometricDevice = (id: number) =>
-    apiClient.delete(`${endpoints.hrBiometricDevices}/${id}`).then((r) => r.data);
+export const deleteBiometricDevice = (id: number, expectedVersion: number) =>
+    apiClient.delete(`${endpoints.hrBiometricDevices}/${id}`, { data: { expected_version: expectedVersion } }).then((r) => r.data);
 
 export const pingBiometricDevice = (id: number) =>
     apiClient.post<ApiResource<import('./hrTypes').DeviceHealthResult>>(`${endpoints.hrBiometricDevices}/${id}/ping`).then((r) => r.data.data);
@@ -460,7 +470,7 @@ export const listAttendanceAnomalies = (params?: { date?: string; employee_id?: 
 export const scanAttendanceAnomalies = (params?: { date?: string; employee_id?: number }) =>
     apiClient.post<ApiResource<{ total_scanned: number; anomalies_detected: number }>>(`${endpoints.hrAttendanceAnomalies}/scan`, params).then((r) => r.data.data);
 
-export const quickResolveAttendanceAnomaly = (recordId: number, payload: { in_time?: string; out_time?: string; resolution_reason: string }) =>
+export const quickResolveAttendanceAnomaly = (recordId: number, payload: { in_time?: string; out_time?: string; resolution_reason: string; expected_version: number }) =>
     apiClient.post<ApiResource<import('./hrTypes').HrAttendanceRecord>>(`${endpoints.hrAttendanceAnomalies}/${recordId}/quick-resolve`, payload).then((r) => r.data.data);
 
 export const listEmployeeCredentials = (employeeId: number, params?: { page?: number; per_page?: number }) =>
@@ -484,8 +494,8 @@ export const createAttendanceGeofence = (payload: import('./hrTypes').HrAttendan
 export const updateAttendanceGeofence = (id: number, payload: Partial<import('./hrTypes').HrAttendanceGeofencePayload> & { expected_version: number }) =>
     apiClient.put<ApiResource<import('./hrTypes').HrAttendanceGeofence>>(`${endpoints.hrAttendanceGeofences}/${id}`, payload).then((r) => r.data.data);
 
-export const deleteAttendanceGeofence = (id: number) =>
-    apiClient.delete(`${endpoints.hrAttendanceGeofences}/${id}`);
+export const deleteAttendanceGeofence = (id: number, expectedVersion: number) =>
+    apiClient.delete(`${endpoints.hrAttendanceGeofences}/${id}`, { data: { expected_version: expectedVersion } });
 
 export const listAttendanceKiosks = (params?: { page?: number; per_page?: number }) =>
     apiClient.get<LaravelPaginator<import('./hrTypes').HrAttendanceKiosk>>(endpoints.hrAttendanceKiosks, { params }).then((r) => normalizePaginated(r.data));
@@ -496,5 +506,5 @@ export const createAttendanceKiosk = (payload: import('./hrTypes').HrAttendanceK
 export const updateAttendanceKiosk = (id: number, payload: Partial<import('./hrTypes').HrAttendanceKioskPayload> & { expected_version: number }) =>
     apiClient.put<ApiResource<import('./hrTypes').HrAttendanceKiosk>>(`${endpoints.hrAttendanceKiosks}/${id}`, payload).then((r) => r.data.data);
 
-export const deleteAttendanceKiosk = (id: number) =>
-    apiClient.delete(`${endpoints.hrAttendanceKiosks}/${id}`);
+export const deleteAttendanceKiosk = (id: number, expectedVersion: number) =>
+    apiClient.delete(`${endpoints.hrAttendanceKiosks}/${id}`, { data: { expected_version: expectedVersion } });

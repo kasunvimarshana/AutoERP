@@ -49,24 +49,25 @@ final class BiometricCaptureAdapter implements AttendanceCaptureAdapterInterface
         }
 
         $device = HrBiometricDevice::query()
-            ->where('tenant_id', $tenantId)
+            ->forTenant($tenantId, $payload['organization_unit_id'] ?? null)
+            ->where('is_enabled', true)
             ->when($deviceId > 0, fn ($q) => $q->where('id', $deviceId), fn ($q) => $q->where('device_code', $deviceCode))
             ->firstOrFail();
 
         $punchTime = (string) ($payload['punch_time'] ?? now()->toDateTimeString());
         $punchState = ($payload['punch_state'] ?? null) instanceof BiometricPunchState
             ? $payload['punch_state']
-            : (BiometricPunchState::tryFrom((int) ($payload['punch_state'] ?? 0)) ?? BiometricPunchState::CheckIn);
+            : (BiometricPunchState::tryFrom((string) ($payload['punch_state'] ?? '')) ?? BiometricPunchState::Auto);
         $verifyMethod = ($payload['verify_method'] ?? null) instanceof BiometricVerifyMethod
             ? $payload['verify_method']
-            : (BiometricVerifyMethod::tryFrom((int) ($payload['verify_method'] ?? 0)) ?? BiometricVerifyMethod::Fingerprint);
+            : (BiometricVerifyMethod::tryFrom((string) ($payload['verify_method'] ?? '')) ?? BiometricVerifyMethod::Unknown);
 
         $rawPunch = new RawBiometricPunchData(
             biometricUserId: $biometricUserId,
             punchTime: $punchTime,
             punchState: $punchState,
             verifyMethod: $verifyMethod,
-            rawPayload: is_array($payload['raw_payload'] ?? null) ? $payload['raw_payload'] : $payload,
+            rawPayload: json_encode($payload['raw_payload'] ?? $payload, JSON_THROW_ON_ERROR),
         );
 
         $stats = $this->ingestionService->ingest($device, [$rawPunch]);

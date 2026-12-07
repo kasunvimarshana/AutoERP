@@ -21,6 +21,11 @@ enum BiometricProtocol: string
     case GenericWebhook = 'generic_webhook';
     case UsbImport = 'usb_import';
 
+    public function supportsPolling(): bool
+    {
+        return in_array($this, [self::ZkTecoSocket, self::HikvisionIsapi, self::DahuaCgi], true);
+    }
+
     public function label(): string
     {
         return match ($this) {

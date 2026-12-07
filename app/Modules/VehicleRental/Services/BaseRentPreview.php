@@ -107,6 +107,20 @@ final class BaseRentPreview
             'days' => $days, 'denominator_days' => $denominator, 'amount' => $amount];
     }
 
+    public function describe(array $calculation): string
+    {
+        if ($calculation['basis'] === RentalBasis::Daily->value) {
+            return $calculation['segments'][0]['days'].' days at '.$calculation['rate'].' per day';
+        }
+
+        $segments = array_map(static fn (array $segment): string => "{$segment['days']}/{$segment['denominator_days']} days ({$segment['from']} to {$segment['until']})", $calculation['segments']);
+        if (count($segments) > 4) {
+            return $calculation['rate'].' per agreement month across '.count($segments).' billing periods';
+        }
+
+        return $calculation['rate'].' per agreement month · '.implode(' + ', $segments);
+    }
+
     private function date(string $date, string $timezone): CarbonImmutable
     {
         return CarbonImmutable::createFromFormat('!'.AgreementFields::DATE_FORMAT, $date, $timezone);

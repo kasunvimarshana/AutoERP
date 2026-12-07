@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 portrait;
             margin: 8mm 10mm 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -54,6 +54,9 @@ Phone: +94713525253
         .screen-toolbar .actions {
             display: flex;
             gap: 8px;
+        }
+        @media print {
+            .screen-toolbar { display: none !important; }
         }
         .screen-toolbar button, .screen-toolbar a {
             display: inline-flex;
@@ -257,19 +260,18 @@ Phone: +94713525253
 <body class="mode-{{ $mode ?? 'screen' }}">
 @php
     $decimalMath = app(\Modules\Core\Services\DecimalMath::class);
-    $money = static function ($value) use ($decimalMath, $agreement, $financials) {
+    $singleDocument = isset($header['document_title']);
+    $ownerStatement = $header['is_owner_statement'] ?? false;
+    $money = static function ($value) use ($decimalMath, $agreement) {
         $amount = (string) ($value ?? '0');
-        $scale = $agreement['currency_precision'] ?? 2;
-        if (isset($financials['document_totals'])) {
-            $fraction = explode('.', $amount, 2)[1] ?? '';
-            $scale = max($scale, strlen(rtrim($fraction, '0')));
-        }
+        $fraction = explode('.', $amount, 2)[1] ?? '';
 
-        return $decimalMath->roundToCurrency($amount, $scale);
+        return $decimalMath->normalize($amount, max($agreement['currency_precision'] ?? 2, strlen(rtrim($fraction, '0'))));
     };
+    $distance = static fn ($value) => $value === null ? '—' : rtrim(rtrim($decimalMath->normalize((string) $value), '0'), '.');
 @endphp
 
-@if (($mode ?? 'screen') === 'screen')
+@if (($mode ?? 'screen') !== 'pdf')
 <div class="screen-toolbar">
     <div class="title">Rental Billing Statement · {{ $header['cycle_number'] }}</div>
     <div class="actions">
@@ -289,11 +291,11 @@ Phone: +94713525253
             <td style="width: 40%;">
                 <div class="doc-title">{{ $header['report_title'] }}</div>
                 <div class="doc-meta">
-                    <strong>Cycle #:</strong> {{ $header['cycle_number'] }}<br>
+                    <strong>{{ $singleDocument ? 'Document #' : 'Cycle #' }}</strong> {{ $header['cycle_number'] }}<br>
                     <strong>Date:</strong> {{ $header['as_of_date'] }}<br>
                     <strong>Status:</strong>
                     <span class="badge {{ $header['status'] === 'FINALIZED' ? 'badge-finalized' : 'badge-stage1' }}">
-                        {{ $header['status'] }}
+                        {{ $header['status_label'] ?? $header['status'] }}
                     </span>
                 </div>
             </td>
@@ -304,7 +306,7 @@ Phone: +94713525253
     <table class="info-grid">
         <tr>
             <td>
-                <span class="info-label">Customer / Commercial Party</span>
+                <span class="info-label">{{ $ownerStatement ? 'Vehicle Owner' : 'Customer' }}</span>
                 <div class="info-val" style="font-size: 11px;">{{ $party['name'] }}</div>
                 <div>Code: {{ $party['code'] }}</div>
                 @if (!empty($party['address']) && $party['address'] !== '—')
@@ -321,8 +323,16 @@ Phone: +94713525253
                     <div>Vehicle {{ $agreement['vehicle_number'] }}</div>
                 @endif
                 <div>Contract Term: {{ $agreement['starts_on'] }} to {{ $agreement['ends_on'] }}</div>
-                <div><strong>Billing Cycle Period:</strong> {{ $agreement['period_from'] }} – {{ $agreement['period_until'] }}</div>
-                <div>Strategy: {{ $header['finalization_mode'] === 'supplementary_invoice' ? 'Mode A (Supplementary Usage)' : 'Mode B (Consolidated Revision)' }}</div>
+                @if ($singleDocument)
+                    @if ($agreement['has_supply_period'])
+                        <div><strong>Supply period</strong> {{ $agreement['period_from'] }} – {{ $agreement['period_until'] }}</div>
+                    @else
+                        <div><strong>Document date</strong> {{ $invoices['initial']['date'] }}</div>
+                    @endif
+                @else
+                    <div><strong>Billing Cycle Period</strong> {{ $agreement['period_from'] }} – {{ $agreement['period_until'] }}</div>
+                    <div>Strategy {{ $header['finalization_mode'] === 'supplementary_invoice' ? 'Mode A (Supplementary Usage)' : 'Mode B (Consolidated Revision)' }}</div>
+                @endif
             </td>
         </tr>
     </table>
@@ -341,6 +351,7 @@ Phone: +94713525253
                 <th class="text-right">KM Run</th>
                 <th class="text-right">Norm OT (h)</th>
                 <th class="text-right">Dbl OT (h)</th>
+                <th class="text-right">Triple OT (h)</th>
                 <th class="text-right">Night Outs</th>
                 <th class="text-right">Base Rent ({{ $agreement['currency'] }})</th>
                 <th class="text-right">OT / Allow ({{ $agreement['currency'] }})</th>
@@ -359,9 +370,10 @@ Phone: +94713525253
                     @endif
                 </td>
                 <td class="text-center">{{ $va['custody_days'] }}</td>
-                <td class="text-right">{{ number_format((float) $va['total_km'], 1) }}</td>
+                <td class="text-right">{{ $distance($va['total_km']) }}</td>
                 <td class="text-right">{{ number_format((float) $va['normal_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ number_format((float) $va['double_ot_hours'], 1) }}</td>
+                <td class="text-right">{{ number_format((float) $va['triple_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ $va['night_outs'] }}</td>
                 <td class="text-right">{{ $money($va['allocated_base_rent']) }}</td>
                 <td class="text-right">{{ $money($decimalMath->sum([$va['allocated_ot_amount'], $va['allocated_night_out_amount']])) }}</td>
@@ -386,6 +398,7 @@ Phone: +94713525253
                 <th class="text-right">KM Run</th>
                 <th class="text-right">Norm OT (h)</th>
                 <th class="text-right">Dbl OT (h)</th>
+                <th class="text-right">Triple OT (h)</th>
                 <th class="text-right">Night Outs</th>
                 <th class="text-right">OT Amount ({{ $agreement['currency'] }})</th>
                 <th class="text-right">Night Outs ({{ $agreement['currency'] }})</th>
@@ -398,9 +411,10 @@ Phone: +94713525253
                 <td class="font-bold">{{ $da['driver_name'] }}</td>
                 <td>{{ $da['driver_reference'] ?: '—' }}</td>
                 <td class="text-center">{{ $da['charts_count'] }}</td>
-                <td class="text-right">{{ number_format((float) $da['total_km'], 1) }}</td>
+                <td class="text-right">{{ $distance($da['total_km']) }}</td>
                 <td class="text-right">{{ number_format((float) $da['normal_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ number_format((float) $da['double_ot_hours'], 1) }}</td>
+                <td class="text-right">{{ number_format((float) $da['triple_ot_hours'], 1) }}</td>
                 <td class="text-right">{{ $da['night_outs'] }}</td>
                 <td class="text-right">{{ $money($decimalMath->sum([$da['normal_ot_amount'], $da['double_ot_amount'], $da['triple_ot_amount'] ?? '0'])) }}</td>
                 <td class="text-right">{{ $money($da['night_out_amount']) }}</td>
@@ -426,6 +440,7 @@ Phone: +94713525253
                 <th class="text-right">KM</th>
                 <th class="text-right">Norm OT (min)</th>
                 <th class="text-right">Dbl OT (min)</th>
+                <th class="text-right">Triple OT (min)</th>
                 <th class="text-right">Night Outs</th>
             </tr>
         </thead>
@@ -439,9 +454,10 @@ Phone: +94713525253
                     @if ($c['is_replacement']) <span style="color:#d97706; font-size:7.5px;">[R]</span> @endif
                 </td>
                 <td>{{ $c['driver_name'] }}</td>
-                <td class="text-right">{{ number_format((float) $c['commercial_km'], 1) }}</td>
+                <td class="text-right">{{ $distance($c['commercial_km']) }}</td>
                 <td class="text-right">{{ $c['normal_ot_minutes'] }}</td>
                 <td class="text-right">{{ $c['double_ot_minutes'] }}</td>
+                <td class="text-right">{{ $c['triple_ot_minutes'] }}</td>
                 <td class="text-right">{{ $c['night_outs'] }}</td>
             </tr>
             @endforeach
@@ -483,7 +499,10 @@ Phone: +94713525253
                           @endif
                       @endforeach
                       @foreach ($item['deductions'] ?? [] as $deduction)
-                          <div>Included in line allowance · {{ $deduction['label'] }} ({{ $money($deduction['amount']) }})</div>
+                          <div>
+                              {{ ($deduction['offset'] ?? false) ? 'Offset by charge' : 'Included in line allowance' }} · {{ $deduction['label'] }} ({{ $money($deduction['amount']) }})
+                              @if (!empty($deduction['reason'])) · {{ $deduction['reason'] }}@endif
+                          </div>
                       @endforeach
                 </td>
                   <td class="text-right">{{ rtrim(rtrim($decimalMath->normalize((string) $item['quantity']), '0'), '.') }} {{ $item['unit'] ?? '' }}</td>
@@ -515,10 +534,13 @@ Phone: +94713525253
       @if (!empty($document_payments))
           <div class="section-title"><span>{{ $document_payment_heading }}</span></div>
           <table class="data-table">
-              <thead><tr><th scope="col">Payment reference</th><th scope="col">Applied on</th><th scope="col">Method</th><th scope="col" class="text-right">Applied amount</th></tr></thead>
+              <thead><tr><th scope="col">Payment reference</th><th scope="col">Payment date</th><th scope="col">Applied on</th><th scope="col">Method</th><th scope="col" class="text-right">Applied amount</th></tr></thead>
               <tbody>
                   @foreach ($document_payments as $payment)
-                      <tr><td>{{ $payment['number'] }}</td><td>{{ $payment['date'] }}</td><td>{{ $payment['method'] }}</td><td class="text-right">{{ $money($payment['amount']) }}</td></tr>
+                      <tr>
+                          <td>{{ $payment['number'] }}@if (!empty($payment['reference']))<br>{{ $payment['reference'] }}@endif @if (!empty($payment['description']))<br>{{ $payment['description'] }}@endif</td>
+                          <td>{{ $payment['payment_date'] ?? '—' }}</td><td>{{ $payment['date'] }}</td><td>{{ $payment['method'] }}</td><td class="text-right">{{ $money($payment['amount']) }}</td>
+                      </tr>
                   @endforeach
               </tbody>
           </table>
@@ -571,13 +593,13 @@ Phone: +94713525253
         <tr>
             <td style="width: 50%;">
                 <div class="section-title" style="margin-top:0;">
-                    <span>Generated Invoices & Receivables</span>
+                    <span>{{ $ownerStatement ? 'Documents and owner payables' : 'Documents and customer receivables' }}</span>
                 </div>
                 <table class="data-table" style="margin-bottom:0;">
                     <thead>
                         <tr>
                             <th>Document</th>
-                            <th>Invoice #</th>
+                            <th>Document #</th>
                             <th>Date</th>
                             <th class="text-right">Total ({{ $agreement['currency'] }})</th>
                             <th>Status</th>
@@ -586,7 +608,7 @@ Phone: +94713525253
                     <tbody>
                         @if ($invoices['initial'])
                         <tr>
-                            <td>Stage 1 Base Rent</td>
+                            <td>{{ $header['document_title'] ?? 'Stage 1 Base Rent' }}</td>
                             <td class="font-bold">{{ $invoices['initial']['number'] }}</td>
                             <td>{{ $invoices['initial']['date'] }}</td>
                             <td class="text-right">{{ $money($invoices['initial']['total']) }}</td>
@@ -734,9 +756,8 @@ Phone: +94713525253
 
     <!-- Footer -->
     <div class="footer">
-        <span>AutoERP Fleet Operations Management System · Audit Sealed</span>
-        <span>Generated on {{ date('d/m/Y H:i:s') }}</span>
-        <span>Page 1 of 1</span>
+        <span>AutoERP Fleet Operations Management System</span>
+        <span>Generated on {{ $header['generated_at'] }}</span>
     </div>
 </div>
 

@@ -27,6 +27,8 @@ final class HrBiometricRawPunch extends TenantOwnedModel
 
     protected $guarded = ['id'];
 
+    protected $hidden = ['raw_payload', 'idempotency_hash'];
+
     protected function casts(): array
     {
         return array_merge(parent::casts(), [

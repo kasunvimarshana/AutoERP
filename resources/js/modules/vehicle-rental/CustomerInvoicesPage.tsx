@@ -13,7 +13,8 @@ import { Button } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Input } from '@/shared/components/Input';
 import { Select } from '@/shared/components/Select';
-import { StatusBadge } from '@/shared/components/StatusBadge';
+import { RentalDocumentStatusBadge } from './RentalDocumentStatusBadge';
+import { rentalBalanceStatusOptions, rentalDocumentStatusOptions } from './rentalDocumentStatuses';
 import { MoneyDisplay } from '@/shared/components/MoneyDisplay';
 import { RentalBillingSummaryMoney } from './RentalBillingSummaryMoney';
 import { LoadingState } from '@/shared/components/LoadingState';
@@ -40,24 +41,8 @@ import { RentalBillingDocumentDetailModal } from './RentalBillingDocumentDetailM
 import { RentalInvoiceCreateModal } from './RentalInvoiceCreateModal';
 import { RentalQuotationPreviewModal } from './RentalQuotationPreviewModal';
 
-const STATUS_OPTIONS = [
-    { value: '', label: 'All Statuses' },
-    { value: 'draft', label: 'Draft' },
-    { value: 'approved', label: 'Approved' },
-    { value: 'posted', label: 'Posted' },
-    { value: 'partially_paid', label: 'Partially Paid' },
-    { value: 'paid', label: 'Fully Paid' },
-    { value: 'cancelled', label: 'Cancelled' },
-];
-
-const BALANCE_STATUS_OPTIONS = [
-    { value: '', label: 'All Balances' },
-    { value: 'unpaid', label: 'Unpaid' },
-    { value: 'partially_paid', label: 'Partially Paid' },
-    { value: 'paid', label: 'Fully Paid' },
-    { value: 'overdue', label: 'Overdue' },
-    { value: 'overpaid', label: 'Overpaid' },
-];
+const STATUS_OPTIONS = [{ value: '', label: 'All Statuses' }, ...rentalDocumentStatusOptions];
+const BALANCE_STATUS_OPTIONS = [{ value: '', label: 'All Balances' }, ...rentalBalanceStatusOptions];
 
 export default function CustomerInvoicesPage() {
     const auth = useAuth();
@@ -470,22 +455,15 @@ export default function CustomerInvoicesPage() {
                                         </td>
                                         <td className="px-4 py-3">
                                             <div className="flex flex-col gap-1 items-start">
-                                                <StatusBadge status={doc.status} />
-                                                {doc.balance_status && doc.balance_status !== 'paid' && doc.status !== 'cancelled' && (
-                                                    <span className={`text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded ${
-                                                        doc.balance_status === 'overdue' ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-800'
-                                                    }`}>
-                                                        {doc.balance_status}
-                                                    </span>
-                                                )}
+                                                <RentalDocumentStatusBadge {...doc} />
                                             </div>
                                         </td>
                                         <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                            <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                            <MoneyDisplay value={doc.grand_total} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                         </td>
                                         <td className="px-4 py-3 text-right">
                                             <span className={`font-semibold ${Number(doc.balance_due) > 0 ? 'text-rose-600' : 'text-slate-500'}`}>
-                                                <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} />
+                                                <MoneyDisplay value={doc.balance_due} currency={doc.currency.code} decimalPlaces={doc.currency.decimal_places ?? undefined} preservePrecision />
                                             </span>
                                         </td>
                                         <td className="px-4 py-3 text-right">

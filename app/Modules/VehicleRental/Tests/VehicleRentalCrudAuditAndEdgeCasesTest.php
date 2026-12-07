@@ -149,6 +149,10 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
             ->assertOk();
         $this->assertCount(1, $ownerListRes->json('data'));
         $this->assertSame($ownerAdjId, $ownerListRes->json('data.0.id'));
+        $this->getJson(self::ROOT.'/adjustments')->assertOk()
+            ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $adjId);
+        $this->getJson(self::ROOT.'/adjustments?kind=owner')->assertOk()
+            ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $ownerAdjId);
 
         // 5. Show Detail
         $showRes = $this->getJson(self::ROOT.'/adjustments/'.$adjId)
@@ -523,7 +527,7 @@ final class VehicleRentalCrudAuditAndEdgeCasesTest extends TestCase
 
     public function test_billing_cycle_cannot_be_finalized_or_previewed_when_cancelled(): void
     {
-        [$context, $customerData] = $this->loginFixture();
+        [$context, $customerData] = $this->loginFixture(modules: [TenantFeature::VEHICLE_RENTAL, TenantFeature::INVOICE]);
         $customerData['terms']['base_rate'] = '3000';
         $customerData['starts_on'] = '2026-09-01';
         $customerAg = $this->activate('customer', $customerData);

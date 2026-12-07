@@ -15,12 +15,16 @@ namespace Modules\VehicleRental\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Modules\Vehicle\Enums\VehicleDocumentType;
+use Modules\VehicleRental\Enums\OwnerReportType;
+use Modules\VehicleRental\Enums\RentalWorkReport;
 use Modules\VehicleRental\Http\Requests\FleetUtilizationReportRequest;
 use Modules\VehicleRental\Http\Requests\LesseeOutstandingReportRequest;
 use Modules\VehicleRental\Http\Requests\OwnerDisbursementReportRequest;
 use Modules\VehicleRental\Http\Requests\RentalIncidentReportRequest;
 use Modules\VehicleRental\Http\Requests\RentalReconciliationReportRequest;
 use Modules\VehicleRental\Http\Requests\RentalRevenueReportRequest;
+use Modules\VehicleRental\Http\Requests\RentalWorkReportRequest;
 use Modules\VehicleRental\Http\Requests\VehicleProfitabilityReportRequest;
 use Modules\VehicleRental\Http\Requests\VehicleRevenueLicenseReportRequest;
 use Modules\VehicleRental\Services\FleetUtilizationReportService;
@@ -30,6 +34,7 @@ use Modules\VehicleRental\Services\RentalFinancialReportTables;
 use Modules\VehicleRental\Services\RentalIncidentReportService;
 use Modules\VehicleRental\Services\RentalReconciliationReportService;
 use Modules\VehicleRental\Services\RentalRevenueReportService;
+use Modules\VehicleRental\Services\RentalWorkReportService;
 use Modules\VehicleRental\Services\VehicleProfitabilityReportService;
 use Modules\VehicleRental\Services\VehicleRevenueLicenseReportService;
 use Spatie\LaravelPdf\Facades\Pdf;
@@ -46,6 +51,7 @@ final class RentalReportsController
         private readonly RentalIncidentReportService $incidentReportService,
         private readonly RentalReconciliationReportService $reconciliationService,
         private readonly RentalFinancialReportTables $tables,
+        private readonly RentalWorkReportService $workReports,
     ) {}
 
     public function fleetUtilization(FleetUtilizationReportRequest $request): JsonResponse
@@ -72,7 +78,7 @@ final class RentalReportsController
     {
         $data = $this->revenueLicenseService->generate(
             $request->context(),
-            $request->only(['start_date', 'end_date', 'status', 'vehicle_id']),
+            $request->validated(),
         );
 
         return response()->json($data);
@@ -82,10 +88,32 @@ final class RentalReportsController
     {
         $data = $this->revenueLicenseService->generate(
             $request->context(),
-            $request->only(['start_date', 'end_date', 'status', 'vehicle_id']),
+            $request->validated(),
+            export: true,
         );
 
-        return $this->respondExport('reports.vehicle-rental.revenue-license', 'revenue-licenses', $data, $format, $request, 'portrait');
+        return $this->respondExport('reports.vehicle-rental.revenue-license', 'revenue-licenses', $data, $format, $request);
+    }
+
+    public function insuranceExpiry(VehicleRevenueLicenseReportRequest $request): JsonResponse
+    {
+        return response()->json($this->revenueLicenseService->generate(
+            $request->context(),
+            $request->validated(),
+            documentType: VehicleDocumentType::Insurance,
+        ));
+    }
+
+    public function exportInsuranceExpiry(VehicleRevenueLicenseReportRequest $request, string $format): Response
+    {
+        $data = $this->revenueLicenseService->generate(
+            $request->context(),
+            $request->validated(),
+            export: true,
+            documentType: VehicleDocumentType::Insurance,
+        );
+
+        return $this->respondExport('reports.vehicle-rental.revenue-license', 'insurance-expiry', $data, $format, $request);
     }
 
     public function rentalRevenue(RentalRevenueReportRequest $request): JsonResponse
@@ -145,7 +173,10 @@ final class RentalReportsController
             $request->only(['start_date', 'end_date', 'supplier_id', 'owner_agreement_id', 'vehicle_id', 'report_type']),
         );
 
-        return $this->respondExport('reports.vehicle-rental.financial-report', 'owner-disbursement', $this->tables->owner($data), $format, $request);
+        $statement = OwnerReportType::from($data['header']['report_type'])->isStatement();
+        $filename = $statement ? str_replace('_', '-', $data['header']['report_type']) : 'owner-disbursement';
+
+        return $this->respondExport('reports.vehicle-rental.financial-report', $filename, $this->tables->owner($data), $format, $request, $statement ? 'portrait' : 'landscape');
     }
 
     public function vehicleProfitability(VehicleProfitabilityReportRequest $request): JsonResponse
@@ -200,8 +231,21 @@ final class RentalReportsController
         return $this->respondExport('reports.vehicle-rental.financial-report', 'reconciliation', $this->tables->reconciliation($data), $format, $request);
     }
 
+    public function workReport(RentalWorkReportRequest $request, RentalWorkReport $report): JsonResponse
+    {
+        return response()->json($this->workReports->generate($request->context(), $report, $request->validated()));
+    }
+
+    public function exportWorkReport(RentalWorkReportRequest $request, RentalWorkReport $report, string $format): Response
+    {
+        $data = $this->workReports->generate($request->context(), $report, $request->validated(), export: true);
+
+        return $this->respondExport('reports.vehicle-rental.financial-report', $report->value, $data, $format, $request);
+    }
+
     private function respondExport(string $viewName, string $filenamePrefix, array $data, string $format, Request $request, string $orientation = 'landscape'): Response
     {
+        $data['orientation'] = $orientation;
         if ($format === 'pdf') {
             $datePart = $data['header']['as_of_date'] ?? ($data['header']['start_date'] ?? 'export');
             $filename = "{$filenamePrefix}-{$datePart}.pdf";

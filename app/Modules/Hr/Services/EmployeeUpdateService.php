@@ -18,6 +18,7 @@ use Modules\Core\Services\DecimalMath;
 use Modules\Hr\DTOs\UpdateEmployeeData;
 use Modules\Hr\Enums\EmployeeStatus;
 use Modules\Hr\Models\HrEmployee;
+use Modules\Tenant\Models\TenantModel;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class EmployeeUpdateService
@@ -27,6 +28,9 @@ final class EmployeeUpdateService
     public function update(HrEmployee $employee, UpdateEmployeeData $data): HrEmployee
     {
         return DB::transaction(function () use ($employee, $data): HrEmployee {
+            if (in_array('reporting_manager_id', $data->provided, true)) {
+                TenantModel::query()->whereKey($employee->tenant_id)->lockForUpdate()->firstOrFail();
+            }
             $employee = HrEmployee::query()
                 ->whereKey($employee->getKey())
                 ->where('tenant_id', (int) $employee->tenant_id)

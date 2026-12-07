@@ -6,7 +6,7 @@
  * Phone: +94713525253
  */
 
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { Route, Routes } from 'react-router-dom';
@@ -30,6 +30,10 @@ const apiMocks = vi.hoisted(() => ({
     searchVehicleModels: vi.fn(),
     searchVehicleTypes: vi.fn(),
 }));
+const permissions = vi.hoisted(() => ({
+    standard: ['vehicle.create', 'vehicle.update', 'vehicle.documents.download'],
+    current: [] as string[],
+}));
 vi.mock('./vehicleApi', () => ({
     ...apiMocks,
     createVehicleDocument: vi.fn(),
@@ -47,11 +51,7 @@ vi.mock('@/modules/auth/AuthProvider', () => ({
     useAuth: () => ({
         roles: [],
         permissionsLoaded: true,
-        permissions: [
-            'vehicle.create',
-            'vehicle.update',
-            'vehicle.documents.download',
-        ],
+        permissions: permissions.current,
     }),
 }));
 const vehicle: Vehicle = {
@@ -72,7 +72,9 @@ const vehicle: Vehicle = {
 describe('Vehicle route pages', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        permissions.current = [...permissions.standard];
         apiMocks.createVehicle.mockResolvedValue(vehicle);
+        apiMocks.createVehicleWithRelations.mockResolvedValue(vehicle);
         apiMocks.generateVehicleCode.mockResolvedValue('VEH-000123');
         apiMocks.getVehicle.mockResolvedValue(vehicle);
         apiMocks.listVehicleDocuments.mockResolvedValue(collection([
@@ -92,6 +94,27 @@ describe('Vehicle route pages', () => {
         expect(screen.getByDisplayValue('VEH-000123')).toBeInTheDocument();
         expect(screen.queryByRole('tab')).not.toBeInTheDocument();
         expect(screen.queryByLabelText('Odometer')).not.toBeInTheDocument();
+        expect(screen.queryByText('Insurance and revenue licence (optional)')).not.toBeInTheDocument();
+    });
+    it('creates insurance and licence records in the same request as the vehicle', async () => {
+        permissions.current.push('vehicle.documents.manage');
+        const user = userEvent.setup();
+        renderPage(<VehicleCreatePage />, ['/vehicles/create']);
+        await user.click(await screen.findByText('Insurance and revenue licence (optional)'));
+        await user.type(screen.getByLabelText('Policy number'), 'POLICY-2026');
+        fireEvent.change(screen.getByLabelText('Insurance expiry date'), { target: { value: '2027-09-15' } });
+        await user.selectOptions(screen.getByLabelText('Insurance status'), 'active');
+        await user.type(screen.getByLabelText('Licence number'), 'LICENCE-2026');
+        const file = new File(['licence'], 'licence.pdf', { type: 'application/pdf' });
+        await user.upload(screen.getByLabelText('Revenue licence file'), file);
+        await user.click(screen.getByRole('button', { name: 'Create Vehicle' }));
+        expect(apiMocks.createVehicle).not.toHaveBeenCalled();
+        expect(apiMocks.createVehicleWithRelations).toHaveBeenCalledWith(expect.objectContaining({
+            documents: [
+                expect.objectContaining({ document_type: 'insurance', document_number: 'POLICY-2026', expiry_date: '2027-09-15', status: 'active' }),
+                expect.objectContaining({ document_type: 'revenue_license', document_number: 'LICENCE-2026', file }),
+            ],
+        }));
     });
     it('prevents duplicate create submissions', async () => {
         const user = userEvent.setup();

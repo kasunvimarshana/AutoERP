@@ -16,6 +16,7 @@ use Modules\Finance\Enums\JournalStatus;
 use Modules\Finance\Models\FinanceJournalEntry;
 use Modules\Invoice\Constants\InvoiceFinanceSource;
 use Modules\Invoice\Enums\InvoiceDirection;
+use Modules\Invoice\Enums\InvoicePostingPlanStatus;
 use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Services\InvoiceBalanceCalculator;
 use Modules\Tenant\Models\TenantModel;
@@ -55,37 +56,58 @@ final class RentalReconciliationReportService
                 ->where('source_module', InvoiceFinanceSource::MODULE)
                 ->where('source_type', InvoiceFinanceSource::POSTING_TYPE)
                 ->whereIn('source_id', array_column($batch, 'invoice_id'))
-                ->where('status', JournalStatus::Posted)
+                ->whereIn('status', [JournalStatus::Posted, JournalStatus::Reversed])
                 ->with('lines.ledgerEntry')->orderBy('journal_number')->get()->groupBy('source_id');
 
             foreach ($batch as $row) {
                 $entries = $journals->get($row['invoice_id']) ?? collect();
-                $row['journals'] = $entries->map(fn (FinanceJournalEntry $journal): array => [
+                $postedOriginals = $entries->filter(fn (FinanceJournalEntry $journal): bool => $journal->status === JournalStatus::Posted && $journal->reversal_of_id === null);
+                $journalEvidence = fn (FinanceJournalEntry $journal): array => [
                     'reference' => $journal->journal_number,
                     'date' => $journal->journal_date->toDateString(),
                     'debit' => $journal->total_debit,
                     'credit' => $journal->total_credit,
-                ])->all();
+                ];
+                $row['journals'] = $postedOriginals->map($journalEvidence)->values()->all();
                 $row['issues'] = $this->issues($row);
+                if ($entries->count() !== $postedOriginals->count()) {
+                    $row['issues'][] = 'Journal reversal exists for a document that is still posted';
+                }
+                $row['journals'] = $entries->map($journalEvidence)->all();
                 $row['gl_control_amount'] = null;
-                $expectedJournal = $entries->firstWhere('journal_number', $row['posting_reference']);
+                $expectedJournal = $postedOriginals->firstWhere('journal_number', $row['posting_reference']);
                 if ($expectedJournal !== null && $row['posting_lines'] !== null) {
+                    if ($expectedJournal->currency_id !== $row['currency_id']
+                        || $expectedJournal->journal_date->toDateString() !== $row['posting_date']
+                        || $this->math->compare($expectedJournal->exchange_rate, $row['exchange_rate']) !== 0) {
+                        $row['issues'][] = 'Posted journal date, currency or exchange rate differs from the invoice posting plan';
+                    }
+                    if ($expectedJournal->source_number !== $row['invoice_number']
+                        || $expectedJournal->source_date?->toDateString() !== $row['invoice_date']) {
+                        $row['issues'][] = 'Posted journal source reference or date differs from the invoice';
+                    }
                     [$row['gl_control_amount'], $controlIssues] = $this->controlAccount($row, $expectedJournal);
                     $row['issues'] = [...$row['issues'], ...$controlIssues];
                 }
-                unset($row['posting_lines'], $row['posting_totals']);
+                unset($row['posting_lines'], $row['posting_totals'], $row['posting_date'], $row['posting_status'], $row['currency_id'], $row['exchange_rate'], $row['credit_application_total'], $row['balance_invoice_total']);
                 $counts[$row['direction']]++;
                 $exceptionCount += $row['issues'] === [] ? 0 : 1;
                 if ($exceptions && $row['issues'] === []) {
                     continue;
                 }
 
-                $pageCount++;
-                if ($export || ($pageCount > ($page - 1) * $pageSize && $pageCount <= $page * $pageSize)) {
+                $pageOffset = $pageCount % $pageSize;
+                $rowPage = intdiv($pageCount++, $pageSize) + 1;
+                if ($export || $rowPage <= $page) {
+                    if (! $export && $pageOffset === 0) {
+                        $rows = [];
+                    }
                     $rows[] = $row;
                 }
             }
         }
+
+        $lastPage = max(1, (int) ceil($pageCount / $pageSize));
 
         return [
             'header' => [
@@ -96,8 +118,9 @@ final class RentalReconciliationReportService
                 'end_date' => $end,
                 'report_date' => $this->calendar->today($context)->format('d/m/Y'),
             ],
+            'filters' => ['direction' => $side, 'exceptions_only' => $exceptions],
             'summary' => ['outbound' => $counts['outbound'], 'inbound' => $counts['inbound'], 'exceptions' => $exceptionCount],
-            'pagination' => ['page' => $page, 'per_page' => $pageSize, 'total' => $pageCount],
+            'pagination' => ['page' => min($page, $lastPage), 'per_page' => $pageSize, 'total' => $pageCount],
             'rows' => $rows,
         ];
     }
@@ -124,12 +147,28 @@ final class RentalReconciliationReportService
         $journalLines = $journal->lines->keyBy('line_number');
         $actual = '0.000000';
         $issues = [];
+        if ($journal->lines->count() !== count($row['posting_lines'])) {
+            $issues['count'] = 'Posted journal line count differs from the invoice posting plan';
+        }
         foreach ($row['posting_lines'] as $index => $planLine) {
             $line = $journalLines->get($index + 1);
             $ledger = $line?->ledgerEntry;
-            if ($ledger === null || $ledger->account_id !== $line->account_id
-                || $this->math->compare($ledger->debit, $planLine['debit']) !== 0
-                || $this->math->compare($ledger->credit, $planLine['credit']) !== 0) {
+            if ($line === null || $this->math->compare($line->debit, $planLine['debit']) !== 0
+                || $this->math->compare($line->credit, $planLine['credit']) !== 0
+                || $line->source_line_type !== ($planLine['source_line_type'] ?? null)
+                || $line->source_line_id !== ($planLine['source_line_id'] ?? null)) {
+                $issues['journal'] = 'Posted journal lines differ from the invoice posting plan';
+            }
+            if ($ledger === null || $ledger->journal_entry_id !== $journal->id || $ledger->account_id !== $line->account_id
+                || $ledger->organization_unit_id !== $journal->organization_unit_id
+                || $ledger->source_module !== $journal->source_module || $ledger->source_type !== $journal->source_type
+                || $ledger->source_id !== $journal->source_id || $ledger->source_number !== $journal->source_number
+                || $ledger->source_date?->toDateString() !== $journal->source_date?->toDateString()
+                || $ledger->source_line_type !== $line->source_line_type || $ledger->source_line_id !== $line->source_line_id
+                || $ledger->dimension_id !== $line->dimension_id || $ledger->entry_date->toDateString() !== $journal->journal_date->toDateString()
+                || $this->math->compare($ledger->debit, $line->debit) !== 0 || $this->math->compare($ledger->credit, $line->credit) !== 0
+                || $this->math->compare($ledger->base_debit, $this->math->mul($line->debit, $journal->exchange_rate)) !== 0
+                || $this->math->compare($ledger->base_credit, $this->math->mul($line->credit, $journal->exchange_rate)) !== 0) {
                 $issues['ledger'] = 'Posted ledger lines differ from the invoice posting plan';
             }
             if ($ledger !== null && $planLine['role'] === $role->value) {
@@ -153,6 +192,9 @@ final class RentalReconciliationReportService
         if ($row['outstanding'] === null) {
             $issues[] = 'Balance record missing';
         } else {
+            if ($this->math->compare($row['document_total'], $row['balance_invoice_total']) !== 0) {
+                $issues[] = 'Balance record total differs from the document total';
+            }
             $expected = $this->balances->remainingAmount($row['document_total'], $row['paid_amount'], $row['credit_amount']);
             if ($this->math->compare($expected, $row['outstanding']) !== 0) {
                 $issues[] = 'Stored balance differs from settled document amount';
@@ -161,11 +203,20 @@ final class RentalReconciliationReportService
             if ($row['invoice_type'] !== InvoiceType::Credit->value && $this->math->compare($cash, $row['paid_amount']) !== 0) {
                 $issues[] = 'Active posted payment allocations differ from recorded payments';
             }
+            if ($this->math->compare($row['credit_application_total'], $row['credit_amount']) !== 0) {
+                $issues[] = 'Credit allocations differ from the recorded balance';
+            }
+        }
+        if ($row['posting_status'] !== null && $row['posting_status'] !== InvoicePostingPlanStatus::Posted->value) {
+            $issues[] = 'Invoice posting plan is not posted';
         }
         if ($row['journals'] !== [] && $row['posting_reference'] === null) {
             $issues[] = 'Invoice posting plan reference missing';
         }
-        if ($row['journals'] === [] && ! $this->math->isZero($row['document_total'])) {
+        if (count($row['journals']) > 1) {
+            $issues[] = 'More than one posted journal exists for this document';
+        }
+        if ($row['journals'] === [] && (! empty($row['posting_lines']) || ! $this->math->isZero($row['document_total']))) {
             $issues[] = 'Posted journal missing';
         }
         if ($row['posting_reference'] !== null

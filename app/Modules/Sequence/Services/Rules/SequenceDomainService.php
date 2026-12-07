@@ -14,16 +14,19 @@ namespace Modules\Sequence\Services\Rules;
 
 use DateTimeImmutable;
 use InvalidArgumentException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Sequence\Constants\SequencePeriodType;
 use Modules\Sequence\Services\Contracts\SequenceDomainServiceInterface;
 
 final class SequenceDomainService implements SequenceDomainServiceInterface
 {
+    public function __construct(private readonly TimezoneResolverInterface $timezone) {}
+
     public function normalizeDocumentType(string $value): string
     {
         $normalized = trim($value);
-        if ($normalized === '') {
-            throw new InvalidArgumentException('Document type is required.');
+        if ($normalized === '' || mb_strlen($normalized) > 255) {
+            throw new InvalidArgumentException('Document type must contain between 1 and 255 characters.');
         }
 
         return $normalized;
@@ -32,10 +35,7 @@ final class SequenceDomainService implements SequenceDomainServiceInterface
     public function normalizePeriodType(?string $value): string
     {
         $normalized = strtolower(trim((string) $value));
-        if ($normalized === '') {
-            return SequencePeriodType::YEARLY;
-        }
-
+        $normalized = $normalized === '' ? (string) config('sequence.defaults.period_type', SequencePeriodType::YEARLY) : $normalized;
         if (! SequencePeriodType::isValid($normalized)) {
             throw new InvalidArgumentException('Period type must be yearly, monthly, or infinite.');
         }
@@ -43,42 +43,21 @@ final class SequenceDomainService implements SequenceDomainServiceInterface
         return $normalized;
     }
 
-    public function normalizePeriodValue(?string $value): ?string
-    {
-        if ($value === null) {
-            return null;
-        }
-
-        $normalized = trim($value);
-
-        return $normalized === '' ? null : $normalized;
-    }
-
     public function normalizeOptionalText(?string $value): ?string
     {
-        if ($value === null) {
-            return null;
+        $normalized = trim((string) $value);
+        if (mb_strlen($normalized) > 255) {
+            throw new InvalidArgumentException('Prefix and suffix may contain up to 255 characters.');
         }
 
-        $normalized = trim($value);
-
         return $normalized === '' ? null : $normalized;
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    public function normalizeMetadata(mixed $value): array
-    {
-        return is_array($value) ? $value : [];
     }
 
     public function normalizePadding(mixed $value): int
     {
-        $padding = (int) $value;
-
-        if ($padding < 1) {
-            throw new InvalidArgumentException('Padding must be at least 1.');
+        $padding = $this->normalizeNextNumber($value);
+        if ($padding > 18) {
+            throw new InvalidArgumentException('Padding must be between 1 and 18.');
         }
 
         return $padding;
@@ -86,73 +65,115 @@ final class SequenceDomainService implements SequenceDomainServiceInterface
 
     public function normalizeNextNumber(mixed $value): int
     {
-        $nextNumber = (int) $value;
-
-        if ($nextNumber < 1) {
-            throw new InvalidArgumentException('Next number must be at least 1.');
+        $integer = is_int($value) || is_string($value) ? filter_var($value, FILTER_VALIDATE_INT) : false;
+        if ($integer === false || $integer < 1) {
+            throw new InvalidArgumentException('Sequence values must be positive integers within the supported range.');
         }
 
-        return $nextNumber;
+        return $integer;
     }
 
-    public function resolvePeriodValue(string $periodType, ?string $periodValue, ?string $atDate = null): ?string
-    {
-        $normalizedPeriodType = $this->normalizePeriodType($periodType);
-        $normalizedPeriodValue = $this->normalizePeriodValue($periodValue);
+    public function resolvePeriodValue(
+        string $periodType,
+        ?string $periodValue,
+        ?string $atDate,
+        int $tenantId,
+        ?int $organizationUnitId,
+    ): ?string {
+        $periodValue = trim((string) $periodValue);
+        if ($periodType === SequencePeriodType::INFINITE) {
+            if ($periodValue !== '') {
+                throw new InvalidArgumentException('An infinite sequence cannot have a period value.');
+            }
 
-        if ($normalizedPeriodType === SequencePeriodType::INFINITE) {
             return null;
         }
 
-        if ($normalizedPeriodValue !== null) {
-            return $normalizedPeriodValue;
+        $monthly = $periodType === SequencePeriodType::MONTHLY;
+        if ($periodValue !== '') {
+            if (! $this->periodValueMatchesType($periodValue, $periodType)) {
+                throw new InvalidArgumentException($monthly ? 'Use YYYY-MM for a monthly period.' : 'Use YYYY for a yearly period.');
+            }
+
+            return $periodValue;
         }
 
-        $date = $atDate === null || trim($atDate) === ''
-            ? new DateTimeImmutable('now')
-            : new DateTimeImmutable($atDate);
-
-        if ($normalizedPeriodType === SequencePeriodType::MONTHLY) {
-            return $date->format('Y-m');
+        $civilDate = trim((string) $atDate);
+        if ($civilDate === '') {
+            $civilDate = $this->timezone->todayDateString($tenantId, $organizationUnitId);
+        }
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d', $civilDate);
+        if ($date === false || $date->format('Y-m-d') !== $civilDate || $date->format('Y') === '0000') {
+            throw new InvalidArgumentException('Use a valid business date in YYYY-MM-DD format.');
         }
 
-        return $date->format('Y');
+        return $date->format($monthly ? 'Y-m' : 'Y');
+    }
+
+    public function periodValueMatchesType(?string $periodValue, string $periodType): bool
+    {
+        return match ($periodType) {
+            SequencePeriodType::INFINITE => $periodValue === null,
+            SequencePeriodType::MONTHLY => preg_match('/\A(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])\z/', $periodValue ?? '') === 1,
+            SequencePeriodType::YEARLY => preg_match('/\A(?!0000)[0-9]{4}\z/', $periodValue ?? '') === 1,
+            default => false,
+        };
     }
 
     public function scopeKey(?int $organizationUnitId, ?string $periodValue): string
     {
-        $organizationScope = $organizationUnitId === null ? 'global' : (string) $organizationUnitId;
-        $periodScope = $this->normalizePeriodValue($periodValue) ?? 'none';
-
-        return $organizationScope.':'.$periodScope;
+        return ($organizationUnitId ?? 'global').':'.($periodValue ?? 'none');
     }
 
-    /**
-     * @param  array<string, scalar|null>  $tokens
-     */
-    public function formatSequenceNumber(
-        string $prefix,
-        string $suffix,
-        int $padding,
-        int $number,
-        array $tokens = [],
-    ): string {
-        if ($number < 1) {
-            throw new InvalidArgumentException('Sequence number must be at least 1.');
-        }
+    public function numberSettings(array $payload, array $stored = []): array
+    {
+        $settings = $stored + $payload;
 
-        $replacements = [];
-        foreach ($tokens as $key => $value) {
-            if (! is_string($key) || trim($key) === '') {
-                continue;
+        return [
+            'prefix' => $stored['prefix'] ?? $this->initialAffix($payload, 'prefix'),
+            'suffix' => $stored['suffix'] ?? $this->initialAffix($payload, 'suffix'),
+            'padding' => $this->normalizePadding($settings['padding'] ?? config('sequence.defaults.padding', 5)),
+            'next_number' => $this->normalizeNextNumber($settings['next_number'] ?? config('sequence.defaults.next_number', 1)),
+        ];
+    }
+
+    private function initialAffix(array $payload, string $field): string
+    {
+        return array_key_exists($field, $payload)
+            ? ($this->normalizeOptionalText($payload[$field]) ?? '')
+            : (string) config('sequence.defaults.'.$field, '');
+    }
+
+    public function formattingTokens(array $payload, int $tenantId, ?int $organizationUnitId, string $documentType, ?string $periodValue): array
+    {
+        $tokens = [
+            'TENANT_ID' => $tenantId,
+            'ORG_ID' => $organizationUnitId,
+            'DOC_TYPE' => $documentType,
+            'PERIOD' => $periodValue,
+        ];
+
+        foreach ($payload['tokens'] ?? [] as $key => $value) {
+            $token = is_string($key) ? strtoupper(trim($key)) : '';
+            if ($token === '' || array_key_exists($token, $tokens) || (! is_scalar($value) && $value !== null)) {
+                throw new InvalidArgumentException('Custom tokens must have distinct names and contain scalar or null values. Built-in token values come from the sequence scope.');
             }
 
-            $replacements['{'.strtoupper(trim($key)).'}'] = (string) ($value ?? '');
+            $tokens[$token] = $value;
         }
 
-        $resolvedPrefix = strtr($prefix, $replacements);
-        $resolvedSuffix = strtr($suffix, $replacements);
+        return $tokens;
+    }
 
-        return $resolvedPrefix.str_pad((string) $number, $padding, '0', STR_PAD_LEFT).$resolvedSuffix;
+    public function formatSequenceNumber(string $prefix, string $suffix, int $padding, int $number, array $tokens = []): string
+    {
+        $replacements = [];
+        foreach ($tokens as $key => $value) {
+            $replacements['{'.$key.'}'] = (string) ($value ?? '');
+        }
+
+        return strtr($prefix, $replacements)
+            .str_pad((string) $number, $padding, '0', STR_PAD_LEFT)
+            .strtr($suffix, $replacements);
     }
 }

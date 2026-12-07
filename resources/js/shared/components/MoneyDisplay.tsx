@@ -7,16 +7,22 @@
  */
 
 import { formatMoney } from '@/shared/utils/formatMoney';
-import type { CurrencyLike } from '@/shared/utils/currency';
+import { resolveCurrencyDecimalPlaces, type CurrencyLike } from '@/shared/utils/currency';
 
 export function MoneyDisplay({
     value,
     currency,
     decimalPlaces,
+    preservePrecision = false,
 }: {
     value?: string | number | null;
     currency?: string | CurrencyLike;
     decimalPlaces?: number;
+    preservePrecision?: boolean;
 }) {
-    return <span className="tabular-nums">{formatMoney(value, currency, decimalPlaces)}</span>;
+    const fraction = String(value ?? '').split('.')[1]?.replace(/0+$/, '') ?? '';
+    const places = preservePrecision
+        ? Math.max(decimalPlaces ?? resolveCurrencyDecimalPlaces(currency), fraction.length)
+        : decimalPlaces;
+    return <span className="tabular-nums">{formatMoney(value, currency, places)}</span>;
 }

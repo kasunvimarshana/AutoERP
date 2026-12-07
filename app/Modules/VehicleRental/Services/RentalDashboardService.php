@@ -34,7 +34,11 @@ use Modules\VehicleRental\Models\VehicleUse;
 
 final class RentalDashboardService
 {
-    public function __construct(private readonly RentalFleetCoverage $coverage, private readonly TimezoneResolverInterface $timezones) {}
+    public function __construct(
+        private readonly RentalFleetCoverage $coverage,
+        private readonly TimezoneResolverInterface $timezones,
+        private readonly RentalReportDistance $distance,
+    ) {}
 
     public function getSummary(int $tenantId, ?int $organizationUnitId): array
     {
@@ -96,12 +100,13 @@ final class RentalDashboardService
         $today = $now->toDateString();
         $company = $this->coverage->company($tenantId, $now, $now->addSecond())->select('vehicle_id');
         $leases = $this->coverage->leases($tenantId, $organizationUnitId, $today, $today)->select('vehicle_id');
-        $activeFleet = Vehicle::query()->forTenant($tenantId, $organizationUnitId)->where('status', VehicleStatus::Active)
+        $activeFleet = Vehicle::query()->forTenant($tenantId, $organizationUnitId)
+            ->whereIn('status', [VehicleStatus::Active, VehicleStatus::Rented, VehicleStatus::Reserved, VehicleStatus::UnderService, VehicleStatus::Blocked])
             ->where(fn (Builder $q) => $q->whereIn('id', $company)->orWhereIn('id', $leases));
         $totalFleetVehicles = (clone $activeFleet)->count();
         $physicalCustody = VehicleUse::query()->forTenant($tenantId)
             ->where('status', VehicleUseStatus::InCustody)->select('vehicle_id');
-        $availableFleetVehicles = $activeFleet->whereNotIn('id', $physicalCustody)->count();
+        $availableFleetVehicles = $activeFleet->where('status', VehicleStatus::Active)->whereNotIn('id', $physicalCustody)->count();
 
         $recentRunningCharts = RunningChart::query()
             ->forTenant($tenantId)
@@ -113,11 +118,12 @@ final class RentalDashboardService
             ->map(fn (RunningChart $c) => [
                 'id' => $c->id,
                 'reference' => $c->reference,
-                'vehicle_label' => $c->vehicleUse?->vehicle ? ($c->vehicleUse->vehicle->registration_number ?? $c->vehicleUse->vehicle->vehicle_number) : ($c->vehicleUse?->vehicle_label_snapshot ?? 'Vehicle'),
+                'vehicle_label' => $c->vehicleUse?->vehicle_label_snapshot ?? $c->vehicleUse?->vehicle?->registration_number
+                    ?? $c->vehicleUse?->vehicle?->vehicle_number ?? 'Vehicle',
                 'customer_reference' => $c->vehicleUse?->customerAgreement?->reference,
                 'starts_at' => $c->starts_at->toIso8601String(),
                 'ends_at' => $c->ends_at->toIso8601String(),
-                'total_km' => $c->totalKm() ?? $c->commercial_km ?? '0.000000',
+                'total_km' => $this->distance->physicalDistance($c),
                 'status' => $c->status instanceof RunningChartStatus ? $c->status->value : $c->status,
             ]);
 

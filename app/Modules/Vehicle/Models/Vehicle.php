@@ -146,7 +146,7 @@ final class Vehicle extends TenantOwnedModel
         });
     }
 
-    private static function normalizeRegistrationSearch(string $value): string
+    public static function normalizeRegistrationSearch(string $value): string
     {
         return mb_strtolower(preg_replace(self::REGISTRATION_SEARCH_SEPARATOR_PATTERN, '', $value) ?? '');
     }

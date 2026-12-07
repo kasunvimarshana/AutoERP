@@ -131,7 +131,7 @@ export function HrMasterDataPanel({ kind }: { kind: HrMasterKind }) {
 
         setActionError(null);
         try {
-            await deleteHrMaster(kind, row.id);
+            await deleteHrMaster(kind, row.id, row.row_version);
             result.reload();
             notifySuccess(`${config.singular} deleted successfully.`);
         } catch (error) {

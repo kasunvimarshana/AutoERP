@@ -17,8 +17,8 @@ use Modules\Core\Contracts\TransactionManagerInterface;
 
 final class LaravelTransactionManager implements TransactionManagerInterface
 {
-    public function runInTransaction(callable $callback): mixed
+    public function runInTransaction(callable $callback, int $attempts = 1): mixed
     {
-        return DB::transaction($callback);
+        return DB::transaction($callback, $attempts);
     }
 }

@@ -12,7 +12,9 @@ declare(strict_types=1);
 
 namespace Modules\Hr\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Enums\LeaveDurationType;
 use Modules\Hr\Enums\LeaveRequestStatus;
@@ -64,5 +66,28 @@ final class HrLeaveRequest extends TenantOwnedModel
     public function attachmentDocument(): BelongsTo
     {
         return $this->belongsTo(HrEmployeeDocument::class, 'attachment_document_id');
+    }
+
+    public function days(): HasMany
+    {
+        return $this->hasMany(HrLeaveRequestDay::class, 'leave_request_id')->orderBy('leave_date');
+    }
+
+    public function compOffAllocations(): HasMany
+    {
+        return $this->hasMany(HrCompOffAllocation::class, 'leave_request_id');
+    }
+
+    public function scopeApprovedWithin(Builder $query, string $startDate, string $endDate): Builder
+    {
+        return $query->where('status', LeaveRequestStatus::Approved)
+            ->whereDate('start_date', '<=', $endDate)
+            ->whereDate('end_date', '>=', $startDate)
+            ->where(static function (Builder $approved) use ($startDate, $endDate): void {
+                $approved->whereHas('days', static fn (Builder $days) => $days
+                    ->whereDate('leave_date', '>=', $startDate)
+                    ->whereDate('leave_date', '<=', $endDate))
+                    ->orWhereDoesntHave('days');
+            });
     }
 }

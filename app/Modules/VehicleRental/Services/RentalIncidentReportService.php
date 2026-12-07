@@ -107,6 +107,7 @@ final class RentalIncidentReportService
                 'agreement_reference' => $use?->customerAgreement?->reference ?? '-',
                 'incident_type' => $typeLabel,
                 'status' => $statusLabel,
+                'status_key' => $incident->status->value,
                 'evidence_reference' => $incident->evidence_reference,
                 'description' => $incident->description,
                 'attachment_count' => $incident->attachments_count,

@@ -12,35 +12,43 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Http\Requests;
 
-use Modules\Core\Http\Requests\TenantScopedRequest;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\Validator;
+use Modules\Sequence\Constants\SequencePeriodType;
 
-final class UpsertSequenceRequest extends TenantScopedRequest
+final class UpsertSequenceRequest extends SequenceScopeRequest
 {
-    public function authorize(): bool
-    {
-        return auth()->check();
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
     public function rules(): array
     {
-        $required = $this->isMethod('post') ? ['required'] : ['sometimes'];
-
-        return [
-            'tenant_id' => array_merge($required, ['integer', 'min:1', 'exists:tenants,id']),
-            'organization_unit_id' => ['nullable', 'integer', 'min:1', $this->tenantExists('organization_units', 'id')],
-            'document_type' => array_merge($required, ['string', 'max:255']),
+        return parent::rules() + [
+            'tenant_id' => ['required', 'integer'],
+            'organization_unit_id' => ['nullable', 'integer'],
+            'document_type' => [$this->isMethod('post') ? 'required' : 'sometimes', 'string', 'max:255'],
             'prefix' => ['nullable', 'string', 'max:255'],
             'suffix' => ['nullable', 'string', 'max:255'],
-            'padding' => ['nullable', 'integer', 'min:1', 'max:18'],
-            'next_number' => ['nullable', 'integer', 'min:1'],
-            'period_type' => ['nullable', 'string', 'in:yearly,monthly,infinite'],
+            'padding' => ['nullable', ...$this->positiveIntegerRules(), 'max:18'],
+            'next_number' => ['nullable', ...$this->positiveIntegerRules()],
+            'period_type' => ['nullable', Rule::in(SequencePeriodType::values())],
             'period_value' => ['nullable', 'string', 'max:255'],
+            'at_date' => $this->businessDateRules(),
             'metadata' => ['nullable', 'array'],
-            'row_version' => ['nullable', 'integer', 'min:1'],
-            'expected_version' => ['nullable', 'integer', 'min:1'],
+            'row_version' => ['nullable', ...$this->positiveIntegerRules()],
+            'expected_version' => ['nullable', ...$this->positiveIntegerRules()],
+        ];
+    }
+
+    public function after(): array
+    {
+        return [
+            function (Validator $validator): void {
+                $data = $validator->getData();
+                if (! $this->isMethod('post')
+                    && isset($data['expected_version'], $data['row_version'])
+                    && ! $validator->errors()->hasAny(['expected_version', 'row_version'])
+                    && (int) $data['expected_version'] !== (int) $data['row_version']) {
+                    $validator->errors()->add('row_version', 'The row version must match the expected version when both are supplied.');
+                }
+            },
         ];
     }
 }

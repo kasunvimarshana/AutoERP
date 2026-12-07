@@ -54,6 +54,7 @@ export function RentalInvoiceCreateModal({
     const [periodUntil, setPeriodUntil] = useState(today);
     const [invoiceDate, setInvoiceDate] = useState(today);
     const [dueDate, setDueDate] = useState('');
+    const [exchangeRate, setExchangeRate] = useState('1');
     const [submittingBase, setSubmittingBase] = useState(false);
     const [createdBaseInvoice, setCreatedBaseInvoice] = useState<{ id: number; invoice_number: string; grand_total: string } | null>(null);
 
@@ -121,7 +122,7 @@ export function RentalInvoiceCreateModal({
                 AgreementKind.Customer,
                 agreement,
                 { from: periodFrom, until: periodUntil },
-                { invoice_date: invoiceDate, due_date: dueDate || null, exchange_rate: '1' }
+                { invoice_date: invoiceDate, due_date: dueDate || null, exchange_rate: exchangeRate }
             );
 
             setCreatedBaseInvoice(invoice);
@@ -153,6 +154,7 @@ export function RentalInvoiceCreateModal({
                 }}
                 kind={AgreementKind.Customer}
                 agreement={agreement}
+                startWithCompleteInvoice
                 onCycleUpdated={() => {
                     if (onInvoiceCreated) {
                         onInvoiceCreated();
@@ -172,10 +174,10 @@ export function RentalInvoiceCreateModal({
             {createdBaseInvoice ? (
                 <div className="space-y-4">
                     <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900">
-                        <h4 className="font-bold text-sm">Customer Invoice Issued Successfully</h4>
+                        <h4 className="font-bold text-sm">Customer invoice draft created</h4>
                         <p className="text-xs mt-1">
-                            Sales Invoice <span className="font-bold">{createdBaseInvoice.invoice_number}</span> has been issued for{' '}
-                            <MoneyDisplay value={createdBaseInvoice.grand_total} />.
+                            <span className="font-bold">{createdBaseInvoice.invoice_number}</span> totals{' '}
+                            <MoneyDisplay value={createdBaseInvoice.grand_total} currency={agreement?.currency} />.
                         </p>
                     </div>
                     <div className="flex justify-end">
@@ -216,7 +218,7 @@ export function RentalInvoiceCreateModal({
 
                     <p className="text-xs text-slate-600">
                         {mode === 'cycle'
-                            ? 'Aggregates vehicle usage, running charts, excess kilometers, driver overtime, night allowances, and recurring rent into a formal two-stage billing cycle invoice.'
+                            ? 'Review agreement rent, driver services, finalized mileage and overtime, additional charges, and allowances before creating the invoice draft.'
                             : 'Generates an immediate advance invoice for fixed contract base rent for a defined calendar period without finalizing running charts.'}
                     </p>
 
@@ -262,9 +264,16 @@ export function RentalInvoiceCreateModal({
                             <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-3 text-xs text-blue-950 space-y-1">
                                 <p className="font-semibold text-blue-900">Base Rent Billing Scope:</p>
                                 <p className="text-blue-800">
-                                    Issues an advance invoice for fixed contract base rent across the selected coverage span. Variable excess mileage, overtime, and toll adjustments are consolidated separately via the Billing Cycle Wizard.
+                                    Creates a draft for base rent. To bill usage and adjustments later, select the same dates and use this base rent invoice in the billing cycle.
                                 </p>
                             </div>
+                            <Input
+                                label="Exchange rate to base currency"
+                                value={exchangeRate}
+                                onChange={e => setExchangeRate(e.target.value)}
+                                inputMode="decimal"
+                                required
+                            />
 
                             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                                 <Input

@@ -1,0 +1,39 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * AutoERP Enterprise System
+ *
+ * @author Kasun Vimarshana <kasunvmail@gmail.com>
+ *
+ * Phone: +94713525253
+ */
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('hr_attendance_holiday_rates', function (Blueprint $table): void {
+            $table->id();
+            $table->foreignId('tenant_id');
+            $table->foreignId('attendance_record_id');
+            $table->decimal('multiplier', 5, 2);
+            $table->timestamps();
+
+            $table->unique(['id', 'tenant_id'], 'hr_att_holiday_rate_id_tenant_uk');
+            $table->unique(['attendance_record_id', 'tenant_id'], 'hr_att_holiday_rate_record_tenant_uk');
+            $table->foreign(['attendance_record_id', 'tenant_id'], 'hr_att_holiday_rate_record_tenant_fk')
+                ->references(['id', 'tenant_id'])->on('hr_attendance_records')->restrictOnDelete();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('hr_attendance_holiday_rates');
+    }
+};

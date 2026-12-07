@@ -6,11 +6,15 @@
  * Phone: +94713525253
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import RentalInvoicesAndBillsPage from './RentalInvoicesAndBillsPage';
+import { RentalBillingDocumentDetailModal } from './RentalBillingDocumentDetailModal';
+import { getAgreement, getPaymentReceiptPrintUrl, recordAgreementPayment } from './agreementApi';
+import { AgreementKind, AgreementStatus, DriverMode, RentalBasis, TERM_LABELS, type TermKey } from './agreements';
+import { exportDocument } from '@/shared/utils/reportExport';
 import * as rentalBillingApi from './rentalBillingApi';
 
 const session = vi.hoisted(() => ({
@@ -40,7 +44,20 @@ vi.mock('./agreementApi', () => ({
     searchCustomerAgreements: vi.fn(),
     searchOwnerAgreements: vi.fn(),
     getAgreement: vi.fn(),
+    getPaymentReceiptPrintUrl: vi.fn(),
+    recordAgreementPayment: vi.fn(),
     generateOwnerSettlementBill: vi.fn(),
+}));
+
+vi.mock('@/modules/payment/paymentApi', () => ({
+    listUsablePaymentMethods: vi.fn().mockResolvedValue({
+        data: [{ id: 1, name: 'Cash', method_type: 'cash' }],
+    }),
+}));
+
+vi.mock('@/shared/utils/reportExport', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@/shared/utils/reportExport')>(),
+    exportDocument: vi.fn(),
 }));
 
 const mockSummary: rentalBillingApi.RentalBillingSummary = {
@@ -117,6 +134,7 @@ const mockApDoc: rentalBillingApi.RentalBillingDocument = {
 
 const mockDetail: rentalBillingApi.RentalBillingDetail = {
     ...mockArDoc,
+    document_title: 'Invoice',
     lines: [
         {
             id: 1,
@@ -138,11 +156,15 @@ const mockDetail: rentalBillingApi.RentalBillingDetail = {
             payment_id: 88,
             payment_number: 'REC-0088',
             payment_date: '2026-09-10',
+            allocation_date: '2026-09-11',
             method_name: 'Bank Transfer',
             reference: 'REF-77221',
             allocated_amount: '20000.000000',
             realized_at: '2026-09-10T12:00:00Z',
-            status: 'posted',
+            status: 'active',
+            status_label: 'Applied',
+            applied: true,
+            payment_posted: true,
             receipt_url: '/api/v1/payments/88/receipt',
         },
     ],
@@ -293,6 +315,91 @@ describe('RentalInvoicesAndBillsPage', () => {
             expect(screen.getByText('Customer receipt allocations')).toBeInTheDocument();
             expect(screen.getByText('REC-0088')).toBeInTheDocument();
         });
+        expect(screen.getByRole('columnheader', { name: 'Payment date' })).toBeInTheDocument();
+        expect(screen.getByRole('columnheader', { name: 'Allocation date' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Print receipt' })).toBeInTheDocument();
+    });
+
+    it('labels unposted allocation documents as payment records', async () => {
+        vi.mocked(rentalBillingApi.getRentalBillingDetail).mockResolvedValueOnce({
+            ...mockDetail,
+            balance_status: 'overdue',
+            balance_status_label: 'Overdue · partially settled',
+            can_view_payment_receipt: true,
+            payments: [{ ...mockDetail.payments[0], status: 'pending', status_label: 'Awaiting posting', applied: false, payment_posted: false }],
+        });
+        renderPage();
+        fireEvent.click(await screen.findByRole('button', { name: 'View' }));
+
+        expect(await screen.findByText('Overdue · partially settled')).toBeInTheDocument();
+        expect(screen.getByRole('cell', { name: 'Awaiting posting' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Print payment record' })).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Print receipt' })).toBeNull();
+    });
+
+    it.each([
+        [AgreementKind.Customer, mockArDoc, 'Record Customer Receipt', 'Print receipt'],
+        [AgreementKind.Owner, { ...mockApDoc, balance_due: '54000.001234' }, 'Record Owner Disbursement', 'Print voucher'],
+    ] as const)('posts a %s payment from billing detail and keeps print available after refresh', async (kind, document, submitLabel, printLabel) => {
+        const linked = document.agreement!;
+        const refreshed = vi.fn();
+        const billingDetail = {
+            ...mockDetail, ...document, can_view_payment_receipt: true, exchange_rate: '1.250000',
+        };
+        vi.mocked(rentalBillingApi.getRentalBillingDetail).mockResolvedValueOnce(billingDetail)
+            .mockResolvedValueOnce({ ...billingDetail, status: 'paid', balance_due: '0.000000', can_record_payment: false });
+        vi.mocked(getAgreement).mockResolvedValue({
+            id: linked.id!,
+            reference: linked.reference,
+            row_version: 4,
+            status: AgreementStatus.Active,
+            basis: RentalBasis.Monthly,
+            driver_mode: DriverMode.SelfDrive,
+            party: { id: document.party.id!, name: document.party.name },
+            currency: { id: document.currency.id!, code: document.currency.code, name: document.currency.code },
+            agreed_on: '2026-09-01',
+            starts_on: '2026-09-01',
+            executing_on: null,
+            ends_on: null,
+            notes: null,
+            terms: Object.fromEntries(Object.keys(TERM_LABELS).map(key => [key, null])) as Record<TermKey, string | null>,
+        });
+        vi.mocked(recordAgreementPayment).mockResolvedValue({
+            id: 99, payment_number: 'PMT-99', payment_date: '2026-12-05',
+            payment_type: kind === AgreementKind.Customer ? 'customer_receipt' : 'supplier_payment',
+            direction: kind === AgreementKind.Customer ? 'inbound' : 'outbound',
+            document_status: 'approved', posting_status: 'posted', row_version: 5,
+            total_amount: document.balance_due, allocated_amount: document.balance_due, unapplied_amount: '0.000000',
+            methods: [], allocations: [],
+        });
+        vi.mocked(getPaymentReceiptPrintUrl).mockReturnValue('/api/v1/payments/99/receipt/export/print');
+        render(<MemoryRouter><RentalBillingDocumentDetailModal open documentId={document.id} onClose={vi.fn()} onDocumentUpdated={refreshed} /></MemoryRouter>);
+
+        const record = await screen.findByRole('button', { name: kind === AgreementKind.Customer ? 'Receive customer payment' : 'Disburse owner payment' });
+        fireEvent.click(record);
+        const form = await screen.findByRole('dialog', { name: kind === AgreementKind.Customer ? /Receive Customer Payment/ : /Disburse Owner Payment/ });
+        const method = await within(form).findByRole('option', { name: 'Cash / cash' });
+        fireEvent.change(method.closest('select')!, { target: { value: '1' } });
+        expect(within(form).getByLabelText('Exchange Rate')).toHaveValue(1.25);
+        const amount = within(form).getByLabelText('Amount');
+        fireEvent.change(amount, { target: { value: '1' } });
+        fireEvent.change(amount, { target: { value: document.balance_due } });
+        expect(amount).toHaveValue(document.balance_due);
+        fireEvent.click(within(form).getByRole('button', { name: submitLabel }));
+
+        const print = await within(form).findByRole('button', { name: printLabel });
+        expect(refreshed).toHaveBeenCalledOnce();
+        expect(rentalBillingApi.getRentalBillingDetail).toHaveBeenCalledTimes(2);
+        expect(recordAgreementPayment).toHaveBeenCalledWith(kind, linked.id, expect.objectContaining({
+            expected_version: 4,
+            allocations: [{ invoice_id: document.id, amount: document.balance_due }],
+            exchange_rate: '1.250000',
+            lines: [expect.objectContaining({ amount: document.balance_due })],
+        }));
+        fireEvent.click(print);
+        expect(exportDocument).toHaveBeenCalledWith('/api/v1/payments/99/receipt/export/print', 'print');
+        fireEvent.click(within(form).getByRole('button', { name: 'Done' }));
+        expect(form).not.toBeInTheDocument();
     });
 
     it('opens billing cycle creation modal when + Billing Cycle Invoice is clicked', async () => {

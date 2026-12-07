@@ -69,7 +69,7 @@
    - 7.2 [Integration with `Modules\Payment`](#72-integration-with-modulespayment)
    - 7.3 [Complete General Ledger Double-Entry Posting Matrix](#73-complete-general-ledger-double-entry-posting-matrix)
 8. [Enterprise Reporting Suite](#8-enterprise-reporting-suite)
-   - 8.1 [Telematics Statement of Account (HTML, Print, PDF)](#81-telematics-statement-of-account-html-print-pdf)
+   - 8.1 [Billing statements](#81-billing-statements)
    - 8.2 [Rental reports and shared catalogue](#82-rental-reports-and-shared-catalogue)
 9. [Frontend Workspaces & UI/UX Standards](#9-frontend-workspaces--uiux-standards)
    - 9.1 [Frontend Architecture & Component Hierarchy](#91-frontend-architecture--component-hierarchy)
@@ -1173,17 +1173,18 @@ Open a billing document or billing cycle to review its statement. The statement 
 
 | Report | Basis |
 | --- | --- |
-| Fleet Utilization | Distinct workspace dates touched by actual custody, and period distance from finalized Running Charts. Status uses period end or current time, whichever comes first. Fleet membership uses recorded ownership, owner supply, or rental activity. Use the availability query for dispatch decisions. |
-| Vehicle Revenue Licence Expiry | Effective revenue licence documents and dated expiry alerts. Missing licences can be filtered separately. |
-| Rental Revenue | Current posted customer invoices, debit notes, and credits selected by invoice date, with agreement totals and a document listing. |
-| Lessee Outstanding | Open receivables by invoice age, due date, and document currency. Historical balances require verifiable dated settlement evidence. |
-| Owner Disbursements | Posted bills and credits, bill breakdowns, active allocations of posted payments, and recorded withholding. Bill date and allocation date drive their respective views. |
-| Vehicle Profitability | Posted rental revenue and owner charges, approved direct expenses, and distance from finalized charts. Each currency is shown separately. Documents with ambiguous vehicle attribution remain visible in the unattributed totals. |
+| Fleet Utilization | Distinct workspace dates touched by actual custody, and physical distance from finalized Running Charts. Overlapping chart windows count the same odometer movement once. Status uses period end or current time, whichever comes first. Fleet membership uses recorded ownership, owner supply, or rental activity. Use the availability query for dispatch decisions. |
+| Vehicle Revenue Licence Expiry | Current licence evidence, expiry alerts, and renewal follow-up by vehicle. The report can isolate missing dates, invalid records, and vehicles without an eligible licence. It shows vehicle ownership records alongside any Rental lessor. [Report rules and filters](../vehicle-rental/revenue-licence-expiry.md) |
+| Vehicle Insurance Expiry | Policy evidence from insurance documents. Filter by expiry, warning window, status, and evidence to find renewals and incomplete records. Insurance and licence records can be captured during vehicle creation by users with document management permission. |
+| Rental Revenue | Current posted customer invoices, debit notes, and credits selected by invoice date. The report shows net revenue before withholding, recorded tax and withholding, and the final document total. |
+| Lessee Outstanding | Open receivables by invoice age, due date, and document currency. As-of balances use dated activity when reviewing past periods or when later activity has already changed the live balance. Automatically applied rental credits take effect on their posting date. |
+| Owner Disbursements | Posted bills and credits by invoice date, net allocations by allocation and reversal date, bill breakdowns, and recorded withholding. Owner and vehicle statements carry forward opening balances and show postings, credits, adjustments, and settlements through the cutoff. |
+| Vehicle Profitability | Posted rental revenue and owner charges, approved direct expenses, and commercial distance from finalized charts. Customer and combined charts take precedence over overlapping owner charts. Each currency is shown separately. Amounts that cannot be assigned to a unique vehicle in the workspace appear in the unattributed totals. |
 | Incidents Summary | Factual incident records, review results, and evidence counts. This report requires incident-view permission. |
 | Running Chart Sheet | Up to 31 calendar days in customer, owner, or company fleet format. Open a vehicle assignment for a sheet covering that assignment. |
 | Rental Document Reconciliation | Scoped customer and owner document trace with agreement sources, active posted payment allocations, current balances, and GL control entries. Use the exception filter to review incomplete or inconsistent evidence. |
 
-In **Reporting**, the Vehicle Rental group contains Daily Running Chart, Driver Overtime and Night-Out, Customer Rental Agreements, Owner Rental Agreements, Rental Reservations, Vehicle Lease Installments, and Fleet Rental Expenses. Timestamp filters use workspace calendar dates. Financial register rows include their currency.
+In **Reporting**, the Vehicle Rental group contains Daily Running Chart, Driver Overtime and Night-Out, Customer Rental Agreements, Owner Rental Agreements, Rental Reservations, Vehicle Lease Installments, Fleet Rental Expenses, and Rental Owner Payment Vouchers. Timestamp filters use workspace calendar dates. Financial register rows include their currency. The voucher register filters on the payment date and links each voucher to its Payment record. The owner statements show the applied amount by bill and vehicle.
 
 ---
 
@@ -1462,16 +1463,20 @@ All routes are prefixed with `/api/v1/vehicle-rental`, require tenant authentica
 | `GET` | `/reports/fleet-utilization/export/{format}` | `vehicle-rental.reports.view` | Export fleet utilization report (format = `pdf` / `print` / `html`) |
 | `GET` | `/reports/revenue-licenses` | `vehicle-rental.reports.view` | Regulatory compliance and license expiry monitoring report |
 | `GET` | `/reports/revenue-licenses/export/{format}` | `vehicle-rental.reports.view` | Export revenue license report (format = `pdf` / `print` / `html`) |
+| `GET` | `/reports/insurance-expiry` | `vehicle-rental.reports.view` | Insurance policy expiry and evidence |
+| `GET` | `/reports/insurance-expiry/export/{format}` | `vehicle-rental.reports.view` | Export insurance expiry (format = `pdf` / `print` / `html`) |
 | `GET` | `/reports/rental-revenue` | `vehicle-rental.reports.view` | Customer rental revenue report grouped by client account |
 | `GET` | `/reports/rental-revenue/export/{format}` | `vehicle-rental.reports.view` | Export rental revenue report (format = `pdf` / `print` / `html`) |
 | `GET` | `/reports/lessee-outstanding` | `vehicle-rental.reports.view` | Accounts Receivable aging (Current, 30, 60, 90+ days) report |
 | `GET` | `/reports/lessee-outstanding/export/{format}` | `vehicle-rental.reports.view` | Export lessee outstanding report (format = `pdf` / `print` / `html`) |
-| `GET` | `/reports/owner-disbursements` | `vehicle-rental.reports.view` | Lessor earnings and disbursement report (Detail I & II statements) |
+| `GET` | `/reports/owner-disbursements` | `vehicle-rental.reports.view` | Owner disbursements, bill and allocation detail, withholding, and owner and vehicle statements |
 | `GET` | `/reports/owner-disbursements/export/{format}` | `vehicle-rental.reports.view` | Export owner disbursement report (format = `pdf` / `print` / `html`) |
 | `GET` | `/reports/vehicle-profitability` | `vehicle-rental.reports.view` | Dual-sided vehicle profitability (P&L) analysis report |
 | `GET` | `/reports/vehicle-profitability/export/{format}` | `vehicle-rental.reports.view` | Export vehicle profitability report (format = `pdf` / `print` / `html`) |
-| `GET` | `/reports/incidents-summary` | `vehicle-rental.reports.view` | Damage claims, repair costs, and insurance recovery report |
-| `GET` | `/reports/incidents-summary/export/{format}` | `vehicle-rental.reports.view` | Export incidents summary report (format = `pdf` / `print` / `html`) |
+| `GET` | `/reports/reconciliation` | `vehicle-rental.reports.view` | Trace posted rental documents, allocations, current balances, and GL control entries |
+| `GET` | `/reports/reconciliation/export/{format}` | `vehicle-rental.reports.view` | Export reconciliation (format = `pdf` / `print` / `html`) |
+| `GET` | `/reports/incidents-summary` | `vehicle-rental.reports.view` and `vehicle-rental.incidents.view` | Recorded incident types, review statuses, and evidence |
+| `GET` | `/reports/incidents-summary/export/{format}` | `vehicle-rental.reports.view` and `vehicle-rental.incidents.view` | Export incidents summary report (format = `pdf` / `print` / `html`) |
 
 ---
 

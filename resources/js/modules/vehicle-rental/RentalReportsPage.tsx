@@ -7,8 +7,10 @@
  */
 
 import { Link } from 'react-router-dom';
+import { parseEnabledTenantModules, TENANT_MODULE_CODE } from '@/app/access/tenantModules';
 import { hasPermission } from '@/modules/auth/accessControl';
 import { useAuth } from '@/modules/auth/AuthProvider';
+import { reportingPermissions } from '@/modules/reporting/reportingPermissions';
 import { LinkButton } from '@/shared/components/Button';
 import { ContentHeader } from '@/shared/components/ContentHeader';
 import { Panel } from '@/shared/components/Panel';
@@ -17,6 +19,7 @@ import { agreementPermissions } from './agreements';
 import { CHART_PERMISSION } from './runningCharts';
 import { FINANCE_PERMISSION } from './vehicleFinanceApi';
 import { USE_PERMISSION } from './vehicleUse';
+import { canViewWorkReport, workReportCard } from './reports/rentalWorkReports';
 
 interface ReportCard {
     title: string;
@@ -25,6 +28,7 @@ interface ReportCard {
     permission?: string;
     badge?: string;
     badgeColor?: string;
+    workReport?: ReturnType<typeof workReportCard>['workReport'];
 }
 
 interface ReportSection {
@@ -36,11 +40,17 @@ interface ReportSection {
 export default function RentalReportsPage() {
     const auth = useAuth();
     const canViewCharts = hasPermission(auth, CHART_PERMISSION.view);
+    const canViewSharedReports = auth.enabledModulesLoaded
+        && parseEnabledTenantModules(auth.enabledModules)?.has(TENANT_MODULE_CODE.REPORTING)
+        && hasPermission(auth, reportingPermissions.view);
     const sections: ReportSection[] = [
         {
             category: 'Fleet Operations & Compliance Reports',
             description: 'Physical fleet utilization, custody tracking, regulatory licence expirations, and trip sheets.',
             reports: [
+                workReportCard('reservation-pipeline'),
+                workReportCard('dispatch-schedule'),
+                workReportCard('return-schedule'),
                 {
                     title: 'Fleet Utilization & Status Report',
                     description: 'Physical asset availability, custody status, planned assignments, ownership type, period distance, and utilization rates.',
@@ -49,11 +59,16 @@ export default function RentalReportsPage() {
                     badgeColor: 'bg-blue-100 text-blue-800 border-blue-200',
                 },
                 {
-                    title: 'Vehicle Revenue Licence Expire Report',
-                    description: 'Regulatory compliance countdown for fleet revenue licences, owner names, expiration alerts, and renewal status.',
+                    title: 'Vehicle Revenue Licence Expiry Report',
+                    description: 'Find upcoming renewals, expired licences, and gaps in vehicle licence records.',
                     to: '/vehicle-rental/reports/revenue-licenses',
                     badge: 'Compliance',
                     badgeColor: 'bg-rose-100 text-rose-800 border-rose-200',
+                },
+                {
+                    title: 'Vehicle Insurance Expiry Report',
+                    description: 'Review insurance policy expiry dates, upcoming renewals, and missing policy records.',
+                    to: '/vehicle-rental/reports/insurance-expiry',
                 },
                 {
                     title: 'Running Chart 31-Day Matrix Sheet',
@@ -77,6 +92,9 @@ export default function RentalReportsPage() {
             category: 'Commercial Revenue & Receivables',
             description: 'Customer rental billing, lease cycles, extra usage revenue, and customer aging analysis.',
             reports: [
+                workReportCard('customer-renewals'),
+                workReportCard('customer-billing-cycles'),
+                workReportCard('security-deposits'),
                 {
                     title: 'Rental Revenue & Commercial Billing Summary',
                     description: 'Customer agreement revenue totals, base rent billing, excess distance charges, overtime, night outs, and toll reimbursements.',
@@ -105,6 +123,9 @@ export default function RentalReportsPage() {
             category: 'Supplier Payables & Financial Performance',
             description: 'External owner supply settlements, vehicle profit & loss, direct operating costs, and risk management.',
             reports: [
+                workReportCard('owner-renewals'),
+                workReportCard('owner-billing-cycles'),
+                workReportCard('expense-recoveries'),
                 {
                     title: 'Vehicle Owner Disbursement & Payables Ledger',
                     description: 'Posted owner bills, recorded withholding, and allocated payments.',
@@ -112,6 +133,11 @@ export default function RentalReportsPage() {
                     badge: 'Lessor Payables',
                     badgeColor: 'bg-blue-100 text-blue-800 border-blue-200',
                 },
+                ...(canViewSharedReports ? [{
+                    title: 'Rental Owner Payment Vouchers',
+                    description: 'Review each cash or cheque voucher, its status, and the rental bills it covers.',
+                    to: '/reports/vehicle-rental.owner-vouchers',
+                }] : []),
                 {
                     title: 'Rental Document Reconciliation',
                     description: 'Trace customer and owner documents through agreement sources, payment allocations, balances, and posted journals.',
@@ -143,6 +169,21 @@ export default function RentalReportsPage() {
             ],
         },
     ];
+    if (canViewSharedReports) {
+        sections.push({
+            category: 'Rental Registers',
+            description: 'Browse and export detailed records using the Reporting module.',
+            reports: [
+                ['Daily Running Chart', 'running-chart', 'Review trip readings and recorded usage by chart.'],
+                ['Driver Overtime and Night-Out', 'driver-overtime', 'Review overtime tiers and night-outs per chart.'],
+                ['Customer Rental Agreements', 'customer-agreements', 'Review customer agreements by their service start dates.'],
+                ['Owner Rental Agreements', 'owner-agreements', 'Review owner agreements and supplied vehicles.'],
+                ['Rental Reservations', 'reservations', 'Browse recorded reservations across all lifecycle statuses.'],
+                ['Vehicle Lease Installments', 'lease-installments', 'Review the due schedule, recorded payments, and balances.'],
+                ['Fleet Rental Expenses', 'expenses', 'Review rental costs by expense date, vehicle, and currency.'],
+            ].map(([title, key, description]) => ({ title, description, to: `/reports/vehicle-rental.${key}` })),
+        });
+    }
 
     return (
         <div className="space-y-6">
@@ -182,7 +223,9 @@ export default function RentalReportsPage() {
                     <Panel key={section.category} title={section.category}>
                         <p className="mb-4 text-xs text-slate-500">{section.description}</p>
                         <div className="grid gap-4 sm:grid-cols-2">
-                            {section.reports.filter(report => !report.permission || hasPermission(auth, report.permission)).map(report => (
+                            {section.reports.filter(report => report.workReport
+                                ? canViewWorkReport(auth, report.workReport)
+                                : !report.permission || hasPermission(auth, report.permission)).map(report => (
                                 <Link
                                     key={report.title}
                                     to={report.to}

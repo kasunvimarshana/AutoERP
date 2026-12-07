@@ -18,17 +18,19 @@ use Modules\Core\DTOs\PagedResult;
 
 interface SequenceRepositoryInterface extends RepositoryPortInterface
 {
-    public function findByIdInTenant(int|string $id, int $tenantId): ?DataRecord;
+    public function findByIdInScope(int|string $id, int $tenantId, ?int $organizationUnitId): ?DataRecord;
 
-    public function findByScope(
-        int $tenantId,
-        ?int $organizationUnitId,
-        string $documentType,
-        ?string $periodValue,
-    ): ?DataRecord;
+    public function findByScope(int $tenantId, ?int $organizationUnitId, string $documentType, ?string $periodValue): ?DataRecord;
+
+    public function findByScopeForUpdate(int $tenantId, ?int $organizationUnitId, string $documentType, ?string $periodValue): ?DataRecord;
+
+    /** @param array<string, mixed> $attributes */
+    public function insertIfMissing(array $attributes): bool;
+
+    public function organizationUnitHighWaterMark(int $tenantId, string $documentType, ?string $periodValue): int;
 
     public function pageByFilters(
-        ?int $tenantId,
+        int $tenantId,
         ?int $organizationUnitId,
         ?string $documentType,
         ?string $periodType,
@@ -37,19 +39,5 @@ interface SequenceRepositoryInterface extends RepositoryPortInterface
         int $page,
     ): PagedResult;
 
-    public function findByScopeForUpdate(
-        int $tenantId,
-        ?int $organizationUnitId,
-        string $documentType,
-        ?string $periodValue,
-    ): ?DataRecord;
-
-    /** @param array<string, mixed> $attributes */
-    public function insertIfMissing(array $attributes): bool;
-
-    public function updateNextNumberWithVersion(
-        int|string $id,
-        int $expectedRowVersion,
-        int $nextNumber,
-    ): ?DataRecord;
+    public function updateNextNumberWithVersion(int|string $id, int $expectedRowVersion, int $nextNumber): ?DataRecord;
 }

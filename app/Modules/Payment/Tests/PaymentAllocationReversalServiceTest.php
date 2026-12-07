@@ -40,6 +40,7 @@ use Modules\Payment\Services\PaymentAllocationService;
 use Modules\Payment\Services\PaymentCreationService;
 use Modules\Payment\Services\PaymentDocumentLifecycleService;
 use Modules\Payment\Services\PaymentPostingService;
+use Modules\Payment\Services\PaymentReceiptService;
 use Modules\Tenant\Constants\TenantStatus;
 use Tests\Support\FinancePostingFixture;
 use Tests\TestCase;
@@ -279,6 +280,7 @@ final class PaymentAllocationReversalServiceTest extends TestCase
         });
 
         // 1. Initial allocation of 200
+        $settlementDate = '2026-07-12';
         $payment = $this->withTenantExecutionContext(
             $tenantId,
             fn (): Payment => app(PaymentAllocationService::class)->allocate(
@@ -286,8 +288,9 @@ final class PaymentAllocationReversalServiceTest extends TestCase
                 [new PaymentAllocationData(
                     invoiceId: (int) $invoice->getKey(),
                     allocatedAmount: '200.000000',
-                    allocationDate: self::PAYMENT_DATE,
+                    allocationDate: $settlementDate,
                     allocationMethod: self::ALLOCATION_METHOD,
+                    metadata: ['agreement_reference' => 'RENTAL-001'],
                 )],
                 (int) $payment->row_version,
             ),
@@ -297,6 +300,23 @@ final class PaymentAllocationReversalServiceTest extends TestCase
         $this->assertEqualsWithDelta(300.0, (float) $payment->unapplied_amount, 0.01);
         $this->assertEqualsWithDelta(800.0, (float) $this->invoiceBalance($tenantId, $invoice), 0.01);
 
+        try {
+            $this->withTenantExecutionContext($tenantId, fn () => app(PaymentAllocationService::class)->allocate(
+                $payment,
+                [new PaymentAllocationData(
+                    invoiceId: (int) $invoice->getKey(),
+                    allocatedAmount: '150.000000',
+                    allocationDate: self::PAYMENT_DATE,
+                    allocationMethod: self::ALLOCATION_METHOD,
+                )],
+                (int) $payment->row_version,
+            ));
+            $this->fail('A top-up before the current allocation date must be rejected.');
+        } catch (\InvalidArgumentException $exception) {
+            $this->assertSame('A top-up date cannot be before the current allocation date.', $exception->getMessage());
+        }
+        $this->assertSame('800.000000', (string) $this->invoiceBalance($tenantId, $invoice));
+
         // 2. Incremental top-up allocation of 150 on the same invoice!
         $payment = $this->withTenantExecutionContext(
             $tenantId,
@@ -305,8 +325,9 @@ final class PaymentAllocationReversalServiceTest extends TestCase
                 [new PaymentAllocationData(
                     invoiceId: (int) $invoice->getKey(),
                     allocatedAmount: '150.000000',
-                    allocationDate: self::PAYMENT_DATE,
+                    allocationDate: $settlementDate,
                     allocationMethod: self::ALLOCATION_METHOD,
+                    metadata: ['agreement_reference' => null],
                 )],
                 (int) $payment->row_version,
             ),
@@ -326,6 +347,7 @@ final class PaymentAllocationReversalServiceTest extends TestCase
                 ->get(),
         );
         $this->assertCount(1, $activeAllocations);
+        $this->assertSame('RENTAL-001', $activeAllocations[0]->metadata['agreement_reference']);
         $this->assertEqualsWithDelta(350.0, (float) $activeAllocations[0]->allocated_amount, 0.01);
 
         // 3. Second incremental top-up allocation of 150
@@ -336,7 +358,7 @@ final class PaymentAllocationReversalServiceTest extends TestCase
                 [new PaymentAllocationData(
                     invoiceId: (int) $invoice->getKey(),
                     allocatedAmount: '150.000000',
-                    allocationDate: self::PAYMENT_DATE,
+                    allocationDate: $settlementDate,
                     allocationMethod: self::ALLOCATION_METHOD,
                 )],
                 (int) $payment->row_version,
@@ -346,9 +368,14 @@ final class PaymentAllocationReversalServiceTest extends TestCase
         $this->assertEqualsWithDelta(500.0, (float) $payment->allocated_amount, 0.01);
         $this->assertEqualsWithDelta(0.0, (float) $payment->unapplied_amount, 0.01);
         $this->assertEqualsWithDelta(500.0, (float) $this->invoiceBalance($tenantId, $invoice), 0.01);
+        $receipt = $this->withTenantExecutionContext($tenantId, fn () => app(PaymentReceiptService::class)->getReceiptData($payment));
+        $this->assertCount(1, $receipt['allocations']);
+        $this->assertSame('500.000000', $receipt['allocations'][0]['allocated_amount']);
+        $this->assertSame($settlementDate, $receipt['allocations'][0]['allocation_date']);
+        $this->assertSame('RENTAL-001', $receipt['allocations'][0]['agreement_reference']);
 
         // 4. Reverse the allocation with top-ups and verify complete Finance GL reversal!
-        $reversalPayment = $this->withTenantExecutionContext($tenantId, function () use ($payment, $invoice): Payment {
+        $reversalPayment = $this->withTenantExecutionContext($tenantId, function () use ($payment, $invoice, $settlementDate): Payment {
             $allocationToReverse = PaymentAllocation::query()
                 ->where('payment_id', $payment->getKey())
                 ->where('invoice_id', $invoice->getKey())
@@ -360,7 +387,7 @@ final class PaymentAllocationReversalServiceTest extends TestCase
                 (int) $allocationToReverse->getKey(),
                 (int) $payment->row_version,
                 (int) $allocationToReverse->row_version,
-                self::PAYMENT_DATE,
+                $settlementDate,
                 'Reversing full allocation including all topups',
             );
         });
@@ -368,6 +395,9 @@ final class PaymentAllocationReversalServiceTest extends TestCase
         $this->assertEqualsWithDelta(0.0, (float) $reversalPayment->allocated_amount, 0.01);
         $this->assertEqualsWithDelta(500.0, (float) $reversalPayment->unapplied_amount, 0.01);
         $this->assertEqualsWithDelta(1000.0, (float) $this->invoiceBalance($tenantId, $invoice), 0.01);
+        $receipt = $this->withTenantExecutionContext($tenantId, fn () => app(PaymentReceiptService::class)->getReceiptData($reversalPayment));
+        $this->assertSame([], $receipt['allocations']);
+        $this->assertSame('500.000000', $receipt['unapplied_amount']);
 
         $allAllocations = $this->withTenantExecutionContext($tenantId, fn () => PaymentAllocation::query()
             ->where('payment_id', $payment->getKey())

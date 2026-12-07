@@ -31,6 +31,7 @@ use Modules\Hr\Http\Controllers\HrLicenseController;
 use Modules\Hr\Http\Controllers\HrShiftController;
 use Modules\Hr\Http\Controllers\HrSkillController;
 use Modules\Hr\Services\HrAuthorizationService;
+use Modules\User\Constants\UserPermission;
 
 $featureMiddleware = (string) config('tenant.entitlements.middleware_alias', 'tenant.feature');
 $middleware = [
@@ -45,6 +46,9 @@ $permissionMiddleware = (string) config('user.tenant.permission_middleware_alias
 $requires = static fn (string $permission): string => $permissionMiddleware.':'.$permission;
 
 Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(function () use ($requires): void {
+    Route::get('employees/lookup/self', [EmployeeController::class, 'lookupSelf'])
+        ->middleware($requires(implode(',', [HrAuthorizationService::VIEW_EMPLOYEES, HrAuthorizationService::PUNCH_ATTENDANCE, HrAuthorizationService::REGULARIZE_ATTENDANCE, HrAuthorizationService::APPLY_LEAVES])))
+        ->name('employees.lookup.self');
     Route::get('employees/lookup/{kind?}', [EmployeeController::class, 'lookup'])
         ->whereIn('kind', ['active', 'available', 'service-available', 'by-skill', 'by-designation'])
         ->middleware($requires(HrAuthorizationService::VIEW_EMPLOYEES))
@@ -52,6 +56,13 @@ Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(f
     Route::post('employees/with-relations', [EmployeeController::class, 'storeWithRelations'])
         ->middleware($requires(HrAuthorizationService::CREATE_EMPLOYEES))
         ->name('employees.with-relations.store');
+    Route::prefix('employees/{employee}/account')->whereNumber('employee')
+        ->middleware([$requires(HrAuthorizationService::UPDATE_EMPLOYEES), $requires(UserPermission::USERS_MANAGE_ORGANIZATION_ACCESS)])
+        ->group(function (): void {
+            Route::get('/', [EmployeeController::class, 'account'])->name('employees.account.show');
+            Route::get('lookup', [EmployeeController::class, 'accountLookup'])->name('employees.account.lookup');
+            Route::put('/', [EmployeeController::class, 'linkAccount'])->name('employees.account.update');
+        });
     Route::patch('employees/{employee}/activate', [EmployeeController::class, 'activate'])
         ->whereNumber('employee')
         ->middleware($requires(HrAuthorizationService::UPDATE_EMPLOYEES))
@@ -467,7 +478,7 @@ Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(f
         ->middleware($requires(HrAuthorizationService::REGULARIZE_ATTENDANCE))
         ->name('attendance.regularize');
     Route::get('attendance/regularizations', [HrAttendanceController::class, 'listRegularizations'])
-        ->middleware($requires(HrAuthorizationService::REGULARIZE_ATTENDANCE))
+        ->middleware($requires(HrAuthorizationService::REGULARIZE_ATTENDANCE.','.HrAuthorizationService::MANAGE_ATTENDANCE))
         ->name('attendance.regularizations.index');
     Route::patch('attendance/regularizations/{regularization}/action', [HrAttendanceController::class, 'actionRegularization'])
         ->whereNumber('regularization')
@@ -475,7 +486,7 @@ Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(f
         ->name('attendance.regularizations.action');
     Route::post('attendance/regularizations/{regularization}/cancel', [HrAttendanceController::class, 'cancelRegularization'])
         ->whereNumber('regularization')
-        ->middleware($requires(HrAuthorizationService::REGULARIZE_ATTENDANCE))
+        ->middleware($requires(HrAuthorizationService::REGULARIZE_ATTENDANCE.','.HrAuthorizationService::MANAGE_ATTENDANCE))
         ->name('attendance.regularizations.cancel');
     Route::post('attendance/records/{record}/direct-adjust', [HrAttendanceController::class, 'directAdjust'])
         ->whereNumber('record')
@@ -528,6 +539,10 @@ Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(f
     Route::get('leave-requests', [HrLeaveController::class, 'requests'])
         ->middleware($requires(HrAuthorizationService::VIEW_LEAVES))
         ->name('leave-requests.index');
+    Route::get('leave-requests/attachments/{employee}', [HrLeaveController::class, 'attachmentOptions'])
+        ->whereNumber('employee')
+        ->middleware($requires(HrAuthorizationService::APPLY_LEAVES.','.HrAuthorizationService::MANAGE_LEAVES))
+        ->name('leave-requests.attachments');
     Route::get('leave-requests/{leaveRequest}', [HrLeaveController::class, 'showLeaveRequest'])
         ->whereNumber('leaveRequest')
         ->middleware($requires(HrAuthorizationService::VIEW_LEAVES))
@@ -541,7 +556,7 @@ Route::prefix('api/v1/hr')->middleware($middleware)->name('api.v1.hr.')->group(f
         ->name('leave-requests.action');
     Route::post('leave-requests/{leaveRequest}/cancel', [HrLeaveController::class, 'cancel'])
         ->whereNumber('leaveRequest')
-        ->middleware($requires(HrAuthorizationService::APPLY_LEAVES))
+        ->middleware($requires(HrAuthorizationService::APPLY_LEAVES.','.HrAuthorizationService::MANAGE_LEAVES))
         ->name('leave-requests.cancel');
     Route::get('comp-off/claims', [HrLeaveController::class, 'compOffClaims'])
         ->middleware($requires(HrAuthorizationService::VIEW_LEAVES))

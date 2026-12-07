@@ -12,12 +12,12 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Services\Sequences;
 
+use InvalidArgumentException;
 use Modules\Core\Results\Error;
 use Modules\Core\Results\Result;
 use Modules\Sequence\Constants\SequenceErrorCode;
 use Modules\Sequence\Repositories\SequenceRepositoryInterface;
 use Modules\Sequence\Services\Contracts\SequenceDomainServiceInterface;
-use Throwable;
 
 final class PreviewSequenceNumberService
 {
@@ -29,67 +29,24 @@ final class PreviewSequenceNumberService
     public function execute(array $payload): Result
     {
         try {
-            $tenantId = isset($payload['tenant_id']) ? (int) $payload['tenant_id'] : 0;
-            if ($tenantId < 1) {
-                return Result::failure(new Error(SequenceErrorCode::INVALID_VALUE, 'Tenant id is required.'));
-            }
-
-            $organizationUnitId = array_key_exists('organization_unit_id', $payload)
-                ? (isset($payload['organization_unit_id']) ? (int) $payload['organization_unit_id'] : null)
+            $tenantId = $this->domain->normalizeNextNumber($payload['tenant_id'] ?? null);
+            $organizationUnitId = isset($payload['organization_unit_id'])
+                ? $this->domain->normalizeNextNumber($payload['organization_unit_id'])
                 : null;
-
-            $documentType = $this->domain->normalizeDocumentType((string) ($payload['document_type'] ?? ''));
-            $periodType = $this->domain->normalizePeriodType(
-                isset($payload['period_type']) ? (string) $payload['period_type'] : null,
-            );
-            $periodValue = $this->domain->resolvePeriodValue(
-                $periodType,
-                isset($payload['period_value']) ? (string) $payload['period_value'] : null,
-                isset($payload['at_date']) ? (string) $payload['at_date'] : null,
-            );
+            $documentType = $this->domain->normalizeDocumentType($payload['document_type'] ?? '');
+            $periodType = $this->domain->normalizePeriodType($payload['period_type'] ?? null);
+            $periodValue = $this->domain->resolvePeriodValue($periodType, $payload['period_value'] ?? null, $payload['at_date'] ?? null, $tenantId, $organizationUnitId);
+            $tokens = $this->domain->formattingTokens($payload, $tenantId, $organizationUnitId, $documentType, $periodValue);
 
             $sequence = $this->sequences->findByScope($tenantId, $organizationUnitId, $documentType, $periodValue);
-
-            $prefix = $this->domain->normalizeOptionalText(
-                isset($payload['prefix']) ? (string) $payload['prefix'] : null,
-            ) ?? '';
-            $suffix = $this->domain->normalizeOptionalText(
-                isset($payload['suffix']) ? (string) $payload['suffix'] : null,
-            ) ?? '';
-            $padding = $this->domain->normalizePadding($payload['padding'] ?? config('sequence.defaults.padding', 5));
-            $nextNumber = $this->domain->normalizeNextNumber(
-                $payload['next_number'] ?? config('sequence.defaults.next_number', 1),
-            );
-
-            if ($sequence !== null) {
-                $prefix = (string) $sequence->get('prefix', $prefix);
-                $suffix = (string) $sequence->get('suffix', $suffix);
-                $padding = (int) $sequence->get('padding', $padding);
-                $nextNumber = (int) $sequence->get('next_number', $nextNumber);
-                $periodType = (string) $sequence->get('period_type', $periodType);
+            if ($sequence !== null && ($sequence->get('deleted_at') !== null || $sequence->require('period_type') !== $periodType)) {
+                return Result::failure(new Error(SequenceErrorCode::CONFLICT, 'The sequence scope is unavailable for this period type.'));
             }
 
-            $tokens = [
-                'tenant_id' => $tenantId,
-                'org_id' => $organizationUnitId,
-                'doc_type' => $documentType,
-                'period' => $periodValue,
-            ];
-            if (isset($payload['tokens']) && is_array($payload['tokens'])) {
-                foreach ($payload['tokens'] as $key => $value) {
-                    if (is_string($key)) {
-                        $tokens[$key] = is_scalar($value) || $value === null ? $value : null;
-                    }
-                }
+            $settings = $this->domain->numberSettings($payload, $sequence?->toArray() ?? []);
+            if ($settings['next_number'] === PHP_INT_MAX || $sequence?->get('row_version') === PHP_INT_MAX) {
+                return Result::failure(new Error(SequenceErrorCode::CONFLICT, 'The sequence has exhausted its supported number range.'));
             }
-
-            $documentNumber = $this->domain->formatSequenceNumber(
-                $prefix,
-                $suffix,
-                $padding,
-                $nextNumber,
-                $tokens,
-            );
 
             return Result::success([
                 'tenant_id' => $tenantId,
@@ -97,10 +54,10 @@ final class PreviewSequenceNumberService
                 'document_type' => $documentType,
                 'period_type' => $periodType,
                 'period_value' => $periodValue,
-                'next_number' => $nextNumber,
-                'preview_number' => $documentNumber,
+                'next_number' => $settings['next_number'],
+                'preview_number' => $this->domain->formatSequenceNumber($settings['prefix'], $settings['suffix'], $settings['padding'], $settings['next_number'], $tokens),
             ]);
-        } catch (Throwable $exception) {
+        } catch (InvalidArgumentException $exception) {
             return Result::failure(new Error(SequenceErrorCode::INVALID_VALUE, $exception->getMessage()));
         }
     }

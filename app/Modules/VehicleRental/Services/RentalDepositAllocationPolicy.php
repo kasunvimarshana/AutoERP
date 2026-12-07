@@ -25,6 +25,9 @@ final readonly class RentalDepositAllocationPolicy implements PaymentAllocationP
 
     public function assertCanAllocate(Payment $payment, int $invoiceId): void
     {
+        if ($payment->source_type === PaymentSourceType::RentalDepositRequirement->value) {
+            throw new InvalidArgumentException('The original agreement for this legacy security deposit must be verified before it can be applied.');
+        }
         if ($payment->source_type !== PaymentSourceType::RentalAgreementDeposit->value) {
             return;
         }

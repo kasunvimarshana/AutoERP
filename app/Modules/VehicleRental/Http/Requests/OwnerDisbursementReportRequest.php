@@ -12,10 +12,12 @@ declare(strict_types=1);
 
 namespace Modules\VehicleRental\Http\Requests;
 
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\VehicleRental\Constants\AgreementFields;
 use Modules\VehicleRental\Data\AgreementContext;
+use Modules\VehicleRental\Enums\OwnerReportType;
 
 final class OwnerDisbursementReportRequest extends TenantScopedRequest
 {
@@ -44,7 +46,7 @@ final class OwnerDisbursementReportRequest extends TenantScopedRequest
             'owner_agreement_id' => ['nullable', 'integer', 'min:1'],
             'vehicle_id' => ['nullable', 'integer', 'min:1'],
             'wht_rate' => ['nullable', 'numeric', 'min:0', 'max:100'],
-            'report_type' => ['nullable', 'string', 'in:summary,wht_ledger,statement_detail_1,statement_detail_2'],
+            'report_type' => ['nullable', Rule::enum(OwnerReportType::class)],
         ];
     }
 

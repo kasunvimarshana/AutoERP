@@ -63,7 +63,7 @@ final class ManualEntryCaptureAdapter implements AttendanceCaptureAdapterInterfa
         return $this->calculationEngine->recordPunch($tenantId, new PunchData(
             employeeId: $employeeId,
             punchType: $punchType,
-            punchTime: $punchTime->toDateTimeString(),
+            punchTime: isset($payload['punch_time']) ? (string) $payload['punch_time'] : $punchTime->toIso8601String(),
             punchSource: PunchSource::ManualEntry,
             captureMethod: CaptureMethod::ManualAdmin,
             deviceId: isset($payload['device_id']) ? (string) $payload['device_id'] : null,

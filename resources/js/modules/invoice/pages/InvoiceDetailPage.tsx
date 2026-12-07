@@ -280,7 +280,7 @@ export default function InvoiceDetailPage() {
                         ) : null}
                         {canSettleRentalInvoice && canCreatePayment ? (
                             <LinkButton to={`/payments/create?invoice_id=${id}`}>
-                                {value.direction === 'outbound' ? 'Receive customer payment' : 'Pay owner'}
+                                {value.direction === 'outbound' ? 'Draft customer receipt' : 'Draft owner payment'}
                             </LinkButton>
                         ) : null}
                         {!isRetiredSourceInvoice && value.status === 'draft' && canApprove ? (

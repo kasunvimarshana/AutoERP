@@ -77,6 +77,7 @@ final class TotpQrCaptureAdapter implements AttendanceCaptureAdapterInterface
             ->where('tenant_id', $tenantId)
             ->where('id', $kioskId)
             ->where('is_active', true)
+            ->with('geofence')
             ->first();
 
         if ($kiosk === null) {
@@ -87,15 +88,19 @@ final class TotpQrCaptureAdapter implements AttendanceCaptureAdapterInterface
             throw new InvalidArgumentException('Dynamic QR code has expired or signature is invalid. Please scan the current code.');
         }
 
-        $kiosk->update(['last_heartbeat_at' => CarbonImmutable::now()]);
-
         $latitude = isset($payload['latitude']) ? (float) $payload['latitude'] : null;
         $longitude = isset($payload['longitude']) ? (float) $payload['longitude'] : null;
 
-        if ($kiosk->geofence_id !== null && $latitude !== null && $longitude !== null) {
+        if ($kiosk->geofence_id !== null) {
             $geofence = $kiosk->geofence;
-            if ($geofence !== null && ! $this->geofenceService->isWithinGeofence($geofence, $latitude, $longitude)) {
-                throw new InvalidArgumentException("Scan location ({$latitude}, {$longitude}) is outside kiosk geofence.");
+            if ($geofence === null || ! $geofence->is_active) {
+                throw new InvalidArgumentException('The kiosk geofence is unavailable.');
+            }
+            if ($latitude === null || $longitude === null || ! $this->geofenceService->isWithinGeofence($geofence, $latitude, $longitude)) {
+                throw new InvalidArgumentException('Share a location within the kiosk geofence to record a punch.');
+            }
+            if (! $this->geofenceService->isIpWhitelisted($geofence, $payload['ip_address'] ?? null)) {
+                throw new InvalidArgumentException('Your network is outside the kiosk geofence allowlist.');
             }
         }
 
@@ -107,10 +112,10 @@ final class TotpQrCaptureAdapter implements AttendanceCaptureAdapterInterface
             ? $payload['idempotency_hash']
             : hash('sha256', "kiosk_qr:{$tenantId}:{$employeeId}:{$punchType->value}:{$now->format('Y-m-d H:i')}");
 
-        return $this->calculationEngine->recordPunch($tenantId, new PunchData(
+        $punch = $this->calculationEngine->recordPunch($tenantId, new PunchData(
             employeeId: $employeeId,
             punchType: $punchType,
-            punchTime: $now->toDateTimeString(),
+            punchTime: isset($payload['punch_time']) ? (string) $payload['punch_time'] : $now->toIso8601String(),
             punchSource: PunchSource::Mobile,
             captureMethod: CaptureMethod::TotpQr,
             deviceId: (string) $kiosk->kiosk_code,
@@ -122,5 +127,9 @@ final class TotpQrCaptureAdapter implements AttendanceCaptureAdapterInterface
             organizationUnitId: isset($payload['organization_unit_id']) ? (int) $payload['organization_unit_id'] : null,
             idempotencyHash: $idempotencyHash,
         ));
+
+        $kiosk->update(['last_heartbeat_at' => CarbonImmutable::now()]);
+
+        return $punch;
     }
 }

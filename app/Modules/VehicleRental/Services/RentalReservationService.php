@@ -56,8 +56,6 @@ final class RentalReservationService
 
     private const PADDING = 5;
 
-    private const MAX_GENERATION_ATTEMPTS = 5;
-
     public function __construct(
         private readonly VehicleUseAvailabilityBlocker $availability,
         private readonly VehicleAvailabilityService $fleetAvailability,
@@ -445,32 +443,26 @@ final class RentalReservationService
 
     private function nextReservationNumber(int $tenantId, string $date): string
     {
-        for ($attempt = 0; $attempt < self::MAX_GENERATION_ATTEMPTS; $attempt++) {
-            $result = $this->sequences->execute([
-                'tenant_id' => $tenantId,
-                'organization_unit_id' => null,
-                'document_type' => self::RESERVATION_DOCUMENT_TYPE,
-                'period_type' => self::PERIOD_TYPE,
-                'at_date' => $date,
-                'prefix' => self::RESERVATION_PREFIX,
-                'padding' => self::PADDING,
-            ]);
+        $result = $this->sequences->execute([
+            'tenant_id' => $tenantId,
+            'organization_unit_id' => null,
+            'document_type' => self::RESERVATION_DOCUMENT_TYPE,
+            'period_type' => self::PERIOD_TYPE,
+            'at_date' => $date,
+            'prefix' => self::RESERVATION_PREFIX,
+            'padding' => self::PADDING,
+        ],
+            numberExists: static fn (string $number): bool => RentalReservation::query()
+                ->forTenant($tenantId)
+                ->where('reservation_number', $number)
+                ->exists(),
+            maxLength: 100,
+        );
 
-            if ($result->isFailure()) {
-                throw new RuntimeException($result->errorOrFail()->message);
-            }
-
-            $candidate = (string) $result->valueOrFail()['generated_number'];
-            $exists = RentalReservation::query()
-                ->where('tenant_id', $tenantId)
-                ->where('reservation_number', $candidate)
-                ->exists();
-
-            if (! $exists) {
-                return $candidate;
-            }
+        if ($result->isFailure()) {
+            throw new RuntimeException($result->errorOrFail()->message);
         }
 
-        throw new RuntimeException('Failed to allocate unique reservation number after 5 attempts.');
+        return (string) $result->valueOrFail()['generated_number'];
     }
 }

@@ -17,7 +17,7 @@ Phone: +94713525253
             size: A4 portrait;
             margin: 8mm 10mm 8mm 10mm;
         }
-        html, body {
+        body {
             margin: 0;
             padding: 0;
             background: #fff;
@@ -116,6 +116,8 @@ Phone: +94713525253
             color: #64748b;
             font-weight: 700;
         }
+        .mode-pdf .kpi-row { display: table; table-layout: fixed; width: 100%; border-spacing: 4px 0; }
+        .mode-pdf .kpi-box { display: table-cell; vertical-align: top; }
         .kpi-box .val {
             font-size: 13px;
             font-weight: 800;
@@ -177,7 +179,7 @@ Phone: +94713525253
 </head>
 <body class="mode-{{ $mode ?? 'preview' }}">
 <div class="sheet-container">
-    @if(($mode ?? 'preview') === 'preview')
+    @if(($mode ?? 'preview') !== 'pdf')
     <div class="screen-toolbar">
         <div class="title">{{ $header['report_title'] }}</div>
         <div class="actions">
@@ -194,7 +196,7 @@ Phone: +94713525253
 
     <div class="kpi-row">
         <div class="kpi-box">
-            <div class="lbl">Active Lessees</div>
+            <div class="lbl">Lessees with Open Balances</div>
             <div class="val">{{ $summary['total_lessees_count'] }}</div>
         </div>
         <div class="kpi-box">

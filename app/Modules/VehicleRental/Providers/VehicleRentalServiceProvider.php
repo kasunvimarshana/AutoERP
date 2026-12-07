@@ -15,6 +15,7 @@ namespace Modules\VehicleRental\Providers;
 use Illuminate\Support\ServiceProvider;
 use Modules\Core\Contracts\PermissionDefinitionRegistryInterface;
 use Modules\Core\Tenancy\TenantFeature;
+use Modules\Hr\Contracts\EmployeeArchiveBlockerInterface;
 use Modules\Invoice\Contracts\InvoiceDefaultPrintLayoutProviderInterface;
 use Modules\Invoice\Contracts\InvoiceSourceRestorationHandlerInterface;
 use Modules\Payment\Contracts\PaymentAllocationPolicyInterface;
@@ -24,6 +25,7 @@ use Modules\VehicleRental\Services\Invoice\RentalInvoicePrintLayoutProvider;
 use Modules\VehicleRental\Services\Invoice\VehicleRentalInvoiceRestorationHandler;
 use Modules\VehicleRental\Services\RentalAuthorization;
 use Modules\VehicleRental\Services\RentalDepositAllocationPolicy;
+use Modules\VehicleRental\Services\RentalEmployeeArchiveBlocker;
 use Modules\VehicleRental\Services\RentalPaymentAgreementReference;
 use Modules\VehicleRental\Services\VehicleUseAvailabilityBlocker;
 
@@ -39,6 +41,7 @@ final class VehicleRentalServiceProvider extends ServiceProvider
         $this->app->tag([RentalInvoicePrintLayoutProvider::class], InvoiceDefaultPrintLayoutProviderInterface::TAG);
         $this->app->tag([RentalDepositAllocationPolicy::class], PaymentAllocationPolicyInterface::TAG);
         $this->app->tag([RentalPaymentAgreementReference::class], PaymentReceiptAgreementReferenceInterface::TAG);
+        $this->app->tag([RentalEmployeeArchiveBlocker::class], EmployeeArchiveBlockerInterface::TAG);
     }
 
     public function boot(): void

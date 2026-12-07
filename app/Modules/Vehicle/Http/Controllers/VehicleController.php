@@ -73,8 +73,12 @@ final class VehicleController
     public function storeWithRelations(StoreVehicleWithRelationsRequest $request): JsonResponse
     {
         $this->authorization->assert($request->currentUserId(), $request->tenantId(), VehicleAuthorizationService::CREATE);
+        $data = $request->toData();
+        if ($data->documents !== []) {
+            $this->authorization->assert($request->currentUserId(), $request->tenantId(), VehicleAuthorizationService::MANAGE_DOCUMENTS);
+        }
 
-        return $this->created($this->creation->create($request->toData()));
+        return $this->created($this->creation->create($data));
     }
 
     public function show(ListVehicleRequest $request, int $vehicle): VehicleResource

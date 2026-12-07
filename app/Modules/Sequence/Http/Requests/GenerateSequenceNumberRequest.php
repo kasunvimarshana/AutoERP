@@ -12,34 +12,24 @@ declare(strict_types=1);
 
 namespace Modules\Sequence\Http\Requests;
 
-use Illuminate\Support\Facades\Auth;
-use Modules\Core\Http\Requests\TenantScopedRequest;
-
-final class GenerateSequenceNumberRequest extends TenantScopedRequest
+final class GenerateSequenceNumberRequest extends PreviewSequenceNumberRequest
 {
-    public function authorize(): bool
-    {
-        return Auth::check();
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
     public function rules(): array
     {
-        return [
-            'tenant_id' => ['required', 'integer', 'min:1', 'exists:tenants,id'],
-            'organization_unit_id' => ['nullable', 'integer', 'min:1', $this->tenantExists('organization_units', 'id')],
-            'document_type' => ['required', 'string', 'max:255'],
-            'period_type' => ['nullable', 'string', 'in:yearly,monthly,infinite'],
-            'period_value' => ['nullable', 'string', 'max:255'],
-            'at_date' => ['nullable', 'date'],
-            'prefix' => ['nullable', 'string', 'max:255'],
-            'suffix' => ['nullable', 'string', 'max:255'],
-            'padding' => ['nullable', 'integer', 'min:1', 'max:18'],
-            'next_number' => ['nullable', 'integer', 'min:1'],
+        return parent::rules() + [
             'metadata' => ['nullable', 'array'],
-            'tokens' => ['nullable', 'array'],
+            'idempotency_key' => ['sometimes', 'required', 'string', 'max:255'],
         ];
+    }
+
+    protected function prepareForValidation(): void
+    {
+        parent::prepareForValidation();
+
+        $this->offsetUnset('idempotency_key');
+        $this->query->remove('idempotency_key');
+        if ($this->hasHeader('Idempotency-Key')) {
+            $this->merge(['idempotency_key' => trim((string) $this->header('Idempotency-Key'))]);
+        }
     }
 }

@@ -23,14 +23,16 @@ final class SequenceResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
-        if ($this->resource instanceof DataRecord) {
-            return $this->resource->toArray();
+        $data = $this->resource instanceof DataRecord ? $this->resource->toArray() : $this->resource;
+        if (! is_array($data)) {
+            return [];
         }
 
-        if (is_array($this->resource)) {
-            return $this->resource;
-        }
-
-        return [];
+        return $data + [
+            'created_by' => null,
+            'updated_by' => null,
+            'deleted_by' => null,
+            'deleted_at' => null,
+        ];
     }
 }

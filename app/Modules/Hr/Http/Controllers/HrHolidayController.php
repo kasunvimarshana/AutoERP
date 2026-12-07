@@ -20,6 +20,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\Hr\Models\HrHoliday;
 use Modules\Hr\Models\HrHolidayCalendar;
+use Modules\Tenant\Models\TenantModel;
 
 final class HrHolidayController
 {
@@ -31,7 +32,7 @@ final class HrHolidayController
         ]);
 
         $query = HrHolidayCalendar::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->withCount('holidays')
             ->orderByDesc('calendar_year')
             ->orderBy('name');
@@ -54,12 +55,10 @@ final class HrHolidayController
         ]);
 
         $calendar = DB::transaction(function () use ($request, $tenantId, $validated): HrHolidayCalendar {
+            TenantModel::query()->whereKey($tenantId)->lockForUpdate()->firstOrFail();
             $isDefault = (bool) ($validated['is_default'] ?? false);
             if ($isDefault) {
-                HrHolidayCalendar::query()
-                    ->where('tenant_id', $tenantId)
-                    ->where('calendar_year', (int) $validated['calendar_year'])
-                    ->update(['is_default' => false]);
+                $this->clearDefaultCalendars($tenantId, $request->organizationUnitId(), (int) $validated['calendar_year']);
             }
 
             return HrHolidayCalendar::create([
@@ -79,7 +78,7 @@ final class HrHolidayController
     public function showCalendar(TenantScopedRequest $request, int $calendar): JsonResponse
     {
         $model = HrHolidayCalendar::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $calendar)
             ->with(['holidays' => fn ($q) => $q->orderBy('holiday_date')])
             ->firstOrFail();
@@ -91,35 +90,35 @@ final class HrHolidayController
     {
         $tenantId = $request->tenantId();
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'code' => ['sometimes', 'required', 'string', 'max:32', Rule::unique('hr_holiday_calendars', 'code')->where('tenant_id', $tenantId)->ignore($calendar)],
             'name' => ['sometimes', 'required', 'string', 'max:100'],
             'calendar_year' => ['sometimes', 'required', 'integer', 'between:2000,2100'],
             'is_default' => ['nullable', 'boolean'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $updated = DB::transaction(function () use ($request, $tenantId, $calendar, $validated, $expectedVersion): ?HrHolidayCalendar {
+            TenantModel::query()->whereKey($tenantId)->lockForUpdate()->firstOrFail();
             $model = HrHolidayCalendar::query()
-                ->where('tenant_id', $tenantId)
+                ->forTenant($tenantId, $request->organizationUnitId())
                 ->where('id', $calendar)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return null;
             }
 
             $isDefault = $request->has('is_default') ? (bool) $validated['is_default'] : (bool) $model->is_default;
             $year = $request->has('calendar_year') ? (int) $validated['calendar_year'] : (int) $model->calendar_year;
+            if ($year !== $model->calendar_year && $model->holidays()->exists()) {
+                throw ValidationException::withMessages(['calendar_year' => ['Move or remove the existing holidays before changing the calendar year.']]);
+            }
 
             if ($isDefault) {
-                HrHolidayCalendar::query()
-                    ->where('tenant_id', $tenantId)
-                    ->where('calendar_year', $year)
-                    ->where('id', '!=', $model->getKey())
-                    ->update(['is_default' => false]);
+                $this->clearDefaultCalendars($tenantId, $model->organization_unit_id, $year, (int) $model->getKey());
             }
 
             $model->update([
@@ -143,19 +142,19 @@ final class HrHolidayController
     public function destroyCalendar(TenantScopedRequest $request, int $calendar): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $deleted = DB::transaction(function () use ($request, $calendar, $expectedVersion): bool {
             $model = HrHolidayCalendar::query()
-                ->where('tenant_id', $request->tenantId())
+                ->forTenant($request->tenantId(), $request->organizationUnitId())
                 ->where('id', $calendar)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return false;
             }
 
@@ -178,12 +177,12 @@ final class HrHolidayController
         ]);
 
         HrHolidayCalendar::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $calendar)
             ->firstOrFail();
 
         $holidays = HrHoliday::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('calendar_id', $calendar)
             ->orderBy('holiday_date')
             ->paginate((int) ($validated['per_page'] ?? 50));
@@ -194,43 +193,30 @@ final class HrHolidayController
     public function storeHoliday(TenantScopedRequest $request, int $calendar): JsonResponse
     {
         $tenantId = $request->tenantId();
-        HrHolidayCalendar::query()
-            ->where('tenant_id', $tenantId)
-            ->where('id', $calendar)
-            ->firstOrFail();
-
         $validated = $request->validate([
             'name' => ['required', 'string', 'max:100'],
-            'holiday_date' => ['required', 'date'],
+            'holiday_date' => ['required', 'date_format:Y-m-d'],
             'is_mandatory' => ['nullable', 'boolean'],
             'is_comp_off_eligible' => ['nullable', 'boolean'],
             'overtime_multiplier' => ['nullable', 'numeric', 'min:1', 'max:10'],
             'description' => ['nullable', 'string'],
         ]);
 
-        $holidayDate = CarbonImmutable::parse($validated['holiday_date'])->toDateString();
-        $duplicate = HrHoliday::query()
-            ->where('calendar_id', $calendar)
-            ->whereDate('holiday_date', $holidayDate)
-            ->exists();
-        if ($duplicate) {
-            throw ValidationException::withMessages([
-                'holiday_date' => ['The holiday date has already been taken for this calendar.'],
-            ]);
-        }
+        $holiday = DB::transaction(function () use ($request, $calendar, $tenantId, $validated): HrHoliday {
+            $model = HrHolidayCalendar::query()->forTenant($tenantId, $request->organizationUnitId())->lockForUpdate()->findOrFail($calendar);
+            $this->validateHolidayDate($model, $validated['holiday_date']);
 
-        $holiday = HrHoliday::create([
-            'tenant_id' => $tenantId,
-            'organization_unit_id' => $request->organizationUnitId(),
-            'calendar_id' => $calendar,
-            'name' => $validated['name'],
-            'holiday_date' => $holidayDate,
-            'is_mandatory' => (bool) ($validated['is_mandatory'] ?? true),
-            'is_comp_off_eligible' => (bool) ($validated['is_comp_off_eligible'] ?? true),
-            'overtime_multiplier' => (string) ($validated['overtime_multiplier'] ?? '2.00'),
-            'description' => $validated['description'] ?? null,
-            'row_version' => 1,
-        ]);
+            return $model->holidays()->create([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $model->organization_unit_id,
+                'name' => $validated['name'],
+                'holiday_date' => $validated['holiday_date'],
+                'is_mandatory' => (bool) ($validated['is_mandatory'] ?? true),
+                'is_comp_off_eligible' => (bool) ($validated['is_comp_off_eligible'] ?? true),
+                'overtime_multiplier' => (string) ($validated['overtime_multiplier'] ?? '2.00'),
+                'description' => $validated['description'] ?? null,
+            ])->refresh();
+        });
 
         return response()->json(['data' => $holiday], 201);
     }
@@ -239,48 +225,32 @@ final class HrHolidayController
     {
         $tenantId = $request->tenantId();
         $existing = HrHoliday::query()
-            ->where('tenant_id', $tenantId)
+            ->forTenant($tenantId, $request->organizationUnitId())
             ->where('id', $holiday)
             ->firstOrFail();
 
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'name' => ['sometimes', 'required', 'string', 'max:100'],
-            'holiday_date' => ['sometimes', 'required', 'date'],
+            'holiday_date' => ['sometimes', 'required', 'date_format:Y-m-d'],
             'is_mandatory' => ['nullable', 'boolean'],
             'is_comp_off_eligible' => ['nullable', 'boolean'],
             'overtime_multiplier' => ['nullable', 'numeric', 'min:1', 'max:10'],
             'description' => ['nullable', 'string'],
         ]);
 
-        $normalizedDate = $request->has('holiday_date')
-            ? CarbonImmutable::parse((string) $validated['holiday_date'])->toDateString()
-            : null;
+        $normalizedDate = $validated['holiday_date'] ?? null;
+        $expectedVersion = (int) $validated['expected_version'];
 
-        if ($normalizedDate !== null) {
-            $duplicate = HrHoliday::query()
-                ->where('calendar_id', $existing->calendar_id)
-                ->where('id', '!=', $existing->id)
-                ->whereDate('holiday_date', $normalizedDate)
-                ->exists();
-            if ($duplicate) {
-                throw ValidationException::withMessages([
-                    'holiday_date' => ['The holiday date has already been taken for this calendar.'],
-                ]);
-            }
-        }
+        $updated = DB::transaction(function () use ($request, $existing, $holiday, $validated, $expectedVersion, $normalizedDate): ?HrHoliday {
+            $calendar = $existing->calendar()->lockForUpdate()->firstOrFail();
+            $model = $calendar->holidays()->lockForUpdate()->findOrFail($holiday);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
-
-        $updated = DB::transaction(function () use ($request, $tenantId, $holiday, $validated, $expectedVersion, $normalizedDate): ?HrHoliday {
-            $model = HrHoliday::query()
-                ->where('tenant_id', $tenantId)
-                ->where('id', $holiday)
-                ->lockForUpdate()
-                ->firstOrFail();
-
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return null;
+            }
+            if ($normalizedDate !== null) {
+                $this->validateHolidayDate($calendar, $normalizedDate, $holiday);
             }
 
             $model->update([
@@ -306,19 +276,19 @@ final class HrHolidayController
     public function destroyHoliday(TenantScopedRequest $request, int $holiday): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $deleted = DB::transaction(function () use ($request, $holiday, $expectedVersion): bool {
             $model = HrHoliday::query()
-                ->where('tenant_id', $request->tenantId())
+                ->forTenant($request->tenantId(), $request->organizationUnitId())
                 ->where('id', $holiday)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return false;
             }
 
@@ -332,5 +302,25 @@ final class HrHolidayController
         }
 
         return response()->json(null, 204);
+    }
+
+    private function clearDefaultCalendars(int $tenantId, ?int $organizationUnitId, int $year, ?int $exceptId = null): void
+    {
+        HrHolidayCalendar::query()->where('tenant_id', $tenantId)
+            ->where('organization_unit_id', $organizationUnitId)
+            ->where('calendar_year', $year)->where('is_default', true)
+            ->when($exceptId !== null, static fn ($query) => $query->whereKeyNot($exceptId))
+            ->increment('row_version', 1, ['is_default' => false]);
+    }
+
+    private function validateHolidayDate(HrHolidayCalendar $calendar, string $date, ?int $exceptId = null): void
+    {
+        if (CarbonImmutable::parse($date)->year !== $calendar->calendar_year) {
+            throw ValidationException::withMessages(['holiday_date' => ['The holiday date must be within the calendar year.']]);
+        }
+        if ($calendar->holidays()->whereDate('holiday_date', $date)
+            ->when($exceptId !== null, static fn ($query) => $query->whereKeyNot($exceptId))->exists()) {
+            throw ValidationException::withMessages(['holiday_date' => ['The holiday date has already been taken for this calendar.']]);
+        }
     }
 }
