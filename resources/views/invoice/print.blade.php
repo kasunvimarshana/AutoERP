@@ -550,7 +550,7 @@ Phone: +94713525253
                 </td>
             </tr>
         </table>
-    @elseif (! empty($print_context))
+    @elseif ($print_layout['css_class'] !== 'layout-thermal' && ! empty($print_context))
         <div class="print-trace">
             Printed: {{ $print_context['printed_at'] }} | By: {{ $print_context['printed_by'] }}@if (! empty($print_context['copy_type'])) | {{ $print_context['copy_type'] }}@endif
         </div>
@@ -560,6 +560,22 @@ Phone: +94713525253
 @if (! $isPdf)
     <script>
         document.addEventListener('DOMContentLoaded', function () {
+            @if ($print_layout['css_class'] === 'layout-thermal')
+            var sheet = document.querySelector('.sheet');
+            if (sheet) {
+                var pageSizeStyle = document.createElement('style');
+                document.head.appendChild(pageSizeStyle);
+
+                var updateThermalPageSize = function () {
+                    var heightMm = Math.ceil(sheet.getBoundingClientRect().height * 25.4 / 96 + 2);
+                    pageSizeStyle.textContent = '@page { size: 80mm ' + Math.max(40, heightMm) + 'mm; }';
+                };
+
+                updateThermalPageSize();
+                window.addEventListener('load', updateThermalPageSize);
+            }
+            @endif
+
             var button = document.getElementById('printBtn');
             if (button) {
                 button.addEventListener('click', function (event) {

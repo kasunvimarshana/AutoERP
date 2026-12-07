@@ -177,7 +177,13 @@ Phone: +94713525253
         </div>
     @endif
 
-    <div style="text-align: center; margin-top: 2mm; font-size: 8px; color: #666;">
-        Printed: {{ $print_context['printed_at'] ?? now()->format('Y-m-d H:i') }}
+    <div style="text-align: center; margin-top: 2mm; font-size: 8px; color: #666; overflow-wrap: anywhere;">
+        Printed: {{ $print_context['printed_at_short'] ?? now()->format('d/m/y H:i') }}
+        @if (! empty($print_context['printed_by']))
+            | By: {{ $print_context['printed_by'] }}
+        @endif
+        @if (! empty($print_context['copy_type']))
+            | {{ $print_context['copy_type'] }}
+        @endif
     </div>
 </div>

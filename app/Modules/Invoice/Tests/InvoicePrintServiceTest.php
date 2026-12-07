@@ -38,6 +38,7 @@ use Modules\Invoice\Enums\InvoiceType;
 use Modules\Invoice\Http\Controllers\InvoiceController;
 use Modules\Invoice\Models\Invoice;
 use Modules\Invoice\Services\InvoiceCreationService;
+use Modules\Invoice\Services\InvoiceLayoutProvisioner;
 use Modules\Invoice\Services\InvoicePrintService;
 use Modules\User\Contracts\AuthenticatedUserProviderInterface;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
@@ -87,6 +88,40 @@ final class InvoicePrintServiceTest extends TestCase
         $this->assertStringNotContainsString('SAMPLE', $html);
         $this->assertStringNotContainsString('EOG', $html);
         $this->assertStringNotContainsString('Job No:</span>', $html);
+    }
+
+    public function test_selected_thermal_layout_uses_80mm_page_without_changing_a4_print(): void
+    {
+        [$tenantId, $organizationUnitId] = $this->scope();
+        $customerId = $this->customer($tenantId, $organizationUnitId, 'Thermal Print Customer');
+        $invoice = $this->printedInvoice($tenantId, $organizationUnitId, $customerId, InvoiceType::Service);
+        $prints = app(InvoicePrintService::class);
+        $thermalLayout = $prints->resolveLayout($invoice, InvoiceLayoutProvisioner::SYSTEM_POS_THERMAL);
+
+        $printContext = new InvoicePrintContext(
+            new DateTimeImmutable('2026-12-07T09:27:00+05:30'),
+            'admin tenant',
+            InvoiceCopyType::Duplicate,
+        );
+        $thermalData = $prints->viewData($invoice, printContext: $printContext, requestedLayout: $thermalLayout);
+        $thermalHtml = view('invoice.print', $thermalData)->render();
+
+        $this->assertSame('layout-thermal', $thermalData['print_layout']['css_class']);
+        $this->assertSame('thermal_80mm', $thermalData['print_layout']['paper_size']);
+        $this->assertStringContainsString('@page { size: 80mm 297mm; margin: 3mm 2mm; }', $thermalHtml);
+        $this->assertStringContainsString('<body class="layout-thermal">', $thermalHtml);
+        $this->assertStringContainsString('class="thermal-receipt"', $thermalHtml);
+        $this->assertStringContainsString('var updateThermalPageSize = function ()', $thermalHtml);
+        $this->assertFalse($thermalData['print_layout']['is_outbound_a4']);
+        $this->assertMatchesRegularExpression('/^\d{2}\/\d{2}\/\d{2} \d{2}:\d{2}$/', $thermalData['print_context']['printed_at_short']);
+        $this->assertMatchesRegularExpression('/Printed: \d{2}\/\d{2}\/\d{2} \d{2}:\d{2}\s*\| By: admin tenant\s*\| Duplicate/s', $thermalHtml);
+        $this->assertStringNotContainsString('<table class="service-footer">', $thermalHtml);
+        $this->assertSame(1, substr_count($thermalHtml, 'Thank you for your business!'));
+
+        $a4Html = view('invoice.print', $prints->viewData($invoice, printContext: $printContext))->render();
+        $this->assertStringContainsString('@page { size: A4 portrait; margin: 10mm; }', $a4Html);
+        $this->assertStringNotContainsString('var updateThermalPageSize = function ()', $a4Html);
+        $this->assertStringContainsString('<table class="service-footer">', $a4Html);
     }
 
     public function test_signed_print_link_is_issued_only_for_the_current_organization_scope(): void

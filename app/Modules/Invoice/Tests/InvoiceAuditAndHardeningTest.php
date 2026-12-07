@@ -453,7 +453,7 @@ final class InvoiceAuditAndHardeningTest extends TestCase
 
         $layout->paper_size = 'thermal_80mm';
         $this->assertTrue($layout->isCompact());
-        $this->assertSame('80mm auto', $layout->cssPageSize());
+        $this->assertSame('80mm 297mm', $layout->cssPageSize());
         $this->assertSame('layout-thermal', $layout->cssClass());
 
         // Backed enums

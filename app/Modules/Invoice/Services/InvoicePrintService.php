@@ -29,6 +29,7 @@ use Modules\Invoice\Enums\AdjustmentEffect;
 use Modules\Invoice\Enums\AdjustmentType;
 use Modules\Invoice\Enums\InvoiceDirection;
 use Modules\Invoice\Enums\InvoiceDocumentKind;
+use Modules\Invoice\Enums\InvoicePaperSize;
 use Modules\Invoice\Enums\InvoicePrintLayout;
 use Modules\Invoice\Enums\InvoiceStatus;
 use Modules\Invoice\Enums\InvoiceType;
@@ -122,13 +123,14 @@ final class InvoicePrintService
         $resolvedLayout = $requestedLayout ?? $this->resolveLayout($invoice, printer: $printer);
         $showsFinancialDetail = ! $resolvedLayout->exists && ($resolvedLayout->settings['show_financial_detail'] ?? false);
         $layout = $resolvedLayout->toLegacyPrintLayout();
+        $isThermal = $resolvedLayout->paper_size === InvoicePaperSize::Thermal80mm->value;
         $usesFocusedPrint = $this->usesFocusedPrint($invoice);
         $usesOutboundLayout = $this->isOutbound($invoice)
             && in_array($this->enumValue($invoice->invoice_type), [
                 InvoiceType::Service->value,
                 InvoiceType::Sales->value,
             ], true);
-        $isOutboundA4 = ! $showsFinancialDetail && $usesOutboundLayout && $layout === InvoicePrintLayout::StandardA4;
+        $isOutboundA4 = ! $isThermal && ! $showsFinancialDetail && $usesOutboundLayout && $layout === InvoicePrintLayout::StandardA4;
         $isOutboundContinuous = $usesOutboundLayout && $layout === InvoicePrintLayout::Continuous85By55;
         $lines = $this->lines($invoice->lines, $currency, $showsFinancialDetail);
 
@@ -156,13 +158,15 @@ final class InvoicePrintService
             ],
             'print_layout' => [
                 'value' => $layout->value,
-                'css_class' => $layout->cssClass(),
-                'paper_size' => $layout->paperSize(),
-                'orientation' => $layout->orientation(),
-                'css_page_size' => $layout->cssPageSize(),
-                'css_page_margin' => $isOutboundContinuous
+                'css_class' => $isThermal ? $resolvedLayout->cssClass() : $layout->cssClass(),
+                'paper_size' => $isThermal ? $resolvedLayout->paper_size : $layout->paperSize(),
+                'orientation' => $isThermal ? $resolvedLayout->orientation : $layout->orientation(),
+                'css_page_size' => $isThermal ? $resolvedLayout->cssPageSize() : $layout->cssPageSize(),
+                'css_page_margin' => $isThermal
+                    ? $resolvedLayout->cssPageMargin()
+                    : ($isOutboundContinuous
                     ? $layout->serviceContinuousCssPageMargin()
-                    : $layout->cssPageMargin(),
+                    : $layout->cssPageMargin()),
                 'continuous_width' => $layout->continuousCssWidth(),
                 'continuous_height' => $layout->continuousCssHeight(),
                 'continuous_horizontal_margin' => $layout->continuousCssHorizontalMargin(),
@@ -657,7 +661,7 @@ final class InvoicePrintService
         return $value === '' ? null : $value;
     }
 
-    /** @return array{printed_at:string,printed_by:string,copy_type:?string}|null */
+    /** @return array{printed_at:string,printed_at_short:string,printed_by:string,copy_type:?string}|null */
     private function printContext(Invoice $invoice, ?InvoicePrintContext $context): ?array
     {
         if ($context === null) {
@@ -675,6 +679,7 @@ final class InvoicePrintService
 
         return [
             'printed_at' => $printedAt->format('d M Y h:i A'),
+            'printed_at_short' => $printedAt->format('d/m/y H:i'),
             'printed_by' => $context->printedBy,
             'copy_type' => $context->copyType?->label(),
         ];

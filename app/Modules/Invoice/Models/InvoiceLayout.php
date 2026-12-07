@@ -155,7 +155,7 @@ final class InvoiceLayout extends Model
         return match ($paperSize) {
             InvoicePaperSize::A4->value => 'A4 '.$orientation,
             InvoicePaperSize::A5->value => 'A5 '.$orientation,
-            InvoicePaperSize::Thermal80mm->value => '80mm auto',
+            InvoicePaperSize::Thermal80mm->value => '80mm 297mm',
             InvoicePaperSize::Continuous85By55->value => '215.9mm 139.7mm',
             InvoicePaperSize::Letter->value => 'Letter '.$orientation,
             default => 'A4 portrait',
