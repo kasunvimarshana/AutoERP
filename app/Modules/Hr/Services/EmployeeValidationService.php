@@ -13,8 +13,6 @@ declare(strict_types=1);
 namespace Modules\Hr\Services;
 
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
-use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Modules\Core\Services\DecimalMath;
 use Modules\Hr\DTOs\CreateEmployeeData;
@@ -64,6 +62,9 @@ final class EmployeeValidationService
             in_array('employment_type_id', $data->provided, true) ? $data->employmentTypeId : $employee->employment_type_id,
             in_array('reporting_manager_id', $data->provided, true) ? $data->reportingManagerId : $employee->reporting_manager_id,
         );
+        if (in_array('reporting_manager_id', $data->provided, true)) {
+            $this->assertReportingLineIsAcyclic($employee, $data->reportingManagerId);
+        }
         $this->assertDates(
             in_array('joined_date', $data->provided, true) ? $data->joinedDate : $employee->joined_date?->toDateString(),
             in_array('resigned_date', $data->provided, true) ? $data->resignedDate : $employee->resigned_date?->toDateString(),
@@ -129,17 +130,7 @@ final class EmployeeValidationService
             return;
         }
         $organization = OrganizationUnitModel::query()->find($organizationUnitId);
-        if (! $organization instanceof OrganizationUnitModel) {
-            if (DB::table('organization_units')
-                ->where('id', $organizationUnitId)
-                ->where('tenant_id', '<>', $tenantId)
-                ->exists()) {
-                throw new InvalidArgumentException('Employee organization unit must be active and belong to the tenant.');
-            }
-
-            throw (new ModelNotFoundException)->setModel(OrganizationUnitModel::class, [$organizationUnitId]);
-        }
-        if ((int) $organization->tenant_id !== $tenantId || ! (bool) $organization->is_active) {
+        if ($organization === null || (int) $organization->tenant_id !== $tenantId || ! (bool) $organization->is_active) {
             throw new InvalidArgumentException('Employee organization unit must be active and belong to the tenant.');
         }
     }
@@ -149,20 +140,26 @@ final class EmployeeValidationService
      */
     private function findReference(string $class, int $id, int $tenantId): Model
     {
-        $model = $class::query()->find($id);
+        $model = $class::query()->where('tenant_id', $tenantId)->find($id);
         if ($model instanceof Model) {
             return $model;
         }
 
-        $table = (new $class)->getTable();
-        if (DB::table($table)
-            ->where('id', $id)
-            ->where('tenant_id', '<>', $tenantId)
-            ->exists()) {
-            throw new InvalidArgumentException('HR reference belongs to a different tenant.');
+        throw new InvalidArgumentException('The HR reference is unavailable in this tenant.');
+    }
+
+    private function assertReportingLineIsAcyclic(HrEmployee $employee, ?int $managerId): void
+    {
+        $visited = [(int) $employee->getKey() => true];
+        while ($managerId !== null) {
+            if (isset($visited[$managerId])) {
+                throw new InvalidArgumentException('The reporting manager would create a cycle in the employee hierarchy.');
+            }
+            $visited[$managerId] = true;
+            $parentId = HrEmployee::query()->whereKey($managerId)->value('reporting_manager_id');
+            $managerId = $parentId === null ? null : (int) $parentId;
         }
 
-        throw (new ModelNotFoundException)->setModel($class, [$id]);
     }
 
     private function assertDates(?string $joinedDate, ?string $resignedDate): void

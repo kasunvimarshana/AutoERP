@@ -16,6 +16,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Modules\Hr\Biometric\Contracts\BiometricDeviceAdapterInterface;
 use Modules\Hr\DTOs\DeviceHealthResult;
 use Modules\Hr\DTOs\DeviceLogSyncResult;
@@ -28,6 +29,8 @@ use Symfony\Component\HttpFoundation\Response;
 final class HikvisionIsapiAdapter implements BiometricDeviceAdapterInterface
 {
     private const DEFAULT_PORT = 80;
+
+    private const PAGE_SIZE = 50;
 
     public function ping(HrBiometricDevice $device): DeviceHealthResult
     {
@@ -42,7 +45,7 @@ final class HikvisionIsapiAdapter implements BiometricDeviceAdapterInterface
         $startTime = microtime(true);
 
         try {
-            $client = Http::timeout(3);
+            $client = Http::timeout(3)->withoutRedirecting();
             if (! empty($device->comm_key)) {
                 $client = $client->withDigestAuth('admin', $device->comm_key);
             }
@@ -75,14 +78,17 @@ final class HikvisionIsapiAdapter implements BiometricDeviceAdapterInterface
         }
 
         $url = "http://{$ip}:{$port}/ISAPI/System/time";
-        $xmlPayload = '<Time><timeMode>manual</timeMode><localTime>'.$targetTime->format('Y-m-d\TH:i:s').'</localTime><timeZone>CST-5:30:00</timeZone></Time>';
+        // The device uses a POSIX offset, whose sign is opposite the UTC offset.
+        $offset = abs($targetTime->offset);
+        $deviceTimezone = sprintf('CST%s%d:%02d:00', $targetTime->offset > 0 ? '-' : '+', intdiv($offset, 3600), intdiv($offset % 3600, 60));
+        $xmlPayload = '<Time><timeMode>manual</timeMode><localTime>'.$targetTime->format('Y-m-d\TH:i:s').'</localTime><timeZone>'.$deviceTimezone.'</timeZone></Time>';
 
         try {
-            $client = Http::timeout(3)->withHeaders(['Content-Type' => 'application/xml']);
+            $client = Http::timeout(3)->withoutRedirecting()->withBody($xmlPayload, 'application/xml');
             if (! empty($device->comm_key)) {
                 $client = $client->withDigestAuth('admin', $device->comm_key);
             }
-            $response = $client->put($url, ['body' => $xmlPayload]);
+            $response = $client->put($url);
 
             return $response->successful();
         } catch (\Throwable) {
@@ -100,19 +106,22 @@ final class HikvisionIsapiAdapter implements BiometricDeviceAdapterInterface
         }
 
         $url = "http://{$ip}:{$port}/ISAPI/AccessControl/AcsEvent?format=json";
-        $position = (int) ($cursor ?? '0');
+        [$searchId, $position] = $cursor === null
+            ? [(string) Str::uuid(), 0]
+            : explode(':', $cursor, 2);
+        $position = (int) $position;
 
         $payload = [
             'AcsEventCond' => [
-                'searchID' => '1',
+                'searchID' => $searchId,
                 'searchResultPosition' => $position,
-                'maxResults' => 50,
+                'maxResults' => self::PAGE_SIZE,
                 'major' => 5, // Access Control
             ],
         ];
 
         try {
-            $client = Http::timeout(5);
+            $client = Http::timeout(5)->withoutRedirecting();
             if (! empty($device->comm_key)) {
                 $client = $client->withDigestAuth('admin', $device->comm_key);
             }
@@ -122,42 +131,22 @@ final class HikvisionIsapiAdapter implements BiometricDeviceAdapterInterface
                 return DeviceLogSyncResult::failure("ISAPI event search failed with HTTP {$response->status()}");
             }
 
-            $data = $response->json();
-            $events = $data['AcsEvent']['InfoList'] ?? [];
-            $punches = [];
-
-            foreach ($events as $event) {
-                $pin = (string) ($event['employeeNoString'] ?? $event['cardNo'] ?? '');
-                $timeStr = (string) ($event['time'] ?? '');
-
-                if ($pin === '' || $timeStr === '') {
-                    continue;
-                }
-
-                $punchTime = CarbonImmutable::parse($timeStr)->toDateTimeString();
-                $minor = (int) ($event['minor'] ?? 0);
-
-                // In Hikvision: 75 = verified pass
-                $verifyMethod = match ($event['currentVerifyMode'] ?? '') {
-                    'face' => BiometricVerifyMethod::Face,
-                    'fingerprint' => BiometricVerifyMethod::Fingerprint,
-                    'card' => BiometricVerifyMethod::Card,
-                    default => BiometricVerifyMethod::Unknown,
-                };
-
-                $punches[] = new RawBiometricPunchData(
-                    biometricUserId: $pin,
-                    punchTime: $punchTime,
-                    punchState: BiometricPunchState::Auto,
-                    verifyMethod: $verifyMethod,
-                    cardNumber: isset($event['cardNo']) ? (string) $event['cardNo'] : null,
-                    rawPayload: json_encode($event),
-                );
+            $result = $response->json('AcsEvent');
+            $events = $result['InfoList'] ?? [];
+            if (! is_array($result) || ! is_array($events)) {
+                return DeviceLogSyncResult::failure('ISAPI returned an invalid event search response.');
             }
 
-            $nextCursor = count($punches) > 0 ? (string) ($position + count($punches)) : $cursor;
+            $eventCount = (int) ($result['numOfMatches'] ?? count($events));
+            $nextPosition = $position + $eventCount;
+            $hasMore = ($result['responseStatusStrg'] ?? null) === 'MORE'
+                || $nextPosition < (int) ($result['totalMatches'] ?? 0);
+            if ($hasMore && $eventCount <= 0) {
+                return DeviceLogSyncResult::failure('ISAPI reported more events but returned no search progress.');
+            }
+            $nextCursor = $hasMore ? $searchId.':'.$nextPosition : null;
 
-            return DeviceLogSyncResult::success($punches, $nextCursor);
+            return DeviceLogSyncResult::success($this->parseEvents($events), $nextCursor);
         } catch (\Throwable $e) {
             return DeviceLogSyncResult::failure("ISAPI error: {$e->getMessage()}");
         }
@@ -175,34 +164,47 @@ final class HikvisionIsapiAdapter implements BiometricDeviceAdapterInterface
             return DeviceLogSyncResult::success([]);
         }
 
-        $events = isset($payload['events']) ? $payload['events'] : [$payload];
+        $event = $payload['AccessControllerEvent'] ?? null;
+        $events = is_array($payload['events'] ?? null)
+            ? $payload['events']
+            : [is_array($event) ? $event + ['dateTime' => $payload['dateTime'] ?? null] : $payload];
+
+        return DeviceLogSyncResult::success($this->parseEvents($events));
+    }
+
+    /** @return list<RawBiometricPunchData> */
+    private function parseEvents(array $events): array
+    {
         $punches = [];
 
         foreach ($events as $event) {
-            $pin = (string) ($event['employeeNoString'] ?? $event['cardNo'] ?? $event['user_id'] ?? '');
-            $timeStr = (string) ($event['time'] ?? $event['punch_time'] ?? '');
-
-            if ($pin === '' || $timeStr === '') {
+            if (! is_array($event)) {
                 continue;
             }
 
-            try {
-                $punchTime = CarbonImmutable::parse($timeStr)->toDateTimeString();
-            } catch (\Throwable) {
+            $pin = $event['employeeNoString'] ?? $event['cardNo'] ?? $event['user_id'] ?? '';
+            $time = RawBiometricPunchData::parseTimestamp($event['time'] ?? $event['dateTime'] ?? $event['punch_time'] ?? null);
+            if (! is_scalar($pin) || trim((string) $pin) === '' || strlen((string) $pin) > 64
+                || $time === null) {
                 continue;
             }
 
             $punches[] = new RawBiometricPunchData(
-                biometricUserId: $pin,
-                punchTime: $punchTime,
+                biometricUserId: (string) $pin,
+                punchTime: $time,
                 punchState: BiometricPunchState::Auto,
-                verifyMethod: BiometricVerifyMethod::Face,
-                cardNumber: isset($event['cardNo']) ? (string) $event['cardNo'] : null,
+                verifyMethod: match ($event['currentVerifyMode'] ?? null) {
+                    'face' => BiometricVerifyMethod::Face,
+                    'fingerprint' => BiometricVerifyMethod::Fingerprint,
+                    'card' => BiometricVerifyMethod::Card,
+                    default => BiometricVerifyMethod::Unknown,
+                },
+                cardNumber: is_scalar($event['cardNo'] ?? null) ? (string) $event['cardNo'] : null,
                 rawPayload: json_encode($event),
             );
         }
 
-        return DeviceLogSyncResult::success($punches);
+        return $punches;
     }
 
     public function generatePushResponse(HrBiometricDevice $device, Request $request, DeviceLogSyncResult $syncResult): Response

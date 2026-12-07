@@ -27,8 +27,8 @@ final class EmployeeRelationQueryService
         return $employee->{$relation}()->with($with)->latest('id')->paginate($perPage);
     }
 
-    public function find(HrEmployee $employee, string $relation, int $id): Model
+    public function lock(HrEmployee $employee, string $relation, int $id): Model
     {
-        return $employee->{$relation}()->findOrFail($id);
+        return $employee->{$relation}()->lockForUpdate()->findOrFail($id);
     }
 }

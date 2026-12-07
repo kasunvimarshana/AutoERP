@@ -14,6 +14,7 @@ namespace Modules\Hr\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\Hr\Enums\EmployeeStatus;
 use Modules\Hr\Http\Requests\ChangeEmployeeStatusRequest;
 use Modules\Hr\Http\Requests\EmployeeActionRequest;
@@ -24,11 +25,13 @@ use Modules\Hr\Http\Requests\StoreEmployeeWithRelationsRequest;
 use Modules\Hr\Http\Requests\UpdateEmployeeRequest;
 use Modules\Hr\Http\Resources\EmployeeResource;
 use Modules\Hr\Http\Resources\EmployeeSummaryResource;
+use Modules\Hr\Services\EmployeeAccountService;
 use Modules\Hr\Services\EmployeeAvailabilityService;
 use Modules\Hr\Services\EmployeeCreationService;
 use Modules\Hr\Services\EmployeeQueryService;
 use Modules\Hr\Services\EmployeeStatusService;
 use Modules\Hr\Services\EmployeeUpdateService;
+use Modules\User\Models\UserModel;
 
 final class EmployeeController
 {
@@ -83,12 +86,55 @@ final class EmployeeController
 
     public function changeAvailability(EmployeeRelationRequest $request, int $employee): EmployeeResource
     {
-        return new EmployeeResource($this->availability->updateCurrent($this->queries->employee($employee, $request->tenantId(), $request->organizationUnitId()), $request->availabilityData($request->validated())));
+        $person = $this->queries->employee($employee, $request->tenantId(), $request->organizationUnitId());
+        $person = $this->availability->updateCurrent($person, $request->availabilityData($request->validated()), (int) $request->validated('row_version'));
+
+        return new EmployeeResource($person->load(['department', 'designation', 'employmentType', 'reportingManager']));
     }
 
     public function lookup(ListEmployeeRequest $request, ?string $kind = null): AnonymousResourceCollection
     {
         return EmployeeSummaryResource::collection($this->queries->lookup($request->validated(), $request->tenantId(), $request->organizationUnitId(), $request->perPage(), $kind ?? 'all'));
+    }
+
+    public function lookupSelf(ListEmployeeRequest $request): AnonymousResourceCollection
+    {
+        return EmployeeSummaryResource::collection($this->queries->lookup(
+            $request->validated(), $request->tenantId(), $request->organizationUnitId(), $request->perPage(), 'all', (int) $request->userId(),
+        ));
+    }
+
+    public function account(TenantScopedRequest $request, int $employee): JsonResponse
+    {
+        $person = $this->queries->employee($employee, $request->tenantId(), $request->organizationUnitId());
+        $account = $person->user()->first(['id', 'first_name', 'last_name', 'email']);
+
+        return response()->json(['data' => $account === null ? null : $this->accountOption($account)]);
+    }
+
+    public function accountLookup(TenantScopedRequest $request, int $employee, EmployeeAccountService $accounts): JsonResponse
+    {
+        $validated = $request->validate(['search' => ['nullable', 'string', 'max:100']]);
+        $person = $this->queries->employee($employee, $request->tenantId(), $request->organizationUnitId());
+        $options = $accounts->lookup($person, $request->organizationUnitId(), trim((string) ($validated['search'] ?? '')), $request->perPage());
+
+        return response()->json($options->through($this->accountOption(...)));
+    }
+
+    public function linkAccount(TenantScopedRequest $request, int $employee, EmployeeAccountService $accounts): EmployeeResource
+    {
+        $validated = $request->validate(['row_version' => ['required', 'integer', 'min:1'], 'user_id' => ['present', 'nullable', 'integer', 'min:1']]);
+        $person = $this->queries->employee($employee, $request->tenantId(), $request->organizationUnitId());
+        $userId = isset($validated['user_id']) ? (int) $validated['user_id'] : null;
+        $person = $accounts->link($person, $request->organizationUnitId(), $userId, (int) $validated['row_version']);
+
+        return new EmployeeResource($person->load(['department', 'designation', 'employmentType', 'reportingManager']));
+    }
+
+    /** @return array{id: int, name: string, code: string} */
+    private function accountOption(UserModel $account): array
+    {
+        return ['id' => (int) $account->getKey(), 'name' => $account->name, 'code' => $account->email];
     }
 
     private function changeTo(EmployeeActionRequest $request, int $id, EmployeeStatus $status): EmployeeResource

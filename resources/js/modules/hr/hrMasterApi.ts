@@ -44,6 +44,6 @@ export function updateHrMaster(kind: HrMasterKind, id: number, payload: HrMaster
     return apiClient.put<ApiResource<HrMaster>>(`${hrMasterEndpoints[kind]}/${id}`, payload).then((response) => response.data.data);
 }
 
-export function deleteHrMaster(kind: HrMasterKind, id: number): Promise<void> {
-    return apiClient.delete(`${hrMasterEndpoints[kind]}/${id}`).then(() => undefined);
+export function deleteHrMaster(kind: HrMasterKind, id: number, expectedVersion: number): Promise<void> {
+    return apiClient.delete(`${hrMasterEndpoints[kind]}/${id}`, { data: { expected_version: expectedVersion } }).then(() => undefined);
 }

@@ -171,7 +171,7 @@ export default function EmployeePayslipPage() {
                                     <span>Unpaid Leaves: <strong>{selectedSlip.unpaid_leave_days}</strong></span>
                                     <span>Absent Days: <strong>{selectedSlip.absent_days}</strong></span>
                                     <span>Normal OT: <strong>{selectedSlip.overtime_hours}h</strong></span>
-                                    <span>Double OT: <strong>{selectedSlip.double_time_hours}h</strong></span>
+                                    <span>Holiday/rest day OT <strong>{selectedSlip.double_time_hours}h</strong></span>
                                 </div>
                             </div>
 

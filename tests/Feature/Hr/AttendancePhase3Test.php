@@ -15,7 +15,11 @@ namespace Tests\Feature\Hr;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Modules\Audit\Contracts\AuditRecorderInterface;
+use Modules\Configuration\Contracts\ConfigurationResolverInterface;
 use Modules\Core\Contracts\PermissionCheckerInterface;
+use Modules\Hr\DTOs\PunchData;
+use Modules\Hr\Enums\AttendanceLockStatus;
 use Modules\Hr\Enums\AttendanceStatus;
 use Modules\Hr\Enums\BiometricProtocol;
 use Modules\Hr\Enums\CredentialStatus;
@@ -24,10 +28,13 @@ use Modules\Hr\Enums\EmployeeStatus;
 use Modules\Hr\Enums\LeaveAccrualFrequency;
 use Modules\Hr\Enums\LeaveDurationType;
 use Modules\Hr\Enums\LeaveRequestStatus;
+use Modules\Hr\Enums\PunchType;
 use Modules\Hr\Enums\RegularizationStatus;
 use Modules\Hr\Enums\RegularizationType;
 use Modules\Hr\Enums\ShiftAssignmentType;
+use Modules\Hr\Models\HrAttendanceGeofence;
 use Modules\Hr\Models\HrAttendanceKiosk;
+use Modules\Hr\Models\HrAttendancePeriodClosure;
 use Modules\Hr\Models\HrAttendanceRecord;
 use Modules\Hr\Models\HrAttendanceRegularization;
 use Modules\Hr\Models\HrBiometricDevice;
@@ -36,11 +43,14 @@ use Modules\Hr\Models\HrDepartment;
 use Modules\Hr\Models\HrEmployee;
 use Modules\Hr\Models\HrEmployeeAttendanceCredential;
 use Modules\Hr\Models\HrEmploymentType;
+use Modules\Hr\Models\HrHoliday;
+use Modules\Hr\Models\HrHolidayCalendar;
 use Modules\Hr\Models\HrLeavePolicy;
 use Modules\Hr\Models\HrLeaveRequest;
 use Modules\Hr\Models\HrLeaveType;
 use Modules\Hr\Models\HrShift;
 use Modules\Hr\Models\HrShiftAssignment;
+use Modules\Hr\Services\AttendanceCalculationEngine;
 use Modules\Hr\Services\Capture\DynamicQrSecurityService;
 use Modules\Payroll\Enums\CalculationType;
 use Modules\Payroll\Enums\PayrollCycleType;
@@ -53,6 +63,7 @@ use Modules\Payroll\Models\PayrollSalaryStructureItem;
 use Modules\Payroll\Services\PayrollAttendanceIntegrationService;
 use Modules\Payroll\Services\PayrollCalculationEngine;
 use Modules\User\Models\UserModel;
+use Modules\User\Models\UserOrganizationUnitModel;
 use Tests\Support\ActiveTenantSubscriptionFixture;
 use Tests\Support\OrganizationUnitFixture;
 use Tests\Support\TenantUserFixture;
@@ -61,6 +72,50 @@ use Tests\TestCase;
 final class AttendancePhase3Test extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_closing_a_workspace_period_blocks_late_evidence_for_previously_empty_days(): void
+    {
+        $this->withoutMiddleware();
+        $this->trustTenantScopedRequestContextFromPayload();
+        $tenant = $this->tenant();
+
+        $this->withTenantExecutionContext($tenant, function () use ($tenant): void {
+            $user = $this->createUser($tenant);
+            $this->actingAs(UserModel::query()->findOrFail($user));
+            $org = OrganizationUnitFixture::create(['tenant_id' => $tenant, 'name' => 'Main Office', 'code' => 'CLOSED-ATT']);
+            $otherOrg = OrganizationUnitFixture::create(['tenant_id' => $tenant, 'name' => 'Other Office', 'code' => 'OPEN-ATT']);
+            $employee = $this->createEmployee($tenant, $org, 'Main worker', 'EMP-CLOSED', $user);
+            $other = $this->createEmployee($tenant, $otherOrg, 'Other worker', 'EMP-OPEN', $user);
+            $scope = ['tenant_id' => $tenant, 'organization_unit_id' => $org];
+            $engine = app(AttendanceCalculationEngine::class);
+            $engine->recordPunch($tenant, new PunchData(employeeId: $employee->id, punchType: PunchType::In, punchTime: '2026-11-01 08:00:00'));
+
+            $range = $scope + ['start_date' => '2026-11-01', 'end_date' => '2026-11-03'];
+            $this->postJson('/api/v1/hr/attendance/lock', $range)->assertOk()->assertJsonPath('data.locked_count', 1);
+            $this->postJson('/api/v1/hr/attendance/lock', $range)->assertOk()->assertJsonPath('data.locked_count', 0);
+            self::assertSame(1, HrAttendancePeriodClosure::query()->count());
+            self::assertSame(AttendanceLockStatus::Finalized, $employee->attendanceRecords()->firstOrFail()->lock_status);
+            self::assertNull($engine->recalculateDailyRecord($tenant, $employee->id, '2026-11-02', scanAnomalies: true));
+
+            $this->postJson('/api/v1/hr/attendance/regularize', $scope + [
+                'employee_id' => $employee->id, 'attendance_date' => '2026-11-02',
+                'regularization_type' => 'missing_in', 'reason_code' => 'forgot_to_punch', 'proposed_clock_in' => '2026-11-02 08:00:00',
+            ])->assertUnprocessable();
+            $unpaid = HrLeaveType::query()->create($scope + ['code' => 'LOCK-UNPAID', 'name' => 'Unpaid Leave', 'is_paid' => false]);
+            $leaveId = $this->postJson('/api/v1/hr/leave-requests', $scope + [
+                'employee_id' => $employee->id, 'leave_type_id' => $unpaid->id,
+                'start_date' => '2026-11-02', 'end_date' => '2026-11-02', 'reason' => 'Late request',
+            ])->assertCreated()->json('data.id');
+            $this->patchJson("/api/v1/hr/leave-requests/{$leaveId}/action", $scope + ['expected_version' => 1, 'approve' => true])->assertUnprocessable();
+
+            $openPunch = $engine->recordPunch($tenant, new PunchData(employeeId: $other->id, punchType: PunchType::In, punchTime: '2026-11-02 08:00:00'));
+            self::assertSame($other->id, $openPunch->employee_id);
+            self::assertSame(1, $employee->attendanceRecords()->count());
+            $this->expectException(\InvalidArgumentException::class);
+            $this->expectExceptionMessage('Cannot record a punch for finalized attendance.');
+            $engine->recordPunch($tenant, new PunchData(employeeId: $employee->id, punchType: PunchType::In, punchTime: '2026-11-02 08:00:00'));
+        });
+    }
 
     public function test_regularization_action_cancel_and_direct_adjust_enforce_occ_and_ownership(): void
     {
@@ -210,6 +265,13 @@ final class AttendancePhase3Test extends TestCase
             $orgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-CAP']);
             $empA = $this->createEmployee($tenantId, $orgId, 'Emp A', 'EMP-CAP-A', $userA);
             $empB = $this->createEmployee($tenantId, $orgId, 'Emp B', 'EMP-CAP-B');
+            HrEmployeeAttendanceCredential::query()->create([
+                'tenant_id' => $tenantId,
+                'employee_id' => $empB->id,
+                'credential_type' => CredentialType::RfidCard,
+                'credential_value' => 'EMP-B-BADGE',
+                'status' => CredentialStatus::Active,
+            ]);
 
             $shift = HrShift::create([
                 'tenant_id' => $tenantId,
@@ -241,6 +303,19 @@ final class AttendancePhase3Test extends TestCase
 
             // User A cannot punch for Emp B
             $this->actingAs(UserModel::query()->findOrFail($userA));
+            $context = ['tenant_id' => $tenantId, 'organization_unit_id' => $orgId];
+            $this->postJson('/api/v1/hr/attendance/punch', $context + [
+                'employee_id' => $empB->id, 'punch_type' => 'in',
+            ])->assertForbidden();
+            $this->postJson('/api/v1/hr/attendance/punch', $context + [
+                'employee_id' => $empA->id, 'punch_type' => 'in', 'punch_time' => '2026-11-20 08:00:00',
+            ])->assertForbidden();
+            $this->postJson('/api/v1/hr/attendance/capture/rfid', $context + [
+                'card_uid' => 'EMP-B-BADGE', 'punch_type' => 'in',
+            ])->assertForbidden();
+            $this->postJson('/api/v1/hr/attendance/capture', $context + [
+                'capture_method' => 'manual_admin', 'payload' => ['employee_id' => $empA->id, 'punch_type' => 'in'],
+            ])->assertForbidden();
             $this->postJson('/api/v1/hr/attendance/capture/web', [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
@@ -294,6 +369,111 @@ final class AttendancePhase3Test extends TestCase
         });
     }
 
+    public function test_overnight_punches_use_workspace_time_and_finalized_days_reject_new_data(): void
+    {
+        $this->mock(ConfigurationResolverInterface::class)->shouldReceive('value')->andReturn('Asia/Colombo');
+        $tenantId = $this->tenant();
+
+        $this->withTenantExecutionContext($tenantId, function () use ($tenantId): void {
+            $org = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-NIGHT']);
+            $employee = $this->createEmployee($tenantId, $org, 'Night', 'EMP-NIGHT');
+            $shift = HrShift::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $org, 'code' => 'NIGHT',
+                'name' => 'Night shift', 'start_time' => '22:00:00', 'end_time' => '06:00:00',
+            ]);
+            $employee->shiftAssignments()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $org, 'shift_id' => $shift->id,
+                'assignment_type' => ShiftAssignmentType::SpecificDate, 'start_date' => '2026-12-03',
+            ]);
+
+            $engine = app(AttendanceCalculationEngine::class);
+            $clockIn = $engine->recordPunch($tenantId, new PunchData($employee->id, PunchType::In, '2026-12-03T16:30:00+00:00', idempotencyHash: hash('sha256', 'in')));
+            $clockOut = $engine->recordPunch($tenantId, new PunchData($employee->id, PunchType::Out, '2026-12-04T01:00:00+00:00'));
+            $day = $clockOut->attendanceRecord()->firstOrFail();
+            self::assertSame('2026-12-03', $day->attendance_date->toDateString());
+            self::assertSame('2026-12-03T16:30:00+00:00', $day->first_punch_in->toImmutable()->utc()->toIso8601String());
+            self::assertSame(510, $day->total_worked_minutes);
+            self::assertSame(30, $day->overtime_minutes);
+
+            $day->update(['lock_status' => AttendanceLockStatus::Finalized]);
+            self::assertSame($clockIn->getKey(), $engine->recordPunch($tenantId, new PunchData($employee->id, PunchType::In, '2026-12-03T16:30:00+00:00', idempotencyHash: hash('sha256', 'in')))->getKey());
+            try {
+                $engine->recordPunch($tenantId, new PunchData($employee->id, PunchType::In, '2026-12-03T16:31:00+00:00'));
+                self::fail('Expected a finalized-period validation error.');
+            } catch (\InvalidArgumentException $exception) {
+                self::assertStringContainsString('finalized attendance', $exception->getMessage());
+            }
+            self::assertSame(2, $employee->attendancePunches()->count());
+
+            $nextIn = $engine->recordPunch($tenantId, new PunchData($employee->id, PunchType::In, '2026-12-04T02:30:00+00:00'));
+            self::assertSame('2026-12-04', $nextIn->attendance_date->toDateString());
+            self::assertNotSame($day->getKey(), $nextIn->attendance_record_id);
+        });
+    }
+
+    public function test_location_capture_enforces_selected_and_implicit_geofences(): void
+    {
+        $this->withoutMiddleware();
+        $this->trustTenantScopedRequestContextFromPayload();
+        $tenantId = $this->tenant();
+
+        $this->withTenantExecutionContext($tenantId, function () use ($tenantId): void {
+            $user = $this->createUser($tenantId);
+            $this->actingAs(UserModel::query()->findOrFail($user));
+            $org = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-FENCE']);
+            $employee = $this->createEmployee($tenantId, $org, 'Geofence', 'EMP-GEO', $user);
+            $fence = HrAttendanceGeofence::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $org, 'code' => 'FENCE', 'name' => 'Office',
+                'latitude' => 6.9271, 'longitude' => 79.8612, 'radius_meters' => 100, 'is_active' => true,
+            ]);
+            $kiosk = HrAttendanceKiosk::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $org, 'kiosk_code' => 'FENCE-K', 'name' => 'Office kiosk',
+                'geofence_id' => $fence->id, 'secret_key' => 'test-secret', 'rotation_seconds' => 60, 'is_active' => true,
+            ]);
+            $token = app(DynamicQrSecurityService::class)->generateToken($kiosk)['token'];
+            $context = ['tenant_id' => $tenantId, 'organization_unit_id' => $org, 'employee_id' => $employee->id, 'punch_type' => 'in'];
+            $this->postJson('/api/v1/hr/attendance/capture/mobile', $context + ['latitude' => 0, 'longitude' => 0])->assertUnprocessable();
+            $this->postJson('/api/v1/hr/attendance/capture/mobile', $context + ['latitude' => 6.9271, 'longitude' => 79.8612, 'geofence_id' => $fence->id + 100])->assertUnprocessable();
+            $this->postJson('/api/v1/hr/attendance/capture/qr-scan', $context + ['qr_token' => $token])->assertUnprocessable();
+            $this->postJson('/api/v1/hr/attendance/capture/qr-scan', $context + ['qr_token' => $token, 'latitude' => 6.9271, 'longitude' => 79.8612])
+                ->assertCreated()->assertJsonPath('data.geofence_id', $fence->id);
+            self::assertSame(1, $employee->attendancePunches()->count());
+        });
+    }
+
+    public function test_employee_account_link_restricts_assignment_and_enables_self_service(): void
+    {
+        $this->withoutMiddleware();
+        $this->trustTenantScopedRequestContextFromPayload();
+        $tenant = $this->tenant();
+        $this->mock(AuditRecorderInterface::class)->shouldReceive('record')->once();
+
+        $this->withTenantExecutionContext($tenant, function () use ($tenant): void {
+            $org = OrganizationUnitFixture::create(['tenant_id' => $tenant, 'name' => 'HQ', 'code' => 'ACCOUNT-HQ']);
+            $admin = $this->createUser($tenant);
+            $newUser = $this->createUser($tenant);
+            $employee = $this->createEmployee($tenant, $org, 'Link', 'EMP-LINK');
+            $other = $this->createEmployee($tenant, $org, 'Other', 'EMP-OTHER');
+            $context = ['tenant_id' => $tenant, 'organization_unit_id' => $org];
+            $path = "/api/v1/hr/employees/{$employee->id}/account";
+
+            $this->actingAs(UserModel::query()->findOrFail($admin));
+            $this->putJson($path, $context + ['row_version' => 1, 'user_id' => $newUser])->assertUnprocessable();
+
+            UserOrganizationUnitModel::query()->create([
+                'tenant_id' => $tenant, 'organization_unit_id' => $org, 'user_id' => $newUser,
+                'status' => 'active', 'is_default' => false,
+            ]);
+            $this->putJson($path, $context + ['row_version' => 1, 'user_id' => $newUser])->assertOk()->assertJsonPath('data.row_version', 2);
+            $this->putJson($path, $context + ['row_version' => 1, 'user_id' => null])->assertConflict();
+            $this->putJson("/api/v1/hr/employees/{$other->id}/account", $context + ['row_version' => 1, 'user_id' => $newUser])->assertUnprocessable();
+
+            $this->actingAs(UserModel::query()->findOrFail($newUser));
+            $this->getJson('/api/v1/hr/employees/lookup/self?'.http_build_query($context))->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $employee->id);
+            $this->postJson('/api/v1/hr/attendance/punch', $context + ['employee_id' => $employee->id, 'punch_type' => 'in'])->assertCreated();
+        });
+    }
+
     public function test_zkteco_cdata_rejects_ambiguous_serial_across_tenants_and_disambiguates_via_tenant_or_token(): void
     {
         $tenantA = $this->tenant();
@@ -327,8 +507,10 @@ final class AttendancePhase3Test extends TestCase
         $this->get('/api/v1/hr/biometric/push/zkteco/cdata?SN=SHARED-SN-100&options=all')
             ->assertStatus(409);
 
-        // 2. Disambiguated via tenant-scoped route
+        // 2. Tenant-scoped routes still require a configured device's token
         $this->get("/api/v1/hr/biometric/push/zkteco/{$tenantA}/cdata?SN=SHARED-SN-100&options=all")
+            ->assertUnauthorized();
+        $this->get("/api/v1/hr/biometric/push/zkteco/{$tenantA}/cdata?SN=SHARED-SN-100&options=all&token=token-tenant-a")
             ->assertStatus(200)
             ->assertSee('GET OPTION FROM: SHARED-SN-100');
 
@@ -404,6 +586,8 @@ final class AttendancePhase3Test extends TestCase
 
         // 2. Hikvision disambiguated via tenant-scoped route -> 200, ingested only for Tenant A
         $this->postJson("/api/v1/hr/biometric/push/hikvision/{$tenantA}", $hikPayload)
+            ->assertUnauthorized();
+        $this->postJson("/api/v1/hr/biometric/push/hikvision/{$tenantA}", $hikPayload, ['X-Device-Token' => 'hik-token-a'])
             ->assertStatus(200)
             ->assertJsonPath('status', 'OK')
             ->assertJsonPath('received', 1);
@@ -509,7 +693,7 @@ final class AttendancePhase3Test extends TestCase
 
         // 2. Disambiguated via tenant-scoped route -> 200 for Tenant A only
         $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.50'])
-            ->postJson("/api/v1/hr/biometric/push/hikvision/{$tenantA}", $payloadWithoutSerial)
+            ->postJson("/api/v1/hr/biometric/push/hikvision/{$tenantA}", $payloadWithoutSerial, ['X-Device-Token' => 'hik-ip-token-a'])
             ->assertStatus(200)
             ->assertJsonPath('received', 1);
 
@@ -536,6 +720,18 @@ final class AttendancePhase3Test extends TestCase
             $this->actingAs(UserModel::query()->findOrFail($userId));
             $orgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'HQ', 'code' => 'HQ-MST']);
             $emp = $this->createEmployee($tenantId, $orgId, 'Cred Emp', 'EMP-CRED-1');
+
+            $scope = ['tenant_id' => $tenantId, 'organization_unit_id' => $orgId];
+            $contacts = "/api/v1/hr/employees/{$emp->id}/contacts";
+            $contactId = $this->postJson($contacts, $scope + ['contact_name' => 'First contact', 'is_primary' => true])
+                ->assertCreated()->assertJsonPath('data.row_version', 1)->json('data.id');
+            $this->postJson($contacts, $scope + ['contact_name' => 'Second primary', 'is_primary' => true])
+                ->assertUnprocessable();
+            $this->putJson("{$contacts}/{$contactId}", $scope + ['contact_name' => 'Updated Contact', 'is_primary' => true, 'expected_version' => 1])
+                ->assertOk()->assertJsonPath('data.row_version', 2);
+            $this->deleteJson("{$contacts}/{$contactId}", $scope + ['expected_version' => 1])->assertConflict();
+            $this->deleteJson("{$contacts}/{$contactId}", $scope)->assertUnprocessable()->assertJsonValidationErrors('expected_version');
+            $this->deleteJson("{$contacts}/{$contactId}", $scope + ['expected_version' => 2])->assertNoContent();
 
             // 1. Credential destroy OCC
             $cred = HrEmployeeAttendanceCredential::create([
@@ -596,14 +792,25 @@ final class AttendancePhase3Test extends TestCase
                 'is_active' => true,
             ]);
 
+            $this->putJson("/api/v1/hr/departments/{$parentDept->id}", [
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $orgId,
+                'code' => 'DEPT-PARENT',
+                'name' => 'Cycle test',
+                'parent_id' => $childDept->id,
+                'expected_version' => 2,
+            ])->assertUnprocessable();
+
             $this->deleteJson("/api/v1/hr/departments/{$parentDept->id}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 2,
             ])->assertStatus(422);
 
             $this->deleteJson("/api/v1/hr/departments/{$childDept->id}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 1,
             ])->assertStatus(204);
 
             // 4. Delete guard: leave policy referencing department and employment type
@@ -637,11 +844,13 @@ final class AttendancePhase3Test extends TestCase
             $this->deleteJson("/api/v1/hr/departments/{$parentDept->id}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 2,
             ])->assertStatus(422);
 
             $this->deleteJson("/api/v1/hr/employment-types/{$empType->id}", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 1,
             ])->assertStatus(422);
         });
     }
@@ -726,6 +935,18 @@ final class AttendancePhase3Test extends TestCase
                 'attendance_date' => '2026-11-04',
                 'status' => AttendanceStatus::Holiday,
             ]);
+            $calendar = HrHolidayCalendar::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgId,
+                'code' => 'PAYROLL-2026', 'name' => 'Payroll Calendar', 'calendar_year' => 2026,
+            ]);
+            $holiday = HrHoliday::query()->create([
+                'tenant_id' => $tenantId, 'organization_unit_id' => $orgId, 'calendar_id' => $calendar->id,
+                'name' => 'Payroll Holiday', 'holiday_date' => '2026-11-04', 'overtime_multiplier' => '2.50',
+            ]);
+            $engine = app(AttendanceCalculationEngine::class);
+            $engine->recordPunch($tenantId, new PunchData(employeeId: $employee->id, punchType: PunchType::In, punchTime: '2026-11-04 08:00:00'));
+            $engine->recordPunch($tenantId, new PunchData(employeeId: $employee->id, punchType: PunchType::Out, punchTime: '2026-11-04 09:31:00'));
+            $holiday->update(['overtime_multiplier' => '3.00']);
             HrAttendanceRecord::create([
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
@@ -775,13 +996,14 @@ final class AttendancePhase3Test extends TestCase
             // Absent (1.0) + HalfDay (0.5) = 1.50; OnLeave & Holiday excluded from absent_days
             $this->assertSame('1.50', $agg['absent_days']);
             $this->assertSame('1.00', $agg['unpaid_leave_days']);
+            $this->assertSame(['2.50' => 91], $agg['holiday_overtime_minutes_by_multiplier']);
 
             $payslip = app(PayrollCalculationEngine::class)->calculateForEmployee($employee, $period, $structure, $assignment);
             $this->assertNotNull($payslip);
-            // Gross = 2000.0000; Deductions = 1.50 * 100 (150) + 1.00 * 100 (100) = 250.0000; Net = 1750.0000
-            $this->assertSame('2000.0000', $payslip->grossPay);
+            // 91 holiday minutes at 2.50 times the 12.50 hourly rate add 47.3958.
+            $this->assertSame('2047.3958', $payslip->grossPay);
             $this->assertSame('250.0000', $payslip->totalDeductions);
-            $this->assertSame('1750.0000', $payslip->netPay);
+            $this->assertSame('1797.3958', $payslip->netPay);
         });
     }
 

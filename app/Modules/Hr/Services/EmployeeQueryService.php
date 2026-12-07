@@ -12,15 +12,21 @@ declare(strict_types=1);
 
 namespace Modules\Hr\Services;
 
+use Illuminate\Container\Attributes\Tag;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
+use Modules\Hr\Contracts\EmployeeArchiveBlockerInterface;
 use Modules\Hr\Models\HrEmployee;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class EmployeeQueryService
 {
+    /** @param iterable<EmployeeArchiveBlockerInterface> $archiveBlockers */
+    public function __construct(
+        #[Tag(EmployeeArchiveBlockerInterface::TAG)] private readonly iterable $archiveBlockers,
+    ) {}
+
     public function paginate(array $criteria, int $tenantId, ?int $organizationUnitId, int $perPage): LengthAwarePaginator
     {
         return $this->criteria($this->base($tenantId, $organizationUnitId), $criteria)
@@ -34,9 +40,9 @@ final class EmployeeQueryService
         return $this->employee($id, $tenantId, $organizationUnitId)->load(['department', 'designation', 'employmentType', 'reportingManager']);
     }
 
-    public function employee(int $id, int $tenantId, ?int $organizationUnitId): HrEmployee
+    public function employee(int $id, int $tenantId, ?int $organizationUnitId, bool $lock = false): HrEmployee
     {
-        return $this->base($tenantId, $organizationUnitId)->findOrFail($id);
+        return $this->base($tenantId, $organizationUnitId)->when($lock, static fn ($query) => $query->lockForUpdate())->findOrFail($id);
     }
 
     public function delete(HrEmployee $employee, int $rowVersion): void
@@ -72,45 +78,26 @@ final class EmployeeQueryService
             throw new ConflictHttpException('Employee cannot be deleted while other employees report to them.');
         }
 
-        if (Schema::hasTable('vehicle_rental_running_charts')
-            && DB::table('vehicle_rental_running_charts')
-                ->where('tenant_id', $tenantId)
-                ->where('driver_employee_id', $employeeId)
-                ->exists()) {
-            throw new ConflictHttpException('Employee cannot be deleted while assigned as driver in vehicle rental running charts.');
+        if ($employee->attendanceRecords()->exists() || $employee->attendancePunches()->exists()
+            || $employee->leaveRequests()->exists() || $employee->compOffClaims()->exists()
+            || $employee->shiftAssignments()->exists()) {
+            throw new ConflictHttpException('Employee cannot be deleted while referenced by HR operations. Deactivate the employee to retain their history.');
         }
 
-        if (Schema::hasTable('vehicle_rental_reassignments')
-            && DB::table('vehicle_rental_reassignments')
-                ->where('tenant_id', $tenantId)
-                ->where(function ($query) use ($employeeId): void {
-                    $query->where('previous_driver_employee_id', $employeeId)
-                        ->orWhere('new_driver_employee_id', $employeeId);
-                })
-                ->exists()) {
-            throw new ConflictHttpException('Employee cannot be deleted while referenced in driver reassignments.');
-        }
-
-        if (Schema::hasTable('vehicle_service_jobs')
-            && DB::table('vehicle_service_jobs')
-                ->where('tenant_id', $tenantId)
-                ->where('supervisor_employee_id', $employeeId)
-                ->exists()) {
-            throw new ConflictHttpException('Employee cannot be deleted while assigned as supervisor in service jobs.');
-        }
-
-        if (Schema::hasTable('vehicle_service_line_employees')
-            && DB::table('vehicle_service_line_employees')
-                ->where('tenant_id', $tenantId)
-                ->where('employee_id', $employeeId)
-                ->exists()) {
-            throw new ConflictHttpException('Employee cannot be deleted while assigned to service job lines.');
+        foreach ($this->archiveBlockers as $blocker) {
+            $reason = $blocker->blockingReason($tenantId, $employeeId);
+            if ($reason !== null) {
+                throw new ConflictHttpException($reason);
+            }
         }
     }
 
-    public function lookup(array $criteria, int $tenantId, ?int $organizationUnitId, int $perPage, string $kind = 'all'): LengthAwarePaginator
+    public function lookup(array $criteria, int $tenantId, ?int $organizationUnitId, int $perPage, string $kind = 'all', ?int $userId = null): LengthAwarePaginator
     {
         $query = $this->criteria($this->base($tenantId, $organizationUnitId), $criteria);
+        if ($userId !== null) {
+            $query->where('user_id', $userId);
+        }
         if ($kind === 'active') {
             $query->active();
         }

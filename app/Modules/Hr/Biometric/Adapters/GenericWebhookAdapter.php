@@ -63,10 +63,11 @@ final class GenericWebhookAdapter implements BiometricDeviceAdapterInterface
     {
         // Check HMAC or Auth Token if configured
         if (! empty($device->auth_token)) {
-            $bearer = $request->bearerToken();
+            $token = $request->query('token') ?? $request->header('X-Device-Token') ?? $request->bearerToken();
             $signature = $request->header('X-Biometric-Signature');
 
-            if ($bearer !== $device->auth_token && ! $this->validateHmac($device->auth_token, (string) $request->getContent(), $signature)) {
+            if ((! is_string($token) || ! hash_equals($device->auth_token, trim($token)))
+                && ! $this->validateHmac($device->auth_token, (string) $request->getContent(), $signature)) {
                 return DeviceLogSyncResult::failure('Unauthorized: Invalid biometric auth token or HMAC signature.');
             }
         }
@@ -83,16 +84,9 @@ final class GenericWebhookAdapter implements BiometricDeviceAdapterInterface
                 continue;
             }
 
-            $pin = (string) ($item['user_id'] ?? $item['biometric_user_id'] ?? $item['pin'] ?? $item['employee_no'] ?? '');
-            $timeStr = (string) ($item['punch_time'] ?? $item['timestamp'] ?? $item['time'] ?? '');
-
-            if ($pin === '' || $timeStr === '') {
-                continue;
-            }
-
-            try {
-                $punchTime = CarbonImmutable::parse($timeStr)->toDateTimeString();
-            } catch (\Throwable) {
+            $pin = $item['user_id'] ?? $item['biometric_user_id'] ?? $item['pin'] ?? $item['employee_no'] ?? '';
+            $punchTime = RawBiometricPunchData::parseTimestamp($item['punch_time'] ?? $item['timestamp'] ?? $item['time'] ?? null);
+            if (! is_scalar($pin) || trim((string) $pin) === '' || strlen((string) $pin) > 64 || $punchTime === null) {
                 continue;
             }
 
@@ -118,7 +112,7 @@ final class GenericWebhookAdapter implements BiometricDeviceAdapterInterface
             };
 
             $punches[] = new RawBiometricPunchData(
-                biometricUserId: $pin,
+                biometricUserId: (string) $pin,
                 punchTime: $punchTime,
                 punchState: $punchState,
                 verifyMethod: $verifyMethod,

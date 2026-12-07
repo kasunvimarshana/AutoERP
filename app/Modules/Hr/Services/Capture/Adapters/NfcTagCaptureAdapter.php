@@ -65,6 +65,8 @@ final class NfcTagCaptureAdapter implements AttendanceCaptureAdapterInterface
             throw new InvalidArgumentException("Unrecognized nfc_tag credential [{$tagUid}].");
         }
 
+        $credential->assertCaptureOwner($payload['credential_user_id'] ?? null);
+
         if ($credential->status !== CredentialStatus::Active) {
             throw new InvalidArgumentException("Credential [{$tagUid}] is currently {$credential->status->value}.");
         }
@@ -84,7 +86,7 @@ final class NfcTagCaptureAdapter implements AttendanceCaptureAdapterInterface
         return $this->calculationEngine->recordPunch($tenantId, new PunchData(
             employeeId: (int) $credential->employee_id,
             punchType: $punchType,
-            punchTime: $now->toDateTimeString(),
+            punchTime: isset($payload['punch_time']) ? (string) $payload['punch_time'] : $now->toIso8601String(),
             punchSource: PunchSource::Mobile,
             captureMethod: CaptureMethod::NfcTag,
             deviceId: isset($payload['device_id']) ? (string) $payload['device_id'] : null,

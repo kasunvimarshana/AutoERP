@@ -14,10 +14,12 @@ namespace Modules\VehicleService\Providers;
 
 use Illuminate\Support\ServiceProvider;
 use Modules\Core\Contracts\PermissionDefinitionRegistryInterface;
+use Modules\Hr\Contracts\EmployeeArchiveBlockerInterface;
 use Modules\Invoice\Contracts\InvoiceSourceRestorationHandlerInterface;
 use Modules\Vehicle\Contracts\VehicleAvailabilityBlockerInterface;
 use Modules\VehicleService\Console\Commands\ImportLegacyVehicleServiceHistoryCommand;
 use Modules\VehicleService\Constants\VehicleServicePermission;
+use Modules\VehicleService\Services\Availability\ServiceEmployeeArchiveBlocker;
 use Modules\VehicleService\Services\Availability\VehicleServiceAvailabilityBlocker;
 use Modules\VehicleService\Services\Invoice\VehicleServiceInvoiceRestorationHandler;
 
@@ -34,6 +36,7 @@ final class VehicleServiceServiceProvider extends ServiceProvider
             [VehicleServiceAvailabilityBlocker::class],
             VehicleAvailabilityBlockerInterface::TAG,
         );
+        $this->app->tag([ServiceEmployeeArchiveBlocker::class], EmployeeArchiveBlockerInterface::TAG);
     }
 
     public function boot(): void

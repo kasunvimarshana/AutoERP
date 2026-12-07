@@ -23,7 +23,7 @@ type Field = {
     options?: string[];
 };
 
-export function SimpleEmployeeRelationTab<T extends { id: number }, P extends object>({
+export function SimpleEmployeeRelationTab<T extends { id: number; row_version: number }, P extends object>({
     employeeId,
     title,
     api,
@@ -39,8 +39,8 @@ export function SimpleEmployeeRelationTab<T extends { id: number }, P extends ob
     api: {
         list: (id: number, page: number, signal: AbortSignal) => Promise<ApiCollection<T>>;
         create: (id: number, payload: P) => Promise<T>;
-        update: (id: number, rowId: number, payload: P) => Promise<T>;
-        remove: (id: number, rowId: number) => Promise<unknown>;
+        update: (id: number, rowId: number, payload: P, expectedVersion: number) => Promise<T>;
+        remove: (id: number, rowId: number, expectedVersion: number) => Promise<unknown>;
     };
 }) {
     const auth = useAuth();

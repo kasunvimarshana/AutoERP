@@ -65,7 +65,7 @@ final class FileUploadCaptureAdapter implements AttendanceCaptureAdapterInterfac
         return $this->calculationEngine->recordPunch($tenantId, new PunchData(
             employeeId: $employeeId,
             punchType: $punchType,
-            punchTime: $punchTime->toDateTimeString(),
+            punchTime: $rawPunchTime,
             punchSource: PunchSource::ManualEntry,
             captureMethod: CaptureMethod::FileUpload,
             notes: isset($payload['notes']) ? (string) $payload['notes'] : null,

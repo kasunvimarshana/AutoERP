@@ -9,11 +9,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/shared/components/Button';
 import { LoadingState } from '@/shared/components/LoadingState';
+import { LookupSelect } from '@/shared/components/LookupSelect';
 import { Modal } from '@/shared/components/Modal';
 import { Pagination } from '@/shared/components/Pagination';
 import { StatusBadge } from '@/shared/components/StatusBadge';
 import type { PaginationMeta } from '@/shared/types/pagination';
-import { businessDateInputValue } from '@/shared/utils/businessDate';
+import type { NamedResource } from '@/shared/types/common';
+import type { LookupLoadParams } from '@/shared/types/lookup';
+import { businessDateInputValue, formatBusinessDate } from '@/shared/utils/businessDate';
 import { EmployeeLookupSelect } from '../EmployeeLookupSelect';
 import { HrLeaveTypeSelect } from '../HrLeaveTypeSelect';
 import { extractHrApiError } from '../roster/rosterError';
@@ -23,6 +26,7 @@ import {
     cancelLeaveRequest,
     listLeaveBalances,
     listLeaveRequests,
+    searchLeaveAttachments,
 } from '../../hrApi';
 import {
     getLeaveDurationTypeLabel,
@@ -47,6 +51,8 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
     const [statusFilter, setStatusFilter] = useState('');
     const [calendarYear, setCalendarYear] = useState(() => Number(businessDateInputValue().slice(0, 4)));
     const [balances, setBalances] = useState<HrLeaveBalance[]>([]);
+    const [balancePage, setBalancePage] = useState(1);
+    const [balanceMeta, setBalanceMeta] = useState<PaginationMeta>();
     const [requests, setRequests] = useState<HrLeaveRequest[]>([]);
     const [meta, setMeta] = useState<PaginationMeta | undefined>();
     const [page, setPage] = useState(1);
@@ -62,6 +68,7 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
     const [durationType, setDurationType] = useState<LeaveDurationType>('full_day');
     const [totalDays, setTotalDays] = useState('1.00');
     const [reason, setReason] = useState('');
+    const [attachment, setAttachment] = useState<NamedResource | null>(null);
     const [applyModalError, setApplyModalError] = useState<string | null>(null);
     const [submittingApply, setSubmittingApply] = useState(false);
 
@@ -71,6 +78,9 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
     const [cancelModalError, setCancelModalError] = useState<string | null>(null);
     const [submittingCancel, setSubmittingCancel] = useState(false);
 
+    const searchAttachments = useCallback((params: LookupLoadParams) =>
+        applyEmployee ? searchLeaveAttachments(applyEmployee.id, params) : Promise.resolve({ data: [] }), [applyEmployee]);
+
     const fetchData = useCallback((targetPage = page) => {
         setLoading(true);
         setError(null);
@@ -79,7 +89,8 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
             listLeaveBalances({
                 employee_id: selectedEmployee?.id,
                 calendar_year: calendarYear,
-                per_page: 50,
+                page: balancePage,
+                per_page: 24,
             }),
             listLeaveRequests({
                 employee_id: selectedEmployee?.id,
@@ -90,12 +101,13 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
         ])
             .then(([balRes, reqRes]) => {
                 setBalances(balRes.data);
+                setBalanceMeta(balRes.meta);
                 setRequests(reqRes.data);
                 setMeta(reqRes.meta);
             })
             .catch((err) => setError(extractHrApiError(err, 'Failed to load leave data')))
             .finally(() => setLoading(false));
-    }, [calendarYear, page, selectedEmployee?.id, statusFilter]);
+    }, [balancePage, calendarYear, page, selectedEmployee?.id, statusFilter]);
 
     useEffect(() => {
         queueMicrotask(() => {
@@ -111,6 +123,7 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
         setDurationType('full_day');
         setTotalDays('1.00');
         setReason('');
+        setAttachment(null);
         setApplyModalError(null);
         setShowApplyModal(true);
     };
@@ -125,9 +138,10 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                 employee_id: applyEmployee.id,
                 leave_type_id: selectedLeaveType.id,
                 start_date: startDate,
-                end_date: endDate,
+                end_date: durationType === 'full_day' ? endDate : startDate,
                 total_days: durationType === 'custom_hours' ? totalDays : undefined,
                 duration_type: durationType,
+                attachment_document_id: attachment?.id,
                 reason,
             });
             setShowApplyModal(false);
@@ -183,6 +197,7 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                             value={selectedEmployee}
                             onChange={(emp) => {
                                 setSelectedEmployee(emp);
+                                setBalancePage(1);
                                 setPage(1);
                             }}
                         />
@@ -195,7 +210,7 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                             max={2100}
                             className="mt-1 w-28 rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
                             value={calendarYear}
-                            onChange={(e) => setCalendarYear(Number(e.target.value) || Number(businessDateInputValue().slice(0, 4)))}
+                            onChange={(e) => { setCalendarYear(Number(e.target.value) || Number(businessDateInputValue().slice(0, 4))); setBalancePage(1); }}
                         />
                     </div>
                     <div>
@@ -221,6 +236,7 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                             variant="secondary"
                             onClick={() => {
                                 setSelectedEmployee(null);
+                                setBalancePage(1);
                                 setStatusFilter('');
                                 setPage(1);
                             }}
@@ -276,10 +292,20 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                                 <span>Used: {b.used_days}</span>
                                 <span>Pending: {b.pending_approval_days}</span>
                             </div>
+                            {b.carryover && (
+                                <div className="mt-2 text-xs text-gray-500">
+                                    Carried in {b.carryover.days} days. Use before {formatBusinessDate(b.carryover.expires_on)}.
+                                    {Number(b.carryover.expired_days) > 0 && <div>Expired {b.carryover.expired_days} days.</div>}
+                                </div>
+                            )}
+                            {Number(b.transferred_days) > 0 && (
+                                <p className="mt-2 text-xs text-gray-500">Transferred {Number(b.transferred_days).toFixed(2)} days to {b.calendar_year + 1}.</p>
+                            )}
                         </div>
                     ))
                 )}
             </div>
+            <Pagination meta={balanceMeta} onPageChange={setBalancePage} disabled={loading} />
 
             {/* Requests Table */}
             <div className="rounded-lg border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-800">
@@ -378,12 +404,14 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                     <EmployeeLookupSelect
                         label="Employee"
                         value={applyEmployee}
-                        onChange={setApplyEmployee}
+                        onChange={(employee) => { setApplyEmployee(employee); setAttachment(null); }}
+                        selfOnly={!canManage}
                     />
                     <HrLeaveTypeSelect
                         label="Leave Type"
                         value={selectedLeaveType}
-                        onChange={setSelectedLeaveType}
+                        onChange={(type) => { setSelectedLeaveType(type); setDurationType('full_day'); }}
+                        activeOnly
                     />
                     <div className="grid grid-cols-2 gap-3">
                         <div>
@@ -401,8 +429,10 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                             <input
                                 type="date"
                                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
-                                value={endDate}
+                                value={durationType === 'full_day' ? endDate : startDate}
                                 onChange={(e) => setEndDate(e.target.value)}
+                                min={startDate}
+                                disabled={durationType !== 'full_day'}
                                 required
                             />
                         </div>
@@ -423,7 +453,8 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                                     }
                                 }}
                             >
-                                {LEAVE_DURATION_TYPE_OPTIONS.map((opt) => (
+                                {LEAVE_DURATION_TYPE_OPTIONS.filter((option) => option.value === 'full_day'
+                                    || (option.value === 'custom_hours' ? selectedLeaveType?.allow_hourly : selectedLeaveType?.allow_half_day)).map((opt) => (
                                     <option key={opt.value} value={opt.value}>
                                         {opt.label}
                                     </option>
@@ -435,8 +466,8 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Day Fraction</label>
                                 <input
                                     type="number"
-                                    step="0.25"
-                                    min="0.25"
+                                    step="0.01"
+                                    min="0.01"
                                     max="1.00"
                                     className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
                                     value={totalDays}
@@ -450,6 +481,11 @@ export function LeaveRequestsTab({ canApply, canManage }: LeaveRequestsTabProps)
                             </div>
                         )}
                     </div>
+                    {selectedLeaveType?.requires_attachment && (
+                        <LookupSelect label="Supporting document" value={attachment} onChange={setAttachment}
+                            search={searchAttachments} disabled={!applyEmployee} loadOnOpen minSearchLength={0}
+                            hint={`Required for ${selectedLeaveType.attachment_mandatory_after_days} or more leave days.`} />
+                    )}
                     <div>
                         <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Reason</label>
                         <textarea

@@ -55,6 +55,8 @@ final class EmployeeStatusService
             $this->history($employee, $from, $data->newStatus, $data->reason, $data->changedBy);
             $employee->status = $data->newStatus;
             $employee->availability_status = match ($data->newStatus) {
+                EmployeeStatus::Active => in_array($employee->availability_status, [EmployeeAvailabilityStatus::OnLeave, EmployeeAvailabilityStatus::Suspended, EmployeeAvailabilityStatus::Inactive], true)
+                    ? EmployeeAvailabilityStatus::Available : $employee->availability_status,
                 EmployeeStatus::OnLeave => EmployeeAvailabilityStatus::OnLeave,
                 EmployeeStatus::Suspended => EmployeeAvailabilityStatus::Suspended,
                 EmployeeStatus::Inactive, EmployeeStatus::Terminated => EmployeeAvailabilityStatus::Inactive,

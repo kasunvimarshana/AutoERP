@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Modules\Hr\Models;
 
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Models\Concerns\ScopesHrTenant;
 
@@ -34,5 +35,10 @@ final class HrAttendanceGeofence extends TenantOwnedModel
             'radius_meters' => 'integer',
             'is_active' => 'boolean',
         ]);
+    }
+
+    public function kiosks(): HasMany
+    {
+        return $this->hasMany(HrAttendanceKiosk::class, 'geofence_id');
     }
 }

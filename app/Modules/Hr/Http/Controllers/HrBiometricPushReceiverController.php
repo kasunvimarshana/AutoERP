@@ -17,14 +17,19 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response as LaravelResponse;
+use Modules\Core\Contracts\TenantEntitlementReaderInterface;
 use Modules\Core\Contracts\TenantExecutionContextInterface;
 use Modules\Core\Http\Requests\TenantScopedRequest;
+use Modules\Core\Tenancy\TenantFeature;
 use Modules\Hr\Biometric\Adapters\UsbImportAdapter;
 use Modules\Hr\Biometric\Adapters\ZkTecoPushAdapter;
 use Modules\Hr\Biometric\Services\BiometricAdapterManager;
 use Modules\Hr\Biometric\Services\BiometricLogIngestionService;
 use Modules\Hr\Enums\BiometricDeviceStatus;
+use Modules\Hr\Enums\BiometricProtocol;
 use Modules\Hr\Models\HrBiometricDevice;
+use Modules\Tenant\Constants\TenantStatus;
+use Modules\Tenant\Models\TenantModel;
 use Symfony\Component\HttpFoundation\Response;
 
 final class HrBiometricPushReceiverController
@@ -33,6 +38,7 @@ final class HrBiometricPushReceiverController
         private readonly BiometricAdapterManager $adapterManager,
         private readonly BiometricLogIngestionService $ingestionService,
         private readonly TenantExecutionContextInterface $tenantContext,
+        private readonly TenantEntitlementReaderInterface $entitlements,
     ) {}
 
     /**
@@ -51,6 +57,7 @@ final class HrBiometricPushReceiverController
         }
         /** @var HrBiometricDevice $device */
         $device = $resolution;
+        $this->assertTenantAccess($device);
 
         return $this->tenantContext->runForTenant((int) $device->tenant_id, function () use ($device, $request): Response {
             /** @var ZkTecoPushAdapter $adapter */
@@ -94,6 +101,7 @@ final class HrBiometricPushReceiverController
                 : $resolution;
         }
         $device = $resolution;
+        $this->assertTenantAccess($device);
 
         /** @var ZkTecoPushAdapter $adapter */
         $adapter = $this->adapterManager->resolve($device);
@@ -108,6 +116,7 @@ final class HrBiometricPushReceiverController
         return $this->tenantContext->runAsControlPlane(function () use ($request, $sn, $tenantId): HrBiometricDevice|Response {
             $query = HrBiometricDevice::query()
                 ->where('serial_number', $sn)
+                ->where('protocol', BiometricProtocol::ZkTecoPush)
                 ->where('is_enabled', true);
 
             if ($tenantId !== null) {
@@ -199,7 +208,12 @@ final class HrBiometricPushReceiverController
         /** @var HrBiometricDevice $device */
         $device = $candidates->first();
 
-        if ($device->auth_token !== null && $device->auth_token !== '' && $token !== '' && ! hash_equals((string) $device->auth_token, $token)) {
+        $secret = (string) $device->auth_token;
+        $authenticated = $secret !== ''
+            ? (($token !== '' && hash_equals($secret, $token))
+                || ($signature !== '' && hash_equals(hash_hmac('sha256', $request->getContent(), $secret), $signature)))
+            : ($device->protocol !== BiometricProtocol::GenericWebhook && $device->ip_address !== null && $device->ip_address === $request->ip());
+        if (! $authenticated) {
             return $plainTextResponse
                 ? new LaravelResponse("ERROR: Invalid Device Token\n", 401, ['Content-Type' => 'text/plain'])
                 : response()->json(['error' => 'Invalid device token.'], 401);
@@ -231,22 +245,16 @@ final class HrBiometricPushReceiverController
 
         $resolution = $this->tenantContext->runAsControlPlane(function () use ($request, $tenantId, $serialNumber, $clientIp): HrBiometricDevice|JsonResponse {
             $query = HrBiometricDevice::query()
+                ->where('protocol', BiometricProtocol::HikvisionIsapi)
                 ->where('is_enabled', true);
 
             if ($tenantId !== null) {
                 $query->where('tenant_id', $tenantId);
             }
 
-            $query->where(function (Builder $sub) use ($serialNumber, $clientIp): void {
-                if ($serialNumber !== '') {
-                    $sub->where('serial_number', $serialNumber);
-                    if ($clientIp !== '') {
-                        $sub->orWhere('ip_address', $clientIp);
-                    }
-                } else {
-                    $sub->where('ip_address', $clientIp);
-                }
-            });
+            $query->when($serialNumber !== '',
+                static fn (Builder $q) => $q->where('serial_number', $serialNumber),
+                static fn (Builder $q) => $q->where('ip_address', $clientIp));
 
             return $this->resolvePushDeviceCandidate(
                 query: $query,
@@ -261,12 +269,16 @@ final class HrBiometricPushReceiverController
         }
         /** @var HrBiometricDevice $device */
         $device = $resolution;
+        $this->assertTenantAccess($device);
 
         return $this->tenantContext->runForTenant((int) $device->tenant_id, function () use ($device, $request): JsonResponse {
             $adapter = $this->adapterManager->resolve($device);
             $syncResult = $adapter->parseIncomingPush($device, $request);
 
-            if ($syncResult->isSuccess && count($syncResult->punches) > 0) {
+            if (! $syncResult->isSuccess) {
+                return response()->json(['error' => $syncResult->errorMessage], 422);
+            }
+            if ($syncResult->punches !== []) {
                 $this->ingestionService->ingest($device, $syncResult->punches);
             }
 
@@ -295,6 +307,7 @@ final class HrBiometricPushReceiverController
         $resolution = $this->tenantContext->runAsControlPlane(function () use ($request, $tenantId, $deviceCode): HrBiometricDevice|JsonResponse {
             $query = HrBiometricDevice::query()
                 ->where('device_code', $deviceCode)
+                ->where('protocol', BiometricProtocol::GenericWebhook)
                 ->where('is_enabled', true);
 
             if ($tenantId !== null) {
@@ -314,6 +327,7 @@ final class HrBiometricPushReceiverController
         }
         /** @var HrBiometricDevice $device */
         $device = $resolution;
+        $this->assertTenantAccess($device);
 
         return $this->tenantContext->runForTenant((int) $device->tenant_id, function () use ($device, $request): JsonResponse {
             $adapter = $this->adapterManager->resolve($device);
@@ -345,7 +359,8 @@ final class HrBiometricPushReceiverController
     public function uploadLog(TenantScopedRequest $request, int $id): JsonResponse
     {
         $device = HrBiometricDevice::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
+            ->where('is_enabled', true)
             ->where('id', $id)
             ->firstOrFail();
 
@@ -362,5 +377,12 @@ final class HrBiometricPushReceiverController
             'message' => "Successfully imported {$stats['processed']} punches from file ({$stats['duplicates']} duplicates ignored, {$stats['unmapped']} unmapped).",
             'stats' => $stats,
         ]);
+    }
+
+    private function assertTenantAccess(HrBiometricDevice $device): void
+    {
+        $tenantId = (int) $device->tenant_id;
+        abort_unless(TenantModel::query()->whereKey($tenantId)->where('status', TenantStatus::ACTIVE)->exists()
+            && $this->entitlements->featureEnabled($tenantId, TenantFeature::HR), 403, 'Biometric attendance is unavailable for this workspace.');
     }
 }

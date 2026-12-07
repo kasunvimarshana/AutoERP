@@ -14,6 +14,7 @@ namespace Modules\Hr\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use LogicException;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Enums\AnomalyType;
@@ -39,7 +40,7 @@ final class HrAttendanceRecord extends TenantOwnedModel
                 || $originalLock === AttendanceLockStatus::Finalized->value
                 || $record->getRawOriginal('lock_status') === AttendanceLockStatus::Finalized->value;
 
-            if ($isFinalized && ! $record->isDirty('lock_status')) {
+            if ($isFinalized) {
                 throw new LogicException('Finalized attendance records cannot be updated directly. Use attendance regularization or adjustments.');
             }
         });
@@ -106,5 +107,10 @@ final class HrAttendanceRecord extends TenantOwnedModel
     public function adjustments(): HasMany
     {
         return $this->hasMany(HrAttendanceAdjustment::class, 'attendance_record_id');
+    }
+
+    public function holidayRate(): HasOne
+    {
+        return $this->hasOne(HrAttendanceHolidayRate::class, 'attendance_record_id');
     }
 }

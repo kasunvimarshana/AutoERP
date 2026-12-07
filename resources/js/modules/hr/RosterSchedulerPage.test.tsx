@@ -109,7 +109,7 @@ describe('RosterSchedulerPage (Phase 1B Shift Management)', () => {
         authState.canManage = true;
         configureBusinessTimeZone('Asia/Colombo');
 
-        hrApiMocks.getRoster.mockResolvedValue([]);
+        hrApiMocks.getRoster.mockResolvedValue({ data: [] });
         hrApiMocks.listShifts.mockResolvedValue({
             data: [
                 {

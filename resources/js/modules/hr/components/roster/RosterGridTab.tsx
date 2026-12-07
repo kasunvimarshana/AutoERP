@@ -6,10 +6,12 @@
  * Phone: +94713525253
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/shared/components/Button';
 import { LoadingState } from '@/shared/components/LoadingState';
 import { Modal } from '@/shared/components/Modal';
+import { Pagination } from '@/shared/components/Pagination';
+import type { PaginationMeta } from '@/shared/types/pagination';
 import { businessDateInputValue, shiftBusinessDate } from '@/shared/utils/businessDate';
 import {
     DAY_OF_WEEK_OPTIONS,
@@ -17,7 +19,7 @@ import {
     SHIFT_REALLOCATION_REASON_OPTIONS,
 } from '../../hrConstants';
 import { assignShift, getRoster, reallocateShiftCover, requestShiftSwap } from '../../hrApi';
-import type { EmployeeSummary, HrShift, ShiftAssignmentType, ShiftReallocationReason } from '../../hrTypes';
+import type { EmployeeSummary, HrRosterRow, HrShift, ShiftAssignmentType, ShiftReallocationReason } from '../../hrTypes';
 import { EmployeeLookupSelect } from '../EmployeeLookupSelect';
 import { HrShiftSelect } from '../HrShiftSelect';
 import { extractHrApiError } from './rosterError';
@@ -36,17 +38,10 @@ interface RosterGridTabProps {
 export function RosterGridTab({ canManage }: RosterGridTabProps) {
     const [startDate, setStartDate] = useState(() => currentBusinessWeekDate(1));
     const [endDate, setEndDate] = useState(() => currentBusinessWeekDate(7));
-    const [rosterData, setRosterData] = useState<Array<{
-        employee: { id: number; employee_number: string; display_name: string };
-        days: Record<string, {
-            shift: HrShift | null;
-            is_working: boolean;
-            is_rest_day: boolean;
-            is_holiday: boolean;
-            holiday_name?: string | null;
-            source: string;
-        }>;
-    }>>([]);
+    const [rosterData, setRosterData] = useState<HrRosterRow[]>([]);
+    const [page, setPage] = useState(1);
+    const [pagination, setPagination] = useState<PaginationMeta>();
+    const request = useRef<AbortController | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
@@ -74,18 +69,39 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
     const [coverReason, setCoverReason] = useState<ShiftReallocationReason>('sick_cover');
 
     const fetchRoster = useCallback(() => {
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
         setLoading(true);
         setError(null);
-        getRoster({ start_date: startDate, end_date: endDate })
-            .then((data) => setRosterData(data))
-            .catch((err) => setError(extractHrApiError(err, 'Failed to load roster')))
-            .finally(() => setLoading(false));
-    }, [startDate, endDate]);
+        getRoster({ start_date: startDate, end_date: endDate, page }, controller.signal)
+            .then(({ data, meta }) => {
+                if (!controller.signal.aborted) {
+                    setRosterData(data);
+                    setPagination(meta);
+                }
+            })
+            .catch((err) => {
+                if (!controller.signal.aborted) {
+                    setRosterData([]);
+                    setPagination(undefined);
+                    setError(extractHrApiError(err, 'Failed to load roster'));
+                }
+            })
+            .finally(() => {
+                if (!controller.signal.aborted) setLoading(false);
+            });
+    }, [startDate, endDate, page]);
 
     useEffect(() => {
+        let active = true;
         queueMicrotask(() => {
-            fetchRoster();
+            if (active) fetchRoster();
         });
+        return () => {
+            active = false;
+            request.current?.abort();
+        };
     }, [fetchRoster]);
 
     const handleAssign = async (e: React.FormEvent) => {
@@ -173,7 +189,7 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
                             type="date"
                             className="rounded-md border border-slate-300 px-3 py-1.5 text-sm"
                             value={startDate}
-                            onChange={(e) => setStartDate(e.target.value)}
+                            onChange={(e) => { setStartDate(e.target.value); setPage(1); }}
                         />
                     </div>
                     <div className="flex items-center gap-2">
@@ -182,7 +198,7 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
                             type="date"
                             className="rounded-md border border-slate-300 px-3 py-1.5 text-sm"
                             value={endDate}
-                            onChange={(e) => setEndDate(e.target.value)}
+                            onChange={(e) => { setEndDate(e.target.value); setPage(1); }}
                         />
                     </div>
                     <Button variant="secondary" size="sm" onClick={fetchRoster}>
@@ -289,6 +305,8 @@ export function RosterGridTab({ canManage }: RosterGridTabProps) {
                     </table>
                 </div>
             )}
+
+            <Pagination meta={pagination} onPageChange={setPage} disabled={loading} />
 
             <Modal open={showAssignModal} title="Assign Shift to Employee" onClose={() => setShowAssignModal(false)}>
                 <form onSubmit={handleAssign} className="space-y-4">

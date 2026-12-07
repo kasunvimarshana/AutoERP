@@ -101,7 +101,7 @@ describe('HR & Payroll business date defaults near UTC midnight', () => {
         hrApiMocks.listAttendanceKiosks.mockResolvedValue({ data: [] });
         hrApiMocks.listLeaveRequests.mockResolvedValue({ data: [] });
         hrApiMocks.listLeaveBalances.mockResolvedValue({ data: [] });
-        hrApiMocks.getRoster.mockResolvedValue([]);
+        hrApiMocks.getRoster.mockResolvedValue({ data: [] });
         hrApiMocks.listCompOffClaims.mockResolvedValue({ data: [] });
         payrollApiMocks.listLoans.mockResolvedValue([
             {
@@ -190,7 +190,8 @@ describe('HR & Payroll business date defaults near UTC midnight', () => {
             expect(hrApiMocks.getRoster).toHaveBeenCalledWith({
                 start_date: '2026-11-30',
                 end_date: '2026-12-06',
-            });
+                page: 1,
+            }, expect.any(AbortSignal));
         });
     });
 

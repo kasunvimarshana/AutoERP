@@ -14,8 +14,10 @@ namespace Modules\Hr\Services;
 
 use Carbon\CarbonImmutable;
 use Carbon\CarbonPeriod;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Hr\DTOs\CompOffClaimData;
 use Modules\Hr\DTOs\LeavePolicyData;
 use Modules\Hr\DTOs\LeaveRequestData;
@@ -23,10 +25,11 @@ use Modules\Hr\DTOs\LeaveTypeData;
 use Modules\Hr\Enums\AttendanceLockStatus;
 use Modules\Hr\Enums\AttendanceStatus;
 use Modules\Hr\Enums\CompOffStatus;
+use Modules\Hr\Enums\EmployeeStatus;
+use Modules\Hr\Enums\LeaveAccrualFrequency;
 use Modules\Hr\Enums\LeaveDurationType;
 use Modules\Hr\Enums\LeaveRequestStatus;
 use Modules\Hr\Enums\ShiftAssignmentType;
-use Modules\Hr\Models\HrAttendancePunch;
 use Modules\Hr\Models\HrAttendanceRecord;
 use Modules\Hr\Models\HrCompOffClaim;
 use Modules\Hr\Models\HrEmployee;
@@ -36,12 +39,18 @@ use Modules\Hr\Models\HrLeaveRequest;
 use Modules\Hr\Models\HrLeaveType;
 use Modules\Hr\Models\HrShiftAssignment;
 use Modules\Hr\Models\HrShiftRotationAssignment;
+use Modules\Tenant\Models\TenantModel;
 
 final class LeaveManagementService
 {
     public function __construct(
         private readonly AttendanceCalculationEngine $calculationEngine,
         private readonly ShiftRosterService $rosterService,
+        private readonly CompOffEntitlementService $compOff,
+        private readonly LeaveAccrualService $accrual,
+        private readonly LeaveCarryForwardService $carryForward,
+        private readonly TimezoneResolverInterface $timezones,
+        private readonly AttendancePeriodService $periods,
     ) {}
 
     public function createLeaveType(int $tenantId, LeaveTypeData $data): HrLeaveType
@@ -162,10 +171,14 @@ final class LeaveManagementService
             ->where('id', $employeeId)
             ->firstOrFail();
 
-        $balance = HrLeaveBalance::firstOrCreate(
+        return $this->ensureBalance($employee, $leaveTypeId, $calendarYear);
+    }
+
+    private function ensureBalance(HrEmployee $employee, int $leaveTypeId, int $calendarYear): HrLeaveBalance
+    {
+        return $employee->leaveBalances()->firstOrCreate(
             [
-                'tenant_id' => $tenantId,
-                'employee_id' => $employeeId,
+                'tenant_id' => $employee->tenant_id,
                 'leave_type_id' => $leaveTypeId,
                 'calendar_year' => $calendarYear,
             ],
@@ -180,8 +193,6 @@ final class LeaveManagementService
                 'current_balance' => '0.00',
             ],
         );
-
-        return $balance;
     }
 
     public function applyLeave(int $tenantId, LeaveRequestData $data): HrLeaveRequest
@@ -191,18 +202,27 @@ final class LeaveManagementService
         if ($endDate->lessThan($startDate)) {
             throw new InvalidArgumentException('Leave end date cannot be before start date.');
         }
+        if ($startDate->diffInDays($endDate) >= 999) {
+            throw new InvalidArgumentException('A leave request can cover at most 999 calendar days.');
+        }
 
         return DB::transaction(function () use ($tenantId, $data, $startDate, $endDate): HrLeaveRequest {
             $employee = HrEmployee::query()
-                ->where('tenant_id', $tenantId)
+                ->forTenant($tenantId, $data->organizationUnitId)
                 ->where('id', $data->employeeId)
                 ->with('employmentType')
+                ->lockForUpdate()
                 ->firstOrFail();
 
             $leaveType = HrLeaveType::query()
-                ->where('tenant_id', $tenantId)
+                ->forTenant($tenantId, $employee->organization_unit_id ?? $data->organizationUnitId)
                 ->where('id', $data->leaveTypeId)
+                ->where('status', 'active')
                 ->firstOrFail();
+
+            if ($data->attachmentDocumentId !== null && ! $employee->documents()->whereKey($data->attachmentDocumentId)->exists()) {
+                throw new InvalidArgumentException('The supporting document must belong to the employee applying for leave.');
+            }
 
             if (in_array($data->durationType, [LeaveDurationType::HalfDayMorning, LeaveDurationType::HalfDayAfternoon], true) && ! $leaveType->allow_half_day) {
                 throw new InvalidArgumentException("Leave type [{$leaveType->name}] does not allow half-day leave.");
@@ -211,12 +231,21 @@ final class LeaveManagementService
                 throw new InvalidArgumentException("Leave type [{$leaveType->name}] does not allow hourly leave.");
             }
 
-            $policy = $this->resolveActivePolicy($tenantId, $employee, (int) $leaveType->getKey(), $startDate, $endDate);
+            if (($employee->joined_date !== null && $startDate->toDateString() < $employee->joined_date->toDateString())
+                || ($employee->resigned_date !== null && $endDate->toDateString() > $employee->resigned_date->toDateString())) {
+                throw new InvalidArgumentException('Requested leave must fall within the employee’s employment dates.');
+            }
+
+            $policies = $this->accrual->policies($employee, $data->leaveTypeId);
+            $policy = $this->accrual->policyForDates($policies, $startDate->toDateString(), $endDate->toDateString());
+            if ($policies->isNotEmpty() && $policy === null) {
+                throw new InvalidArgumentException('No active leave policy covers the requested leave dates.');
+            }
             if ($policy !== null && $policy->probation_restricted && $this->isEmployeeOnProbation($employee, $startDate)) {
                 throw new InvalidArgumentException("Leave type [{$leaveType->name}] is restricted during probation.");
             }
 
-            $daysByYear = $this->computeLeaveDaysByYear(
+            $requestDays = $this->computeLeaveDays(
                 $tenantId,
                 $data->employeeId,
                 $startDate,
@@ -225,6 +254,8 @@ final class LeaveManagementService
                 (bool) $leaveType->sandwich_rule_applied,
                 $data->totalDays,
             );
+
+            $daysByYear = $this->sumByYear($requestDays);
 
             $computedTotalDays = '0.00';
             foreach ($daysByYear as $yearDays) {
@@ -256,9 +287,21 @@ final class LeaveManagementService
                 throw new InvalidArgumentException('Employee already has a pending or approved leave request overlapping these dates.');
             }
 
+            $compOffAllocations = [];
+            if ($leaveType->is_compensatory && $leaveType->code === CompOffEntitlementService::LEAVE_TYPE_CODE) {
+                $compOffAllocations = $this->compOff->plan($employee, $leaveType, $requestDays);
+                $daysByYear = [];
+                foreach ($compOffAllocations as $allocation) {
+                    $year = $allocation['calendar_year'];
+                    $daysByYear[$year] = bcadd($daysByYear[$year] ?? '0.00', $allocation['days'], 2);
+                }
+            }
+
             ksort($daysByYear);
+            $carryDraws = [];
+            $today = CarbonImmutable::today($this->timezones->resolve($tenantId, $employee->organization_unit_id));
             foreach ($daysByYear as $year => $yearDays) {
-                $this->getOrCreateBalance($tenantId, $data->employeeId, $data->leaveTypeId, (int) $year);
+                $this->ensureBalance($employee, $data->leaveTypeId, (int) $year);
 
                 $balance = HrLeaveBalance::query()
                     ->where('tenant_id', $tenantId)
@@ -268,44 +311,14 @@ final class LeaveManagementService
                     ->lockForUpdate()
                     ->firstOrFail();
 
-                if ($policy !== null && $leaveType->is_paid && ! $leaveType->is_compensatory) {
-                    $isFreshZeroBalance = bccomp((string) $balance->opening_balance, '0.00', 2) === 0
-                        && bccomp((string) $balance->accrued_days, '0.00', 2) === 0
-                        && bccomp((string) $balance->carried_forward_days, '0.00', 2) === 0
-                        && bccomp((string) $balance->used_days, '0.00', 2) === 0
-                        && bccomp((string) $balance->pending_approval_days, '0.00', 2) === 0
-                        && bccomp((string) $balance->current_balance, '0.00', 2) === 0;
-
-                    if ($isFreshZeroBalance) {
-                        $allocation = number_format((float) $policy->annual_allocation_days, 2, '.', '');
-                        $balance->update([
-                            'row_version' => $balance->row_version + 1,
-                            'accrued_days' => $allocation,
-                            'current_balance' => $allocation,
-                        ]);
-                        $balance->refresh();
+                if ($leaveType->is_paid && ! $leaveType->is_compensatory) {
+                    $this->syncBalanceEntitlements($employee, $balance, $policies, $today, $policy);
+                    $carryDraws += $this->carryForward->reserve($balance, $requestDays, $yearDays);
+                } elseif ($leaveType->is_compensatory) {
+                    $availableDays = bcsub((string) $balance->current_balance, (string) $balance->pending_approval_days, 2);
+                    if (bccomp($availableDays, $yearDays, 2) < 0) {
+                        throw new InvalidArgumentException("Insufficient compensatory off balance for {$year}. Available: {$availableDays}, Requested: {$yearDays}");
                     }
-
-                    $maxAllowedForYear = bcadd(
-                        bcadd((string) $policy->annual_allocation_days, (string) $balance->carried_forward_days, 2),
-                        (string) $balance->opening_balance,
-                        2,
-                    );
-                    $projectedYearUsage = bcadd(
-                        bcadd((string) $balance->used_days, (string) $balance->pending_approval_days, 2),
-                        $yearDays,
-                        2,
-                    );
-
-                    if (bccomp($projectedYearUsage, $maxAllowedForYear, 2) > 0) {
-                        throw new InvalidArgumentException("Requested leave exceeds annual allocation limit ({$maxAllowedForYear} days) for {$year}.");
-                    }
-                }
-
-                $availableDays = bcsub((string) $balance->current_balance, (string) $balance->pending_approval_days, 2);
-
-                if ($leaveType->is_paid && ! $leaveType->is_compensatory && bccomp($availableDays, $yearDays, 2) < 0) {
-                    throw new InvalidArgumentException("Insufficient leave balance for {$year}. Available: {$availableDays}, Requested: {$yearDays}");
                 }
 
                 $balance->update([
@@ -314,7 +327,7 @@ final class LeaveManagementService
                 ]);
             }
 
-            return HrLeaveRequest::create([
+            $request = HrLeaveRequest::query()->create([
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $data->organizationUnitId ?? $employee->organization_unit_id,
                 'employee_id' => $data->employeeId,
@@ -327,8 +340,126 @@ final class LeaveManagementService
                 'attachment_document_id' => $data->attachmentDocumentId,
                 'status' => LeaveRequestStatus::Pending,
                 'row_version' => 1,
-            ])->refresh();
+            ]);
+
+            $request->days()->createMany(array_map(
+                static fn (string $date, string $days): array => [
+                    'tenant_id' => $tenantId,
+                    'leave_date' => $date,
+                    'days' => $days,
+                    'carried_forward_days' => $carryDraws[$date] ?? '0.00',
+                    'is_paid' => $leaveType->is_paid,
+                ],
+                array_keys($requestDays),
+                array_values($requestDays),
+            ));
+
+            foreach ($compOffAllocations as $allocation) {
+                $request->compOffAllocations()->create([
+                    'tenant_id' => $tenantId,
+                    'comp_off_claim_id' => $allocation['comp_off_claim_id'],
+                    'allocation_date' => $allocation['allocation_date'],
+                    'days' => $allocation['days'],
+                ]);
+            }
+
+            return $request->refresh();
         });
+    }
+
+    public function refreshEntitlementsForTenant(int $tenantId): int
+    {
+        $leaveTypes = HrLeaveType::query()->forTenant($tenantId)->where('status', 'active')
+            ->where('is_paid', true)->where('is_compensatory', false)->get(['id', 'organization_unit_id']);
+        $processed = 0;
+        foreach (HrEmployee::query()->forTenant($tenantId)->whereIn('status', [EmployeeStatus::Active, EmployeeStatus::OnLeave])->lazyById() as $employee) {
+            $today = CarbonImmutable::today($this->timezones->resolve($tenantId, $employee->organization_unit_id));
+            if (($employee->joined_date !== null && $employee->joined_date->toDateString() > $today->toDateString())
+                || ($employee->resigned_date !== null && $employee->resigned_date->toDateString() < $today->toDateString())) {
+                continue;
+            }
+
+            foreach ($leaveTypes as $type) {
+                if ($type->organization_unit_id !== null && $type->organization_unit_id !== $employee->organization_unit_id) {
+                    continue;
+                }
+
+                $processed += DB::transaction(function () use ($employee, $type, $today): int {
+                    $employee = HrEmployee::query()->lockForUpdate()->findOrFail($employee->id);
+                    if (! in_array($employee->status, [EmployeeStatus::Active, EmployeeStatus::OnLeave], true)) {
+                        return 0;
+                    }
+
+                    $policies = $this->accrual->policies($employee, $type->id);
+                    $date = $today->toDateString();
+                    $policy = $this->accrual->policyForDates($policies, $date, $date);
+                    $balance = $employee->leaveBalances()->where('leave_type_id', $type->id)
+                        ->where('calendar_year', $today->year)->lockForUpdate()->first();
+                    if ($balance === null && $policy === null) {
+                        return 0;
+                    }
+
+                    $balance ??= $this->ensureBalance($employee, $type->id, $today->year);
+                    foreach ($employee->leaveBalances()->where('leave_type_id', $type->id)
+                        ->where('calendar_year', '<', $today->year)->whereHas('carryover')->lockForUpdate()->get() as $priorBalance) {
+                        $this->carryForward->expire($priorBalance, $today);
+                    }
+                    $this->syncBalanceEntitlements($employee, $balance, $policies, $today, $policy);
+
+                    return 1;
+                }, attempts: 3);
+            }
+        }
+
+        return $processed;
+    }
+
+    /** @param Collection<int, HrLeavePolicy> $policies */
+    private function syncBalanceEntitlements(
+        HrEmployee $employee,
+        HrLeaveBalance $balance,
+        Collection $policies,
+        CarbonImmutable $today,
+        ?HrLeavePolicy $policy,
+    ): void {
+        $this->accrual->postInstallments($employee, $balance, $policies, $today);
+        if ($policy !== null) {
+            $this->postAnnualAllocation($balance, $policy);
+        }
+        $yearStart = $today->startOfYear();
+        if ($balance->calendar_year === $today->year && $balance->carryover()->doesntExist()) {
+            $yearStartPolicy = $this->accrual->policyForDates($policies, $yearStart->toDateString(), $yearStart->toDateString());
+            $previous = $employee->leaveBalances()->where('leave_type_id', $balance->leave_type_id)
+                ->where('calendar_year', $today->year - 1)->lockForUpdate()->first();
+            if ($previous !== null) {
+                $this->accrual->postInstallments($employee, $previous, $policies, $today);
+                $this->carryForward->expire($previous, $today);
+                if ($yearStartPolicy !== null) {
+                    $this->carryForward->transfer($previous, $balance, $yearStartPolicy, $yearStart);
+                }
+            }
+        }
+        $this->carryForward->expire($balance, $today);
+    }
+
+    private function postAnnualAllocation(HrLeaveBalance $balance, HrLeavePolicy $policy): void
+    {
+        if ($policy->accrual_frequency !== LeaveAccrualFrequency::AnnualUpfront
+            || bccomp((string) $policy->annual_allocation_days, '0.00', 2) <= 0
+            || bccomp((string) $balance->opening_balance, '0.00', 2) !== 0
+            || bccomp((string) $balance->accrued_days, '0.00', 2) !== 0
+            || bccomp((string) $balance->used_days, '0.00', 2) !== 0
+            || bccomp((string) $balance->pending_approval_days, '0.00', 2) !== 0
+            || bccomp((string) $balance->current_balance, (string) $balance->carried_forward_days, 2) !== 0) {
+            return;
+        }
+
+        $allocation = (string) $policy->annual_allocation_days;
+        $balance->update([
+            'row_version' => $balance->row_version + 1,
+            'accrued_days' => $allocation,
+            'current_balance' => bcadd((string) $balance->current_balance, $allocation, 2),
+        ]);
     }
 
     public function actionLeaveRequest(
@@ -342,7 +473,7 @@ final class LeaveManagementService
             $lockedRequest = HrLeaveRequest::query()
                 ->where('tenant_id', $request->tenant_id)
                 ->where('id', $request->getKey())
-                ->with('leaveType')
+                ->with(['leaveType', 'days'])
                 ->lockForUpdate()
                 ->firstOrFail();
 
@@ -352,7 +483,15 @@ final class LeaveManagementService
 
             $tenantId = (int) $lockedRequest->tenant_id;
             $employeeId = (int) $lockedRequest->employee_id;
-            $daysByYear = $this->splitExistingRequestDaysByYear($lockedRequest);
+            if ($approve) {
+                $this->periods->lockForAttendanceWrite($tenantId);
+            }
+            $employee = $lockedRequest->employee()->lockForUpdate()->firstOrFail();
+            $requestDays = $this->recordedLeaveDays($lockedRequest);
+            $daysByYear = $this->balanceDaysByYear($lockedRequest, $requestDays);
+            if ($approve) {
+                $this->assertAttendanceIsOpen($employee, $requestDays);
+            }
 
             foreach ($daysByYear as $year => $days) {
                 $this->getOrCreateBalance($tenantId, $employeeId, (int) $lockedRequest->leave_type_id, (int) $year);
@@ -365,53 +504,22 @@ final class LeaveManagementService
                     ->lockForUpdate()
                     ->firstOrFail();
 
+                $newPending = $this->releaseReservedDays((string) $balance->pending_approval_days, $days);
                 if ($approve) {
-                    $newPending = bcsub((string) $balance->pending_approval_days, $days, 2);
                     $newUsed = bcadd((string) $balance->used_days, $days, 2);
                     $newCurrent = bcsub((string) $balance->current_balance, $days, 2);
 
                     $balance->update([
                         'row_version' => $balance->row_version + 1,
-                        'pending_approval_days' => bccomp($newPending, '0.00', 2) < 0 ? '0.00' : $newPending,
+                        'pending_approval_days' => $newPending,
                         'used_days' => $newUsed,
                         'current_balance' => $newCurrent,
                     ]);
                 } else {
-                    $newPending = bcsub((string) $balance->pending_approval_days, $days, 2);
                     $balance->update([
                         'row_version' => $balance->row_version + 1,
-                        'pending_approval_days' => bccomp($newPending, '0.00', 2) < 0 ? '0.00' : $newPending,
+                        'pending_approval_days' => $newPending,
                     ]);
-                }
-            }
-
-            if ($approve) {
-                $period = CarbonPeriod::create($lockedRequest->start_date, $lockedRequest->end_date);
-                foreach ($period as $date) {
-                    $civilDate = $date->toDateString();
-                    $record = HrAttendanceRecord::query()
-                        ->where('tenant_id', $tenantId)
-                        ->where('employee_id', $employeeId)
-                        ->whereDate('attendance_date', $civilDate)
-                        ->first();
-
-                    if ($record === null) {
-                        $record = HrAttendanceRecord::create([
-                            'tenant_id' => $tenantId,
-                            'employee_id' => $employeeId,
-                            'attendance_date' => $civilDate,
-                            'organization_unit_id' => $lockedRequest->organization_unit_id,
-                            'status' => AttendanceStatus::OnLeave,
-                            'lock_status' => AttendanceLockStatus::Open,
-                        ]);
-                    }
-
-                    if ($record->lock_status !== AttendanceLockStatus::Finalized) {
-                        $record->update([
-                            'status' => AttendanceStatus::OnLeave,
-                            'notes' => 'On Leave: approved leave request #'.$lockedRequest->getKey(),
-                        ]);
-                    }
                 }
             }
 
@@ -422,6 +530,13 @@ final class LeaveManagementService
                 'approved_at' => now(),
                 'action_notes' => $notes,
             ]);
+
+            $this->expireReleasedCarry($employee, (int) $lockedRequest->leave_type_id, array_keys($daysByYear));
+            $this->reconcileCompOff($employee, $lockedRequest);
+
+            if ($approve) {
+                $this->refreshLeaveAttendance($tenantId, $employeeId, $requestDays);
+            }
 
             return $lockedRequest->refresh();
         });
@@ -434,7 +549,7 @@ final class LeaveManagementService
             $lockedRequest = HrLeaveRequest::query()
                 ->where('tenant_id', $request->tenant_id)
                 ->where('id', $request->getKey())
-                ->with('leaveType')
+                ->with(['leaveType', 'days'])
                 ->lockForUpdate()
                 ->firstOrFail();
 
@@ -444,7 +559,16 @@ final class LeaveManagementService
 
             $tenantId = (int) $lockedRequest->tenant_id;
             $employeeId = (int) $lockedRequest->employee_id;
-            $daysByYear = $this->splitExistingRequestDaysByYear($lockedRequest);
+            $wasApproved = $lockedRequest->status === LeaveRequestStatus::Approved;
+            if ($wasApproved) {
+                $this->periods->lockForAttendanceWrite($tenantId);
+            }
+            $employee = $lockedRequest->employee()->lockForUpdate()->firstOrFail();
+            $requestDays = $this->recordedLeaveDays($lockedRequest);
+            $daysByYear = $this->balanceDaysByYear($lockedRequest, $requestDays);
+            if ($wasApproved) {
+                $this->assertAttendanceIsOpen($employee, $requestDays);
+            }
 
             foreach ($daysByYear as $year => $days) {
                 $this->getOrCreateBalance($tenantId, $employeeId, (int) $lockedRequest->leave_type_id, (int) $year);
@@ -458,59 +582,20 @@ final class LeaveManagementService
                     ->firstOrFail();
 
                 if ($lockedRequest->status === LeaveRequestStatus::Approved) {
-                    $newUsed = bcsub((string) $balance->used_days, $days, 2);
+                    $newUsed = $this->releaseReservedDays((string) $balance->used_days, $days);
                     $newCurrent = bcadd((string) $balance->current_balance, $days, 2);
 
                     $balance->update([
                         'row_version' => $balance->row_version + 1,
-                        'used_days' => bccomp($newUsed, '0.00', 2) < 0 ? '0.00' : $newUsed,
+                        'used_days' => $newUsed,
                         'current_balance' => $newCurrent,
                     ]);
                 } elseif ($lockedRequest->status === LeaveRequestStatus::Pending) {
-                    $newPending = bcsub((string) $balance->pending_approval_days, $days, 2);
                     $balance->update([
                         'row_version' => $balance->row_version + 1,
-                        'pending_approval_days' => bccomp($newPending, '0.00', 2) < 0 ? '0.00' : $newPending,
+                        'pending_approval_days' => $this->releaseReservedDays((string) $balance->pending_approval_days, $days),
                     ]);
                 }
-            }
-
-            if ($lockedRequest->status === LeaveRequestStatus::Approved) {
-                $lockedRequest->update([
-                    'row_version' => $lockedRequest->row_version + 1,
-                    'status' => LeaveRequestStatus::Cancelled,
-                    'action_notes' => 'Cancelled: '.$reason,
-                ]);
-
-                $period = CarbonPeriod::create($lockedRequest->start_date, $lockedRequest->end_date);
-                foreach ($period as $date) {
-                    $civilDate = $date->toDateString();
-                    $record = HrAttendanceRecord::query()
-                        ->where('tenant_id', $tenantId)
-                        ->where('employee_id', $employeeId)
-                        ->whereDate('attendance_date', $civilDate)
-                        ->first();
-
-                    if ($record !== null && $record->status === AttendanceStatus::OnLeave && $record->lock_status !== AttendanceLockStatus::Finalized) {
-                        $hasPunches = HrAttendancePunch::query()
-                            ->where('tenant_id', $tenantId)
-                            ->where('employee_id', $employeeId)
-                            ->whereDate('attendance_date', $civilDate)
-                            ->where('is_ignored', false)
-                            ->exists();
-
-                        if ($hasPunches) {
-                            $this->calculationEngine->recalculateDailyRecord($tenantId, $employeeId, $civilDate);
-                        } else {
-                            $record->update([
-                                'status' => AttendanceStatus::Unresolved,
-                                'notes' => 'Leave cancelled: '.$reason,
-                            ]);
-                        }
-                    }
-                }
-
-                return $lockedRequest->refresh();
             }
 
             $lockedRequest->update([
@@ -519,25 +604,56 @@ final class LeaveManagementService
                 'action_notes' => 'Cancelled: '.$reason,
             ]);
 
+            $this->expireReleasedCarry($employee, (int) $lockedRequest->leave_type_id, array_keys($daysByYear));
+            $this->reconcileCompOff($employee, $lockedRequest);
+
+            if ($wasApproved) {
+                $this->refreshLeaveAttendance($tenantId, $employeeId, $requestDays);
+            }
+
             return $lockedRequest->refresh();
         });
+    }
+
+    /** @param list<int> $years */
+    private function expireReleasedCarry(HrEmployee $employee, int $typeId, array $years): void
+    {
+        $today = CarbonImmutable::today($this->timezones->resolve((int) $employee->tenant_id, $employee->organization_unit_id));
+        foreach ($employee->leaveBalances()->where('leave_type_id', $typeId)->whereIn('calendar_year', $years)
+            ->whereHas('carryover')->lockForUpdate()->get() as $balance) {
+            $this->carryForward->expire($balance, $today);
+        }
+    }
+
+    private function releaseReservedDays(string $recordedDays, string $days): string
+    {
+        if (bccomp($recordedDays, $days, 2) < 0) {
+            throw new InvalidArgumentException('The recorded leave balance is insufficient for this request. Reconcile the employee’s leave balance before continuing.');
+        }
+
+        return bcsub($recordedDays, $days, 2);
     }
 
     public function claimCompOff(int $tenantId, CompOffClaimData $data): HrCompOffClaim
     {
         $workedDate = CarbonImmutable::parse($data->workedDate)->toDateString();
+        if (preg_match('/^\d+(?:\.\d{1,2})?$/D', $data->claimedDays) !== 1
+            || bccomp($data->claimedDays, '0.50', 2) < 0 || bccomp($data->claimedDays, '1.00', 2) > 0) {
+            throw new InvalidArgumentException('A compensatory off claim must be between 0.50 and 1.00 day.');
+        }
 
         return DB::transaction(function () use ($tenantId, $data, $workedDate): HrCompOffClaim {
             $employee = HrEmployee::query()
-                ->where('tenant_id', $tenantId)
+                ->forTenant($tenantId, $data->organizationUnitId)
                 ->where('id', $data->employeeId)
+                ->lockForUpdate()
                 ->firstOrFail();
 
             $duplicateExists = HrCompOffClaim::query()
                 ->where('tenant_id', $tenantId)
                 ->where('employee_id', $data->employeeId)
                 ->whereDate('worked_date', $workedDate)
-                ->whereIn('status', [CompOffStatus::Pending, CompOffStatus::Approved, CompOffStatus::Used])
+                ->whereIn('status', [CompOffStatus::Pending, CompOffStatus::Approved, CompOffStatus::Used, CompOffStatus::Expired])
                 ->exists();
 
             if ($duplicateExists) {
@@ -570,9 +686,9 @@ final class LeaveManagementService
 
             $resolved = $this->rosterService->resolveShift($tenantId, $data->employeeId, $workedDate);
             $hasSchedule = $this->employeeHasConfiguredSchedule($tenantId, $data->employeeId);
-            $isHolidayOrRestDay = $resolved->isHoliday
-                || ($hasSchedule && $resolved->isRestDay && ! $resolved->isWorkingDay)
-                || in_array($record->status, [AttendanceStatus::Holiday, AttendanceStatus::RestDay], true);
+            $isHolidayOrRestDay = $resolved->isHoliday ? $resolved->holidayCompOffEligible
+                : (($hasSchedule && $resolved->isRestDay && ! $resolved->isWorkingDay)
+                    || in_array($record->status, [AttendanceStatus::Holiday, AttendanceStatus::RestDay], true));
 
             if (! $isHolidayOrRestDay) {
                 throw new InvalidArgumentException('Compensatory off can only be claimed for work performed on a holiday or rest day.');
@@ -580,7 +696,7 @@ final class LeaveManagementService
 
             return HrCompOffClaim::create([
                 'tenant_id' => $tenantId,
-                'organization_unit_id' => $data->organizationUnitId ?? $employee->organization_unit_id,
+                'organization_unit_id' => $employee->organization_unit_id ?? $data->organizationUnitId,
                 'employee_id' => $data->employeeId,
                 'worked_date' => $workedDate,
                 'attendance_record_id' => $record->getKey(),
@@ -595,6 +711,7 @@ final class LeaveManagementService
     public function actionCompOffClaim(HrCompOffClaim $claim, int $approverUserId, bool $approve): HrCompOffClaim
     {
         return DB::transaction(function () use ($claim, $approverUserId, $approve): HrCompOffClaim {
+            $employee = $claim->employee()->lockForUpdate()->firstOrFail();
             /** @var HrCompOffClaim $lockedClaim */
             $lockedClaim = HrCompOffClaim::query()
                 ->where('tenant_id', $claim->tenant_id)
@@ -610,19 +727,7 @@ final class LeaveManagementService
             $employeeId = (int) $lockedClaim->employee_id;
 
             if ($approve) {
-                $compLeaveType = HrLeaveType::firstOrCreate(
-                    [
-                        'tenant_id' => $tenantId,
-                        'code' => 'COMP_OFF',
-                    ],
-                    [
-                        'name' => 'Compensatory Off',
-                        'color' => '#8B5CF6',
-                        'is_paid' => true,
-                        'is_compensatory' => true,
-                        'status' => 'active',
-                    ],
-                );
+                $compLeaveType = $this->compOffLeaveType($tenantId);
 
                 $year = CarbonImmutable::parse($lockedClaim->worked_date)->year;
                 $this->getOrCreateBalance($tenantId, $employeeId, (int) $compLeaveType->getKey(), $year);
@@ -645,10 +750,11 @@ final class LeaveManagementService
                 $lockedClaim->update([
                     'row_version' => $lockedClaim->row_version + 1,
                     'status' => CompOffStatus::Approved,
-                    'expiry_date' => CarbonImmutable::parse($lockedClaim->worked_date)->addMonths(3)->toDateString(),
+                    'expiry_date' => CarbonImmutable::parse($lockedClaim->worked_date)->addMonthsNoOverflow(3)->toDateString(),
                     'approved_by' => $approverUserId,
                     'approved_at' => now(),
                 ]);
+                $this->compOff->reconcile($employee, $compLeaveType);
             } else {
                 $lockedClaim->update([
                     'row_version' => $lockedClaim->row_version + 1,
@@ -662,52 +768,47 @@ final class LeaveManagementService
         });
     }
 
-    private function resolveActivePolicy(
-        int $tenantId,
-        HrEmployee $employee,
-        int $leaveTypeId,
-        CarbonImmutable $startDate,
-        CarbonImmutable $endDate,
-    ): ?HrLeavePolicy {
-        $scopedPolicies = HrLeavePolicy::query()
-            ->where('tenant_id', $tenantId)
-            ->where('leave_type_id', $leaveTypeId)
-            ->where(static function ($q) use ($employee): void {
-                $q->whereNull('department_id');
-                if ($employee->department_id !== null) {
-                    $q->orWhere('department_id', $employee->department_id);
-                }
-            })
-            ->where(static function ($q) use ($employee): void {
-                $q->whereNull('employment_type_id');
-                if ($employee->employment_type_id !== null) {
-                    $q->orWhere('employment_type_id', $employee->employment_type_id);
-                }
-            })
-            ->orderByRaw('CASE WHEN department_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN employment_type_id IS NOT NULL THEN 1 ELSE 0 END DESC')
-            ->orderByDesc('effective_from')
-            ->orderByDesc('id')
-            ->get();
+    private function compOffLeaveType(int $tenantId): HrLeaveType
+    {
+        TenantModel::query()->whereKey($tenantId)->lockForUpdate()->firstOrFail();
 
-        if ($scopedPolicies->isEmpty()) {
-            return null;
+        $type = HrLeaveType::query()->firstOrCreate(
+            ['tenant_id' => $tenantId, 'code' => CompOffEntitlementService::LEAVE_TYPE_CODE],
+            ['name' => 'Compensatory Off', 'color' => '#8B5CF6', 'is_paid' => true, 'is_compensatory' => true, 'status' => 'active'],
+        );
+        if (! $type->is_compensatory || ! $type->is_paid || $type->status !== 'active') {
+            throw new InvalidArgumentException('Activate the paid COMP_OFF leave type before approving a claim.');
         }
 
-        $startStr = $startDate->toDateString();
-        $endStr = $endDate->toDateString();
+        return $type;
+    }
 
-        $activePolicy = $scopedPolicies->first(static function (HrLeavePolicy $policy) use ($startStr, $endStr): bool {
-            $from = CarbonImmutable::parse($policy->effective_from)->toDateString();
-            $to = $policy->effective_to !== null ? CarbonImmutable::parse($policy->effective_to)->toDateString() : null;
-
-            return $from <= $startStr && ($to === null || $to >= $endStr);
-        });
-
-        if ($activePolicy === null) {
-            throw new InvalidArgumentException('No active leave policy covers the requested leave dates.');
+    /**
+     * @param  array<string, string>  $days
+     * @return array<int, string>
+     */
+    private function balanceDaysByYear(HrLeaveRequest $request, array $days): array
+    {
+        $allocations = $request->compOffAllocations()->with('claim:id,worked_date')->get();
+        if ($allocations->isEmpty()) {
+            return $this->sumByYear($days);
         }
 
-        return $activePolicy;
+        $byYear = [];
+        foreach ($allocations as $allocation) {
+            $year = $allocation->claim->worked_date->year;
+            $byYear[$year] = bcadd($byYear[$year] ?? '0.00', $allocation->days, 2);
+        }
+        ksort($byYear);
+
+        return $byYear;
+    }
+
+    private function reconcileCompOff(HrEmployee $employee, HrLeaveRequest $request): void
+    {
+        if ($request->leaveType?->is_compensatory && $request->leaveType->code === CompOffEntitlementService::LEAVE_TYPE_CODE) {
+            $this->compOff->reconcile($employee, $request->leaveType);
+        }
     }
 
     private function isEmployeeOnProbation(HrEmployee $employee, CarbonImmutable $asOfDate): bool
@@ -737,9 +838,9 @@ final class LeaveManagementService
     }
 
     /**
-     * @return array<int, string>
+     * @return array<string, string>
      */
-    private function computeLeaveDaysByYear(
+    private function computeLeaveDays(
         int $tenantId,
         int $employeeId,
         CarbonImmutable $startDate,
@@ -748,43 +849,38 @@ final class LeaveManagementService
         bool $sandwichRuleApplied,
         ?string $customDays = null,
     ): array {
-        if (in_array($durationType, [LeaveDurationType::HalfDayMorning, LeaveDurationType::HalfDayAfternoon], true)) {
+        if ($durationType !== LeaveDurationType::FullDay) {
+            $isHourly = $durationType === LeaveDurationType::CustomHours;
+            $label = $isHourly ? 'Hourly' : 'Half-day';
             if ($startDate->toDateString() !== $endDate->toDateString()) {
-                throw new InvalidArgumentException('Half-day leave must start and end on the same date.');
+                throw new InvalidArgumentException("{$label} leave must start and end on the same date.");
             }
 
             if (! $sandwichRuleApplied) {
                 $resolved = $this->rosterService->resolveShift($tenantId, $employeeId, $startDate->toDateString());
                 $hasSchedule = $this->employeeHasConfiguredSchedule($tenantId, $employeeId);
                 if ($resolved->isHoliday || ($hasSchedule && $resolved->isRestDay && ! $resolved->isWorkingDay)) {
-                    throw new InvalidArgumentException('Cannot apply half-day leave on a holiday or rest day.');
+                    throw new InvalidArgumentException("{$label} leave cannot be taken on a holiday or rest day.");
                 }
             }
 
-            return [$startDate->year => '0.50'];
-        }
-
-        if ($durationType === LeaveDurationType::CustomHours) {
-            if ($startDate->toDateString() !== $endDate->toDateString()) {
-                throw new InvalidArgumentException('Hourly leave must start and end on the same date.');
-            }
-            if ($customDays === null || bccomp($customDays, '0.00', 2) <= 0 || bccomp($customDays, '1.00', 2) > 0) {
+            if ($isHourly && ($customDays === null || preg_match('/^\d+(?:\.\d{1,2})?$/D', $customDays) !== 1
+                || bccomp($customDays, '0.00', 2) <= 0 || bccomp($customDays, '1.00', 2) > 0)) {
                 throw new InvalidArgumentException('Hourly leave duration must be greater than 0 and at most 1.00 day.');
             }
 
-            return [$startDate->year => number_format((float) $customDays, 2, '.', '')];
+            return [$startDate->toDateString() => $isHourly ? bcadd($customDays, '0', 2) : '0.50'];
         }
 
         $period = CarbonPeriod::create($startDate, $endDate);
-        $byYear = [];
+        $days = [];
 
         if ($sandwichRuleApplied) {
             foreach ($period as $day) {
-                $year = (int) $day->year;
-                $byYear[$year] = bcadd($byYear[$year] ?? '0.00', '1.00', 2);
+                $days[$day->toDateString()] = '1.00';
             }
 
-            return $byYear;
+            return $days;
         }
 
         $roster = $this->rosterService->resolveRosterBatch(
@@ -807,15 +903,14 @@ final class LeaveManagementService
                 continue;
             }
 
-            $year = (int) $day->year;
-            $byYear[$year] = bcadd($byYear[$year] ?? '0.00', '1.00', 2);
+            $days[$civilDate] = '1.00';
         }
 
-        if ($byYear === []) {
+        if ($days === []) {
             throw new InvalidArgumentException('Selected leave dates contain no working days.');
         }
 
-        return $byYear;
+        return $days;
     }
 
     private function employeeHasConfiguredSchedule(int $tenantId, int $employeeId): bool
@@ -834,48 +929,104 @@ final class LeaveManagementService
     }
 
     /**
-     * @return array<int, string>
+     * @return array<string, string> Day fractions keyed by civil date.
      */
-    private function splitExistingRequestDaysByYear(HrLeaveRequest $request): array
+    public function recordedLeaveDays(HrLeaveRequest $request): array
     {
-        $startDate = CarbonImmutable::parse($request->start_date);
-        $endDate = CarbonImmutable::parse($request->end_date);
-        $totalDays = number_format((float) $request->total_days, 2, '.', '');
-
-        if ($startDate->year === $endDate->year) {
-            return [$startDate->year => $totalDays];
+        $request->loadMissing(['leaveType', 'days']);
+        if ($request->days->isNotEmpty()) {
+            return $request->days->mapWithKeys(static fn ($day): array => [$day->leave_date->toDateString() => $day->days])->all();
         }
 
+        $startDate = CarbonImmutable::parse($request->start_date);
+        $endDate = CarbonImmutable::parse($request->end_date);
+        $remaining = (string) $request->total_days;
+
+        if ($startDate->isSameDay($endDate)) {
+            return [$startDate->toDateString() => $remaining];
+        }
+
+        // Older requests retain only their total. Prefer days that qualify under the current roster.
         try {
-            $byYear = $this->computeLeaveDaysByYear(
+            $candidates = $this->computeLeaveDays(
                 (int) $request->tenant_id,
                 (int) $request->employee_id,
                 $startDate,
                 $endDate,
                 $request->duration_type,
                 (bool) ($request->leaveType?->sandwich_rule_applied ?? false),
-                $totalDays,
+                $remaining,
             );
         } catch (InvalidArgumentException) {
-            return [$startDate->year => $totalDays];
+            $candidates = [];
         }
 
-        $computedSum = '0.00';
-        foreach ($byYear as $days) {
-            $computedSum = bcadd($computedSum, $days, 2);
+        foreach (CarbonPeriod::create($startDate, $endDate) as $day) {
+            $candidates[$day->toDateString()] ??= '1.00';
         }
 
-        if (bccomp($computedSum, $totalDays, 2) !== 0 && $byYear !== []) {
-            $lastYear = (int) array_key_last($byYear);
-            $diff = bcsub($totalDays, $computedSum, 2);
-            $adjusted = bcadd($byYear[$lastYear], $diff, 2);
-            if (bccomp($adjusted, '0.00', 2) >= 0) {
-                $byYear[$lastYear] = $adjusted;
-            } else {
-                return [$startDate->year => $totalDays];
+        $days = [];
+        foreach ($candidates as $date => $fraction) {
+            if (bccomp($remaining, '0.00', 2) <= 0) {
+                break;
             }
+            $days[$date] = bccomp($remaining, $fraction, 2) < 0 ? $remaining : $fraction;
+            $remaining = bcsub($remaining, $days[$date], 2);
         }
+        if (bccomp($remaining, '0.00', 2) > 0) {
+            throw new InvalidArgumentException('The historical leave total exceeds its date range and requires reconciliation.');
+        }
+
+        ksort($days);
+
+        return $days;
+    }
+
+    /** @param array<string, string> $days
+     * @return array<int, string>
+     */
+    private function sumByYear(array $days): array
+    {
+        $byYear = [];
+        foreach ($days as $date => $fraction) {
+            $year = (int) substr($date, 0, 4);
+            $byYear[$year] = bcadd($byYear[$year] ?? '0.00', $fraction, 2);
+        }
+        ksort($byYear);
 
         return $byYear;
+    }
+
+    /** @param array<string, string> $days */
+    private function assertAttendanceIsOpen(HrEmployee $employee, array $days): void
+    {
+        if ($days === []) {
+            return;
+        }
+        if ($this->periods->includesAny($employee, array_keys($days))) {
+            throw new InvalidArgumentException('Cannot change approved leave in a finalized attendance period.');
+        }
+
+        // Lock any existing attendance rows before the leave state or balance changes.
+        $records = $employee->attendanceRecords()
+            ->whereDate('attendance_date', '>=', array_key_first($days))
+            ->whereDate('attendance_date', '<=', array_key_last($days))
+            ->orderBy('attendance_date')
+            ->lockForUpdate()
+            ->get();
+
+        if ($records->contains(static fn (HrAttendanceRecord $record): bool => isset($days[$record->attendance_date->toDateString()]) && $record->lock_status === AttendanceLockStatus::Finalized)) {
+            throw new InvalidArgumentException('Cannot change approved leave in a finalized attendance period.');
+        }
+    }
+
+    /** @param array<string, string> $days */
+    private function refreshLeaveAttendance(int $tenantId, int $employeeId, array $days): void
+    {
+        foreach ($days as $date => $fraction) {
+            if (bccomp($fraction, '1.00', 2) >= 0) {
+                $this->calculationEngine->recalculateDailyRecord($tenantId, $employeeId, $date);
+            }
+        }
     }
 }

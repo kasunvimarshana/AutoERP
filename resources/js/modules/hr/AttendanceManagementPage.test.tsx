@@ -7,12 +7,13 @@
  */
 
 import type { ReactNode } from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/shared/api/apiError';
 import { configureBusinessTimeZone } from '@/shared/utils/businessDate';
 import AttendanceManagementPage from './AttendanceManagementPage';
 import { EmployeeCredentialTab } from './components/EmployeeCredentialTab';
+import AttendanceKioskPunchPage from './components/KioskPunchForm';
 
 const authState = vi.hoisted(() => ({
     canView: true,
@@ -44,6 +45,7 @@ const hrApiMocks = vi.hoisted(() => ({
     quickResolveAttendanceAnomaly: vi.fn(),
     requestAttendanceRegularization: vi.fn(),
     scanAttendanceAnomalies: vi.fn(),
+    scanKioskQr: vi.fn(),
     storeEmployeeCredential: vi.fn(),
     updateAttendanceGeofence: vi.fn(),
     updateAttendanceKiosk: vi.fn(),
@@ -79,7 +81,9 @@ vi.mock('@/shared/components/ContentHeader', () => ({
 }));
 
 vi.mock('./components/EmployeeLookupSelect', () => ({
-    EmployeeLookupSelect: ({ label }: { label?: string }) => <div>{label || 'EmployeeLookupSelect'}</div>,
+    EmployeeLookupSelect: ({ label, onChange }: { label?: string; onChange?: (employee: { id: number; employee_number: string; display_name: string }) => void }) => (
+        <div>{label || 'EmployeeLookupSelect'}<button type="button" onClick={() => onChange?.({ id: 9, employee_number: 'EMP-009', display_name: 'Kasun Perera' })}>Choose employee</button></div>
+    ),
 }));
 
 vi.mock('./hrApi', () => hrApiMocks);
@@ -152,7 +156,7 @@ describe('AttendanceManagementPage & EmployeeCredentialTab (Phase 3)', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Finalize & Lock Period' }));
 
         await waitFor(() => {
-            expect(screen.getByText(/Finalized 14 attendance record/)).toBeInTheDocument();
+            expect(screen.getByText(/Closed attendance .* Finalized 14 existing records/)).toBeInTheDocument();
         });
     });
 
@@ -308,5 +312,29 @@ describe('AttendanceManagementPage & EmployeeCredentialTab (Phase 3)', () => {
             expect(screen.getByText(/Stationary Kiosk Rotating QR Terminal/)).toBeInTheDocument();
         });
         expect(hrApiMocks.getKioskQrToken).not.toHaveBeenCalled();
+    });
+
+    it('renders a generated kiosk QR and submits the scanned token through the punch form', async () => {
+        hrApiMocks.listAttendanceKiosks.mockResolvedValue({ data: [{ id: 21, kiosk_code: 'KIOSK-1', name: 'Lobby', is_active: true }] });
+        hrApiMocks.getKioskQrToken.mockResolvedValue({ token: 'signed-token', expires_in_seconds: 20, kiosk_code: 'KIOSK-1' });
+        hrApiMocks.scanKioskQr.mockResolvedValue({});
+        const first = render(<AttendanceManagementPage />);
+        fireEvent.click(screen.getByRole('button', { name: 'Dynamic QR Kiosk' }));
+        const qr = await screen.findByRole('img', { name: 'Scan with your phone to open the attendance punch form' });
+        expect(qr.querySelectorAll('path').length).toBeGreaterThan(0);
+        expect(screen.queryByText('signed-token')).not.toBeInTheDocument();
+        first.unmount();
+
+        authState.canManage = false;
+        authState.canView = false;
+        window.history.replaceState({}, '', '/hr/attendance/kiosk#attendance-qr=signed-token');
+        render(<AttendanceKioskPunchPage />);
+        const kiosk = screen.getByRole('heading', { name: 'Attendance kiosk' }).parentElement!;
+        fireEvent.click(within(kiosk).getByRole('button', { name: 'Choose employee' }));
+        fireEvent.click(within(kiosk).getByRole('button', { name: 'Clock In' }));
+        await waitFor(() => expect(hrApiMocks.scanKioskQr).toHaveBeenCalledWith(expect.objectContaining({ employee_id: 9, qr_token: 'signed-token', punch_type: 'in' })));
+        expect(await screen.findByRole('status')).toHaveTextContent('Clocked in.');
+        expect(window.location.hash).toBe('');
+        window.history.replaceState({}, '', '/');
     });
 });

@@ -18,9 +18,9 @@ import { RecordTable } from '@/shared/components/RecordTable';
 import { Select } from '@/shared/components/Select';
 import { useApi } from '@/shared/hooks/useApi';
 import { businessDateInputValue } from '@/shared/utils/businessDate';
-import { availabilityApi } from '../hrApi';
+import { availabilityApi, changeEmployeeAvailability } from '../hrApi';
 import { hrPermissions } from '../hrPermissions';
-import type { EmployeeAvailabilityPayload } from '../hrTypes';
+import type { Employee, EmployeeAvailabilityPayload } from '../hrTypes';
 
 const availabilityStatuses: EmployeeAvailabilityPayload['availability_status'][] = [
     'available',
@@ -31,7 +31,8 @@ const availabilityStatuses: EmployeeAvailabilityPayload['availability_status'][]
     'inactive',
 ];
 
-export function EmployeeAvailabilityTab({ employeeId }: { employeeId: number }) {
+export function EmployeeAvailabilityTab({ employee, onEmployeeChange }: { employee: Employee; onEmployeeChange: (employee: Employee) => void }) {
+    const employeeId = employee.id;
     const auth = useAuth();
     const canManage = hasPermission(auth, hrPermissions.employeesUpdate);
     const result = useApi((signal) => availabilityApi.list(employeeId, 1, signal), [employeeId]);
@@ -43,7 +44,7 @@ export function EmployeeAvailabilityTab({ employeeId }: { employeeId: number }) 
         if (!canManage) return;
         setSaving(true);
         try {
-            await availabilityApi.create(employeeId, draft);
+            onEmployeeChange(await changeEmployeeAvailability(employeeId, { ...draft, row_version: employee.row_version }));
             result.reload();
             setError(null);
         } catch (requestError) {

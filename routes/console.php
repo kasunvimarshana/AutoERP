@@ -42,3 +42,18 @@ Schedule::command('auth:retention:purge')
     ->dailyAt('02:30')
     ->withoutOverlapping()
     ->onOneServer();
+
+Schedule::command('hr:detect-missing-punches')
+    ->dailyAt('13:00')
+    ->withoutOverlapping()
+    ->onOneServer();
+
+Schedule::command('hr:expire-comp-off')
+    ->hourly()
+    ->withoutOverlapping()
+    ->onOneServer();
+
+Schedule::command('hr:refresh-leave-entitlements')
+    ->dailyAt('13:15')
+    ->withoutOverlapping()
+    ->onOneServer();

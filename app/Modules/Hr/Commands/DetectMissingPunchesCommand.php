@@ -13,8 +13,13 @@ declare(strict_types=1);
 namespace Modules\Hr\Commands;
 
 use Illuminate\Console\Command;
-use Modules\Core\Models\Tenant;
+use Illuminate\Support\Facades\Validator;
+use Modules\Core\Contracts\TenantEntitlementReaderInterface;
+use Modules\Core\Contracts\TenantExecutionContextInterface;
+use Modules\Core\Tenancy\TenantFeature;
 use Modules\Hr\Services\AttendanceAnomalyService;
+use Modules\Tenant\Constants\TenantStatus;
+use Modules\Tenant\Models\TenantModel;
 
 final class DetectMissingPunchesCommand extends Command
 {
@@ -22,19 +27,40 @@ final class DetectMissingPunchesCommand extends Command
 
     protected $description = 'Scan attendance records to detect missing in/out punches, unpaired breaks, and duration anomalies.';
 
-    public function handle(AttendanceAnomalyService $anomalyService): int
-    {
-        $tenantIdOpt = $this->option('tenant');
-        $dateOpt = $this->option('date');
+    public function handle(
+        AttendanceAnomalyService $anomalyService,
+        TenantExecutionContextInterface $tenancy,
+        TenantEntitlementReaderInterface $entitlements,
+    ): int {
+        $validator = Validator::make($this->options(), [
+            'tenant' => ['nullable', 'integer', 'min:1'],
+            'date' => ['nullable', 'date_format:Y-m-d'],
+        ]);
+        if ($validator->fails()) {
+            $this->error($validator->errors()->first());
 
-        $tenantIds = $tenantIdOpt !== null
-            ? [(int) $tenantIdOpt]
-            : Tenant::query()->pluck('id')->all();
+            return self::INVALID;
+        }
+        $tenantId = $this->option('tenant');
+        $date = $this->option('date');
+        $tenantIds = $tenancy->runAsControlPlane(static fn () => TenantModel::query()
+            ->where('status', TenantStatus::ACTIVE)
+            ->when($tenantId !== null, static fn ($query) => $query->whereKey((int) $tenantId))
+            ->orderBy('id')->pluck('id')->all());
+        if ($tenantId !== null && $tenantIds === []) {
+            $this->error('The requested tenant is unavailable.');
+
+            return self::FAILURE;
+        }
 
         $totalDetected = 0;
 
         foreach ($tenantIds as $tenantId) {
-            $result = $anomalyService->scanAnomalies((int) $tenantId, $dateOpt !== null ? (string) $dateOpt : null);
+            if (! $entitlements->featureEnabled((int) $tenantId, TenantFeature::HR)) {
+                continue;
+            }
+
+            $result = $tenancy->runForTenant((int) $tenantId, static fn () => $anomalyService->scanAnomalies((int) $tenantId, $date));
             $totalDetected += $result['anomalies_detected'];
 
             $this->info("Tenant #{$tenantId}: scanned {$result['total_scanned']} records, detected {$result['anomalies_detected']} anomalies.");

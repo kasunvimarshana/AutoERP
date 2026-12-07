@@ -33,7 +33,11 @@ final class EmployeeDocumentService
     {
         $this->owned($employee, $document);
         $this->validator->assertDateRange($data->issuedDate, $data->expiryDate);
-        $document->fill($this->attributes($employee, $data, false))->save();
+        $document->fill($this->attributes($employee, $data, false));
+        if ($document->isDirty(['document_type', 'document_number', 'file_path', 'issued_date']) && $document->leaveRequests()->exists()) {
+            throw new InvalidArgumentException('This document supports a leave request. Add a new document to replace its content.');
+        }
+        $document->save();
 
         return $document->refresh();
     }
@@ -41,6 +45,9 @@ final class EmployeeDocumentService
     public function delete(HrEmployee $employee, HrEmployeeDocument $document): void
     {
         $this->owned($employee, $document);
+        if ($document->leaveRequests()->exists()) {
+            throw new InvalidArgumentException('This document supports a leave request and must be retained.');
+        }
         $document->delete();
     }
 

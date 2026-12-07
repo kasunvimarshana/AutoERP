@@ -128,7 +128,7 @@ final class HrEngineTest extends TestCase
         }
 
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('HR reference belongs to a different tenant.');
+        $this->expectExceptionMessage('The HR reference is unavailable in this tenant.');
         $this->employee($tenantId, $organizationId, 'EMP-CROSS', (int) $otherDepartment->getKey());
     }
 
@@ -195,8 +195,13 @@ final class HrEngineTest extends TestCase
         $id = (int) $employee['id'];
         $contact = $this->tenantPostJson($tenantId, "/api/v1/hr/employees/{$id}/contacts", ['tenant_id' => $tenantId, 'organization_unit_id' => $organizationId, 'contact_name' => 'Primary', 'is_primary' => true])
             ->assertCreated()->json('data');
-        $this->withTenantExecutionContext($tenantId, fn () => $this->putJson("/api/v1/hr/employees/{$id}/contacts/{$contact['id']}", ['tenant_id' => $tenantId, 'organization_unit_id' => $organizationId, 'contact_name' => 'Updated Primary', 'is_primary' => true]))
-            ->assertOk()->assertJsonPath('data.contact_name', 'Updated Primary');
+        $this->tenantPutJson($tenantId, "/api/v1/hr/employees/{$id}/contacts/{$contact['id']}", [
+            'tenant_id' => $tenantId,
+            'organization_unit_id' => $organizationId,
+            'contact_name' => 'Updated Primary',
+            'is_primary' => true,
+            'expected_version' => $contact['row_version'],
+        ])->assertOk()->assertJsonPath('data.contact_name', 'Updated Primary')->assertJsonPath('data.row_version', 2);
         $employee = $this->tenantPatchJson($tenantId, "/api/v1/hr/employees/{$id}/status", ['tenant_id' => $tenantId, 'organization_unit_id' => $organizationId, 'row_version' => $employee['row_version'], 'status' => 'active', 'reason' => 'Approved'])
             ->assertOk()->assertJsonPath('data.status', 'active')->json('data');
         $this->withTenantExecutionContext($tenantId, fn () => $this->putJson("/api/v1/hr/employees/{$id}", ['tenant_id' => $tenantId, 'organization_unit_id' => $organizationId, 'row_version' => $employee['row_version'], 'mobile' => '0771234567']))
@@ -280,6 +285,7 @@ final class HrEngineTest extends TestCase
         }
         $this->tenantPostJson($tenantId, "/api/v1/hr/employees/{$id}/availability", [
             'tenant_id' => $tenantId, 'organization_unit_id' => $organizationId,
+            'row_version' => $employee['row_version'],
             'availability_status' => 'assigned', 'source_type' => 'vehicle_service', 'source_id' => 99,
         ])->assertCreated()->assertJsonPath('data.source_type', 'vehicle_service');
     }

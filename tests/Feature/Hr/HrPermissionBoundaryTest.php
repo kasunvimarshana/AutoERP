@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\Route;
 use Modules\Core\Contracts\PermissionDefinitionRegistryInterface;
 use Modules\Core\Tenancy\TenantFeature;
 use Modules\Hr\Services\HrAuthorizationService;
+use Modules\User\Constants\UserPermission;
 use Tests\TestCase;
 
 final class HrPermissionBoundaryTest extends TestCase
@@ -70,6 +71,16 @@ final class HrPermissionBoundaryTest extends TestCase
         self::assertNotNull(Route::getRoutes()->getByName('api.v1.hr.employees.rates.store'));
         self::assertNull(Route::getRoutes()->getByName('api.v1.hr.employees.rates.update'));
         self::assertNull(Route::getRoutes()->getByName('api.v1.hr.employees.rates.destroy'));
+    }
+
+    public function test_employee_account_access_requires_both_hr_and_user_access_permissions(): void
+    {
+        $middleware = (string) config('user.tenant.permission_middleware_alias', 'tenant.permission');
+        foreach (['show', 'lookup', 'update'] as $action) {
+            $permissions = Route::getRoutes()->getByName('api.v1.hr.employees.account.'.$action)->gatherMiddleware();
+            self::assertContains($middleware.':'.HrAuthorizationService::UPDATE_EMPLOYEES, $permissions);
+            self::assertContains($middleware.':'.UserPermission::USERS_MANAGE_ORGANIZATION_ACCESS, $permissions);
+        }
     }
 
     /** @return array<string,string> */

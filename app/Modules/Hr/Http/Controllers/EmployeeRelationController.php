@@ -12,9 +12,12 @@ declare(strict_types=1);
 
 namespace Modules\Hr\Http\Controllers;
 
+use Closure;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Http\Resources\Json\JsonResource;
+use Illuminate\Support\Facades\DB;
 use Modules\Hr\Http\Requests\EmployeeRelationRequest;
 use Modules\Hr\Http\Requests\ListEmployeeRequest;
 use Modules\Hr\Http\Resources\EmployeeAddressResource;
@@ -37,6 +40,7 @@ use Modules\Hr\Services\EmployeeQueryService;
 use Modules\Hr\Services\EmployeeRateService;
 use Modules\Hr\Services\EmployeeRelationQueryService;
 use Modules\Hr\Services\EmployeeSkillService;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class EmployeeRelationController
 {
@@ -49,20 +53,27 @@ final class EmployeeRelationController
 
     public function storeContact(EmployeeRelationRequest $r, int $employee): JsonResponse
     {
-        return $this->created(new EmployeeContactResource($this->contacts->create($this->employee($r, $employee), $r->contactData($r->validated()))));
+        return $this->mutate($r, $employee, fn (HrEmployee $employee): JsonResponse => $this->created(
+            new EmployeeContactResource($this->contacts->create($employee, $r->contactData($r->validated()))),
+        ));
     }
 
     public function updateContact(EmployeeRelationRequest $r, int $employee, int $contact): JsonResource
     {
-        $e = $this->employee($r, $employee);
+        return $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $contact): JsonResource {
+            $record = $this->lockedRelation($employee, 'contacts', $contact, (int) $r->validated('expected_version'));
+            $record->row_version = (int) $record->row_version + 1;
 
-        return new EmployeeContactResource($this->contacts->update($e, $this->relations->find($e, 'contacts', $contact), $r->contactData($r->validated())));
+            return new EmployeeContactResource($this->contacts->update($employee, $record, $r->contactData($r->validated())));
+        });
     }
 
-    public function destroyContact(ListEmployeeRequest $r, int $employee, int $contact): JsonResponse
+    public function destroyContact(EmployeeRelationRequest $r, int $employee, int $contact): JsonResponse
     {
-        $e = $this->employee($r, $employee);
-        $this->contacts->delete($e, $this->relations->find($e, 'contacts', $contact));
+        $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $contact): void {
+            $record = $this->lockedRelation($employee, 'contacts', $contact, (int) $r->validated('expected_version'));
+            $this->contacts->delete($employee, $record);
+        });
 
         return response()->json(null, 204);
     }
@@ -74,20 +85,27 @@ final class EmployeeRelationController
 
     public function storeAddress(EmployeeRelationRequest $r, int $employee): JsonResponse
     {
-        return $this->created(new EmployeeAddressResource($this->addresses->create($this->employee($r, $employee), $r->addressData($r->validated()))));
+        return $this->mutate($r, $employee, fn (HrEmployee $employee): JsonResponse => $this->created(
+            new EmployeeAddressResource($this->addresses->create($employee, $r->addressData($r->validated()))),
+        ));
     }
 
     public function updateAddress(EmployeeRelationRequest $r, int $employee, int $address): JsonResource
     {
-        $e = $this->employee($r, $employee);
+        return $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $address): JsonResource {
+            $record = $this->lockedRelation($employee, 'addresses', $address, (int) $r->validated('expected_version'));
+            $record->row_version = (int) $record->row_version + 1;
 
-        return new EmployeeAddressResource($this->addresses->update($e, $this->relations->find($e, 'addresses', $address), $r->addressData($r->validated())));
+            return new EmployeeAddressResource($this->addresses->update($employee, $record, $r->addressData($r->validated())));
+        });
     }
 
-    public function destroyAddress(ListEmployeeRequest $r, int $employee, int $address): JsonResponse
+    public function destroyAddress(EmployeeRelationRequest $r, int $employee, int $address): JsonResponse
     {
-        $e = $this->employee($r, $employee);
-        $this->addresses->delete($e, $this->relations->find($e, 'addresses', $address));
+        $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $address): void {
+            $record = $this->lockedRelation($employee, 'addresses', $address, (int) $r->validated('expected_version'));
+            $this->addresses->delete($employee, $record);
+        });
 
         return response()->json(null, 204);
     }
@@ -99,20 +117,27 @@ final class EmployeeRelationController
 
     public function storeDocument(EmployeeRelationRequest $r, int $employee): JsonResponse
     {
-        return $this->created(new EmployeeDocumentResource($this->documents->create($this->employee($r, $employee), $r->documentData($r->validated()))));
+        return $this->mutate($r, $employee, fn (HrEmployee $employee): JsonResponse => $this->created(
+            new EmployeeDocumentResource($this->documents->create($employee, $r->documentData($r->validated()))),
+        ));
     }
 
     public function updateDocument(EmployeeRelationRequest $r, int $employee, int $document): JsonResource
     {
-        $e = $this->employee($r, $employee);
+        return $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $document): JsonResource {
+            $record = $this->lockedRelation($employee, 'documents', $document, (int) $r->validated('expected_version'));
+            $record->row_version = (int) $record->row_version + 1;
 
-        return new EmployeeDocumentResource($this->documents->update($e, $this->relations->find($e, 'documents', $document), $r->documentData($r->validated())));
+            return new EmployeeDocumentResource($this->documents->update($employee, $record, $r->documentData($r->validated())));
+        });
     }
 
-    public function destroyDocument(ListEmployeeRequest $r, int $employee, int $document): JsonResponse
+    public function destroyDocument(EmployeeRelationRequest $r, int $employee, int $document): JsonResponse
     {
-        $e = $this->employee($r, $employee);
-        $this->documents->delete($e, $this->relations->find($e, 'documents', $document));
+        $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $document): void {
+            $record = $this->lockedRelation($employee, 'documents', $document, (int) $r->validated('expected_version'));
+            $this->documents->delete($employee, $record);
+        });
 
         return response()->json(null, 204);
     }
@@ -124,20 +149,27 @@ final class EmployeeRelationController
 
     public function storeSkill(EmployeeRelationRequest $r, int $employee): JsonResponse
     {
-        return $this->created(new EmployeeSkillAssignmentResource($this->skills->create($this->employee($r, $employee), $r->skillData($r->validated()))->load('skill')));
+        return $this->mutate($r, $employee, fn (HrEmployee $employee): JsonResponse => $this->created(
+            new EmployeeSkillAssignmentResource($this->skills->create($employee, $r->skillData($r->validated()))->load('skill')),
+        ));
     }
 
     public function updateSkill(EmployeeRelationRequest $r, int $employee, int $assignment): JsonResource
     {
-        $e = $this->employee($r, $employee);
+        return $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $assignment): JsonResource {
+            $record = $this->lockedRelation($employee, 'skillAssignments', $assignment, (int) $r->validated('expected_version'));
+            $record->row_version = (int) $record->row_version + 1;
 
-        return new EmployeeSkillAssignmentResource($this->skills->update($e, $this->relations->find($e, 'skillAssignments', $assignment), $r->skillData($r->validated())));
+            return new EmployeeSkillAssignmentResource($this->skills->update($employee, $record, $r->skillData($r->validated())));
+        });
     }
 
-    public function destroySkill(ListEmployeeRequest $r, int $employee, int $assignment): JsonResponse
+    public function destroySkill(EmployeeRelationRequest $r, int $employee, int $assignment): JsonResponse
     {
-        $e = $this->employee($r, $employee);
-        $this->skills->delete($e, $this->relations->find($e, 'skillAssignments', $assignment));
+        $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $assignment): void {
+            $record = $this->lockedRelation($employee, 'skillAssignments', $assignment, (int) $r->validated('expected_version'));
+            $this->skills->delete($employee, $record);
+        });
 
         return response()->json(null, 204);
     }
@@ -149,20 +181,27 @@ final class EmployeeRelationController
 
     public function storeCertification(EmployeeRelationRequest $r, int $employee): JsonResponse
     {
-        return $this->created(new EmployeeCertificationAssignmentResource($this->certifications->create($this->employee($r, $employee), $r->certificationData($r->validated()))->load('certification')));
+        return $this->mutate($r, $employee, fn (HrEmployee $employee): JsonResponse => $this->created(
+            new EmployeeCertificationAssignmentResource($this->certifications->create($employee, $r->certificationData($r->validated()))->load('certification')),
+        ));
     }
 
     public function updateCertification(EmployeeRelationRequest $r, int $employee, int $assignment): JsonResource
     {
-        $e = $this->employee($r, $employee);
+        return $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $assignment): JsonResource {
+            $record = $this->lockedRelation($employee, 'certificationAssignments', $assignment, (int) $r->validated('expected_version'));
+            $record->row_version = (int) $record->row_version + 1;
 
-        return new EmployeeCertificationAssignmentResource($this->certifications->update($e, $this->relations->find($e, 'certificationAssignments', $assignment), $r->certificationData($r->validated())));
+            return new EmployeeCertificationAssignmentResource($this->certifications->update($employee, $record, $r->certificationData($r->validated())));
+        });
     }
 
-    public function destroyCertification(ListEmployeeRequest $r, int $employee, int $assignment): JsonResponse
+    public function destroyCertification(EmployeeRelationRequest $r, int $employee, int $assignment): JsonResponse
     {
-        $e = $this->employee($r, $employee);
-        $this->certifications->delete($e, $this->relations->find($e, 'certificationAssignments', $assignment));
+        $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $assignment): void {
+            $record = $this->lockedRelation($employee, 'certificationAssignments', $assignment, (int) $r->validated('expected_version'));
+            $this->certifications->delete($employee, $record);
+        });
 
         return response()->json(null, 204);
     }
@@ -174,20 +213,27 @@ final class EmployeeRelationController
 
     public function storeLicense(EmployeeRelationRequest $r, int $employee): JsonResponse
     {
-        return $this->created(new EmployeeLicenseAssignmentResource($this->licenses->create($this->employee($r, $employee), $r->licenseData($r->validated()))->load('license')));
+        return $this->mutate($r, $employee, fn (HrEmployee $employee): JsonResponse => $this->created(
+            new EmployeeLicenseAssignmentResource($this->licenses->create($employee, $r->licenseData($r->validated()))->load('license')),
+        ));
     }
 
     public function updateLicense(EmployeeRelationRequest $r, int $employee, int $assignment): JsonResource
     {
-        $e = $this->employee($r, $employee);
+        return $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $assignment): JsonResource {
+            $record = $this->lockedRelation($employee, 'licenseAssignments', $assignment, (int) $r->validated('expected_version'));
+            $record->row_version = (int) $record->row_version + 1;
 
-        return new EmployeeLicenseAssignmentResource($this->licenses->update($e, $this->relations->find($e, 'licenseAssignments', $assignment), $r->licenseData($r->validated())));
+            return new EmployeeLicenseAssignmentResource($this->licenses->update($employee, $record, $r->licenseData($r->validated())));
+        });
     }
 
-    public function destroyLicense(ListEmployeeRequest $r, int $employee, int $assignment): JsonResponse
+    public function destroyLicense(EmployeeRelationRequest $r, int $employee, int $assignment): JsonResponse
     {
-        $e = $this->employee($r, $employee);
-        $this->licenses->delete($e, $this->relations->find($e, 'licenseAssignments', $assignment));
+        $this->mutate($r, $employee, function (HrEmployee $employee) use ($r, $assignment): void {
+            $record = $this->lockedRelation($employee, 'licenseAssignments', $assignment, (int) $r->validated('expected_version'));
+            $this->licenses->delete($employee, $record);
+        });
 
         return response()->json(null, 204);
     }
@@ -199,7 +245,9 @@ final class EmployeeRelationController
 
     public function storeRate(EmployeeRelationRequest $r, int $employee): JsonResponse
     {
-        return $this->created(new EmployeeRateResource($this->rates->create($this->employee($r, $employee), $r->rateData($r->validated()))->load('currency')));
+        return $this->mutate($r, $employee, fn (HrEmployee $employee): JsonResponse => $this->created(
+            new EmployeeRateResource($this->rates->create($employee, $r->rateData($r->validated()))->load('currency')),
+        ));
     }
 
     public function availability(ListEmployeeRequest $r, int $employee): AnonymousResourceCollection
@@ -209,7 +257,7 @@ final class EmployeeRelationController
 
     public function storeAvailability(EmployeeRelationRequest $r, int $employee): JsonResponse
     {
-        return $this->created(new EmployeeAvailabilityResource($this->availability->create($this->employee($r, $employee), $r->availabilityData($r->validated()))));
+        return $this->created(new EmployeeAvailabilityResource($this->availability->create($this->employee($r, $employee), $r->availabilityData($r->validated()), (int) $r->validated('row_version'))));
     }
 
     public function statusHistory(ListEmployeeRequest $r, int $employee): AnonymousResourceCollection
@@ -225,5 +273,24 @@ final class EmployeeRelationController
     private function created(JsonResource $resource): JsonResponse
     {
         return $resource->response()->setStatusCode(201);
+    }
+
+    private function mutate(EmployeeRelationRequest $request, int $employeeId, Closure $write): mixed
+    {
+        return DB::transaction(function () use ($request, $employeeId, $write): mixed {
+            $employee = $this->employees->employee($employeeId, $request->tenantId(), $request->organizationUnitId(), lock: true);
+
+            return $write($employee);
+        }, attempts: 3);
+    }
+
+    private function lockedRelation(HrEmployee $employee, string $relation, int $id, int $expectedVersion): Model
+    {
+        $record = $this->relations->lock($employee, $relation, $id);
+        if ((int) $record->row_version !== $expectedVersion) {
+            throw new ConflictHttpException('This employee record has changed. Reload before continuing.');
+        }
+
+        return $record;
     }
 }

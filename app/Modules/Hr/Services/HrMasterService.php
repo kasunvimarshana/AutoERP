@@ -34,10 +34,12 @@ abstract class HrMasterService
 
     public function create(object $data): Model
     {
-        $this->validateData($data);
-        $this->assertCodeUnique($data->tenantId, $data->code);
+        return DB::transaction(function () use ($data): Model {
+            $this->validateData($data);
+            $this->assertCodeUnique($data->tenantId, $data->code);
 
-        return $this->modelClass::query()->create($this->attributes($data));
+            return $this->modelClass::query()->create($this->attributes($data));
+        }, attempts: 3);
     }
 
     public function update(Model $model, object $data): Model
@@ -54,20 +56,33 @@ abstract class HrMasterService
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            $expectedVersion = property_exists($data, 'expectedVersion') ? $data->expectedVersion : null;
-            if ($expectedVersion !== null && (int) $locked->row_version !== (int) $expectedVersion) {
+            if ($data->expectedVersion === null || (int) $locked->row_version !== $data->expectedVersion) {
                 throw new ConflictHttpException("{$this->label} was changed by someone else. Reload before saving.");
             }
 
             $attributes = $this->attributes($data);
+            $attributes['organization_unit_id'] = $locked->organization_unit_id;
             $attributes['row_version'] = ((int) $locked->row_version) + 1;
             $locked->fill($attributes)->save();
 
             return $locked->refresh();
-        });
+        }, attempts: 3);
     }
 
-    public function delete(Model $model): void
+    public function delete(Model $model, int $expectedVersion): void
+    {
+        DB::transaction(function () use ($model, $expectedVersion): void {
+            $locked = $this->modelClass::query()->whereKey($model->getKey())->lockForUpdate()->firstOrFail();
+            if ((int) $locked->row_version !== $expectedVersion) {
+                throw new ConflictHttpException("{$this->label} was changed by someone else. Reload before deleting.");
+            }
+
+            $this->assertUnused($locked);
+            $locked->delete();
+        }, attempts: 3);
+    }
+
+    private function assertUnused(Model $model): void
     {
         if (method_exists($model, 'employees') && $model->employees()->exists()) {
             throw new InvalidArgumentException("{$this->label} cannot be deleted while employees reference it.");
@@ -88,7 +103,6 @@ abstract class HrMasterService
                 throw new InvalidArgumentException("{$this->label} cannot be deleted while leave policies reference it.");
             }
         }
-        $model->delete();
     }
 
     public function find(int $id, int $tenantId, ?int $organizationUnitId): Model

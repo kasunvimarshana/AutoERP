@@ -15,6 +15,7 @@ namespace Modules\Hr\Services;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Modules\Core\Contracts\TimezoneResolverInterface;
 use Modules\Hr\DTOs\AttendanceAdjustmentData;
 use Modules\Hr\DTOs\AttendanceRegularizationData;
 use Modules\Hr\DTOs\PunchData;
@@ -23,6 +24,7 @@ use Modules\Hr\Enums\AttendanceStatus;
 use Modules\Hr\Enums\PunchSource;
 use Modules\Hr\Enums\PunchType;
 use Modules\Hr\Enums\RegularizationStatus;
+use Modules\Hr\Enums\RegularizationType;
 use Modules\Hr\Models\HrAttendanceAdjustment;
 use Modules\Hr\Models\HrAttendanceRecord;
 use Modules\Hr\Models\HrAttendanceRegularization;
@@ -32,34 +34,50 @@ final class AttendanceRegularizationService
 {
     public function __construct(
         private readonly AttendanceCalculationEngine $calculationEngine,
+        private readonly ShiftRosterService $roster,
+        private readonly TimezoneResolverInterface $timezones,
+        private readonly AttendancePeriodService $periods,
     ) {}
 
     public function requestRegularization(int $tenantId, AttendanceRegularizationData $data): HrAttendanceRegularization
+    {
+        return DB::transaction(function () use ($tenantId, $data): HrAttendanceRegularization {
+            $this->periods->lockForAttendanceWrite($tenantId);
+
+            return $this->createRegularization($tenantId, $data);
+        }, attempts: 3);
+    }
+
+    private function createRegularization(int $tenantId, AttendanceRegularizationData $data): HrAttendanceRegularization
     {
         $employee = HrEmployee::query()
             ->where('tenant_id', $tenantId)
             ->where('id', $data->employeeId)
             ->firstOrFail();
 
-        $record = HrAttendanceRecord::query()
-            ->where('tenant_id', $tenantId)
-            ->where('employee_id', $data->employeeId)
-            ->whereDate('attendance_date', $data->attendanceDate)
+        $date = CarbonImmutable::parse($data->attendanceDate)->toDateString();
+        $record = $employee->attendanceRecords()
+            ->whereDate('attendance_date', $date)
             ->first();
 
-        if ($record !== null && $record->lock_status === AttendanceLockStatus::Finalized) {
+        if ($data->attendanceRecordId !== null && $data->attendanceRecordId !== $record?->getKey()) {
+            throw new InvalidArgumentException('The attendance record must match the employee and attendance date.');
+        }
+        if ($record?->lock_status === AttendanceLockStatus::Finalized || $this->periods->includesAny($employee, [$date])) {
             throw new InvalidArgumentException('Cannot submit regularization for a finalized attendance period.');
         }
 
-        return HrAttendanceRegularization::create([
+        [$clockIn, $clockOut] = $this->validateProposedTimes($employee, $date, $data->proposedClockIn, $data->proposedClockOut);
+
+        return HrAttendanceRegularization::query()->create([
             'tenant_id' => $tenantId,
             'organization_unit_id' => $data->organizationUnitId ?? $employee->organization_unit_id,
             'attendance_record_id' => $data->attendanceRecordId ?? $record?->getKey(),
             'employee_id' => $data->employeeId,
-            'attendance_date' => $data->attendanceDate,
+            'attendance_date' => $date,
             'regularization_type' => $data->regularizationType,
-            'proposed_clock_in' => $data->proposedClockIn,
-            'proposed_clock_out' => $data->proposedClockOut,
+            'proposed_clock_in' => $clockIn?->setTimezone(date_default_timezone_get()),
+            'proposed_clock_out' => $clockOut?->setTimezone(date_default_timezone_get()),
             'reason_code' => $data->reasonCode,
             'employee_notes' => $data->employeeNotes,
             'status' => RegularizationStatus::Pending,
@@ -72,6 +90,15 @@ final class AttendanceRegularizationService
         bool $approve,
         ?string $notes = null,
     ): HrAttendanceRegularization {
+        return DB::transaction(function () use ($regularization, $managerUserId, $approve, $notes): HrAttendanceRegularization {
+            $regularization = HrAttendanceRegularization::query()->whereKey($regularization->getKey())->lockForUpdate()->firstOrFail();
+
+            return $this->applyRegularizationAction($regularization, $managerUserId, $approve, $notes);
+        }, attempts: 3);
+    }
+
+    private function applyRegularizationAction(HrAttendanceRegularization $regularization, int $managerUserId, bool $approve, ?string $notes): HrAttendanceRegularization
+    {
         if ($regularization->status !== RegularizationStatus::Pending) {
             throw new InvalidArgumentException('Only pending regularizations can be actioned.');
         }
@@ -79,56 +106,54 @@ final class AttendanceRegularizationService
         $tenantId = (int) $regularization->tenant_id;
         $employeeId = (int) $regularization->employee_id;
         $attendanceDate = CarbonImmutable::parse($regularization->attendance_date)->toDateString();
-
-        $record = HrAttendanceRecord::query()
-            ->where('tenant_id', $tenantId)
-            ->where('employee_id', $employeeId)
-            ->whereDate('attendance_date', $attendanceDate)
-            ->first();
-
-        if ($record === null) {
-            $record = HrAttendanceRecord::create([
-                'tenant_id' => $tenantId,
-                'employee_id' => $employeeId,
-                'attendance_date' => $attendanceDate,
-                'organization_unit_id' => $regularization->organization_unit_id,
-                'status' => AttendanceStatus::Unresolved,
-            ]);
+        if ($approve) {
+            $this->periods->lockForAttendanceWrite($tenantId);
         }
 
-        $prevStatus = $record->status;
-        $prevWorked = (int) $record->total_worked_minutes;
-        $prevOt = (int) $record->overtime_minutes;
+        $employee = $regularization->employee()->lockForUpdate()->firstOrFail();
+        $record = $employee->attendanceRecords()
+            ->whereDate('attendance_date', $attendanceDate)
+            ->lockForUpdate()
+            ->first();
 
         if ($approve) {
-            if ($record->lock_status === AttendanceLockStatus::Finalized) {
+            if ($record?->lock_status === AttendanceLockStatus::Finalized || $this->periods->includesAny($employee, [$attendanceDate])) {
                 throw new InvalidArgumentException('Cannot approve regularization for a finalized attendance period.');
             }
 
-            // Ingest proposed punches as system-resolved audit punches
-            if ($regularization->proposed_clock_in !== null) {
-                $this->calculationEngine->recordPunch($tenantId, new PunchData(
-                    employeeId: $employeeId,
-                    punchType: PunchType::In,
-                    punchTime: (string) $regularization->proposed_clock_in,
-                    punchSource: PunchSource::SystemResolved,
-                    notes: 'Regularization approved by user #'.$managerUserId,
-                ));
+            $prevStatus = $record?->status ?? AttendanceStatus::Unresolved;
+            $prevWorked = (int) $record?->total_worked_minutes;
+            $prevOt = (int) $record?->overtime_minutes;
+            [$clockIn, $clockOut] = $this->validateProposedTimes(
+                $employee,
+                $attendanceDate,
+                $regularization->proposed_clock_in?->toIso8601String(),
+                $regularization->proposed_clock_out?->toIso8601String(),
+            );
+            $effectiveIn = $clockIn ?? $record?->first_punch_in;
+            $effectiveOut = $clockOut ?? $record?->last_punch_out;
+            if ($effectiveIn !== null && $effectiveOut !== null && $effectiveIn >= $effectiveOut) {
+                throw new InvalidArgumentException('Clock-out must occur after clock-in.');
             }
 
-            if ($regularization->proposed_clock_out !== null) {
-                $this->calculationEngine->recordPunch($tenantId, new PunchData(
+            $replace = $regularization->regularization_type === RegularizationType::IncorrectTime;
+            foreach ([PunchType::In->value => $clockIn, PunchType::Out->value => $clockOut] as $type => $time) {
+                if ($time === null) {
+                    continue;
+                }
+                $this->calculationEngine->recordCorrectionPunch($tenantId, $attendanceDate, new PunchData(
                     employeeId: $employeeId,
-                    punchType: PunchType::Out,
-                    punchTime: (string) $regularization->proposed_clock_out,
+                    punchType: PunchType::from($type),
+                    punchTime: $time->toIso8601String(),
                     punchSource: PunchSource::SystemResolved,
                     notes: 'Regularization approved by user #'.$managerUserId,
-                ));
+                ), $replace);
             }
 
             $record = $this->calculationEngine->recalculateDailyRecord($tenantId, $employeeId, $attendanceDate);
             $record->update([
-                'is_regularized' => true,
+                'row_version' => $record->row_version + 1,
+                'is_regularized' => ! $record->requires_regularization,
             ]);
 
             // Create immutable audit ledger record
@@ -150,7 +175,7 @@ final class AttendanceRegularizationService
 
         $regularization->update([
             'row_version' => $regularization->row_version + 1,
-            'attendance_record_id' => $record->getKey(),
+            'attendance_record_id' => $record?->getKey(),
             'status' => $approve ? RegularizationStatus::Approved : RegularizationStatus::Rejected,
             'actioned_by' => $managerUserId,
             'actioned_at' => now(),
@@ -162,18 +187,40 @@ final class AttendanceRegularizationService
 
     public function directAdjust(int $tenantId, AttendanceAdjustmentData $data): HrAttendanceAdjustment
     {
+        return DB::transaction(fn (): HrAttendanceAdjustment => $this->applyDirectAdjustment($tenantId, $data), attempts: 3);
+    }
+
+    private function applyDirectAdjustment(int $tenantId, AttendanceAdjustmentData $data): HrAttendanceAdjustment
+    {
         $record = HrAttendanceRecord::query()
             ->where('tenant_id', $tenantId)
             ->where('id', $data->attendanceRecordId)
+            ->lockForUpdate()
             ->firstOrFail();
 
         if ($record->lock_status === AttendanceLockStatus::Finalized) {
             throw new InvalidArgumentException('Cannot adjust a finalized attendance record.');
         }
+        if ($data->adjustedBy === null || $data->newWorkedMinutes < 0 || $data->newWorkedMinutes > 65535
+            || $data->newOvertimeMinutes < 0 || $data->newOvertimeMinutes > $data->newWorkedMinutes) {
+            throw new InvalidArgumentException('An actor and valid worked and overtime minutes are required.');
+        }
+        if ($data->regularizationId !== null && ! $record->regularizations()->whereKey($data->regularizationId)->exists()) {
+            throw new InvalidArgumentException('The regularization must belong to the attendance record being adjusted.');
+        }
 
         $prevStatus = $record->status;
         $prevWorked = (int) $record->total_worked_minutes;
         $prevOt = (int) $record->overtime_minutes;
+        $remainingMinutes = $data->newWorkedMinutes - $data->newOvertimeMinutes;
+        $premiumMinutes = $record->double_time_minutes > 0 || $record->holidayRate()->exists()
+            || in_array($record->status, [AttendanceStatus::Holiday, AttendanceStatus::RestDay], true) ? $remainingMinutes : 0;
+        if ($premiumMinutes > 0 && $record->status === AttendanceStatus::Holiday && ! $record->holidayRate()->exists()) {
+            $shift = $this->roster->resolveShift($tenantId, (int) $record->employee_id, $record->attendance_date->toDateString());
+            if ($shift->holidayOvertimeMultiplier !== null) {
+                $record->holidayRate()->create(['tenant_id' => $tenantId, 'multiplier' => $shift->holidayOvertimeMultiplier]);
+            }
+        }
 
         // Apply update directly
         $record->update([
@@ -181,7 +228,11 @@ final class AttendanceRegularizationService
             'status' => $data->newStatus,
             'total_worked_minutes' => $data->newWorkedMinutes,
             'overtime_minutes' => $data->newOvertimeMinutes,
+            'regular_minutes' => $remainingMinutes - $premiumMinutes,
+            'double_time_minutes' => $premiumMinutes,
             'is_regularized' => true,
+            'requires_regularization' => false,
+            'anomaly_type' => null,
         ]);
 
         return HrAttendanceAdjustment::create([
@@ -189,7 +240,7 @@ final class AttendanceRegularizationService
             'organization_unit_id' => $record->organization_unit_id,
             'attendance_record_id' => $record->getKey(),
             'regularization_id' => $data->regularizationId,
-            'adjusted_by' => $data->adjustedBy ?? 1,
+            'adjusted_by' => $data->adjustedBy,
             'previous_status' => $prevStatus,
             'new_status' => $data->newStatus,
             'previous_worked_minutes' => $prevWorked,
@@ -216,16 +267,33 @@ final class AttendanceRegularizationService
         return $regularization->refresh();
     }
 
-    public function lockRecords(int $tenantId, string $startDate, string $endDate): int
+    public function lockRecords(int $tenantId, string $startDate, string $endDate, ?int $organizationUnitId = null, ?int $closedBy = null): int
     {
-        return HrAttendanceRecord::query()
-            ->where('tenant_id', $tenantId)
-            ->whereDate('attendance_date', '>=', $startDate)
-            ->whereDate('attendance_date', '<=', $endDate)
-            ->where('lock_status', AttendanceLockStatus::Open)
-            ->update([
-                'lock_status' => AttendanceLockStatus::Finalized,
-                'row_version' => DB::raw('row_version + 1'),
-            ]);
+        return $this->periods->close($tenantId, $startDate, $endDate, $organizationUnitId, $closedBy);
+    }
+
+    /** @return array{?CarbonImmutable, ?CarbonImmutable} */
+    private function validateProposedTimes(HrEmployee $employee, string $date, ?string $in, ?string $out): array
+    {
+        $tenantId = (int) $employee->tenant_id;
+        $timezone = $this->timezones->resolve($tenantId, $employee->organization_unit_id);
+        $inTime = $in === null ? null : CarbonImmutable::parse($in, $timezone)->setTimezone($timezone);
+        $outTime = $out === null ? null : CarbonImmutable::parse($out, $timezone)->setTimezone($timezone);
+
+        if ($inTime !== null && $inTime->toDateString() !== $date) {
+            throw new InvalidArgumentException('Clock-in must match the attendance date.');
+        }
+        if ($outTime !== null && $outTime->toDateString() !== $date) {
+            $shift = $this->roster->resolveShift($tenantId, (int) $employee->getKey(), $date);
+            $nextDate = CarbonImmutable::parse($date, $timezone)->addDay()->toDateString();
+            if (! $shift->isOvernight || $outTime->toDateString() !== $nextDate) {
+                throw new InvalidArgumentException('Clock-out must match the attendance date or the next day for an overnight shift.');
+            }
+        }
+        if ($inTime !== null && $outTime !== null && $inTime->greaterThanOrEqualTo($outTime)) {
+            throw new InvalidArgumentException('Clock-out must occur after clock-in.');
+        }
+
+        return [$inTime, $outTime];
     }
 }

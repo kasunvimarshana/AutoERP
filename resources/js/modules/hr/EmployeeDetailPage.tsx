@@ -6,9 +6,10 @@
  * Phone: +94713525253
  */
 
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { hasPermission } from '@/modules/auth/accessControl';
+import { accessPermissions } from '@/modules/access/accessPermissions';
 import { useAuth } from '@/modules/auth/AuthProvider';
 import { useTenantRouteAccess } from '@/modules/auth/useTenantRouteAccess';
 import { toApiError, type ApiError } from '@/shared/api/apiError';
@@ -17,11 +18,15 @@ import { ContentHeader } from '@/shared/components/ContentHeader';
 import { EntityDetailLayout } from '@/shared/components/EntityDetailLayout';
 import { ErrorAlert } from '@/shared/components/ErrorAlert';
 import { LoadingState } from '@/shared/components/LoadingState';
+import { LookupSelect } from '@/shared/components/LookupSelect';
+import { Modal } from '@/shared/components/Modal';
 import { Panel } from '@/shared/components/Panel';
 import { Tabs } from '@/shared/components/Tabs';
 import { useOnDemandTab } from '@/shared/hooks/useOnDemandTab';
+import type { NamedResource } from '@/shared/types/common';
+import type { LookupLoadParams } from '@/shared/types/lookup';
 import { EmployeeSummaryCard } from './components/EmployeeSummaryCard';
-import { getEmployee } from './hrApi';
+import { getEmployee, getEmployeeAccount, linkEmployeeAccount, searchEmployeeAccounts } from './hrApi';
 import { hrPermissions } from './hrPermissions';
 import type { Employee } from './hrTypes';
 
@@ -55,12 +60,19 @@ const tabs = [
 export default function EmployeeDetailPage() {
     const auth = useAuth();
     const canUpdate = hasPermission(auth, hrPermissions.employeesUpdate);
+    const canLinkAccount = canUpdate && hasPermission(auth, accessPermissions.usersManageOrganizationAccess);
     const canOpenServiceJobs = useTenantRouteAccess('/vehicle-service/jobs');
     const id = Number(useParams().id);
     const [employee, setEmployee] = useState<Employee | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<ApiError | null>(null);
+    const [account, setAccount] = useState<NamedResource | null>(null);
+    const [showAccount, setShowAccount] = useState(false);
+    const [accountBusy, setAccountBusy] = useState(false);
+    const [accountReady, setAccountReady] = useState(false);
+    const [accountError, setAccountError] = useState<ApiError | null>(null);
     const tab = useOnDemandTab<Tab>('summary');
+    const searchAccounts = useCallback((params: LookupLoadParams) => searchEmployeeAccounts(id, params), [id]);
 
     useEffect(() => {
         const controller = new AbortController();
@@ -86,6 +98,34 @@ export default function EmployeeDetailPage() {
     if (loading) return <LoadingState label="Loading employee..." />;
     if (!employee) return <ErrorAlert error={error} />;
 
+    const openAccount = async () => {
+        setShowAccount(true);
+        setAccountReady(false);
+        setAccountError(null);
+        setAccountBusy(true);
+        try {
+            setAccount(await getEmployeeAccount(id));
+            setAccountReady(true);
+        } catch (requestError) {
+            setAccountError(toApiError(requestError));
+        } finally {
+            setAccountBusy(false);
+        }
+    };
+
+    const saveAccount = async () => {
+        setAccountError(null);
+        setAccountBusy(true);
+        try {
+            setEmployee(await linkEmployeeAccount(id, account?.id ?? null, employee.row_version));
+            setShowAccount(false);
+        } catch (requestError) {
+            setAccountError(toApiError(requestError));
+        } finally {
+            setAccountBusy(false);
+        }
+    };
+
     return (
         <div>
             <ContentHeader
@@ -95,6 +135,7 @@ export default function EmployeeDetailPage() {
             />
             <ErrorAlert error={error} />
             <EntityDetailLayout actions={<>
+                {canLinkAccount && <Button variant="secondary" className="w-full" onClick={() => void openAccount()}>Manage sign-in account</Button>}
                 {canOpenServiceJobs && <LinkButton to="/vehicle-service/jobs" variant="secondary" className="w-full">Assign service job</LinkButton>}
                 <Button type="button" variant="secondary" className="w-full" onClick={() => tab.openTab('availability')}>Check availability</Button>
                 <Button type="button" variant="secondary" className="w-full" onClick={() => tab.openTab('licenses')}>Review licenses</Button>
@@ -111,13 +152,22 @@ export default function EmployeeDetailPage() {
                             {tab.openedTabs.has('certifications') && <div hidden={tab.activeTab !== 'certifications'}><EmployeeCertificationTab employeeId={id} canManage={canUpdate} /></div>}
                             {tab.openedTabs.has('licenses') && <div hidden={tab.activeTab !== 'licenses'}><EmployeeLicenseTab employeeId={id} canManage={canUpdate} /></div>}
                             {tab.openedTabs.has('rates') && <div hidden={tab.activeTab !== 'rates'}><EmployeeRateTab employeeId={id} /></div>}
-                            {tab.openedTabs.has('availability') && <div hidden={tab.activeTab !== 'availability'}><EmployeeAvailabilityTab employeeId={id} /></div>}
+                            {tab.openedTabs.has('availability') && <div hidden={tab.activeTab !== 'availability'}><EmployeeAvailabilityTab employee={employee} onEmployeeChange={setEmployee} /></div>}
                             {tab.openedTabs.has('credentials') && <div hidden={tab.activeTab !== 'credentials'}><EmployeeCredentialTab employeeId={id} canManage={canUpdate} /></div>}
                             {tab.openedTabs.has('history') && <div hidden={tab.activeTab !== 'history'}><EmployeeStatusHistoryTab employeeId={id} /></div>}
                         </Suspense>
                     </div>
                 </Panel>
             </EntityDetailLayout>
+            <Modal open={showAccount} title="Employee Sign-in Account" onClose={() => { if (!accountBusy) setShowAccount(false); }}>
+                <ErrorAlert error={accountError} inline />
+                <LookupSelect label="Tenant account" value={account} onChange={setAccount} search={searchAccounts} disabled={accountBusy || !accountReady}
+                    loadOnOpen minSearchLength={0} hint="Clear the account to unlink this employee’s self-service access." />
+                <div className="mt-4 flex justify-end gap-2">
+                    <Button variant="secondary" disabled={accountBusy} onClick={() => setShowAccount(false)}>Cancel</Button>
+                    <Button disabled={accountBusy || !accountReady} onClick={() => void saveAccount()}>Save account link</Button>
+                </div>
+            </Modal>
         </div>
     );
 }

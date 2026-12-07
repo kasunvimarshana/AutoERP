@@ -378,6 +378,7 @@ final class AttendanceCaptureAndAnomalyTest extends TestCase
             $this->patchJson("/api/v1/hr/employees/{$employee->id}/credentials/{$credId}/status", [
                 'tenant_id' => $tenantId,
                 'organization_unit_id' => $orgId,
+                'expected_version' => 1,
                 'status' => 'suspended',
             ])->assertStatus(200)->assertJsonPath('data.status', 'suspended');
 
@@ -570,6 +571,25 @@ final class AttendanceCaptureAndAnomalyTest extends TestCase
             $kioskList = $this->getJson("/api/v1/hr/attendance/kiosks?tenant_id={$tenantId}&organization_unit_id={$orgId}")
                 ->assertStatus(200);
             self::assertArrayNotHasKey('secret_key', $kioskList->json('data.0'));
+            $kioskId = (int) $kioskRes->json('data.id');
+            $otherOrgId = OrganizationUnitFixture::create(['tenant_id' => $tenantId, 'name' => 'Other Unit', 'code' => 'OTHER-FENCE']);
+            $workspace = ['tenant_id' => $tenantId, 'organization_unit_id' => $orgId];
+            $otherWorkspace = ['tenant_id' => $tenantId, 'organization_unit_id' => $otherOrgId];
+
+            $this->getJson("/api/v1/hr/attendance/kiosks?tenant_id={$tenantId}&organization_unit_id={$otherOrgId}")
+                ->assertOk()->assertJsonCount(0, 'data');
+            $this->postJson('/api/v1/hr/attendance/kiosks', $otherWorkspace + [
+                'kiosk_code' => 'KIOSK-OTHER', 'name' => 'Other Kiosk', 'geofence_id' => $geoId,
+            ])->assertUnprocessable()->assertJsonValidationErrors('geofence_id');
+            $this->postJson('/api/v1/hr/attendance/geofences', $workspace + [
+                'name' => 'Invalid coordinates and range', 'code' => 'INVALID-FENCE',
+                'latitude' => 91, 'longitude' => 0, 'radius_meters' => 100, 'ip_whitelist' => '2001:db8::/129',
+            ])->assertUnprocessable()->assertJsonValidationErrors(['latitude', 'ip_whitelist']);
+            $this->deleteJson("/api/v1/hr/attendance/geofences/{$geoId}", $otherWorkspace + ['expected_version' => 4])->assertNotFound();
+            $this->deleteJson("/api/v1/hr/attendance/geofences/{$geoId}", $workspace + ['expected_version' => 4])->assertUnprocessable();
+            $this->deleteJson("/api/v1/hr/attendance/kiosks/{$kioskId}", $workspace + ['expected_version' => 2])->assertConflict();
+            $this->deleteJson("/api/v1/hr/attendance/kiosks/{$kioskId}", $workspace + ['expected_version' => 1])->assertNoContent();
+            $this->deleteJson("/api/v1/hr/attendance/geofences/{$geoId}", $workspace + ['expected_version' => 4])->assertNoContent();
 
             // Invalid enum returns 422 instead of 500
             $this->postJson('/api/v1/hr/attendance/capture/web', [

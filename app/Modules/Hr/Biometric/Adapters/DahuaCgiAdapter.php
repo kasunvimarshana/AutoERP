@@ -29,6 +29,8 @@ final class DahuaCgiAdapter implements BiometricDeviceAdapterInterface
 {
     private const DEFAULT_PORT = 80;
 
+    private const PAGE_SIZE = 256;
+
     public function ping(HrBiometricDevice $device): DeviceHealthResult
     {
         $ip = $device->ip_address;
@@ -42,7 +44,7 @@ final class DahuaCgiAdapter implements BiometricDeviceAdapterInterface
         $startTime = microtime(true);
 
         try {
-            $client = Http::timeout(3);
+            $client = Http::timeout(3)->withoutRedirecting();
             if (! empty($device->comm_key)) {
                 $client = $client->withDigestAuth('admin', $device->comm_key);
             }
@@ -77,7 +79,7 @@ final class DahuaCgiAdapter implements BiometricDeviceAdapterInterface
         $url = "http://{$ip}:{$port}/cgi-bin/global.cgi?action=setCurrentTime&time={$formattedTime}";
 
         try {
-            $client = Http::timeout(3);
+            $client = Http::timeout(3)->withoutRedirecting();
             if (! empty($device->comm_key)) {
                 $client = $client->withDigestAuth('admin', $device->comm_key);
             }
@@ -98,23 +100,43 @@ final class DahuaCgiAdapter implements BiometricDeviceAdapterInterface
             return DeviceLogSyncResult::failure('Device IP address is not configured.');
         }
 
-        $url = "http://{$ip}:{$port}/cgi-bin/recordFinder.cgi?action=find&name=AccessControlCardRec&count=50";
+        $url = "http://{$ip}:{$port}/cgi-bin/recordFinder.cgi";
+        [$from, $until] = $cursor === null ? [0, CarbonImmutable::now()->timestamp] : array_map('intval', explode(':', $cursor, 2));
 
         try {
-            $client = Http::timeout(5);
+            $client = Http::timeout(5)->withoutRedirecting();
             if (! empty($device->comm_key)) {
                 $client = $client->withDigestAuth('admin', $device->comm_key);
             }
 
-            $response = $client->get($url);
+            $response = $client->get($url, [
+                'action' => 'find',
+                'name' => 'AccessControlCardRec',
+                'count' => self::PAGE_SIZE,
+                'StartTime' => $from,
+                'EndTime' => $until,
+            ]);
             if (! $response->successful()) {
                 return DeviceLogSyncResult::failure("Dahua recordFinder failed with HTTP {$response->status()}");
             }
 
             $body = $response->body();
-            $punches = $this->parseDahuaRecords($body);
+            $rows = $this->parseDahuaRows($body);
+            preg_match('/^totalCount\s*=\s*(\d+)\s*$/mi', $body, $total);
+            preg_match('/^found\s*=\s*(\d+)\s*$/mi', $body, $found);
+            $returned = (int) ($found[1] ?? count($rows));
+            if ($returned === 0 && $found === [] && $total === []) {
+                return DeviceLogSyncResult::failure('Dahua returned an invalid record search response.');
+            }
 
-            return DeviceLogSyncResult::success($punches);
+            $last = (int) (end($rows)['CreateTime'] ?? 0);
+            $hasMore = isset($total[1]) ? (int) $total[1] > $returned : $returned >= self::PAGE_SIZE;
+            if ($hasMore && ($last <= $from || $last > $until)) {
+                return DeviceLogSyncResult::failure('Dahua record search stopped advancing.');
+            }
+            $nextCursor = $hasMore ? $last.':'.$until : null;
+
+            return DeviceLogSyncResult::success($this->parseDahuaPunches($rows), $nextCursor);
         } catch (\Throwable $e) {
             return DeviceLogSyncResult::failure("Dahua fetch error: {$e->getMessage()}");
         }
@@ -136,17 +158,15 @@ final class DahuaCgiAdapter implements BiometricDeviceAdapterInterface
     }
 
     /**
-     * @return list<RawBiometricPunchData>
+     * @return array<int, array<string, string>>
      */
-    private function parseDahuaRecords(string $body): array
+    private function parseDahuaRows(string $body): array
     {
         $lines = explode("\n", $body);
         $records = [];
-        $currentRecord = [];
-
         foreach ($lines as $line) {
             $line = trim($line);
-            if (preg_match('/records\[(\d+)\]\.(\w+)=(.*)/', $line, $matches)) {
+            if (preg_match('/^records\[(\d+)\]\.(\w+)=(.*)$/i', $line, $matches)) {
                 $idx = (int) $matches[1];
                 $key = $matches[2];
                 $val = trim($matches[3]);
@@ -154,17 +174,25 @@ final class DahuaCgiAdapter implements BiometricDeviceAdapterInterface
             }
         }
 
+        ksort($records);
+
+        return $records;
+    }
+
+    /** @return list<RawBiometricPunchData> */
+    private function parseDahuaPunches(array $records): array
+    {
         $punches = [];
         foreach ($records as $item) {
-            $pin = $item['UserID'] ?? $item['CardNo'] ?? '';
+            $pin = ($item['UserID'] ?? '') !== '' ? $item['UserID'] : ($item['CardNo'] ?? '');
             $createTime = $item['CreateTime'] ?? '';
 
-            if ($pin === '' || $createTime === '') {
+            if (($item['Status'] ?? '1') !== '1' || $pin === '' || strlen($pin) > 64 || ! ctype_digit($createTime) || (int) $createTime <= 0) {
                 continue;
             }
 
             try {
-                $punchTime = CarbonImmutable::createFromTimestamp((int) $createTime)->toDateTimeString();
+                $punchTime = CarbonImmutable::createFromTimestampUTC((int) $createTime)->toIso8601String();
             } catch (\Throwable) {
                 continue;
             }
@@ -172,10 +200,20 @@ final class DahuaCgiAdapter implements BiometricDeviceAdapterInterface
             $punches[] = new RawBiometricPunchData(
                 biometricUserId: $pin,
                 punchTime: $punchTime,
-                punchState: BiometricPunchState::Auto,
-                verifyMethod: BiometricVerifyMethod::Card,
+                punchState: match (strtolower($item['Type'] ?? '')) {
+                    'entry' => BiometricPunchState::CheckIn,
+                    'exit' => BiometricPunchState::CheckOut,
+                    default => BiometricPunchState::Auto,
+                },
+                verifyMethod: match ($item['Method'] ?? '') {
+                    '0' => BiometricVerifyMethod::Password,
+                    '1', '2', '3' => BiometricVerifyMethod::Card,
+                    '6' => BiometricVerifyMethod::Fingerprint,
+                    '15' => BiometricVerifyMethod::Face,
+                    default => BiometricVerifyMethod::Unknown,
+                },
                 cardNumber: $item['CardNo'] ?? null,
-                rawPayload: json_encode($item),
+                rawPayload: json_encode(array_intersect_key($item, array_flip(['RecNo', 'CreateTime', 'CardNo', 'UserID', 'Type', 'Status', 'Method']))),
             );
         }
 

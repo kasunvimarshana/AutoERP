@@ -15,6 +15,8 @@ namespace Modules\Hr\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Modules\Core\Contracts\PermissionCheckerInterface;
 use Modules\Core\Http\Requests\TenantScopedRequest;
 use Modules\Hr\DTOs\CompOffClaimData;
 use Modules\Hr\DTOs\LeavePolicyData;
@@ -25,16 +27,19 @@ use Modules\Hr\Enums\LeaveAccrualFrequency;
 use Modules\Hr\Enums\LeaveDurationType;
 use Modules\Hr\Enums\LeaveRequestStatus;
 use Modules\Hr\Models\HrCompOffClaim;
+use Modules\Hr\Models\HrEmployee;
 use Modules\Hr\Models\HrLeaveBalance;
 use Modules\Hr\Models\HrLeavePolicy;
 use Modules\Hr\Models\HrLeaveRequest;
 use Modules\Hr\Models\HrLeaveType;
+use Modules\Hr\Services\HrAuthorizationService;
 use Modules\Hr\Services\LeaveManagementService;
 
 final class HrLeaveController
 {
     public function __construct(
         private readonly LeaveManagementService $leaveService,
+        private readonly PermissionCheckerInterface $permissions,
     ) {}
 
     public function leaveTypes(TenantScopedRequest $request): JsonResponse
@@ -45,7 +50,7 @@ final class HrLeaveController
         ]);
 
         $query = HrLeaveType::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->orderBy('name');
 
         if (! empty($validated['status'])) {
@@ -95,7 +100,7 @@ final class HrLeaveController
     public function showLeaveType(TenantScopedRequest $request, int $leaveType): JsonResponse
     {
         $model = HrLeaveType::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $leaveType)
             ->firstOrFail();
 
@@ -106,7 +111,7 @@ final class HrLeaveController
     {
         $tenantId = $request->tenantId();
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'code' => ['sometimes', 'required', 'string', 'max:32', Rule::unique('hr_leave_types', 'code')->where('tenant_id', $tenantId)->whereNull('deleted_at')->ignore($leaveType)],
             'name' => ['sometimes', 'required', 'string', 'max:100'],
             'color' => ['nullable', 'string', 'max:16'],
@@ -120,16 +125,16 @@ final class HrLeaveController
             'status' => ['nullable', 'string', Rule::in(['active', 'inactive'])],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $updated = DB::transaction(function () use ($request, $tenantId, $leaveType, $validated, $expectedVersion): ?HrLeaveType {
             $model = HrLeaveType::query()
-                ->where('tenant_id', $tenantId)
+                ->forTenant($tenantId, $request->organizationUnitId())
                 ->where('id', $leaveType)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return null;
             }
 
@@ -145,7 +150,7 @@ final class HrLeaveController
                 isCompensatory: $request->has('is_compensatory') ? (bool) $validated['is_compensatory'] : (bool) $model->is_compensatory,
                 sandwichRuleApplied: $request->has('sandwich_rule_applied') ? (bool) $validated['sandwich_rule_applied'] : (bool) $model->sandwich_rule_applied,
                 status: $request->has('status') ? (string) ($validated['status'] ?? 'active') : (string) $model->status,
-                organizationUnitId: $request->organizationUnitId(),
+                organizationUnitId: $model->organization_unit_id,
             );
 
             return $this->leaveService->updateLeaveType($model, $data);
@@ -161,19 +166,19 @@ final class HrLeaveController
     public function destroyLeaveType(TenantScopedRequest $request, int $leaveType): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $deleted = DB::transaction(function () use ($request, $leaveType, $expectedVersion): bool {
             $model = HrLeaveType::query()
-                ->where('tenant_id', $request->tenantId())
+                ->forTenant($request->tenantId(), $request->organizationUnitId())
                 ->where('id', $leaveType)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return false;
             }
 
@@ -197,7 +202,7 @@ final class HrLeaveController
         ]);
 
         $query = HrLeavePolicy::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->with(['leaveType', 'department', 'employmentType'])
             ->orderBy('name');
 
@@ -214,16 +219,16 @@ final class HrLeaveController
         $validated = $request->validate([
             'leave_type_id' => ['required', 'integer', Rule::exists('hr_leave_types', 'id')->where('tenant_id', $tenantId)->whereNull('deleted_at')],
             'name' => ['required', 'string', 'max:100'],
-            'annual_allocation_days' => ['required', 'numeric', 'min:0'],
+            'annual_allocation_days' => ['required', 'decimal:0,2', 'between:0,999.99'],
             'effective_from' => ['required', 'date'],
             'effective_to' => ['nullable', 'date', 'after_or_equal:effective_from'],
             'accrual_frequency' => ['nullable', 'string', Rule::enum(LeaveAccrualFrequency::class)],
-            'max_carry_forward_days' => ['nullable', 'numeric', 'min:0'],
-            'carry_forward_expiry_months' => ['nullable', 'integer', 'min:0'],
+            'max_carry_forward_days' => ['nullable', 'decimal:0,2', 'between:0,999.99'],
+            'carry_forward_expiry_months' => ['nullable', 'integer', 'between:0,12'],
             'max_consecutive_days' => ['nullable', 'integer', 'min:1'],
             'probation_restricted' => ['nullable', 'boolean'],
-            'department_id' => ['nullable', 'integer', Rule::exists('hr_departments', 'id')->where('tenant_id', $tenantId)],
-            'employment_type_id' => ['nullable', 'integer', Rule::exists('hr_employment_types', 'id')->where('tenant_id', $tenantId)],
+            'department_id' => ['nullable', 'integer', Rule::exists('hr_departments', 'id')->where('tenant_id', $tenantId)->withoutTrashed()],
+            'employment_type_id' => ['nullable', 'integer', Rule::exists('hr_employment_types', 'id')->where('tenant_id', $tenantId)->withoutTrashed()],
         ]);
 
         $data = new LeavePolicyData(
@@ -250,7 +255,7 @@ final class HrLeaveController
     public function showLeavePolicy(TenantScopedRequest $request, int $leavePolicy): JsonResponse
     {
         $model = HrLeavePolicy::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $leavePolicy)
             ->with(['leaveType', 'department', 'employmentType'])
             ->firstOrFail();
@@ -262,15 +267,15 @@ final class HrLeaveController
     {
         $tenantId = $request->tenantId();
         $existing = HrLeavePolicy::query()
-            ->where('tenant_id', $tenantId)
+            ->forTenant($tenantId, $request->organizationUnitId())
             ->where('id', $leavePolicy)
             ->firstOrFail();
 
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'leave_type_id' => ['sometimes', 'required', 'integer', Rule::exists('hr_leave_types', 'id')->where('tenant_id', $tenantId)->whereNull('deleted_at')],
             'name' => ['sometimes', 'required', 'string', 'max:100'],
-            'annual_allocation_days' => ['sometimes', 'required', 'numeric', 'min:0'],
+            'annual_allocation_days' => ['sometimes', 'required', 'decimal:0,2', 'between:0,999.99'],
             'effective_from' => ['sometimes', 'required', 'date'],
             'effective_to' => [
                 'nullable',
@@ -278,32 +283,38 @@ final class HrLeaveController
                 'after_or_equal:'.($request->input('effective_from') ?? $existing->effective_from->toDateString()),
             ],
             'accrual_frequency' => ['nullable', 'string', Rule::enum(LeaveAccrualFrequency::class)],
-            'max_carry_forward_days' => ['nullable', 'numeric', 'min:0'],
-            'carry_forward_expiry_months' => ['nullable', 'integer', 'min:0'],
+            'max_carry_forward_days' => ['nullable', 'decimal:0,2', 'between:0,999.99'],
+            'carry_forward_expiry_months' => ['nullable', 'integer', 'between:0,12'],
             'max_consecutive_days' => ['nullable', 'integer', 'min:1'],
             'probation_restricted' => ['nullable', 'boolean'],
-            'department_id' => ['nullable', 'integer', Rule::exists('hr_departments', 'id')->where('tenant_id', $tenantId)],
-            'employment_type_id' => ['nullable', 'integer', Rule::exists('hr_employment_types', 'id')->where('tenant_id', $tenantId)],
+            'department_id' => ['nullable', 'integer', Rule::exists('hr_departments', 'id')->where('tenant_id', $tenantId)->withoutTrashed()],
+            'employment_type_id' => ['nullable', 'integer', Rule::exists('hr_employment_types', 'id')->where('tenant_id', $tenantId)->withoutTrashed()],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $updated = DB::transaction(function () use ($request, $tenantId, $leavePolicy, $validated, $expectedVersion): ?HrLeavePolicy {
             $model = HrLeavePolicy::query()
-                ->where('tenant_id', $tenantId)
+                ->forTenant($tenantId, $request->organizationUnitId())
                 ->where('id', $leavePolicy)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return null;
+            }
+
+            $effectiveFrom = $validated['effective_from'] ?? $model->effective_from->toDateString();
+            $effectiveTo = $request->has('effective_to') ? ($validated['effective_to'] ?? null) : $model->effective_to?->toDateString();
+            if ($effectiveTo !== null && $effectiveTo < $effectiveFrom) {
+                throw ValidationException::withMessages(['effective_to' => ['The end date must be on or after the start date.']]);
             }
 
             $data = new LeavePolicyData(
                 leaveTypeId: $request->has('leave_type_id') ? (int) $validated['leave_type_id'] : (int) $model->leave_type_id,
                 name: $request->has('name') ? (string) $validated['name'] : (string) $model->name,
                 annualAllocationDays: $request->has('annual_allocation_days') ? (string) $validated['annual_allocation_days'] : (string) $model->annual_allocation_days,
-                effectiveFrom: $request->has('effective_from') ? (string) $validated['effective_from'] : $model->effective_from->toDateString(),
+                effectiveFrom: $effectiveFrom,
                 accrualFrequency: $request->has('accrual_frequency') && isset($validated['accrual_frequency'])
                     ? LeaveAccrualFrequency::from($validated['accrual_frequency'])
                     : $model->accrual_frequency,
@@ -311,10 +322,10 @@ final class HrLeaveController
                 carryForwardExpiryMonths: $request->has('carry_forward_expiry_months') ? (int) ($validated['carry_forward_expiry_months'] ?? 0) : (int) $model->carry_forward_expiry_months,
                 maxConsecutiveDays: $request->has('max_consecutive_days') ? (int) ($validated['max_consecutive_days'] ?? 1) : (int) $model->max_consecutive_days,
                 probationRestricted: $request->has('probation_restricted') ? (bool) $validated['probation_restricted'] : (bool) $model->probation_restricted,
-                effectiveTo: $request->has('effective_to') ? ($validated['effective_to'] ?? null) : $model->effective_to?->toDateString(),
+                effectiveTo: $effectiveTo,
                 departmentId: $request->has('department_id') ? (isset($validated['department_id']) ? (int) $validated['department_id'] : null) : $model->department_id,
                 employmentTypeId: $request->has('employment_type_id') ? (isset($validated['employment_type_id']) ? (int) $validated['employment_type_id'] : null) : $model->employment_type_id,
-                organizationUnitId: $request->organizationUnitId(),
+                organizationUnitId: $model->organization_unit_id,
             );
 
             return $this->leaveService->updateLeavePolicy($model, $data);
@@ -330,19 +341,19 @@ final class HrLeaveController
     public function destroyLeavePolicy(TenantScopedRequest $request, int $leavePolicy): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $deleted = DB::transaction(function () use ($request, $leavePolicy, $expectedVersion): bool {
             $model = HrLeavePolicy::query()
-                ->where('tenant_id', $request->tenantId())
+                ->forTenant($request->tenantId(), $request->organizationUnitId())
                 ->where('id', $leavePolicy)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return false;
             }
 
@@ -369,9 +380,11 @@ final class HrLeaveController
         $year = $validated['calendar_year'] ?? (int) substr($request->workspaceToday(), 0, 4);
 
         $query = HrLeaveBalance::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('calendar_year', $year)
-            ->with(['employee', 'leaveType']);
+            ->with(['employee', 'leaveType', 'carryover:id,target_balance_id,days,expired_days,expires_on'])
+            ->withSum('carriedToNextYear as transferred_days', 'days')
+            ->orderBy('employee_id')->orderBy('leave_type_id');
 
         if (! empty($validated['employee_id'])) {
             $query->where('employee_id', (int) $validated['employee_id']);
@@ -390,7 +403,7 @@ final class HrLeaveController
         ]);
 
         $query = HrLeaveRequest::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->with(['employee', 'leaveType', 'approver'])
             ->orderByDesc('start_date')
             ->orderByDesc('id');
@@ -411,7 +424,7 @@ final class HrLeaveController
     public function showLeaveRequest(TenantScopedRequest $request, int $leaveRequest): JsonResponse
     {
         $model = HrLeaveRequest::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->where('id', $leaveRequest)
             ->with(['employee', 'leaveType', 'approver'])
             ->firstOrFail();
@@ -425,13 +438,15 @@ final class HrLeaveController
         $validated = $request->validate([
             'employee_id' => ['required', 'integer', Rule::exists('hr_employees', 'id')->where('tenant_id', $tenantId)],
             'leave_type_id' => ['required', 'integer', Rule::exists('hr_leave_types', 'id')->where('tenant_id', $tenantId)->whereNull('deleted_at')],
-            'start_date' => ['required', 'date'],
-            'end_date' => ['required', 'date', 'after_or_equal:start_date'],
-            'total_days' => ['nullable', 'numeric', 'min:0.25'],
+            'start_date' => ['required', 'date_format:Y-m-d'],
+            'end_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:start_date'],
+            'total_days' => ['required_if:duration_type,custom_hours', 'nullable', 'decimal:0,2', 'min:0.01', 'max:999.99'],
             'reason' => ['required', 'string'],
             'duration_type' => ['nullable', 'string', Rule::enum(LeaveDurationType::class)],
             'attachment_document_id' => ['nullable', 'integer', Rule::exists('hr_employee_documents', 'id')->where('tenant_id', $tenantId)],
         ]);
+
+        $this->authorizeEmployeeRequest($request, (int) $validated['employee_id']);
 
         $data = new LeaveRequestData(
             employeeId: (int) $validated['employee_id'],
@@ -450,24 +465,44 @@ final class HrLeaveController
         return response()->json(['data' => $leaveRequest], 201);
     }
 
+    public function attachmentOptions(TenantScopedRequest $request, int $employee): JsonResponse
+    {
+        $person = $this->authorizeEmployeeRequest($request, $employee);
+        $validated = $request->validate(['search' => ['nullable', 'string', 'max:100']]);
+        $search = trim((string) ($validated['search'] ?? ''));
+
+        $options = $person->documents()->select(['id', 'document_number', 'document_type', 'issued_date'])
+            ->when($search !== '', static fn ($query) => $query->where(static fn ($documents) => $documents
+                ->where('document_number', 'like', "%{$search}%")->orWhere('document_type', 'like', "%{$search}%")))
+            ->orderByDesc('id')->paginate($request->perPage())
+            ->through(static fn ($document): array => [
+                'id' => $document->getKey(),
+                'code' => $document->document_number,
+                'name' => ucfirst(str_replace('_', ' ', $document->document_type->value))
+                    .($document->issued_date ? ' ('.$document->issued_date->toDateString().')' : ''),
+            ]);
+
+        return response()->json($options);
+    }
+
     public function action(TenantScopedRequest $request, int $leaveRequest): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'approve' => ['required', 'boolean'],
             'notes' => ['nullable', 'string'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $actioned = DB::transaction(function () use ($request, $leaveRequest, $validated, $expectedVersion): ?HrLeaveRequest {
             $model = HrLeaveRequest::query()
-                ->where('tenant_id', $request->tenantId())
+                ->forTenant($request->tenantId(), $request->organizationUnitId())
                 ->where('id', $leaveRequest)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return null;
             }
 
@@ -489,20 +524,22 @@ final class HrLeaveController
     public function cancel(TenantScopedRequest $request, int $leaveRequest): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'reason' => ['required', 'string'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $cancelled = DB::transaction(function () use ($request, $leaveRequest, $validated, $expectedVersion): ?HrLeaveRequest {
             $model = HrLeaveRequest::query()
-                ->where('tenant_id', $request->tenantId())
+                ->forTenant($request->tenantId(), $request->organizationUnitId())
                 ->where('id', $leaveRequest)
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            $this->authorizeEmployeeRequest($request, (int) $model->employee_id);
+
+            if ((int) $model->row_version !== $expectedVersion) {
                 return null;
             }
 
@@ -529,7 +566,7 @@ final class HrLeaveController
         ]);
 
         $query = HrCompOffClaim::query()
-            ->where('tenant_id', $request->tenantId())
+            ->forTenant($request->tenantId(), $request->organizationUnitId())
             ->with(['employee'])
             ->orderByDesc('worked_date')
             ->orderByDesc('id');
@@ -549,11 +586,13 @@ final class HrLeaveController
         $tenantId = $request->tenantId();
         $validated = $request->validate([
             'employee_id' => ['required', 'integer', Rule::exists('hr_employees', 'id')->where('tenant_id', $tenantId)],
-            'worked_date' => ['required', 'date'],
+            'worked_date' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.$request->workspaceToday()],
             'reason' => ['required', 'string'],
-            'claimed_days' => ['nullable', 'numeric', 'min:0.5'],
+            'claimed_days' => ['nullable', 'decimal:0,2', 'between:0.5,1'],
             'attendance_record_id' => ['nullable', 'integer', Rule::exists('hr_attendance_records', 'id')->where('tenant_id', $tenantId)],
         ]);
+
+        $this->authorizeEmployeeRequest($request, (int) $validated['employee_id']);
 
         $data = new CompOffClaimData(
             employeeId: (int) $validated['employee_id'],
@@ -572,20 +611,18 @@ final class HrLeaveController
     public function actionCompOffClaim(TenantScopedRequest $request, int $claim): JsonResponse
     {
         $validated = $request->validate([
-            'expected_version' => ['sometimes', 'integer', 'min:1'],
+            'expected_version' => ['required', 'integer', 'min:1'],
             'approve' => ['required', 'boolean'],
         ]);
 
-        $expectedVersion = isset($validated['expected_version']) ? (int) $validated['expected_version'] : null;
+        $expectedVersion = (int) $validated['expected_version'];
 
         $actioned = DB::transaction(function () use ($request, $claim, $validated, $expectedVersion): ?HrCompOffClaim {
-            $model = HrCompOffClaim::query()
-                ->where('tenant_id', $request->tenantId())
-                ->where('id', $claim)
-                ->lockForUpdate()
-                ->firstOrFail();
+            $claims = HrCompOffClaim::query()->forTenant($request->tenantId(), $request->organizationUnitId());
+            $claims->findOrFail($claim)->employee()->lockForUpdate()->firstOrFail();
+            $model = $claims->lockForUpdate()->findOrFail($claim);
 
-            if ($expectedVersion !== null && (int) $model->row_version !== $expectedVersion) {
+            if ((int) $model->row_version !== $expectedVersion) {
                 return null;
             }
 
@@ -601,5 +638,16 @@ final class HrLeaveController
         }
 
         return response()->json(['data' => $actioned]);
+    }
+
+    private function authorizeEmployeeRequest(TenantScopedRequest $request, int $employeeId): HrEmployee
+    {
+        $employee = HrEmployee::query()->forTenant($request->tenantId(), $request->organizationUnitId())->findOrFail($employeeId);
+        $userId = (int) $request->userId();
+
+        abort_unless($employee->user_id === $userId
+            || $this->permissions->allows($userId, $request->tenantId(), HrAuthorizationService::MANAGE_LEAVES), 403, 'You can only submit or cancel your own leave requests and comp-off claims.');
+
+        return $employee;
     }
 }

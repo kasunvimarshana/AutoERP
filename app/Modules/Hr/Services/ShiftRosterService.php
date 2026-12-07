@@ -15,6 +15,8 @@ namespace Modules\Hr\Services;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonPeriod;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 use Modules\Hr\DTOs\ResolvedShiftData;
 use Modules\Hr\DTOs\ShiftAssignmentData;
@@ -22,7 +24,6 @@ use Modules\Hr\DTOs\ShiftData;
 use Modules\Hr\DTOs\ShiftReallocationData;
 use Modules\Hr\DTOs\ShiftSwapData;
 use Modules\Hr\Enums\EmployeeStatus;
-use Modules\Hr\Enums\LeaveRequestStatus;
 use Modules\Hr\Enums\ShiftAssignmentType;
 use Modules\Hr\Enums\ShiftStatus;
 use Modules\Hr\Enums\ShiftSwapStatus;
@@ -94,104 +95,102 @@ final class ShiftRosterService
 
     public function assignShift(int $tenantId, ShiftAssignmentData $data): HrShiftAssignment
     {
-        $employee = HrEmployee::query()
-            ->where('tenant_id', $tenantId)
-            ->where('id', $data->employeeId)
-            ->firstOrFail();
+        return DB::transaction(fn (): HrShiftAssignment => $this->saveAssignment($tenantId, $data), attempts: 3);
+    }
 
+    public function updateAssignment(HrShiftAssignment $assignment, ShiftAssignmentData $data): HrShiftAssignment
+    {
+        return $this->saveAssignment((int) $assignment->tenant_id, $data, $assignment);
+    }
+
+    private function saveAssignment(int $tenantId, ShiftAssignmentData $data, ?HrShiftAssignment $assignment = null): HrShiftAssignment
+    {
+        if ($assignment?->is_cancelled) {
+            throw new InvalidArgumentException('Cannot update a cancelled shift assignment.');
+        }
+
+        $employee = HrEmployee::query()
+            ->forTenant($tenantId, $data->organizationUnitId)
+            ->whereKey($data->employeeId)
+            ->lockForUpdate()
+            ->firstOrFail();
         if ($employee->status !== EmployeeStatus::Active) {
             throw new InvalidArgumentException('Cannot assign shift to an inactive employee.');
         }
 
         $shift = HrShift::query()
-            ->where('tenant_id', $tenantId)
-            ->where('id', $data->shiftId)
-            ->firstOrFail();
-
+            ->forTenant($tenantId, $employee->organization_unit_id ?? $data->organizationUnitId)
+            ->findOrFail($data->shiftId);
         if ($shift->status !== ShiftStatus::Active) {
             throw new InvalidArgumentException('Cannot assign an inactive shift.');
         }
 
-        // 1. Validate Overlapping Active Shift Assignments
-        if ($data->assignmentType === ShiftAssignmentType::SpecificDate && $data->startDate !== null) {
-            $hasOverlap = HrShiftAssignment::query()
-                ->where('tenant_id', $tenantId)
-                ->where('employee_id', $data->employeeId)
-                ->where('assignment_type', ShiftAssignmentType::SpecificDate)
-                ->whereDate('start_date', $data->startDate)
-                ->where('is_cancelled', false)
-                ->exists();
-
-            if ($hasOverlap) {
-                throw new InvalidArgumentException(sprintf('Employee already has an active specific-date shift assignment on %s.', $data->startDate));
-            }
-
-            // Check Leave Conflict
-            $hasLeave = HrLeaveRequest::query()
-                ->where('tenant_id', $tenantId)
-                ->where('employee_id', $data->employeeId)
-                ->whereDate('start_date', '<=', $data->startDate)
-                ->whereDate('end_date', '>=', $data->startDate)
-                ->where('status', LeaveRequestStatus::Approved)
-                ->exists();
-
-            if ($hasLeave) {
-                throw new InvalidArgumentException(sprintf('Cannot assign shift: Employee has approved leave on %s.', $data->startDate));
-            }
-        } elseif ($data->assignmentType === ShiftAssignmentType::DateRange && $data->startDate !== null && $data->endDate !== null) {
-            $hasOverlap = HrShiftAssignment::query()
-                ->where('tenant_id', $tenantId)
-                ->where('employee_id', $data->employeeId)
-                ->where('assignment_type', ShiftAssignmentType::DateRange)
-                ->whereDate('start_date', '<=', $data->endDate)
-                ->whereDate('end_date', '>=', $data->startDate)
-                ->where('is_cancelled', false)
-                ->exists();
-
-            if ($hasOverlap) {
-                throw new InvalidArgumentException('Employee already has an active overlapping date-range shift assignment.');
-            }
-
-            $hasLeave = HrLeaveRequest::query()
-                ->where('tenant_id', $tenantId)
-                ->where('employee_id', $data->employeeId)
-                ->whereDate('start_date', '<=', $data->endDate)
-                ->whereDate('end_date', '>=', $data->startDate)
-                ->where('status', LeaveRequestStatus::Approved)
-                ->exists();
-
-            if ($hasLeave) {
-                throw new InvalidArgumentException('Cannot assign shift: Employee has approved leave within this date range.');
-            }
-        } elseif ($data->assignmentType === ShiftAssignmentType::Recurring && $data->dayOfWeek !== null) {
-            $hasOverlap = HrShiftAssignment::query()
-                ->where('tenant_id', $tenantId)
-                ->where('employee_id', $data->employeeId)
-                ->where('assignment_type', ShiftAssignmentType::Recurring)
-                ->where('day_of_week', $data->dayOfWeek)
-                ->where('is_cancelled', false)
-                ->exists();
-
-            if ($hasOverlap) {
-                throw new InvalidArgumentException(sprintf('Employee already has an active recurring shift assignment for day %d.', $data->dayOfWeek));
-            }
+        $type = $data->assignmentType;
+        $start = $data->startDate;
+        $end = $type === ShiftAssignmentType::SpecificDate ? $start : $data->endDate;
+        if ($type === ShiftAssignmentType::Recurring && ($data->dayOfWeek === null || $data->dayOfWeek < 1 || $data->dayOfWeek > 7)) {
+            throw new InvalidArgumentException('A day of the week is required for a recurring shift.');
+        }
+        if ($type !== ShiftAssignmentType::Recurring && ($start === null || $end === null)) {
+            throw new InvalidArgumentException('Start and end dates are required for a dated shift.');
+        }
+        if ($start !== null && $end !== null && $end < $start) {
+            throw new InvalidArgumentException('The end date must be on or after the start date.');
+        }
+        if ($data->isCustomTiming && ($data->customStartTime === null || $data->customEndTime === null)) {
+            throw new InvalidArgumentException('Supply both start and end times for a custom shift.');
         }
 
-        return HrShiftAssignment::create([
-            'tenant_id' => $tenantId,
-            'organization_unit_id' => $data->organizationUnitId,
+        $overlaps = $employee->shiftAssignments()
+            ->where('assignment_type', $type)
+            ->where('is_cancelled', false)
+            ->when($assignment !== null, static fn ($query) => $query->whereKeyNot($assignment->getKey()));
+        if ($type === ShiftAssignmentType::SpecificDate) {
+            $overlaps->whereDate('start_date', $start);
+        } else {
+            $overlaps
+                ->when($end !== null, static fn ($query) => $query->where(static fn ($dates) => $dates->whereNull('start_date')->orWhereDate('start_date', '<=', $end)))
+                ->when($start !== null, static fn ($query) => $query->where(static fn ($dates) => $dates->whereNull('end_date')->orWhereDate('end_date', '>=', $start)));
+            if ($type === ShiftAssignmentType::Recurring) {
+                $overlaps->where('day_of_week', $data->dayOfWeek);
+            }
+        }
+        if ($overlaps->exists()) {
+            throw new InvalidArgumentException(match ($type) {
+                ShiftAssignmentType::SpecificDate => "Employee already has an active specific-date shift assignment on {$start}.",
+                ShiftAssignmentType::DateRange => 'Employee already has an active overlapping date-range shift assignment.',
+                ShiftAssignmentType::Recurring => "Employee already has an overlapping recurring shift assignment for day {$data->dayOfWeek}.",
+            });
+        }
+
+        if ($type !== ShiftAssignmentType::Recurring && $employee->leaveRequests()->approvedWithin($start, $end)->exists()) {
+            throw new InvalidArgumentException('Cannot assign shift: Employee has approved leave within the assignment dates.');
+        }
+
+        $fields = [
+            'organization_unit_id' => $employee->organization_unit_id ?? $data->organizationUnitId,
             'employee_id' => $data->employeeId,
             'shift_id' => $data->shiftId,
-            'assignment_type' => $data->assignmentType,
-            'day_of_week' => $data->dayOfWeek,
-            'start_date' => $data->startDate,
-            'end_date' => $data->endDate,
+            'assignment_type' => $type,
+            'day_of_week' => $type === ShiftAssignmentType::Recurring ? $data->dayOfWeek : null,
+            'start_date' => $start,
+            'end_date' => $type === ShiftAssignmentType::SpecificDate ? null : $end,
             'is_custom_timing' => $data->isCustomTiming,
-            'custom_start_time' => $data->customStartTime,
-            'custom_end_time' => $data->customEndTime,
+            'custom_start_time' => $data->isCustomTiming ? $data->customStartTime : null,
+            'custom_end_time' => $data->isCustomTiming ? $data->customEndTime : null,
+        ];
+
+        if ($assignment !== null) {
+            $assignment->update($fields + ['row_version' => $assignment->row_version + 1]);
+
+            return $assignment->refresh();
+        }
+
+        return $employee->shiftAssignments()->create($fields + [
+            'tenant_id' => $tenantId,
             'assigned_by' => $data->assignedBy,
             'assigned_at' => now(),
-        ]);
+        ])->refresh();
     }
 
     public function cancelAssignment(HrShiftAssignment $assignment, string $reason): HrShiftAssignment
@@ -211,19 +210,21 @@ final class ShiftRosterService
 
     public function requestSwap(int $tenantId, ShiftSwapData $data): HrShiftSwap
     {
+        return DB::transaction(fn (): HrShiftSwap => $this->proposeSwap($tenantId, $data), attempts: 3);
+    }
+
+    private function proposeSwap(int $tenantId, ShiftSwapData $data): HrShiftSwap
+    {
         if ($data->requesterEmployeeId === $data->targetEmployeeId) {
             throw new InvalidArgumentException('Cannot request a shift swap with yourself.');
         }
 
-        HrEmployee::query()->where('tenant_id', $tenantId)->where('id', $data->requesterEmployeeId)->firstOrFail();
-        HrEmployee::query()->where('tenant_id', $tenantId)->where('id', $data->targetEmployeeId)->firstOrFail();
+        $this->lockSwapEmployees($tenantId, $data->requesterEmployeeId, $data->targetEmployeeId, $data->organizationUnitId);
 
         $requesterOnLeave = HrLeaveRequest::query()
             ->where('tenant_id', $tenantId)
             ->where('employee_id', $data->requesterEmployeeId)
-            ->whereDate('start_date', '<=', $data->swapDate)
-            ->whereDate('end_date', '>=', $data->swapDate)
-            ->where('status', LeaveRequestStatus::Approved)
+            ->approvedWithin($data->swapDate, $data->swapDate)
             ->exists();
         if ($requesterOnLeave) {
             throw new InvalidArgumentException('Requester has approved leave on the requested swap date.');
@@ -232,9 +233,7 @@ final class ShiftRosterService
         $targetOnLeave = HrLeaveRequest::query()
             ->where('tenant_id', $tenantId)
             ->where('employee_id', $data->targetEmployeeId)
-            ->whereDate('start_date', '<=', $data->targetSwapDate)
-            ->whereDate('end_date', '>=', $data->targetSwapDate)
-            ->where('status', LeaveRequestStatus::Approved)
+            ->approvedWithin($data->targetSwapDate, $data->targetSwapDate)
             ->exists();
         if ($targetOnLeave) {
             throw new InvalidArgumentException('Target peer has approved leave on the target swap date.');
@@ -295,8 +294,8 @@ final class ShiftRosterService
             'organization_unit_id' => $data->organizationUnitId,
             'requester_employee_id' => $data->requesterEmployeeId,
             'target_employee_id' => $data->targetEmployeeId,
-            'requester_shift_id' => $data->requesterShiftId ?? $requesterShift->shift->getKey(),
-            'target_shift_id' => $data->targetShiftId ?? $targetShift->shift->getKey(),
+            'requester_shift_id' => $requesterShift->shift->getKey(),
+            'target_shift_id' => $targetShift->shift->getKey(),
             'swap_date' => $data->swapDate,
             'target_swap_date' => $data->targetSwapDate,
             'reason' => $data->reason,
@@ -325,8 +324,32 @@ final class ShiftRosterService
 
     public function managerActionSwap(HrShiftSwap $swap, int $managerUserId, bool $approve, ?string $notes = null): HrShiftSwap
     {
+        return DB::transaction(function () use ($swap, $managerUserId, $approve, $notes): HrShiftSwap {
+            $current = HrShiftSwap::query()->whereKey($swap->getKey())->lockForUpdate()->firstOrFail();
+
+            return $this->applyManagerDecision($current, $managerUserId, $approve, $notes);
+        }, attempts: 3);
+    }
+
+    private function applyManagerDecision(HrShiftSwap $swap, int $managerUserId, bool $approve, ?string $notes): HrShiftSwap
+    {
         if ($swap->status !== ShiftSwapStatus::PeerAccepted) {
             throw new InvalidArgumentException('Shift swap must be accepted by the peer before manager approval.');
+        }
+
+        if ($approve) {
+            $tenantId = (int) $swap->tenant_id;
+            $this->lockSwapEmployees($tenantId, $swap->requester_employee_id, $swap->target_employee_id, $swap->organization_unit_id);
+
+            foreach ([
+                [$swap->requester_employee_id, $swap->swap_date->toDateString(), $swap->requester_shift_id],
+                [$swap->target_employee_id, $swap->target_swap_date->toDateString(), $swap->target_shift_id],
+            ] as [$employeeId, $date, $shiftId]) {
+                $shift = $this->resolveShift($tenantId, $employeeId, $date);
+                if ($shift->shift?->getKey() !== $shiftId || HrLeaveRequest::query()->where('employee_id', $employeeId)->approvedWithin($date, $date)->exists()) {
+                    throw new InvalidArgumentException('The roster or approved leave changed after the swap was requested.');
+                }
+            }
         }
 
         $swap->update([
@@ -338,6 +361,15 @@ final class ShiftRosterService
         ]);
 
         return $swap->refresh();
+    }
+
+    private function lockSwapEmployees(int $tenantId, int $requesterId, int $targetId, ?int $organizationUnitId): void
+    {
+        $employees = HrEmployee::query()->forTenant($tenantId, $organizationUnitId)->active()
+            ->whereIn('id', [$requesterId, $targetId])->orderBy('id')->lockForUpdate()->get();
+        if ($employees->count() !== 2) {
+            throw new InvalidArgumentException('Both swap participants must be active employees in the selected workspace.');
+        }
     }
 
     public function cancelSwap(HrShiftSwap $swap): HrShiftSwap
@@ -356,65 +388,53 @@ final class ShiftRosterService
 
     public function reallocateCover(int $tenantId, ShiftReallocationData $data): HrShiftReallocation
     {
+        return DB::transaction(function () use ($tenantId, $data): HrShiftReallocation {
+            $this->assertReallocationAllowed($tenantId, $data);
+
+            return HrShiftReallocation::create([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $data->organizationUnitId,
+                'absent_employee_id' => $data->absentEmployeeId,
+                'cover_employee_id' => $data->coverEmployeeId,
+                'shift_id' => $data->shiftId,
+                'reallocation_date' => $data->reallocationDate,
+                'reason_code' => $data->reasonCode,
+                'notes' => $data->notes,
+                'reallocated_by' => $data->reallocatedBy,
+            ]);
+        }, attempts: 3);
+    }
+
+    public function assertReallocationAllowed(int $tenantId, ShiftReallocationData $data, ?int $currentId = null): void
+    {
         if ($data->absentEmployeeId === $data->coverEmployeeId) {
             throw new InvalidArgumentException('Absent employee and cover employee cannot be the same.');
         }
 
-        $absentEmployee = HrEmployee::query()->where('tenant_id', $tenantId)->where('id', $data->absentEmployeeId)->firstOrFail();
-        if ($absentEmployee->status !== EmployeeStatus::Active) {
-            throw new InvalidArgumentException('Absent employee must be active.');
+        $participants = [$data->absentEmployeeId, $data->coverEmployeeId];
+        $employees = HrEmployee::query()->forTenant($tenantId, $data->organizationUnitId)->active()
+            ->whereIn('id', $participants)->orderBy('id')->lockForUpdate()->get();
+        if ($employees->count() !== 2) {
+            throw new InvalidArgumentException('Both reallocation participants must be active employees in the selected workspace.');
         }
 
-        $coverEmployee = HrEmployee::query()->where('tenant_id', $tenantId)->where('id', $data->coverEmployeeId)->firstOrFail();
-        if ($coverEmployee->status !== EmployeeStatus::Active) {
-            throw new InvalidArgumentException('Cover employee must be active.');
-        }
-
-        $shift = HrShift::query()->where('tenant_id', $tenantId)->where('id', $data->shiftId)->firstOrFail();
+        $shift = HrShift::query()->forTenant($tenantId, $data->organizationUnitId)->findOrFail($data->shiftId);
         if ($shift->status !== ShiftStatus::Active) {
             throw new InvalidArgumentException('Cannot reallocate an inactive shift.');
         }
 
-        $duplicateAbsent = HrShiftReallocation::query()
-            ->where('tenant_id', $tenantId)
-            ->where('absent_employee_id', $data->absentEmployeeId)
-            ->whereDate('reallocation_date', $data->reallocationDate)
-            ->exists();
-        if ($duplicateAbsent) {
-            throw new InvalidArgumentException('Absent employee already has a shift reallocation on this date.');
-        }
-
-        $duplicateCover = HrShiftReallocation::query()
-            ->where('tenant_id', $tenantId)
-            ->where('cover_employee_id', $data->coverEmployeeId)
-            ->whereDate('reallocation_date', $data->reallocationDate)
-            ->exists();
-        if ($duplicateCover) {
-            throw new InvalidArgumentException('Cover employee already has a shift reallocation on this date.');
-        }
-
-        $coverOnLeave = HrLeaveRequest::query()
-            ->where('tenant_id', $tenantId)
-            ->where('employee_id', $data->coverEmployeeId)
-            ->whereDate('start_date', '<=', $data->reallocationDate)
-            ->whereDate('end_date', '>=', $data->reallocationDate)
-            ->where('status', LeaveRequestStatus::Approved)
-            ->exists();
-        if ($coverOnLeave) {
+        if (HrLeaveRequest::query()->where('employee_id', $data->coverEmployeeId)
+            ->approvedWithin($data->reallocationDate, $data->reallocationDate)->exists()) {
             throw new InvalidArgumentException('Cover employee has approved leave on the reallocation date.');
         }
 
-        return HrShiftReallocation::create([
-            'tenant_id' => $tenantId,
-            'organization_unit_id' => $data->organizationUnitId,
-            'absent_employee_id' => $data->absentEmployeeId,
-            'cover_employee_id' => $data->coverEmployeeId,
-            'shift_id' => $data->shiftId,
-            'reallocation_date' => $data->reallocationDate,
-            'reason_code' => $data->reasonCode,
-            'notes' => $data->notes,
-            'reallocated_by' => $data->reallocatedBy,
-        ]);
+        if (HrShiftReallocation::query()->forTenant($tenantId)
+            ->when($currentId !== null, fn ($query) => $query->whereKeyNot($currentId))
+            ->whereDate('reallocation_date', $data->reallocationDate)
+            ->where(fn ($query) => $query->whereIn('absent_employee_id', $participants)->orWhereIn('cover_employee_id', $participants))
+            ->exists()) {
+            throw new InvalidArgumentException('One of the employees already has a shift reallocation on this date.');
+        }
     }
 
     public function createRotation(int $tenantId, array $data): HrShiftRotation
@@ -432,71 +452,90 @@ final class ShiftRosterService
 
     public function addRotationStep(HrShiftRotation $rotation, int $daySequence, ?int $shiftId, ?string $notes = null): HrShiftRotationStep
     {
-        if ($shiftId !== null) {
-            HrShift::query()
-                ->where('tenant_id', $rotation->tenant_id)
-                ->where('id', $shiftId)
-                ->firstOrFail();
-        }
+        return DB::transaction(function () use ($rotation, $daySequence, $shiftId, $notes): HrShiftRotationStep {
+            $rotation = HrShiftRotation::query()->lockForUpdate()->findOrFail($rotation->id);
+            $this->assertRotationStepAllowed($rotation, $daySequence, $shiftId);
+            $step = $rotation->steps()->create([
+                'tenant_id' => $rotation->tenant_id,
+                'organization_unit_id' => $rotation->organization_unit_id,
+                'day_sequence' => $daySequence,
+                'shift_id' => $shiftId,
+                'notes' => $notes,
+            ]);
+            $rotation->increment('row_version');
 
-        return HrShiftRotationStep::create([
-            'tenant_id' => $rotation->tenant_id,
-            'organization_unit_id' => $rotation->organization_unit_id,
-            'shift_rotation_id' => $rotation->id,
-            'day_sequence' => $daySequence,
-            'shift_id' => $shiftId,
-            'notes' => $notes,
-        ]);
+            return $step->refresh();
+        }, attempts: 3);
     }
 
-    public function assignRotation(int $tenantId, int $employeeId, int $rotationId, string $anchorDate, ?string $endDate = null): HrShiftRotationAssignment
+    public function assertRotationStepAllowed(HrShiftRotation $rotation, int $daySequence, ?int $shiftId, ?int $current = null): void
     {
+        if ($daySequence < 1 || $daySequence > $rotation->cycle_days || $rotation->steps()->where('day_sequence', $daySequence)
+            ->when($current !== null, static fn ($query) => $query->whereKeyNot($current))->exists()) {
+            throw ValidationException::withMessages(['day_sequence' => 'Choose an unused day within the rotation’s cycle.']);
+        }
+
+        if ($shiftId !== null && ! HrShift::query()->forTenant((int) $rotation->tenant_id, $rotation->organization_unit_id)
+            ->when($rotation->organization_unit_id === null, static fn ($query) => $query->whereNull('organization_unit_id'))
+            ->whereKey($shiftId)->where('status', ShiftStatus::Active)->exists()) {
+            throw ValidationException::withMessages(['shift_id' => 'Choose an active shift in the rotation’s workspace.']);
+        }
+    }
+
+    public function assignRotation(
+        int $tenantId,
+        int $employeeId,
+        int $rotationId,
+        string $anchorDate,
+        ?string $endDate = null,
+        ?int $organizationUnitId = null,
+    ): HrShiftRotationAssignment {
+        return DB::transaction(function () use ($tenantId, $employeeId, $rotationId, $anchorDate, $endDate, $organizationUnitId): HrShiftRotationAssignment {
+            $employee = HrEmployee::query()->forTenant($tenantId, $organizationUnitId)->lockForUpdate()->findOrFail($employeeId);
+            $rotation = HrShiftRotation::query()->forTenant($tenantId, $organizationUnitId)->lockForUpdate()->findOrFail($rotationId);
+            $this->assertRotationAssignmentAllowed($employee, $rotation, $anchorDate, $endDate);
+
+            return HrShiftRotationAssignment::create([
+                'tenant_id' => $tenantId,
+                'organization_unit_id' => $employee->organization_unit_id,
+                'employee_id' => $employeeId,
+                'shift_rotation_id' => $rotationId,
+                'anchor_date' => $anchorDate,
+                'end_date' => $endDate,
+                'is_active' => true,
+            ]);
+        }, attempts: 3);
+    }
+
+    public function assertRotationAssignmentAllowed(
+        HrEmployee $employee,
+        HrShiftRotation $rotation,
+        string $anchorDate,
+        ?string $endDate,
+        bool $isActive = true,
+        ?int $currentId = null,
+    ): void {
         if ($endDate !== null && CarbonImmutable::parse($endDate)->lessThan(CarbonImmutable::parse($anchorDate))) {
             throw new InvalidArgumentException('Rotation assignment end date cannot be before anchor date.');
         }
 
-        $employee = HrEmployee::query()
-            ->where('tenant_id', $tenantId)
-            ->where('id', $employeeId)
-            ->firstOrFail();
-
-        if ($employee->status !== EmployeeStatus::Active) {
-            throw new InvalidArgumentException('Cannot assign rotation to an inactive employee.');
+        if (! $isActive) {
+            return;
         }
 
-        $rotation = HrShiftRotation::query()
-            ->where('tenant_id', $tenantId)
-            ->where('id', $rotationId)
-            ->firstOrFail();
-
-        if ($rotation->status !== 'active') {
-            throw new InvalidArgumentException('Cannot assign an inactive shift rotation.');
+        if ($employee->status !== EmployeeStatus::Active || $rotation->status !== 'active') {
+            throw new InvalidArgumentException('An active assignment requires an active employee and shift rotation.');
         }
 
-        $hasOverlap = HrShiftRotationAssignment::query()
-            ->where('tenant_id', $tenantId)
-            ->where('employee_id', $employeeId)
+        if (HrShiftRotationAssignment::query()
+            ->where('employee_id', $employee->getKey())
             ->where('is_active', true)
-            ->when($endDate !== null, fn ($q) => $q->whereDate('anchor_date', '<=', $endDate))
-            ->where(function ($q) use ($anchorDate): void {
-                $q->whereNull('end_date')
-                    ->orWhereDate('end_date', '>=', $anchorDate);
-            })
-            ->exists();
-
-        if ($hasOverlap) {
+            ->when($currentId !== null, fn ($query) => $query->whereKeyNot($currentId))
+            ->when($endDate !== null, fn ($query) => $query->whereDate('anchor_date', '<=', $endDate))
+            ->where(fn ($query) => $query->whereNull('end_date')->orWhereDate('end_date', '>=', $anchorDate))
+            ->exists()) {
             throw new InvalidArgumentException('Employee already has an active overlapping shift rotation assignment.');
         }
-
-        return HrShiftRotationAssignment::create([
-            'tenant_id' => $tenantId,
-            'organization_unit_id' => $employee->organization_unit_id,
-            'employee_id' => $employeeId,
-            'shift_rotation_id' => $rotationId,
-            'anchor_date' => $anchorDate,
-            'end_date' => $endDate,
-            'is_active' => true,
-        ]);
     }
 
     public function resolveShift(int $tenantId, int $employeeId, string $civilDate): ResolvedShiftData
@@ -606,6 +645,8 @@ final class ShiftRosterService
                 graceInMinutes: 0,
                 graceOutMinutes: 0,
                 resolutionSource: 'holiday',
+                holidayCompOffEligible: $holiday->is_comp_off_eligible,
+                holidayOvertimeMultiplier: $holiday->overtime_multiplier,
             );
         }
 
@@ -677,7 +718,11 @@ final class ShiftRosterService
             ->where('assignment_type', ShiftAssignmentType::Recurring)
             ->where('day_of_week', $dayOfWeek)
             ->where('is_cancelled', false)
+            ->where(static fn ($dates) => $dates->whereNull('start_date')->orWhereDate('start_date', '<=', $civilDate))
+            ->where(static fn ($dates) => $dates->whereNull('end_date')->orWhereDate('end_date', '>=', $civilDate))
             ->with('shift')
+            ->orderByDesc('start_date')
+            ->orderByDesc('id')
             ->first();
 
         if ($recurring !== null && $recurring->shift !== null) {
@@ -757,7 +802,11 @@ final class ShiftRosterService
             ->where('tenant_id', $tenantId)
             ->whereIn('employee_id', $employeeIds)
             ->where('is_cancelled', false)
+            ->where(static fn ($dates) => $dates->whereNull('start_date')->orWhereDate('start_date', '<=', $endDate))
+            ->where(static fn ($dates) => $dates->whereNull('end_date')->orWhereDate('end_date', '>=', $startDate))
             ->with('shift')
+            ->orderByDesc('start_date')
+            ->orderByDesc('id')
             ->get()
             ->groupBy('employee_id');
 
@@ -889,6 +938,8 @@ final class ShiftRosterService
                         graceInMinutes: 0,
                         graceOutMinutes: 0,
                         resolutionSource: 'holiday',
+                        holidayCompOffEligible: $holiday->is_comp_off_eligible,
+                        holidayOvertimeMultiplier: $holiday->overtime_multiplier,
                     );
 
                     continue;
@@ -948,7 +999,9 @@ final class ShiftRosterService
                 // 6. Recurring Weekly Assignment (1=Mon ... 7=Sun)
                 $dayOfWeek = (int) $date->dayOfWeekIso;
                 $recurring = $empAssignments->first(static fn (HrShiftAssignment $a): bool => $a->assignment_type === ShiftAssignmentType::Recurring
-                    && (int) $a->day_of_week === $dayOfWeek);
+                    && (int) $a->day_of_week === $dayOfWeek
+                    && ($a->start_date === null || $a->start_date->toDateString() <= $civilDate)
+                    && ($a->end_date === null || $a->end_date->toDateString() >= $civilDate));
                 if ($recurring !== null && $recurring->shift !== null) {
                     $empDays[$civilDate] = $this->buildResolvedShift($recurring->shift, $civilDate, 'recurring', $recurring);
 
@@ -996,7 +1049,8 @@ final class ShiftRosterService
         // Calculate scheduled minutes
         $start = CarbonImmutable::parse("{$civilDate} {$startTime}");
         $end = CarbonImmutable::parse("{$civilDate} {$endTime}");
-        if ($shift->is_overnight || $end->lessThanOrEqualTo($start)) {
+        $overnight = $end->lessThanOrEqualTo($start) || (! $assignment?->is_custom_timing && $shift->is_overnight);
+        if ($overnight) {
             $end = $end->addDay();
         }
         $scheduledMinutes = (int) $start->diffInMinutes($end);
@@ -1010,7 +1064,7 @@ final class ShiftRosterService
             holidayName: null,
             startTime: $startTime,
             endTime: $endTime,
-            isOvernight: (bool) $shift->is_overnight,
+            isOvernight: $overnight,
             scheduledMinutes: $scheduledMinutes,
             graceInMinutes: (int) $shift->grace_in_minutes,
             graceOutMinutes: (int) $shift->grace_out_minutes,
@@ -1059,10 +1113,7 @@ final class ShiftRosterService
             }
         }
 
-        $defaultCalendar = $yearCalendars
-            ->where('is_default', true)
-            ->sortBy(static fn (HrHolidayCalendar $c): int => $c->organization_unit_id === null ? 0 : 1)
-            ->first();
+        $defaultCalendar = $yearCalendars->whereNull('organization_unit_id')->where('is_default', true)->first();
 
         return $defaultCalendar !== null ? (int) $defaultCalendar->id : null;
     }

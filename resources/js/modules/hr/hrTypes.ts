@@ -10,7 +10,7 @@ import type { NamedResource } from '@/shared/types/common';
 
 export type EmployeeStatus = 'active' | 'inactive' | 'on_leave' | 'suspended' | 'terminated' | 'pending_approval';
 export type EmployeeAvailabilityStatus = 'available' | 'assigned' | 'on_leave' | 'unavailable' | 'suspended' | 'inactive';
-export interface HrMaster extends NamedResource { tenant_id: number; organization_unit_id?: number | null; row_version?: number; description?: string | null; is_active: boolean; sort_order?: number | null; }
+export interface HrMaster extends NamedResource { tenant_id: number; organization_unit_id?: number | null; row_version: number; description?: string | null; is_active: boolean; sort_order?: number | null; }
 export interface HrDepartment extends HrMaster { parent_id?: number | null; parent?: HrDepartment | null; }
 export type HrDesignation = HrMaster;
 export type HrEmploymentType = HrMaster;
@@ -37,20 +37,20 @@ export interface EmployeePayload {
     date_of_birth?: string; gender?: string; status?: EmployeeStatus; availability_status?: EmployeeAvailabilityStatus;
     default_hourly_rate?: string; default_daily_rate?: string; default_service_rate?: string; notes?: string;
 }
-export interface EmployeeContact { id: number; contact_name: string; relationship?: string | null; email?: string | null; phone?: string | null; mobile?: string | null; is_emergency_contact: boolean; is_primary: boolean; is_active: boolean; notes?: string | null; }
-export type EmployeeContactPayload = Omit<EmployeeContact, 'id'>;
-export interface EmployeeAddress { id: number; address_type: string; address_line_1: string; address_line_2?: string | null; city?: string | null; state?: string | null; postal_code?: string | null; country?: string | null; is_primary: boolean; is_active: boolean; }
-export type EmployeeAddressPayload = Omit<EmployeeAddress, 'id'>;
-export interface EmployeeDocument { id: number; document_type: string; document_number?: string | null; issued_date?: string | null; expiry_date?: string | null; file_path?: string | null; status: string; notes?: string | null; }
-export type EmployeeDocumentPayload = Omit<EmployeeDocument, 'id'>;
-export interface EmployeeSkillAssignment { id: number; skill_id: number; skill?: HrSkill; proficiency_level: string; years_of_experience: string; is_primary: boolean; }
-export type EmployeeSkillPayload = Omit<EmployeeSkillAssignment, 'id' | 'skill'>;
-export interface EmployeeCertificationAssignment { id: number; certification_id: number; certification?: HrCertification; certificate_number?: string | null; issued_date?: string | null; expiry_date?: string | null; status: string; }
-export type EmployeeCertificationPayload = Omit<EmployeeCertificationAssignment, 'id' | 'certification'>;
-export interface EmployeeLicenseAssignment { id: number; license_id: number; license?: HrLicense; license_number?: string | null; issued_date?: string | null; expiry_date?: string | null; status: string; }
-export type EmployeeLicensePayload = Omit<EmployeeLicenseAssignment, 'id' | 'license'>;
-export interface EmployeeRate { id: number; rate_type: string; amount: string; currency_id?: number | null; currency?: NamedResource | null; effective_from?: string | null; effective_to?: string | null; is_active: boolean; }
-export type EmployeeRatePayload = Omit<EmployeeRate, 'id' | 'currency'>;
+export interface EmployeeContact { id: number; row_version: number; contact_name: string; relationship?: string | null; email?: string | null; phone?: string | null; mobile?: string | null; is_emergency_contact: boolean; is_primary: boolean; is_active: boolean; notes?: string | null; }
+export type EmployeeContactPayload = Omit<EmployeeContact, 'id' | 'row_version'>;
+export interface EmployeeAddress { id: number; row_version: number; address_type: string; address_line_1: string; address_line_2?: string | null; city?: string | null; state?: string | null; postal_code?: string | null; country?: string | null; is_primary: boolean; is_active: boolean; }
+export type EmployeeAddressPayload = Omit<EmployeeAddress, 'id' | 'row_version'>;
+export interface EmployeeDocument { id: number; row_version: number; document_type: string; document_number?: string | null; issued_date?: string | null; expiry_date?: string | null; file_path?: string | null; status: string; notes?: string | null; }
+export type EmployeeDocumentPayload = Omit<EmployeeDocument, 'id' | 'row_version'>;
+export interface EmployeeSkillAssignment { id: number; row_version: number; skill_id: number; skill?: HrSkill; proficiency_level: string; years_of_experience: string; is_primary: boolean; }
+export type EmployeeSkillPayload = Omit<EmployeeSkillAssignment, 'id' | 'row_version' | 'skill'>;
+export interface EmployeeCertificationAssignment { id: number; row_version: number; certification_id: number; certification?: HrCertification; certificate_number?: string | null; issued_date?: string | null; expiry_date?: string | null; status: string; }
+export type EmployeeCertificationPayload = Omit<EmployeeCertificationAssignment, 'id' | 'row_version' | 'certification'>;
+export interface EmployeeLicenseAssignment { id: number; row_version: number; license_id: number; license?: HrLicense; license_number?: string | null; issued_date?: string | null; expiry_date?: string | null; status: string; }
+export type EmployeeLicensePayload = Omit<EmployeeLicenseAssignment, 'id' | 'row_version' | 'license'>;
+export interface EmployeeRate { id: number; row_version: number; rate_type: string; amount: string; currency_id?: number | null; currency?: NamedResource | null; effective_from?: string | null; effective_to?: string | null; is_active: boolean; }
+export type EmployeeRatePayload = Omit<EmployeeRate, 'id' | 'row_version' | 'currency'>;
 export interface EmployeeAvailability { id: number; availability_date?: string | null; availability_status: EmployeeAvailabilityStatus; source_type?: string | null; source_id?: number | null; reason?: string | null; starts_at?: string | null; ends_at?: string | null; }
 export type EmployeeAvailabilityPayload = Omit<EmployeeAvailability, 'id'>;
 export interface EmployeeStatusHistory { id: number; old_status?: EmployeeStatus | null; new_status: EmployeeStatus; reason?: string | null; changed_by?: number | null; changed_at: string; }
@@ -80,6 +80,18 @@ export interface HrShiftBreak {
 }
 
 export type HrShiftBreakPayload = Omit<HrShiftBreak, 'id' | 'row_version' | 'tenant_id' | 'organization_unit_id' | 'shift_id'>;
+
+export interface HrRosterRow {
+    employee: { id: number; employee_number: string; display_name: string };
+    days: Record<string, {
+        shift: Pick<HrShift, 'id' | 'name' | 'code' | 'color' | 'start_time' | 'end_time'> | null;
+        is_working: boolean;
+        is_rest_day: boolean;
+        is_holiday: boolean;
+        holiday_name: string | null;
+        source: string;
+    }>;
+}
 
 export interface HrShift {
     id: number; row_version: number; tenant_id: number; organization_unit_id?: number | null;
@@ -303,6 +315,8 @@ export interface HrLeaveBalance {
     id: number; row_version: number; employee_id: number; leave_type_id: number; calendar_year: number;
     opening_balance: string; accrued_days: string; carried_forward_days: string; used_days: string;
     pending_approval_days: string; expired_days: string; current_balance: string;
+    transferred_days?: string | number | null;
+    carryover?: { days: string; expired_days: string; expires_on: string } | null;
     leave_type?: HrLeaveType; employee?: EmployeeSummary;
 }
 
@@ -433,20 +447,20 @@ export interface HrBiometricDevice {
     ip_address?: string | null;
     port?: number | null;
     serial_number?: string | null;
-    comm_key?: string | null;
-    auth_token?: string | null;
     status: BiometricDeviceStatus;
     is_enabled: boolean;
     auto_map_users: boolean;
     last_ping_at?: string | null;
     last_sync_at?: string | null;
     total_punches_synced: number;
-    settings?: Record<string, unknown> | null;
     device_users_count?: number;
     raw_punches_count?: number;
 }
 
-export type HrBiometricDevicePayload = Omit<HrBiometricDevice, 'id' | 'tenant_id' | 'total_punches_synced' | 'device_users_count' | 'raw_punches_count'>;
+export type HrBiometricDevicePayload = Omit<HrBiometricDevice, 'id' | 'tenant_id' | 'total_punches_synced' | 'device_users_count' | 'raw_punches_count'> & {
+    comm_key?: string | null;
+    auth_token?: string | null;
+};
 
 export interface HrBiometricDeviceUser {
     id: number;

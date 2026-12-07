@@ -25,6 +25,7 @@ export const hrRouteEntitlements: readonly EntitlementRule[] = [
     operational('/hr/employees', HR_MODULES, hrWorkspaceViewPermissions),
     operational('/hr/roster', HR_MODULES, [hrPermissions.shiftsView]),
     operational('/hr/attendance', HR_MODULES, [hrPermissions.attendanceView]),
+    operational('/hr/attendance/kiosk', HR_MODULES, [hrPermissions.attendancePunch]),
     operational('/hr/leaves', HR_MODULES, [hrPermissions.leavesView]),
     operational('/hr/biometric-devices', HR_MODULES, [hrPermissions.biometricView]),
     operational('/payroll/structures', HR_MODULES, ['payroll.structures.manage', 'payroll.view']),

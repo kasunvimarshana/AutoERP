@@ -13,29 +13,23 @@ declare(strict_types=1);
 namespace Modules\Hr\Biometric\Services;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
 use LogicException;
 use Modules\Hr\DTOs\BiometricDeviceData;
 use Modules\Hr\DTOs\DeviceHealthResult;
 use Modules\Hr\DTOs\DeviceLogSyncResult;
-use Modules\Hr\DTOs\PunchData;
-use Modules\Hr\DTOs\RawBiometricPunchData;
 use Modules\Hr\Enums\BiometricDeviceStatus;
-use Modules\Hr\Enums\CaptureMethod;
-use Modules\Hr\Enums\PunchSource;
-use Modules\Hr\Enums\PunchType;
-use Modules\Hr\Enums\RawPunchSyncStatus;
 use Modules\Hr\Models\HrBiometricDevice;
 use Modules\Hr\Models\HrBiometricDeviceUser;
-use Modules\Hr\Models\HrBiometricRawPunch;
 use Modules\Hr\Models\HrEmployee;
-use Modules\Hr\Services\AttendanceCalculationEngine;
 
 final class BiometricDeviceService
 {
+    private const MAX_SYNC_PAGES = 100;
+
     public function __construct(
         private readonly BiometricAdapterManager $adapterManager,
         private readonly BiometricLogIngestionService $ingestionService,
-        private readonly AttendanceCalculationEngine $attendanceEngine,
     ) {}
 
     public function createDevice(int $tenantId, BiometricDeviceData $data): HrBiometricDevice
@@ -61,6 +55,15 @@ final class BiometricDeviceService
 
     public function updateDevice(HrBiometricDevice $device, BiometricDeviceData $data, int $expectedVersion): HrBiometricDevice
     {
+        return DB::transaction(function () use ($device, $data, $expectedVersion): HrBiometricDevice {
+            $current = HrBiometricDevice::query()->whereKey($device->getKey())->lockForUpdate()->firstOrFail();
+
+            return $this->saveDeviceChanges($current, $data, $expectedVersion);
+        }, attempts: 3);
+    }
+
+    private function saveDeviceChanges(HrBiometricDevice $device, BiometricDeviceData $data, int $expectedVersion): HrBiometricDevice
+    {
         if ((int) $device->row_version !== $expectedVersion) {
             throw new LogicException('Concurrency conflict: The device was modified by another session.');
         }
@@ -78,32 +81,34 @@ final class BiometricDeviceService
             'is_enabled' => $data->isEnabled,
             'auto_map_users' => $data->autoMapUsers,
             'organization_unit_id' => $data->organizationUnitId,
-            'settings' => $data->settings ?? $device->settings,
+            'settings' => array_replace($device->settings ?? [], $data->settings ?? []),
             'row_version' => $expectedVersion + 1,
         ]);
 
         return $device->fresh();
     }
 
-    public function deleteDevice(HrBiometricDevice $device): void
+    public function deleteDevice(HrBiometricDevice $device, int $expectedVersion): void
     {
-        $hasPunches = HrBiometricRawPunch::query()
-            ->where('tenant_id', $device->tenant_id)
-            ->where('device_id', $device->id)
-            ->exists();
+        DB::transaction(function () use ($device, $expectedVersion): void {
+            $device = HrBiometricDevice::query()->whereKey($device->getKey())->lockForUpdate()->firstOrFail();
+            if ($device->row_version !== $expectedVersion) {
+                throw new LogicException('Concurrency conflict: The device was modified by another session.');
+            }
 
-        if ($hasPunches) {
-            // Cannot delete devices with historical logs; disable instead
-            $device->update([
-                'status' => BiometricDeviceStatus::Inactive,
-                'is_enabled' => false,
-            ]);
+            if ($device->rawPunches()->exists()) {
+                $device->update([
+                    'status' => BiometricDeviceStatus::Inactive,
+                    'is_enabled' => false,
+                    'row_version' => $device->row_version + 1,
+                ]);
 
-            return;
-        }
+                return;
+            }
 
-        $device->deviceUsers()->delete();
-        $device->delete();
+            $device->deviceUsers()->delete();
+            $device->delete();
+        }, attempts: 3);
     }
 
     public function testConnection(HrBiometricDevice $device): DeviceHealthResult
@@ -124,21 +129,44 @@ final class BiometricDeviceService
         if (! $device->is_enabled) {
             return DeviceLogSyncResult::failure('Device is disabled.');
         }
+        if (! $device->protocol->supportsPolling()) {
+            return DeviceLogSyncResult::failure('This device sends punches by push or file import.');
+        }
 
         $adapter = $this->adapterManager->resolve($device);
-        $syncResult = $adapter->fetchLogs($device);
+        $punches = [];
+        $cursor = null;
+        $seenCursors = [];
 
-        if (! $syncResult->isSuccess) {
-            $device->update(['status' => BiometricDeviceStatus::Error]);
+        for ($page = 0; $page < self::MAX_SYNC_PAGES; $page++) {
+            $result = $adapter->fetchLogs($device, $cursor);
+            if (! $result->isSuccess) {
+                return $this->syncFailure($device, $result);
+            }
+            array_push($punches, ...$result->punches);
 
-            return $syncResult;
+            $cursor = $result->nextCursor;
+            if ($cursor === null) {
+                $this->ingestionService->ingest($device, $punches);
+
+                return DeviceLogSyncResult::success($punches);
+            }
+
+            if (isset($seenCursors[$cursor])) {
+                return $this->syncFailure($device, DeviceLogSyncResult::failure('Device log pagination stopped advancing.'));
+            }
+            $seenCursors[$cursor] = true;
         }
 
-        if (count($syncResult->punches) > 0) {
-            $this->ingestionService->ingest($device, $syncResult->punches);
-        }
+        return $this->syncFailure($device, DeviceLogSyncResult::failure('Device log search exceeded the maximum number of pages.'));
+    }
 
-        return $syncResult;
+    private function syncFailure(HrBiometricDevice $device, DeviceLogSyncResult $failure): DeviceLogSyncResult
+    {
+        HrBiometricDevice::query()->whereKey($device->getKey())->where('is_enabled', true)
+            ->update(['status' => BiometricDeviceStatus::Error]);
+
+        return $failure;
     }
 
     public function mapUser(
@@ -169,7 +197,7 @@ final class BiometricDeviceService
         );
 
         // Auto-reprocess unmapped punches for this user
-        $this->reprocessPunchesForUser($device, $biometricUserId, $employee);
+        $this->ingestionService->reprocess($device, $biometricUserId);
 
         return $mapping;
     }
@@ -184,83 +212,6 @@ final class BiometricDeviceService
      */
     public function reprocessUnmappedPunches(HrBiometricDevice $device): int
     {
-        $unmappedPunches = HrBiometricRawPunch::query()
-            ->where('tenant_id', $device->tenant_id)
-            ->where('device_id', $device->id)
-            ->where('sync_status', RawPunchSyncStatus::UnmappedUser)
-            ->get();
-
-        $reprocessedCount = 0;
-
-        foreach ($unmappedPunches as $raw) {
-            $punchData = new RawBiometricPunchData(
-                biometricUserId: $raw->biometric_user_id,
-                punchTime: $raw->punch_time->toDateTimeString(),
-                punchState: $raw->punch_state,
-                verifyMethod: $raw->verify_method,
-                rawPayload: $raw->raw_payload,
-            );
-
-            $employee = $this->ingestionService->resolveEmployee($device, $punchData);
-            if ($employee !== null) {
-                $createdPunch = $this->attendanceEngine->recordPunch(
-                    (int) $device->tenant_id,
-                    new PunchData(
-                        employeeId: (int) $employee->id,
-                        punchType: $raw->punch_state->toPunchType() ?? PunchType::In,
-                        punchTime: $raw->punch_time->toDateTimeString(),
-                        punchSource: PunchSource::BiometricDevice,
-                        captureMethod: CaptureMethod::Biometric,
-                        deviceId: $device->device_code,
-                        organizationUnitId: $device->organization_unit_id ?? $employee->organization_unit_id,
-                        idempotencyHash: $raw->idempotency_hash,
-                    )
-                );
-
-                $raw->update([
-                    'employee_id' => $employee->id,
-                    'attendance_punch_id' => $createdPunch->id,
-                    'sync_status' => RawPunchSyncStatus::Processed,
-                    'error_message' => null,
-                ]);
-
-                $reprocessedCount++;
-            }
-        }
-
-        return $reprocessedCount;
-    }
-
-    private function reprocessPunchesForUser(HrBiometricDevice $device, string $biometricUserId, HrEmployee $employee): void
-    {
-        $unmapped = HrBiometricRawPunch::query()
-            ->where('tenant_id', $device->tenant_id)
-            ->where('device_id', $device->id)
-            ->where('biometric_user_id', $biometricUserId)
-            ->where('sync_status', RawPunchSyncStatus::UnmappedUser)
-            ->get();
-
-        foreach ($unmapped as $raw) {
-            $createdPunch = $this->attendanceEngine->recordPunch(
-                (int) $device->tenant_id,
-                new PunchData(
-                    employeeId: (int) $employee->id,
-                    punchType: $raw->punch_state->toPunchType() ?? PunchType::In,
-                    punchTime: $raw->punch_time->toDateTimeString(),
-                    punchSource: PunchSource::BiometricDevice,
-                    captureMethod: CaptureMethod::Biometric,
-                    deviceId: $device->device_code,
-                    organizationUnitId: $device->organization_unit_id ?? $employee->organization_unit_id,
-                    idempotencyHash: $raw->idempotency_hash,
-                )
-            );
-
-            $raw->update([
-                'employee_id' => $employee->id,
-                'attendance_punch_id' => $createdPunch->id,
-                'sync_status' => RawPunchSyncStatus::Processed,
-                'error_message' => null,
-            ]);
-        }
+        return $this->ingestionService->reprocess($device);
     }
 }

@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Modules\Hr\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Modules\Core\Models\TenantOwnedModel;
 use Modules\Hr\Enums\EmployeeDocumentStatus;
@@ -34,5 +35,10 @@ final class HrEmployeeDocument extends TenantOwnedModel
     public function employee(): BelongsTo
     {
         return $this->belongsTo(HrEmployee::class, 'employee_id');
+    }
+
+    public function leaveRequests(): HasMany
+    {
+        return $this->hasMany(HrLeaveRequest::class, 'attachment_document_id');
     }
 }

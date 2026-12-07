@@ -25,6 +25,10 @@ use ZipArchive;
 
 final class BatchAttendanceImportService
 {
+    private const MAX_ROWS = 10000;
+
+    private const MAX_WORKBOOK_PART_BYTES = 12 * 1024 * 1024;
+
     public function __construct(
         private readonly AttendanceCaptureAdapterManager $adapterManager,
     ) {}
@@ -40,12 +44,15 @@ final class BatchAttendanceImportService
      *     error_summary: list<string>
      * }
      */
-    public function preview(int $tenantId, string $csvContent, ?string $filePath = null): array
+    public function preview(int $tenantId, string $csvContent, ?string $filePath = null, ?int $organizationUnitId = null): array
     {
         $parsed = ($filePath !== null && $this->isXlsxFile($filePath))
             ? $this->parseXlsx($filePath)
             : $this->parseCsv($csvContent);
         $total = count($parsed);
+        if ($total > self::MAX_ROWS) {
+            throw new InvalidArgumentException('Split the file into batches of at most '.self::MAX_ROWS.' attendance rows.');
+        }
         $validCount = 0;
         $invalidCount = 0;
         $validatedRows = [];
@@ -53,15 +60,16 @@ final class BatchAttendanceImportService
 
         // Preload tenant employees
         $employeesByNumber = HrEmployee::query()
-            ->where('tenant_id', $tenantId)
+            ->forTenant($tenantId, $organizationUnitId)
+            ->select(['id', 'employee_number', 'display_name'])
             ->get()
-            ->keyBy(fn (HrEmployee $e) => strtoupper(trim((string) $e->employee_number)));
+            ->keyBy(static fn (HrEmployee $e) => mb_strtoupper(trim((string) $e->employee_number)));
 
         foreach ($parsed as $index => $row) {
             $rowNum = $index + 2; // Accounting for 1-based index and header
             $errors = [];
 
-            $empCode = strtoupper(trim((string) ($row['employee_code'] ?? $row['employee_number'] ?? '')));
+            $empCode = mb_strtoupper(trim((string) ($row['employee_code'] ?? $row['employee_number'] ?? '')));
             $date = $this->normalizeImportDate(trim((string) ($row['date'] ?? '')));
             $time = $this->normalizeImportTime(trim((string) ($row['time'] ?? $row['punch_time'] ?? '')));
             $typeStr = strtolower(trim((string) ($row['punch_type'] ?? 'in')));
@@ -73,32 +81,26 @@ final class BatchAttendanceImportService
                 $errors[] = "Row {$rowNum}: Employee code [{$empCode}] not found.";
             }
 
-            $dateValid = false;
             if ($date === '') {
                 $errors[] = "Row {$rowNum}: Missing punch date.";
-            } else {
-                try {
-                    CarbonImmutable::parse($date);
-                    $dateValid = true;
-                } catch (\Throwable) {
-                    $errors[] = "Row {$rowNum}: Invalid date format [{$date}].";
-                }
+            } elseif (preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $date, $parts) !== 1
+                || ! checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) {
+                $errors[] = "Row {$rowNum}: Invalid date format [{$date}]. Use YYYY-MM-DD.";
             }
 
             if ($time === '') {
                 $errors[] = "Row {$rowNum}: Missing punch time.";
-            } else {
-                try {
-                    $probeDate = $dateValid ? $date : '2000-01-01';
-                    CarbonImmutable::parse("{$probeDate} {$time}");
-                } catch (\Throwable) {
-                    $errors[] = "Row {$rowNum}: Invalid time format [{$time}].";
-                }
+            } elseif (preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/D', $time) !== 1) {
+                $errors[] = "Row {$rowNum}: Invalid time format [{$time}]. Use HH:MM or HH:MM:SS.";
             }
 
             $punchType = PunchType::tryFrom($typeStr);
             if ($punchType === null) {
-                $errors[] = "Row {$rowNum}: Invalid punch type [{$typeStr}]. Allowed: in, out, break_in, break_out.";
+                $errors[] = "Row {$rowNum}: Invalid punch type [{$typeStr}]. Allowed: ".implode(', ', array_column(PunchType::cases(), 'value')).'.';
+            }
+
+            if (mb_strlen($notes) > 200) {
+                $errors[] = "Row {$rowNum}: Notes must be at most 200 characters.";
             }
 
             $isValid = empty($errors);
@@ -137,9 +139,9 @@ final class BatchAttendanceImportService
     /**
      * Phase 2: Atomic commit of validated batch.
      */
-    public function commit(int $tenantId, ?int $userId, string $fileName, string $csvContent, ?string $filePath = null): HrAttendanceBatchImport
+    public function commit(int $tenantId, ?int $userId, string $fileName, string $csvContent, ?string $filePath = null, ?int $organizationUnitId = null): HrAttendanceBatchImport
     {
-        $preview = $this->preview($tenantId, $csvContent, $filePath);
+        $preview = $this->preview($tenantId, $csvContent, $filePath, $organizationUnitId);
         if ($preview['invalid_rows'] > 0) {
             throw new InvalidArgumentException(
                 'Batch import contains '.count($preview['error_summary']).' validation errors. Review errors and correct the file.',
@@ -152,13 +154,16 @@ final class BatchAttendanceImportService
 
         $batchNumber = 'IMP-'.CarbonImmutable::now()->format('YmdHis').'-'.bin2hex(random_bytes(3));
 
-        return DB::transaction(function () use ($tenantId, $userId, $fileName, $preview, $batchNumber): HrAttendanceBatchImport {
+        $rows = $preview['rows'];
+        usort($rows, static fn (array $a, array $b): int => [$a['employee_id'], $a['date'], $a['time']] <=> [$b['employee_id'], $b['date'], $b['time']]);
+
+        return DB::transaction(function () use ($tenantId, $userId, $fileName, $rows, $batchNumber): HrAttendanceBatchImport {
             $batchRecord = HrAttendanceBatchImport::create([
                 'tenant_id' => $tenantId,
                 'batch_number' => $batchNumber,
                 'imported_by_user_id' => ($userId !== null && $userId > 0) ? $userId : null,
                 'file_name' => $fileName,
-                'total_rows' => $preview['total_rows'],
+                'total_rows' => count($rows),
                 'processed_rows' => 0,
                 'skipped_rows' => 0,
                 'failed_rows' => 0,
@@ -168,18 +173,12 @@ final class BatchAttendanceImportService
             $processed = 0;
             $skipped = 0;
 
-            foreach ($preview['rows'] as $row) {
-                if (! $row['is_valid'] || empty($row['employee_id'])) {
-                    $skipped++;
-
-                    continue;
-                }
-
+            foreach ($rows as $row) {
                 $punchTime = CarbonImmutable::parse("{$row['date']} {$row['time']}");
                 $punchType = PunchType::from($row['punch_type']);
                 $idempotency = hash('sha256', "import:{$tenantId}:{$row['employee_id']}:{$punchType->value}:{$punchTime->toDateTimeString()}");
 
-                $this->adapterManager->capture($tenantId, CaptureMethod::FileUpload, [
+                $punch = $this->adapterManager->capture($tenantId, CaptureMethod::FileUpload, [
                     'employee_id' => (int) $row['employee_id'],
                     'punch_type' => $punchType,
                     'punch_time' => $punchTime->toDateTimeString(),
@@ -187,7 +186,11 @@ final class BatchAttendanceImportService
                     'idempotency_hash' => $idempotency,
                 ]);
 
-                $processed++;
+                if ($punch->wasRecentlyCreated && ! $punch->is_ignored) {
+                    $processed++;
+                } else {
+                    $skipped++;
+                }
             }
 
             $batchRecord->update([
@@ -197,7 +200,7 @@ final class BatchAttendanceImportService
             ]);
 
             return $batchRecord->refresh();
-        });
+        }, attempts: 3);
     }
 
     private function normalizeImportDate(string $value): string
@@ -207,14 +210,14 @@ final class BatchAttendanceImportService
         }
 
         $serial = (float) $value;
-        if ($serial < 1.0) {
+        if ($serial < 1.0 || $serial >= 2958466 || (int) $serial === 60) {
             return $value;
         }
 
         // Excel 1900 date system (with 1900 leap-year bug offset: day 0 = 1899-12-30)
         $days = (int) floor($serial);
 
-        return CarbonImmutable::create(1899, 12, 30, 0, 0, 0, 'UTC')
+        return CarbonImmutable::create(1899, 12, $days < 60 ? 31 : 30, 0, 0, 0, 'UTC')
             ->addDays($days)
             ->toDateString();
     }
@@ -226,7 +229,7 @@ final class BatchAttendanceImportService
         }
 
         $serial = (float) $value;
-        if ($serial < 0.0) {
+        if ($serial < 0.0 || $serial >= 2958466) {
             return $value;
         }
 
@@ -278,9 +281,9 @@ final class BatchAttendanceImportService
 
         try {
             $sharedStrings = [];
-            $sharedXml = $zip->getFromName('xl/sharedStrings.xml');
+            $sharedXml = $this->readWorkbookPart($zip, 'xl/sharedStrings.xml');
             if ($sharedXml !== false) {
-                $sst = @simplexml_load_string($sharedXml);
+                $sst = @simplexml_load_string($sharedXml, options: LIBXML_NONET);
                 if ($sst instanceof SimpleXMLElement) {
                     foreach ($sst->si as $si) {
                         if (isset($si->t)) {
@@ -296,23 +299,33 @@ final class BatchAttendanceImportService
                 }
             }
 
-            $sheetXml = $zip->getFromName('xl/worksheets/sheet1.xml');
+            $workbookXml = $this->readWorkbookPart($zip, 'xl/workbook.xml');
+            $workbook = $workbookXml === false ? null : @simplexml_load_string($workbookXml, options: LIBXML_NONET);
+            $uses1904Dates = $workbook instanceof SimpleXMLElement
+                && in_array((string) $workbook->workbookPr['date1904'], ['1', 'true'], true);
+            $sheetXml = $this->readWorkbookPart($zip, $this->firstWorksheetPath($zip, $workbook ?: null));
             if ($sheetXml === false) {
                 throw new InvalidArgumentException('Excel (.xlsx) file does not contain worksheet 1.');
             }
 
-            $sheet = @simplexml_load_string($sheetXml);
+            $sheet = @simplexml_load_string($sheetXml, options: LIBXML_NONET);
             if (! $sheet instanceof SimpleXMLElement || ! isset($sheet->sheetData->row)) {
                 return [];
             }
 
             $rawRows = [];
             foreach ($sheet->sheetData->row as $rowNode) {
+                if (count($rawRows) > self::MAX_ROWS) {
+                    throw new InvalidArgumentException('Split the workbook into smaller attendance batches.');
+                }
                 $rowCells = [];
                 foreach ($rowNode->c as $cell) {
                     $ref = (string) $cell['r'];
                     $colLetters = preg_replace('/\d+/', '', $ref) ?: 'A';
                     $colIdx = $this->columnLettersToIndex($colLetters);
+                    if ($colIdx >= 64) {
+                        throw new InvalidArgumentException('The attendance worksheet must use the first 64 columns.');
+                    }
                     $type = (string) $cell['t'];
 
                     if ($type === 's') {
@@ -352,6 +365,14 @@ final class BatchAttendanceImportService
                 foreach ($headers as $i => $header) {
                     $row[$header] = $values[$i] ?? '';
                 }
+                if ($uses1904Dates && isset($row['date']) && is_numeric($row['date'])) {
+                    $serial = (float) $row['date'];
+                    if ($serial >= 0 && $serial < 2957004) {
+                        $row['date'] = $this->normalizeImportDate((string) ($serial + 1462));
+                    } else {
+                        $row['date'] = '';
+                    }
+                }
                 $rows[] = $row;
             }
 
@@ -359,6 +380,39 @@ final class BatchAttendanceImportService
         } finally {
             $zip->close();
         }
+    }
+
+    private function firstWorksheetPath(ZipArchive $zip, ?SimpleXMLElement $workbook): string
+    {
+        if ($workbook === null || ! isset($workbook->sheets->sheet[0])) {
+            return 'xl/worksheets/sheet1.xml';
+        }
+
+        $firstSheet = $workbook->sheets->sheet[0];
+        $attribute = (string) $firstSheet->attributes('http://schemas.openxmlformats.org/officeDocument/2006/relationships')['id'];
+        $relXml = $this->readWorkbookPart($zip, 'xl/_rels/workbook.xml.rels');
+        $relationships = $relXml === false ? null : @simplexml_load_string($relXml, options: LIBXML_NONET);
+        foreach ($relationships?->Relationship ?? [] as $relation) {
+            if ((string) $relation['Id'] !== $attribute || ! str_ends_with((string) $relation['Type'], '/worksheet')) {
+                continue;
+            }
+            $target = preg_replace('#^/?xl/#', '', (string) $relation['Target']);
+            if (preg_match('#^worksheets/[a-zA-Z0-9_.-]+\.xml$#D', $target) === 1) {
+                return 'xl/'.$target;
+            }
+        }
+
+        throw new InvalidArgumentException('The first Excel worksheet could not be read.');
+    }
+
+    private function readWorkbookPart(ZipArchive $zip, string $name): string|false
+    {
+        $part = $zip->getFromName($name, self::MAX_WORKBOOK_PART_BYTES + 1);
+        if ($part !== false && strlen($part) > self::MAX_WORKBOOK_PART_BYTES) {
+            throw new InvalidArgumentException('The Excel worksheet is too large. Split it into smaller attendance batches.');
+        }
+
+        return $part;
     }
 
     private function columnLettersToIndex(string $letters): int
@@ -378,28 +432,37 @@ final class BatchAttendanceImportService
      */
     private function parseCsv(string $content): array
     {
-        $lines = array_filter(array_map('trim', explode("\n", $content)));
-        if (empty($lines)) {
-            return [];
-        }
-
-        $headerLine = array_shift($lines);
-        $delimiter = str_contains($headerLine, "\t") ? "\t" : ',';
-        $headers = array_map(fn ($h) => strtolower(trim($h, " \"'\r\n")), str_getcsv($headerLine, $delimiter));
-
-        $rows = [];
-        foreach ($lines as $line) {
-            if (trim($line) === '') {
-                continue;
+        $content = ltrim(str_starts_with($content, "\xEF\xBB\xBF") ? substr($content, 3) : $content);
+        $stream = fopen('php://temp', 'w+b');
+        try {
+            fwrite($stream, $content);
+            rewind($stream);
+            $firstLine = fgets($stream);
+            if ($firstLine === false) {
+                return [];
             }
-            $values = str_getcsv($line, $delimiter);
-            $row = [];
-            foreach ($headers as $i => $header) {
-                $row[$header] = isset($values[$i]) ? trim($values[$i], " \"'\r\n") : '';
-            }
-            $rows[] = $row;
-        }
+            $delimiter = str_contains($firstLine, "\t") ? "\t" : ',';
+            rewind($stream);
+            $headers = array_map(static fn ($header): string => strtolower(trim((string) $header)), fgetcsv($stream, separator: $delimiter, escape: ''));
 
-        return $rows;
+            $rows = [];
+            while (($values = fgetcsv($stream, separator: $delimiter, escape: '')) !== false) {
+                if (trim(implode('', $values)) === '') {
+                    continue;
+                }
+                $row = [];
+                foreach ($headers as $column => $header) {
+                    $row[$header] = trim((string) ($values[$column] ?? ''));
+                }
+                $rows[] = $row;
+                if (count($rows) > self::MAX_ROWS) {
+                    throw new InvalidArgumentException('Split the file into smaller attendance batches.');
+                }
+            }
+
+            return $rows;
+        } finally {
+            fclose($stream);
+        }
     }
 }
