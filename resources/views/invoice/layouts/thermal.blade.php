@@ -19,7 +19,7 @@ Phone: +94713525253
     $customTerms = ! empty($settings['terms']) ? $settings['terms'] : ($document['payment_terms'] ?? null);
 @endphp
 
-<div class="thermal-receipt" style="width: 76mm; margin: 0 auto; font-family: 'Courier New', Courier, monospace; font-size: 11px; line-height: 1.25; color: #000;">
+<div class="thermal-receipt" style="width: 76mm; margin: 0 auto; font-family: Arial, Helvetica, sans-serif; font-size: 11px; line-height: 1.25; color: #000;">
     <!-- Store Header -->
     <div style="text-align: center; margin-bottom: 2mm;">
         <div style="font-size: 14px; font-weight: bold; text-transform: uppercase;">{{ $document['supplier']['name'] }}</div>

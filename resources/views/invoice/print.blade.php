@@ -274,7 +274,7 @@ Phone: +94713525253
         .layout-outbound-continuous .service-footer td:last-child { width: 65%; text-align: right; }
         .layout-outbound-continuous .print-trace { margin-top: 0; font-size: 9px; white-space: normal; overflow-wrap: break-word; }
         .pdf-output.layout-outbound-continuous .sheet { padding: 0; }
-        .layout-thermal { font-family: 'Courier New', Courier, monospace; font-size: 11px; }
+        .layout-thermal { font-family: Arial, Helvetica, sans-serif; font-size: 11px; }
         .layout-thermal .sheet { width: 80mm; min-height: 0; padding: 3mm 2mm; margin: 0 auto; background: #fff; }
         .layout-thermal .controls { width: 80mm; }
         .pdf-output.layout-thermal .sheet { width: auto; min-height: 0; margin: 0; padding: 0; }
